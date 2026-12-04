@@ -1415,7 +1415,7 @@ $1"; }
         _eac_reset() {
             F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
             F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
-            CHECK_NOTE[check_anticheat_ready]=""; CHECK_NA[check_anticheat_ready]=""
+            CHECK_NOTE["check_anticheat_ready"]=""; CHECK_NA["check_anticheat_ready"]=""
         }
         FINDINGS_FILE=""
         CURRENT_CHECK=check_anticheat_ready
