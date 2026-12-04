@@ -132,7 +132,7 @@ Fixes that touch a Bazzite feature say so, in the fix list, the "Apply this fix?
 | Containers you run | containers reachable from the network | Docker is installed or Podman/Distrobox containers exist, or you chose development |
 | Games with Easy Anti-Cheat | anti-cheat readiness | Steam is installed |
 | Hibernation and unsigned kernel modules | anti-cheat readiness (kernel lockdown) | hibernation is set up, or DKMS/akmods build modules |
-| Game performance | CPU vulnerability protections | Steam is installed, or you chose gaming |
+| Game performance | CPU vulnerability protections, anti-cheat readiness (IOMMU) | Steam is installed, or you chose gaming |
 | Controller-only play and videos | screen locking | Steam is installed, or you chose gaming |
 | Developer tools and scripts | sudo without a password, SSH keys without a passphrase | development tools were detected, or you chose development |
 | Flatpak apps | Flatpak app permissions | the apps listed |

@@ -362,8 +362,8 @@ expect "$MD" "Firmware updates are available" "firmware"
 expect "$MD" "Secure Boot is off" "secure boot"
 expect "$MD" "The disk is not encrypted" "disk encryption"
 expect "$MD" "CPU vulnerability protections are turned off" "mitigations=off"
-expect "$MD" "Games using Easy Anti-Cheat for Linux may refuse to start: 2 kernel setting(s) missing" "anti-cheat readiness for gaming"
-expect "$MD" "kernel started with: sysctl.kernel.kexec_load_disabled=1; lockdown after Secure Boot is on (manual)" "with Secure Boot off, only kexec is offered"
+expect "$MD" "Games using Easy Anti-Cheat for Linux may refuse to start: 4 kernel setting(s) missing" "anti-cheat readiness for gaming"
+expect "$MD" "kernel started with: iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1; lockdown after Secure Boot is on (manual)" "with Secure Boot off, IOMMU and kexec are offered"
 expect "$MD" "kernel lockdown is off, and Secure Boot is disabled" "lockdown waits for Secure Boot"
 expect "$MD" "SELinux is not protecting the system (permissive)" "selinux"
 expect "$MD" "fs.protected_symlinks = 0" "sysctl"
@@ -549,7 +549,7 @@ echo "== 5. every fix builds valid shell commands"
     run fix_flatpak_update 2 "$U"
     run fix_flatpak_restrict "system|com.visualstudio.code|escape,host" "${U}|org.example.App|host"
     run fix_kargs_delete mitigations=off nopti
-    run fix_anticheat_kargs lockdown=integrity sysctl.kernel.kexec_load_disabled=1
+    run fix_anticheat_kargs delete:iommu=pt lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1
     run fix_selinux_config
     run fix_selinux_enforce karg 3
     run fix_sysctl fs.protected_symlinks kernel.randomize_va_space
@@ -1406,28 +1406,441 @@ $1"; }
     )
 
     # Anti-cheat readiness: only for gaming; arguments already set wait for
-    # a reboot instead of being offered again; the fix only adds its own two.
+    # a reboot instead of being offered again; runtime-only state and staged
+    # deletions are caught; passthrough args are auto-removed while *_iommu=off
+    # stays manual; handhelds (including handheld-hardware) skip IOMMU and
+    # lockdown; firmware-off IOMMU is reported; non-ostree keeps all warnings
+    # and stays manual; the fix allowlists its own arguments.
     (
-        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
-        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); FINDINGS_FILE=""
+        _eac_reset() {
+            F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
+            F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+            CHECK_NOTE["check_anticheat_ready"]=""; CHECK_NA["check_anticheat_ready"]=""
+        }
+        FINDINGS_FILE=""
         CURRENT_CHECK=check_anticheat_ready
+        IS_OSTREE=1; IS_DECK=0; CHASSIS=desktop
+        R_SL="$W/eac-sl"; mkdir -p "$R_SL/proc/sys/kernel" "$R_SL/sys/kernel/security" "$R_SL/sys/class/iommu" "$R_SL/bin"
+        printf '#!/bin/sh\nprintf "SecureBoot enabled\\nSecureBoot validation is disabled in shim\\n"\n' > "$R_SL/bin/mokutil"
+        chmod 755 "$R_SL/bin/mokutil"
+        sb_shim_val=$(PATH="$R_SL/bin:$PATH" _secure_boot_state)
+        _eac_reset
         USE_GAMING=0; check_anticheat_ready; [[ ${#F_TITLE[@]} -eq 0 ]] && na=1
-        USE_GAMING=1; _configured_kargs() { echo "rhgb lockdown=integrity sysctl.kernel.kexec_load_disabled=1"; }
+        USE_GAMING=1; _secure_boot_state() { echo enabled; }
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }
         check_anticheat_ready
-        [[ ${na:-0} -eq 1 && ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE[check_anticheat_ready]}" == *"after a reboot: kernel lockdown, kexec off"* ]] && echo "anticheat-pending-and-gaming-only"
-        apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/eac.txt"; }
-        # With Secure Boot on, lockdown is offered too.
-        F_TITLE=(); _configured_kargs() { echo "rhgb"; }; _secure_boot_state() { echo enabled; }
+        [[ ${na:-0} -eq 1 && ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE[check_anticheat_ready]}" == *"after a reboot: kernel lockdown, IOMMU passthrough off, Intel IOMMU on, kexec off"* ]] && echo "anticheat-pending-and-gaming-only"
+        # Staged lockdown=integrity (or confidentiality) with Secure Boot
+        # disabled/unknown must warn, withhold autofix & F_WARN, print step-1
+        # --delete-if-present before MOK enrollment / Secure Boot, and never
+        # suggest rebooting. Also verifies _secure_boot_state rejected shim
+        # validation-disabled ("mokutil --disable-validation") above.
+        printf 'BOOT_IMAGE=/vmlinuz rhgb\n' > "$R_SL/proc/cmdline"
+        printf '[none] integrity confidentiality\n' > "$R_SL/sys/kernel/security/lockdown"
+        printf '0\n' > "$R_SL/proc/sys/kernel/kexec_load_disabled"
+        AUDIT_ROOT="$R_SL"; _secure_boot_state() { echo disabled; }; _eac_reset
         check_anticheat_ready
-        [[ "${F_FIX[0]}" == *"fix_anticheat_kargs lockdown=integrity sysctl.kernel.kexec_load_disabled=1"* ]] && echo "anticheat-lockdown-with-secure-boot"
+        sl1=0
+        [[ "$sb_shim_val" == "disabled" && ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_DETAIL[0]}" == *"lockdown=integrity is staged for the next boot, but Secure Boot is disabled"* \
+           && "${F_MANUAL[0]}" == *"rpm-ostree kargs --delete-if-present=lockdown=integrity"*"Turn Secure Boot on"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"remove the staged lockdown argument before rebooting"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" != *"after a reboot"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" != *"after rebooting"* ]] && sl1=1
+        # Secure Boot state 'unknown' uses natural phrasing ("could not be determined").
+        _secure_boot_state() { echo unknown; }; _configured_kargs() { echo "rhgb"; }; _eac_reset
+        check_anticheat_ready
+        sl_unk=0
+        [[ "${F_DETAIL[0]}" == *"Secure Boot state could not be determined"* \
+           && "${F_DETAIL[0]}" != *"Secure Boot is unknown"* \
+           && "${F_MANUAL[0]}" == *"Verify Secure Boot is enabled"* ]] && sl_unk=1
+        _secure_boot_state() { echo disabled; }
+        # BIOS-off IOMMU + kexec runtime mismatch + staged lockdown with SB off:
+        # no "then reboot", no "or reboot", no "systemctl reboot", no dead F_WARN.
+        printf 'BOOT_IMAGE=/vmlinuz rhgb iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1\n' > "$R_SL/proc/cmdline"
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }; _eac_reset
+        check_anticheat_ready
+        sl2=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_MANUAL[0]}" == *"rpm-ostree kargs --delete-if-present=lockdown=integrity"* \
+           && "${F_MANUAL[0]}" != *"then reboot"* && "${F_MANUAL[0]}" != *"systemctl reboot"* \
+           && "${F_DETAIL[0]}" != *"or reboot"* ]] && sl2=1
+        # Missing IOMMU/kexec + iommu=pt with staged lockdown + SB off (ostree and non-ostree):
+        # F_MANUAL carries step-1 delete AND full IOMMU hazard warning (amdgpu, vfio-pci, DMAR, recovery).
+        printf 'BOOT_IMAGE=/vmlinuz rhgb iommu=pt\n' > "$R_SL/proc/cmdline"
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu=pt"; }; _eac_reset
+        check_anticheat_ready
+        sl3=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_DETAIL[0]}" == *"MOK Manager"* \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=lockdown=integrity"*"--delete-if-present=iommu=pt"* \
+           && "${F_MANUAL[0]}" == *"amdgpu"* && "${F_MANUAL[0]}" == *"vfio-pci"* \
+           && "${F_MANUAL[0]}" == *"DMAR"* && "${F_MANUAL[0]}" == *"previous ostree entry"* \
+           && "${F_MANUAL[0]}" != *"--undo"* \
+           && "${F_MANUAL[0]}" != *"systemctl reboot"* && "${F_MANUAL[0]}" != *"then reboot"* ]] && sl3=1
+        IS_OSTREE=0; _eac_reset
+        check_anticheat_ready
+        sl4=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_MANUAL[0]}" != *"and reboot"* && "${F_MANUAL[0]}" != *"then reboot"* \
+           && "${F_MANUAL[0]}" == *"amdgpu"* && "${F_MANUAL[0]}" == *"vfio-pci"* \
+           && "${F_MANUAL[0]}" == *"DMAR"* && "${F_MANUAL[0]}" == *"previous bootloader entry"* \
+           && "${F_MANUAL[0]}" == *"Remove the staged lockdown argument (lockdown=integrity)"* ]] && sl4=1
+        # Unreadable /proc/cmdline + empty /sys/class/iommu + staged lockdown + SB off:
+        # no "once booted with the IOMMU arguments".
+        IS_OSTREE=1; rm -f "$R_SL/proc/cmdline"
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }; _eac_reset
+        check_anticheat_ready
+        sl5=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"after removing the staged lockdown argument"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" != *"once booted with the IOMMU arguments"* ]] && sl5=1
+        # *_iommu=off manual block + staged lockdown + SB off also warns to remove first.
+        printf 'BOOT_IMAGE=/vmlinuz rhgb intel_iommu=off\n' > "$R_SL/proc/cmdline"
+        _configured_kargs() { echo "rhgb lockdown=integrity intel_iommu=off"; }; _eac_reset
+        check_anticheat_ready
+        sl6=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=lockdown=integrity"*"--delete-if-present=intel_iommu=off"* ]] && sl6=1
+        # Staged lockdown=confidentiality with SB off prints step-1 delete and
+        # does not misreport active mode as confidentiality.
+        AUDIT_ROOT="$FX"
+        _configured_kargs() { echo "rhgb lockdown=confidentiality"; }; _eac_reset
+        check_anticheat_ready
+        [[ $sl1 -eq 1 && $sl_unk -eq 1 && $sl2 -eq 1 && $sl3 -eq 1 && $sl4 -eq 1 && $sl5 -eq 1 && $sl6 -eq 1 \
+           && ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_DETAIL[0]}" == *"lockdown=confidentiality is staged for the next boot (running mode 'none')"* \
+           && "${F_MANUAL[0]}" == *"rpm-ostree kargs --delete-if-present=lockdown=confidentiality"* \
+           && "${F_DETAIL[0]}" != *"'confidentiality' mode"* ]] && echo "anticheat-staged-lockdown-sb-off"
+        # Failed rpm-ostree kargs read on ostree (e.g. while lockdown is staged
+        # unseen and Secure Boot is off): withhold autofix and reboot prompts,
+        # include full IOMMU hazard in F_MANUAL, and use "item(s) need attention"
+        # when all 4 args are already active on cmdline.
+        _configured_kargs() { return 1; }; _secure_boot_state() { echo disabled; }; _eac_reset
+        check_anticheat_ready
+        kr1=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_DETAIL[0]}" == *"rpm-ostree kargs could not be read"* \
+           && "${F_MANUAL[0]}" == *"amdgpu"* && "${F_MANUAL[0]}" == *"vfio-pci"* \
+           && "${F_MANUAL[0]}" == *"DMAR"* && "${F_MANUAL[0]}" == *"previous ostree entry"* \
+           && "${F_MANUAL[0]}" != *"--undo"* \
+           && "${F_MANUAL[0]}" != *"systemctl reboot"* && "${F_MANUAL[0]}" != *"then reboot"* ]] && kr1=1
+        R_KR="$W/eac-kr"; mkdir -p "$R_KR/proc/sys/kernel" "$R_KR/sys/kernel/security" "$R_KR/sys/class/iommu/ivhd0"
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1\n' > "$R_KR/proc/cmdline"
+        printf 'none [integrity] confidentiality\n' > "$R_KR/sys/kernel/security/lockdown"
+        printf '1\n' > "$R_KR/proc/sys/kernel/kexec_load_disabled"
+        AUDIT_ROOT="$R_KR"; _secure_boot_state() { echo enabled; }; _eac_reset
+        check_anticheat_ready
+        [[ $kr1 -eq 1 && ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == *": 1 item(s) need attention" && -z "${F_FIX[0]}" ]] && echo "anticheat-kargs-read-failed"
+        AUDIT_ROOT="$FX"
+        apply_change() { printf '%s\n--\n%s\n--\n%s\n--\n%s\n' "$1" "$2" "${3:-}" "${4:-}" > "$W/eac.txt"; }
+        # With Secure Boot on, all four kernel arguments are offered, with
+        # IOMMU/DMA warning (amdgpu, VFIO, ostree rollback) and performance affect.
+        _eac_reset
+        _configured_kargs() { echo "rhgb"; }; _secure_boot_state() { echo enabled; }
+        check_anticheat_ready
+        [[ "${F_FIX[0]}" == *"fix_anticheat_kargs lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"* \
+           && "${F_WARN[0]}" == *"IOMMU and DMA|"* && "${F_WARN[0]}" == *"Disabling IOMMU passthrough"* \
+           && "${F_WARN[0]}" == *"amdgpu"* && "${F_WARN[0]}" == *"vfio-pci"* \
+           && "${F_WARN[0]}" == *"previous ostree entry"* && "${F_AFFECT[0]}" == *"performance|"* ]] && echo "anticheat-lockdown-with-secure-boot"
         # Lockdown is named as stopping hibernation only when the fix adds it.
         [[ "${F_AFFECT[0]}" == *"lockdown!|"* ]] && _configured_kargs() { echo "rhgb lockdown=integrity"; } \
-            && check_anticheat_ready && i=$(( ${#F_SEV[@]} - 1 )) && [[ "${F_FIX[$i]}" == *"kexec_load_disabled=1" \
-            && "${F_AFFECT[$i]}" == *"anticheat+|"* && "${F_AFFECT[$i]}" != *"lockdown"* ]] && echo "anticheat-lockdown-mark-only-when-added"
-        fix_anticheat_kargs lockdown=integrity "evil;rm" sysctl.kernel.kexec_load_disabled=1
-        grep -qx 'rpm-ostree kargs --append-if-missing=lockdown=integrity --append-if-missing=sysctl.kernel.kexec_load_disabled=1' "$W/eac.txt" \
-            && grep -qx 'rpm-ostree kargs --delete-if-present=lockdown=integrity --delete-if-present=sysctl.kernel.kexec_load_disabled=1' "$W/eac.txt" \
-            && ! grep -q evil "$W/eac.txt" && echo "anticheat-fix-and-undo"
+            && check_anticheat_ready && i=$(( ${#F_SEV[@]} - 1 )) \
+            && [[ "${F_FIX[$i]}" == *"fix_anticheat_kargs iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1" \
+            && "${F_AFFECT[$i]}" == *"anticheat+|"* && "${F_AFFECT[$i]}" == *"performance|"* \
+            && "${F_AFFECT[$i]}" != *"lockdown"* ]] && echo "anticheat-lockdown-mark-only-when-added"
+        # Active in BOTH running cmdline and next-boot kargs, with /sys/class/iommu/ivhd0: pass.
+        # Also pass when kernel was built without kexec (no /proc/sys/kernel/kexec_load_disabled)
+        # or when lockdown is in stricter confidentiality mode alongside lockdown=integrity.
+        R_EAC="$W/eac-active"; mkdir -p "$R_EAC/proc/sys/kernel" "$R_EAC/sys/kernel/security" "$R_EAC/sys/class/iommu/ivhd0"
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1\n' > "$R_EAC/proc/cmdline"
+        printf 'none [integrity] confidentiality\n' > "$R_EAC/sys/kernel/security/lockdown"
+        printf '1\n' > "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }
+        AUDIT_ROOT="$R_EAC"; _eac_reset
+        check_anticheat_ready
+        act1=0
+        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE[check_anticheat_ready]}" == *"Kernel lockdown: integrity (lockdown=integrity)"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"IOMMU passthrough is disabled"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"Intel IOMMU is enabled"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"kexec is disabled"* ]] && act1=1
+        rm -f "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        printf 'none integrity [confidentiality]\n' > "$R_EAC/sys/kernel/security/lockdown"
+        _eac_reset; check_anticheat_ready
+        [[ $act1 -eq 1 && ${#F_TITLE[@]} -eq 0 \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"Kernel lockdown: confidentiality (lockdown=integrity)"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"not supported by this kernel"* ]] && echo "anticheat-all-active-ok"
+        printf 'none [integrity] confidentiality\n' > "$R_EAC/sys/kernel/security/lockdown"
+        printf '1\n' > "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        # Runtime lockdown=integrity/confidentiality + kexec=1 without cmdline tokens still fails;
+        # lockdown=confidentiality is NEVER auto-deleted (only appends lockdown=integrity).
+        printf 'BOOT_IMAGE=/vmlinuz rhgb iommu.passthrough=0 intel_iommu=on\n' > "$R_EAC/proc/cmdline"
+        _configured_kargs() { echo "rhgb iommu.passthrough=0 intel_iommu=on"; }
+        _eac_reset; check_anticheat_ready
+        rt_ok=0
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs lockdown=integrity sysctl.kernel.kexec_load_disabled=1" ]] && rt_ok=1
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=confidentiality iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1\n' > "$R_EAC/proc/cmdline"
+        printf 'none integrity [confidentiality]\n' > "$R_EAC/sys/kernel/security/lockdown"
+        _configured_kargs() { echo "rhgb lockdown=confidentiality iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }
+        _eac_reset; check_anticheat_ready
+        [[ $rt_ok -eq 1 && "${F_FIX[0]}" == "fix_anticheat_kargs lockdown=integrity" ]] && echo "anticheat-runtime-only-not-enough"
+        # With Secure Boot disabled and lockdown=confidentiality ALREADY running+configured,
+        # confidentiality is never deleted and non-lockdown fixes (IOMMU/kexec) are NOT blocked;
+        # if lockdown=integrity is newly staged with SB off, autofix IS blocked with step-1 delete.
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=confidentiality\n' > "$R_EAC/proc/cmdline"
+        printf '0\n' > "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        _configured_kargs() { echo "rhgb lockdown=confidentiality"; }
+        _secure_boot_state() { echo disabled; }
+        _eac_reset; check_anticheat_ready
+        conf_sb_ok=0
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1" \
+           && "${F_DETAIL[0]}" == *"active mode 'confidentiality'"* \
+           && "${F_DETAIL[0]}" != *"kernel lockdown is off"* ]] && conf_sb_ok=1
+        _configured_kargs() { echo "rhgb lockdown=integrity lockdown=confidentiality iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }
+        _eac_reset; check_anticheat_ready
+        conf_staged_sb_ok=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"Secure Boot is disabled"* \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=lockdown=integrity"* ]] && conf_staged_sb_ok=1
+        # With Secure Boot enabled and BOTH integrity & confidentiality active+configured: pass (never downgrade!).
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=integrity lockdown=confidentiality iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1\n' > "$R_EAC/proc/cmdline"
+        printf '1\n' > "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        _secure_boot_state() { echo enabled; }
+        _eac_reset; check_anticheat_ready
+        [[ $conf_sb_ok -eq 1 && $conf_staged_sb_ok -eq 1 && ${#F_TITLE[@]} -eq 0 \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"Kernel lockdown: confidentiality (lockdown=integrity)"* ]] && echo "anticheat-conf-lockdown-sb-off"
+        # Already-configured kargs whose runtime state is wrong or unreadable
+        # (empty lockdown sysfs or kexec still 0 / existing unreadable sysctl)
+        # fail without offering a no-op append fix whose undo would delete them.
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1\n' > "$R_EAC/proc/cmdline"
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }
+        : > "$R_EAC/sys/kernel/security/lockdown"
+        printf '0\n' > "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        _eac_reset; check_anticheat_ready
+        mm1=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"could not be read (lockdown mode is 'unavailable')"* \
+           && "${F_DETAIL[0]}" == *"kernel.kexec_load_disabled is still 0"* ]] && mm1=1
+        printf 'none [integrity] confidentiality\n' > "$R_EAC/sys/kernel/security/lockdown"
+        : > "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        _eac_reset; check_anticheat_ready
+        [[ $mm1 -eq 1 && ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"/proc/sys/kernel/kexec_load_disabled could not be read"* ]] && echo "anticheat-runtime-mismatch-no-noop-fix"
+        printf '1\n' > "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        # Staged deletion of a currently active argument is caught before reboot.
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1\n' > "$R_EAC/proc/cmdline"
+        printf 'none [integrity] confidentiality\n' > "$R_EAC/sys/kernel/security/lockdown"
+        _configured_kargs() { echo "rhgb lockdown=integrity intel_iommu=on"; }
+        _eac_reset; check_anticheat_ready
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1" ]] && echo "anticheat-staged-deletion-caught"
+        # Active kargs but empty /sys/class/iommu (VT-d on Intel, AMD-Vi on AMD):
+        # manual firmware finding ("setting(s)", not "kernel setting(s)"), no fix.
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }
+        rmdir "$R_EAC/sys/class/iommu/ivhd0"
+        printf 'vendor_id\t: GenuineIntel\n' > "$R_EAC/proc/cpuinfo"
+        _eac_reset; check_anticheat_ready
+        bios_intel=0
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == *": 1 setting(s) missing" && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"enable VT-d in your UEFI/BIOS"* \
+           && "${F_MANUAL[0]}" == *"UEFI/BIOS setup"* ]] && bios_intel=1
+        printf 'vendor_id\t: AuthenticAMD\n' > "$R_EAC/proc/cpuinfo"
+        _eac_reset; check_anticheat_ready
+        [[ $bios_intel -eq 1 && ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == *": 1 setting(s) missing" && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"enable IOMMU / AMD-Vi in your UEFI/BIOS"* ]] && echo "anticheat-bios-iommu-off"
+        # Unreadable /proc/cmdline fails closed for all four arguments, uses
+        # non-contradictory wording, and never claims unverified IOMMU args are
+        # active or already configured.
+        R_NOCMD="$W/eac-nocmd"; mkdir -p "$R_NOCMD/proc/sys/kernel" "$R_NOCMD/sys/kernel/security" "$R_NOCMD/sys/class/iommu"
+        printf 'none [integrity] confidentiality\n' > "$R_NOCMD/sys/kernel/security/lockdown"
+        printf '1\n' > "$R_NOCMD/proc/sys/kernel/kexec_load_disabled"
+        AUDIT_ROOT="$R_NOCMD"; _configured_kargs() { echo "rhgb"; }; _secure_boot_state() { echo enabled; }; _eac_reset
+        check_anticheat_ready
+        nc1=0
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1" \
+           && "${F_DETAIL[0]}" == *"/proc/cmdline could not be read"* \
+           && "${F_DETAIL[0]}" == *"lockdown=integrity is not in the next-boot kernel arguments (the running command line could not be read)"* \
+           && "${F_DETAIL[0]}" == *"sysctl.kernel.kexec_load_disabled=1 is not in the next-boot kernel arguments (the running command line could not be read)"* \
+           && "${F_DETAIL[0]}" != *"arguments are active"* \
+           && "${F_DETAIL[0]}" != *"already configured"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"IOMMU is not active under /sys/class/iommu"* ]] && nc1=1
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }
+        _eac_reset; check_anticheat_ready
+        [[ $nc1 -eq 1 && ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"/proc/cmdline could not be read"* \
+           && "${F_DETAIL[0]}" != *"arguments are active"* \
+           && "${F_DETAIL[0]}" != *"already configured"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" != *"Set, takes effect after a reboot"* ]] && echo "anticheat-unreadable-cmdline"
+        AUDIT_ROOT="$R_EAC"
+        # Passthrough args (iommu=pt, amd_iommu=pt, iommu.passthrough=1) are
+        # auto-removed when no *_iommu=off is set; when *_iommu=off (intel_iommu=off
+        # or amd_iommu=off) is set, IOMMU stays manual; if an autofix IS offered
+        # for lockdown/kexec alongside *_iommu=off, it must NOT attach IOMMU/DMA
+        # warnings or performance affect to that non-IOMMU fix.
+        mkdir -p "$R_EAC/sys/class/iommu/ivhd0"
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=integrity iommu=pt amd_iommu=pt iommu.passthrough=1 iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1\n' > "$R_EAC/proc/cmdline"
+        _configured_kargs() { echo "rhgb lockdown=integrity iommu=pt amd_iommu=pt iommu.passthrough=1 iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1"; }
+        _eac_reset; check_anticheat_ready
+        pt_ok=0
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs delete:iommu=pt delete:iommu.passthrough=1 delete:amd_iommu=pt" \
+           && "${F_WARN[0]}" == *"Removing conflicting IOMMU passthrough/disable arguments"* \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=iommu=pt --delete-if-present=iommu.passthrough=1 --delete-if-present=amd_iommu=pt"* ]] && pt_ok=1
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=integrity intel_iommu=off iommu=pt sysctl.kernel.kexec_load_disabled=1\n' > "$R_EAC/proc/cmdline"
+        _configured_kargs() { echo "rhgb lockdown=integrity intel_iommu=off iommu=pt sysctl.kernel.kexec_load_disabled=1"; }
+        _eac_reset; check_anticheat_ready
+        off_manual_ok=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=intel_iommu=off --delete-if-present=iommu=pt"* \
+           && "${F_MANUAL[0]}" == *"amdgpu"* && "${F_MANUAL[0]}" == *"vfio-pci"* \
+           && "${F_MANUAL[0]}" == *"DMAR"* && "${F_MANUAL[0]}" == *"previous ostree entry"* \
+           && "${F_MANUAL[0]}" != *"--undo"* ]] && off_manual_ok=1
+        printf 'BOOT_IMAGE=/vmlinuz rhgb amd_iommu=off\n' > "$R_EAC/proc/cmdline"
+        printf '[none] integrity confidentiality\n' > "$R_EAC/sys/kernel/security/lockdown"
+        printf '0\n' > "$R_EAC/proc/sys/kernel/kexec_load_disabled"
+        _configured_kargs() { echo "rhgb amd_iommu=off"; }
+        _eac_reset; check_anticheat_ready
+        [[ $pt_ok -eq 1 && $off_manual_ok -eq 1 \
+           && "${F_FIX[0]}" == "fix_anticheat_kargs lockdown=integrity sysctl.kernel.kexec_load_disabled=1" \
+           && "${F_WARN[0]}" != *"IOMMU and DMA|"* \
+           && "${F_AFFECT[0]}" != *"performance|"* \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=amd_iommu=off"* \
+           && "${F_MANUAL[0]}" == *"amdgpu"* ]] && echo "anticheat-conflicting-kargs"
+        # Handhelds (IS_DECK, Valve vendor, SMBIOS 30-32, or handheld-hardware)
+        # skip IOMMU and lockdown; Valve hardware is NEVER told to enable Secure
+        # Boot; laptops with USE_PORTABLE=1 do NOT skip them.
+        AUDIT_ROOT="$FX"; _configured_kargs() { echo "rhgb iommu=pt"; }; _secure_boot_state() { echo enabled; }
+        IS_DECK=1; CHASSIS=handset; _eac_reset
+        check_anticheat_ready
+        hh_ok=0
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs sysctl.kernel.kexec_load_disabled=1" \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"IOMMU: not required on handheld devices"* \
+           && "${F_DETAIL[0]}" == *"TDP controls"* \
+           && "${F_AFFECT[0]}" != *"performance"* && "${F_AFFECT[0]}" != *"lockdown"* ]] && hh_ok=1
+        # Non-deck handheld detected via handheld-hardware helper, and accurate
+        # confidentiality wording on a handheld (active only, not staged).
+        R_HH="$W/eac-hh"; mkdir -p "$R_HH/proc/sys/kernel" "$R_HH/sys/kernel/security" "$R_HH/usr/libexec/hwsupport" "$R_HH/sys/class/dmi/id"
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=confidentiality\n' > "$R_HH/proc/cmdline"
+        printf 'none integrity [confidentiality]\n' > "$R_HH/sys/kernel/security/lockdown"
+        printf '0\n' > "$R_HH/proc/sys/kernel/kexec_load_disabled"
+        printf '#!/bin/sh\nexit 0\n' > "$R_HH/usr/libexec/hwsupport/handheld-hardware"
+        chmod 755 "$R_HH/usr/libexec/hwsupport/handheld-hardware"
+        AUDIT_ROOT="$R_HH"; IS_DECK=0; CHASSIS=laptop; _configured_kargs() { echo "rhgb"; }; _eac_reset
+        check_anticheat_ready
+        hh_hw_ok=0
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs sysctl.kernel.kexec_load_disabled=1" \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"IOMMU: not required on handheld devices"* \
+           && "${F_DETAIL[0]}" == *"active ('confidentiality')"* \
+           && "${F_DETAIL[0]}" == *"will not change lockdown on a handheld"* ]] && hh_hw_ok=1
+        # Desktop/HTPC on Deck image: handheld-hardware exits 1, no Valve/30-32 -> NOT a handheld.
+        printf '#!/bin/sh\nexit 1\n' > "$R_HH/usr/libexec/hwsupport/handheld-hardware"
+        printf 'BOOT_IMAGE=/vmlinuz rhgb\n' > "$R_HH/proc/cmdline"
+        printf '[none] integrity confidentiality\n' > "$R_HH/sys/kernel/security/lockdown"
+        IS_DECK=1; CHASSIS=desktop; _configured_kargs() { echo "rhgb"; }; _eac_reset
+        check_anticheat_ready
+        deck_desktop_ok=0
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs lockdown=integrity iommu.passthrough=0 intel_iommu=on sysctl.kernel.kexec_load_disabled=1" ]] && deck_desktop_ok=1
+        # Valve vendor (Steam Deck): handheld-hardware exits 1, sys_vendor=Valve -> IS handheld,
+        # and with staged lockdown + SB off must NEVER tell owner to turn Secure Boot on!
+        printf 'Valve\n' > "$R_HH/sys/class/dmi/id/sys_vendor"
+        IS_DECK=0; CHASSIS=unknown; _secure_boot_state() { echo disabled; }
+        _configured_kargs() { echo "rhgb lockdown=integrity"; }; _eac_reset
+        check_anticheat_ready
+        hh_valve_ok=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"IOMMU: not required on handheld devices"* \
+           && "${F_DETAIL[0]}" == *"do not enable Secure Boot"* \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=lockdown=integrity"* \
+           && "${F_MANUAL[0]}" != *"Turn Secure Boot on"* ]] && hh_valve_ok=1
+        rm -f "$R_HH/sys/class/dmi/id/sys_vendor"
+        # Unrecognized handheld: handheld-hardware exits 1, BUT SMBIOS chassis 30 -> IS a handheld.
+        printf '30\n' > "$R_HH/sys/class/dmi/id/chassis_type"
+        IS_DECK=0; CHASSIS=unknown; _secure_boot_state() { echo enabled; }; _configured_kargs() { echo "rhgb"; }; _eac_reset
+        check_anticheat_ready
+        hh_dmi_ok=0
+        [[ "${F_FIX[0]}" == "fix_anticheat_kargs sysctl.kernel.kexec_load_disabled=1" \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"IOMMU: not required on handheld devices"* ]] && hh_dmi_ok=1
+        # Handheld + staged lockdown (both with SB disabled AND with SB enabled!):
+        # no autofix, no dead F_WARN, no systemctl reboot, no "takes effect after a reboot",
+        # and explicit instruction to delete the staged lockdown arg first.
+        AUDIT_ROOT="$FX"; IS_DECK=1; CHASSIS=handset; _secure_boot_state() { echo disabled; }
+        _configured_kargs() { echo "rhgb lockdown=integrity"; }; _eac_reset
+        check_anticheat_ready
+        hh_staged_sb_ok=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_DETAIL[0]}" == *"lockdown=integrity is already staged for the next boot while Secure Boot is disabled"* \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=lockdown=integrity"* \
+           && "${F_MANUAL[0]}" != *"systemctl reboot"* ]] && hh_staged_sb_ok=1
+        _secure_boot_state() { echo enabled; }
+        _configured_kargs() { echo "rhgb lockdown=integrity"; }; _eac_reset
+        check_anticheat_ready
+        hh_staged_en1=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=lockdown=integrity"* \
+           && "${F_MANUAL[0]}" != *"systemctl reboot"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" != *"takes effect after a reboot"* ]] && hh_staged_en1=1
+        _configured_kargs() { echo "rhgb lockdown=integrity sysctl.kernel.kexec_load_disabled=1"; }; _eac_reset
+        check_anticheat_ready
+        hh_staged_en2=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${CHECK_NOTE[check_anticheat_ready]}" == *"remove the staged lockdown argument before rebooting"* \
+           && "${CHECK_NOTE[check_anticheat_ready]}" != *"takes effect after a reboot"* ]] && hh_staged_en2=1
+        # Handheld already booted with lockdown=confidentiality (running + configured):
+        # uses active tense (never "is already staged" / "would activate"), withholds autofix/reboot.
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=confidentiality\n' > "$R_HH/proc/cmdline"
+        printf 'none integrity [confidentiality]\n' > "$R_HH/sys/kernel/security/lockdown"
+        printf '#!/bin/sh\nexit 0\n' > "$R_HH/usr/libexec/hwsupport/handheld-hardware"
+        AUDIT_ROOT="$R_HH"; IS_DECK=0; CHASSIS=handset
+        _configured_kargs() { echo "rhgb lockdown=confidentiality"; }; _eac_reset
+        check_anticheat_ready
+        hh_conf_active=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"already active"* \
+           && "${F_DETAIL[0]}" != *"is already staged for the next boot"* \
+           && "${F_DETAIL[0]}" != *"would activate lockdown"* \
+           && "${F_MANUAL[0]}" == *"--delete-if-present=lockdown=confidentiality"* \
+           && "${F_MANUAL[0]}" != *"systemctl reboot"* ]] && hh_conf_active=1
+        # Handheld running lockdown=integrity (mode=integrity) after removing it from next-boot kargs:
+        # says removed from next-boot kargs (not "active ('integrity') without lockdown=integrity").
+        printf 'BOOT_IMAGE=/vmlinuz rhgb lockdown=integrity sysctl.kernel.kexec_load_disabled=1\n' > "$R_HH/proc/cmdline"
+        printf 'none [integrity] confidentiality\n' > "$R_HH/sys/kernel/security/lockdown"
+        printf '1\n' > "$R_HH/proc/sys/kernel/kexec_load_disabled"
+        _configured_kargs() { echo "rhgb sysctl.kernel.kexec_load_disabled=1"; }; _eac_reset
+        check_anticheat_ready
+        hh_int_removed=0
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"removed from next-boot kernel arguments"* \
+           && "${F_DETAIL[0]}" != *"without lockdown=integrity on the kernel command line"* ]] && hh_int_removed=1
+        AUDIT_ROOT="$FX"; IS_DECK=0; CHASSIS=laptop; USE_PORTABLE=1; _configured_kargs() { echo "rhgb"; }; _eac_reset
+        check_anticheat_ready
+        [[ $hh_ok -eq 1 && $hh_hw_ok -eq 1 && $deck_desktop_ok -eq 1 && $hh_valve_ok -eq 1 && $hh_dmi_ok -eq 1 && $hh_staged_sb_ok -eq 1 && $hh_staged_en1 -eq 1 && $hh_staged_en2 -eq 1 && $hh_conf_active -eq 1 && $hh_int_removed -eq 1 && "${F_FIX[0]}" == *"lockdown=integrity iommu.passthrough=0 intel_iommu=on"* ]] && echo "anticheat-handheld-skips-iommu"
+        CHASSIS=desktop; USE_PORTABLE=0
+        # Non-ostree systems get manual bootloader steps, no rpm-ostree fix,
+        # carry IOMMU hazard directly in F_MANUAL (and affects), no dead F_WARN,
+        # and do not mention ostree/--undo.
+        IS_OSTREE=0; _configured_kargs() { echo "rhgb"; }; _eac_reset
+        check_anticheat_ready
+        [[ ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && -z "${F_WARN[0]}" \
+           && "${F_MANUAL[0]}" == *"does not use rpm-ostree"* \
+           && "${F_MANUAL[0]}" == *"amdgpu"* && "${F_MANUAL[0]}" == *"previous bootloader entry"* \
+           && "${F_MANUAL[0]}" != *"ostree entry"* && "${F_MANUAL[0]}" != *"--undo"* \
+           && "${F_AFFECT[0]}" == *"lockdown!|"* && "${F_AFFECT[0]}" == *"performance|"* ]] && echo "anticheat-non-ostree-manual"
+        IS_OSTREE=1
+        # Fix builds exact forward & undo commands, deduplicates, filters
+        # untrusted args, rejects *_iommu=off AND lockdown=confidentiality
+        # deletes, and refuses lockdown=integrity when SB is off or handheld.
+        fix_anticheat_kargs delete:lockdown=confidentiality delete:iommu=pt delete:intel_iommu=off "delete:evil;rm" lockdown=integrity iommu.passthrough=0 "evil;rm" intel_iommu=on iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1
+        fix_base_ok=0
+        grep -qx 'rpm-ostree kargs --delete-if-present=iommu=pt --append-if-missing=lockdown=integrity --append-if-missing=iommu.passthrough=0 --append-if-missing=intel_iommu=on --append-if-missing=sysctl.kernel.kexec_load_disabled=1' "$W/eac.txt" \
+            && grep -qx 'rpm-ostree kargs --append-if-missing=iommu=pt --delete-if-present=lockdown=integrity --delete-if-present=iommu.passthrough=0 --delete-if-present=intel_iommu=on --delete-if-present=sysctl.kernel.kexec_load_disabled=1' "$W/eac.txt" \
+            && grep -q 'previous ostree entry' "$W/eac.txt" \
+            && ! grep -q 'lockdown=confidentiality' "$W/eac.txt" \
+            && ! grep -q 'intel_iommu=off' "$W/eac.txt" \
+            && ! grep -q evil "$W/eac.txt" && fix_base_ok=1
+        : > "$W/eac.txt"; _secure_boot_state() { echo disabled; }
+        ! fix_anticheat_kargs lockdown=integrity && [[ ! -s "$W/eac.txt" ]] && fix_sb_guard=1
+        : > "$W/eac.txt"; _secure_boot_state() { echo enabled; }; IS_DECK=1; CHASSIS=handset
+        ! fix_anticheat_kargs lockdown=integrity && [[ ! -s "$W/eac.txt" ]] && fix_hh_guard=1
+        IS_DECK=0; CHASSIS=desktop
+        [[ $fix_base_ok -eq 1 && ${fix_sb_guard:-0} -eq 1 && ${fix_hh_guard:-0} -eq 1 ]] && echo "anticheat-fix-and-undo"
     )
 
     # Updates: a release is installed only when SHA256SUMS carries a good
@@ -2446,7 +2859,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          dependent-recheck-gone gone-labelled undo-brings-back-gone \
          checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \
          firewall-extras-named protocol-counts-as-open sysctl-source-order undo-all-ok \
-         choice3-tty-default dashboard-answer-checked dashboard-input-json dashboard-input-one-line dashboard-actions-offered-only progress-90-until-done busy-no-percent update-verified update-tamper-rejected settings-answer-checked settings-saved-and-loaded wizard-answer-checked wizard-input-json front-end-not-without-kde anticheat-lockdown-with-secure-boot anticheat-pending-and-gaming-only anticheat-fix-and-undo ctr-unsafe-cases-manual ctr-run-kept-old ctr-compose-all-files ctr-compose-manual-forms ctr-rollback-touches-nothing ctr-docker-undo-gated ctr-compose-shared-file flatpak-host-forms flatpak-risk-graded flatpak-low-preset exposed-port-fix-offered service-port-not-closable close-ports-fix-and-undo app-installed app-removed-copy-kept copy-removed-when-unused runtime-only-port-and-bad-zone firewall-extras-blank-lines sysctl-mask-honoured sysctl-conf-in-place \
+         choice3-tty-default dashboard-answer-checked dashboard-input-json dashboard-input-one-line dashboard-actions-offered-only progress-90-until-done busy-no-percent update-verified update-tamper-rejected settings-answer-checked settings-saved-and-loaded wizard-answer-checked wizard-input-json front-end-not-without-kde anticheat-lockdown-with-secure-boot anticheat-pending-and-gaming-only anticheat-staged-lockdown-sb-off anticheat-kargs-read-failed anticheat-all-active-ok anticheat-runtime-only-not-enough anticheat-conf-lockdown-sb-off anticheat-runtime-mismatch-no-noop-fix anticheat-staged-deletion-caught anticheat-bios-iommu-off anticheat-unreadable-cmdline anticheat-conflicting-kargs anticheat-handheld-skips-iommu anticheat-non-ostree-manual anticheat-fix-and-undo ctr-unsafe-cases-manual ctr-run-kept-old ctr-compose-all-files ctr-compose-manual-forms ctr-rollback-touches-nothing ctr-docker-undo-gated ctr-compose-shared-file flatpak-host-forms flatpak-risk-graded flatpak-low-preset exposed-port-fix-offered service-port-not-closable close-ports-fix-and-undo app-installed app-removed-copy-kept copy-removed-when-unused runtime-only-port-and-bad-zone firewall-extras-blank-lines sysctl-mask-honoured sysctl-conf-in-place \
          avc-count-sources rootless-by-protocol-no-docker-fix pkexec-error-shown \
          undo-ignores-swapped-symlink root-chmod-on-root-path chmod-by-hand-left-out undo-ignores-swapped-folder undo-ignores-swapped-file \
          interrupt-keeps-undo password-line-break-refused md-text-not-markup copy-changeable-noted ctr-other-account-warned \
