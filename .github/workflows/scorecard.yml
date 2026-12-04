@@ -75,17 +75,18 @@ jobs:
       # On a pull request the action above only scores the checked-out files
       # (supply-chain/local). The "Protect main" ruleset also expects the two
       # repository-level result sets that main has (supply-chain/online-scm
-      # and supply-chain/branch-protection), so run the same image the action
-      # uses in repository mode and add those two to the results.
+      # and supply-chain/branch-protection), so reuse the exact image the action
+      # just pulled and run it in repository mode so all three SARIF runs share
+      # the same Scorecard version (preventing Dependabot bumps from drifting).
       - name: "Run repository-level checks (pull requests)"
         if: github.event_name == 'pull_request'
         env:
           INPUT_REPO_TOKEN: ${{ secrets.SCORECARD_TOKEN || github.token }}
           INPUT_INTERNAL_DEFAULT_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          # ghcr.io/ossf/scorecard-action:v2.5.0
-          SCORECARD_IMAGE: ghcr.io/ossf/scorecard-action@sha256:1e1481c65fc2407d3fd6ab18a23c741eb4d1c0d9359ebafc4b3ab13aa61d8627
         run: |
+          SCORECARD_IMAGE=$(docker image ls --no-trunc -q ghcr.io/ossf/scorecard-action | head -n1)
+          test -n "$SCORECARD_IMAGE"
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/github/workspace" -w /github/workspace \
             -v "$GITHUB_EVENT_PATH:/github/event.json:ro" \
@@ -104,6 +105,7 @@ jobs:
             results.sarif repo-results.sarif > merged.sarif
           jq -r '.runs[].automationDetails.id' merged.sarif
           test "$(jq '.runs | length' merged.sarif)" -eq 3
+          test "$(jq '[.runs[].tool.driver.semanticVersion] | unique | length' merged.sarif)" -eq 1
           sudo mv merged.sarif results.sarif
 
       # Upload the results as artifacts (optional). Commenting out will disable uploads of run results in SARIF
