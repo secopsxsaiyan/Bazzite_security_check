@@ -5,7 +5,7 @@
 // and name the control as its target.
 import QtQuick
 import org.kde.kirigami as Kirigami
-import "util.js" as Util
+import "util.mjs" as Util
 
 Rectangle {
     id: ring

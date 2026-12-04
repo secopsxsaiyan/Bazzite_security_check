@@ -8,6 +8,11 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- The front end's helper script `ui/qml/util.js` is now the ECMAScript module
+  `ui/qml/util.mjs`. Its `.pragma library` line is QML-only syntax, so
+  CodeQL's JavaScript analysis failed on it and the file was never scanned.
+  QML shares a module between its importers just as it shared the library.
+
 - Anti-cheat readiness (`check_anticheat_ready`) now checks and sets all four
   required Easy Anti-Cheat Linux v2 kernel arguments (`lockdown=integrity`,
   `iommu.passthrough=0`, `intel_iommu=on`, and
