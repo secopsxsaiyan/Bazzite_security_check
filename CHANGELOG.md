@@ -6,6 +6,23 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Anti-cheat readiness (`check_anticheat_ready`) now checks all four required
+  Easy Anti-Cheat kernel arguments (`lockdown=integrity`, `iommu.passthrough=0`,
+  `intel_iommu=on`, and `sysctl.kernel.kexec_load_disabled=1`) on both the
+  running command line and next-boot `rpm-ostree kargs` (catching runtime-only
+  state and staged deletions), replaces `lockdown=confidentiality` with
+  `lockdown=integrity`, auto-removes conflicting passthrough arguments
+  (`iommu=pt`, `iommu.passthrough=1`, `amd_iommu=pt`) while keeping
+  hardware-workaround disable arguments (`iommu=off`, `amd_iommu=off`,
+  `intel_iommu=off`) manual, checks `/sys/class/iommu` for firmware-disabled
+  IOMMU, detects handhelds via `/usr/libexec/hwsupport/handheld-hardware` (in
+  addition to Deck/Valve/SMBIOS) and skips both IOMMU and lockdown on
+  handhelds, includes IOMMU/DMA (`amdgpu`/VFIO/DMAR rollback) and `performance`
+  warnings on both automatic and manual paths, and stays manual on non-ostree
+  systems.
+
 ## [1.6.0] - 2026-11-21
 
 ### Added
