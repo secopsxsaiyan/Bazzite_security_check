@@ -8,20 +8,25 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
-- Anti-cheat readiness (`check_anticheat_ready`) now checks all four required
-  Easy Anti-Cheat kernel arguments (`lockdown=integrity`, `iommu.passthrough=0`,
-  `intel_iommu=on`, and `sysctl.kernel.kexec_load_disabled=1`) on both the
-  running command line and next-boot `rpm-ostree kargs` (catching runtime-only
-  state and staged deletions), replaces `lockdown=confidentiality` with
-  `lockdown=integrity`, auto-removes conflicting passthrough arguments
-  (`iommu=pt`, `iommu.passthrough=1`, `amd_iommu=pt`) while keeping
-  hardware-workaround disable arguments (`iommu=off`, `amd_iommu=off`,
-  `intel_iommu=off`) manual, checks `/sys/class/iommu` for firmware-disabled
-  IOMMU, detects handhelds via `/usr/libexec/hwsupport/handheld-hardware` (in
-  addition to Deck/Valve/SMBIOS) and skips both IOMMU and lockdown on
-  handhelds, includes IOMMU/DMA (`amdgpu`/VFIO/DMAR rollback) and `performance`
-  warnings on both automatic and manual paths, and stays manual on non-ostree
-  systems.
+- Anti-cheat readiness (`check_anticheat_ready`) now checks and sets all four
+  required Easy Anti-Cheat Linux v2 kernel arguments (`lockdown=integrity`,
+  `iommu.passthrough=0`, `intel_iommu=on`, and
+  `sysctl.kernel.kexec_load_disabled=1`) on non-handheld gaming PCs across both
+  `/proc/cmdline` and next-boot `rpm-ostree kargs` (catching runtime-only state
+  and staged deletions), keeps stricter `lockdown=confidentiality` intact, and
+  checks `/sys/class/iommu` for firmware-disabled VT-d / AMD-Vi.
+- Conflicting IOMMU passthrough arguments (`iommu=pt`, `iommu.passthrough=1`,
+  `amd_iommu=pt`) are removed automatically when safe while hardware-workaround
+  disable arguments (`iommu=off`, `amd_iommu=off`, `intel_iommu=off`) remain
+  manual-only, with IOMMU/DMA (`amdgpu`/VFIO/DMAR rollback) and `performance`
+  warnings shown on both automatic and manual paths (including non-ostree).
+- Safer Secure Boot, handheld, and fail-closed handling: `_secure_boot_state`
+  now treats shim `validation is disabled` as Secure Boot disabled; handhelds
+  (including `/usr/libexec/hwsupport/handheld-hardware`, Valve/Steam Deck, and
+  SMBIOS chassis 30–32) skip IOMMU and lockdown enablement (and Steam Deck
+  owners are never told to enable Secure Boot); staged lockdown with Secure
+  Boot off, unreadable `/proc/cmdline` or `rpm-ostree kargs`, and runtime
+  mismatches withhold automatic fixes/reboots and avoid redundant no-op edits.
 
 ## [1.6.0] - 2026-11-21
 
