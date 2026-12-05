@@ -1290,12 +1290,12 @@ def said_twice(root=None):
 
 
 def util_js():
-    """ui/qml/util.js, to call from here: an object with the text "a" and
+    """ui/qml/util.mjs, to call from here: an object with the text "a" and
     the list "b", and what the functions make of them as properties."""
     from PySide6.QtCore import QUrl
     from PySide6.QtQml import QQmlComponent
     source = b"""import QtQml
-import "util.js" as Util
+import "util.mjs" as Util
 QtObject {
     property string a
     property var b: []
@@ -1533,7 +1533,7 @@ def sc_a11y():
         check(field is not None and field.property("text") == odd and tips == ["<span>/home/player/&lt;b&gt;bold&lt;/b&gt; &amp; co/reports</span>"],
               "wizard: a folder name with tags in it is shown as it is, and escaped in the tool tip: %r" % tips)
     util = util_js()
-    if check(util is not None, "ui/qml/util.js can be called from the test"):
+    if check(util is not None, "ui/qml/util.mjs can be called from the test"):
         for name, text, values, want in (
                 ("esc", "a <b> & </b>", [], "a &lt;b&gt; &amp; &lt;/b&gt;"),
                 ("tip", "/home/<i>x</i> & y\nz", [], "<span>/home/&lt;i&gt;x&lt;/i&gt; &amp; y<br>z</span>"),
@@ -1544,7 +1544,7 @@ def sc_a11y():
                 ("reflow", "a\nb\n\n- c\nd", [], "a b\n\n- c\nd")):
             util.setProperty("a", text)
             util.setProperty("b", values)
-            check(util.property(name) == want, "util.js: %s(%r) is %r" % (name, text, util.property(name)))
+            check(util.property(name) == want, "util.mjs: %s(%r) is %r" % (name, text, util.property(name)))
 
     # ---- the main button shows its Alt key, as the other buttons do
     if (yield from show("y-m", "choose", dict(S["choose"], ok="Remove <i>these</i>"), "main button, Alt")):
