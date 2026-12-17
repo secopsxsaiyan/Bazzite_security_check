@@ -2109,13 +2109,16 @@ PY
     # Settings and wizard answers from the front end are checked before use;
     # settings are kept in root's state folder and read back.
     (
-        [[ "$(_settings_answer '{"theme":"dark","update_check":true,"action":"save"}')" == "dark 1 save" ]] \
-            && ! _settings_answer '{"theme":"../x","update_check":true,"action":"save"}' \
-            && ! _settings_answer '{"theme":"dark","update_check":"yes","action":"save"}' \
+        [[ "$(_settings_answer '{"theme":"dark","update_check":true,"extra_sigs":false,"action":"save"}')" == "dark 1 0 save" ]] \
+            && [[ "$(_settings_answer '{"theme":"light","update_check":false,"extra_sigs":true,"action":"update"}')" == "light 0 1 update" ]] \
+            && ! _settings_answer '{"theme":"../x","update_check":true,"extra_sigs":false,"action":"save"}' \
+            && ! _settings_answer '{"theme":"dark","update_check":"yes","extra_sigs":false,"action":"save"}' \
+            && ! _settings_answer '{"theme":"dark","update_check":true,"extra_sigs":"1","action":"save"}' \
+            && ! _settings_answer '{"theme":"dark","update_check":true,"action":"save"}' \
             && ! _settings_answer '[1]' && echo "settings-answer-checked"
-        UI_THEME=dark; UPDATE_CHECK=1; save_settings; UI_THEME=system; UPDATE_CHECK=0; load_settings
-        printf 'THEME=$(id)\nUPDATE_CHECK=7\n' >> "$(_settings_file)"; load_settings
-        [[ "$UI_THEME" == dark && "$UPDATE_CHECK" == 1 ]] && echo "settings-saved-and-loaded"
+        UI_THEME=dark; UPDATE_CHECK=1; CLAMAV_EXTRA_SIGS=1; save_settings; UI_THEME=system; UPDATE_CHECK=0; CLAMAV_EXTRA_SIGS=0; load_settings
+        printf 'THEME=$(id)\nUPDATE_CHECK=7\nCLAMAV_EXTRA_SIGS=$(id)\n' >> "$(_settings_file)"; load_settings
+        [[ "$UI_THEME" == dark && "$UPDATE_CHECK" == 1 && "$CLAMAV_EXTRA_SIGS" == 1 ]] && echo "settings-saved-and-loaded"
         a=$(_wizard_answer '{"use":["dev","gaming"],"fix":false,"deep":true,"action":"start","report_dir":"/home/x/r"}')
         [[ "$a" == $'use dev,gaming\nfix 0\ndeep 1\naction start\ndir /home/x/r' ]] \
             && ! _wizard_answer '{"use":[],"fix":false,"deep":true,"action":"start","report_dir":"/x\u0000y"}' \
