@@ -629,6 +629,8 @@ echo "== 5b. the malware scan and ClamAV's setup"
         check_deep_malware > /dev/null 2>&1
     }
     scans() { grep -c . "$W/clam-scans" || true; }
+    # nf_ — the findings, without the note on lists that need the user's own key.
+    nf_() { local t n=0; for t in "${F_TITLE[@]}"; do [[ "$t" == "Extra virus signatures that need your own key"* ]] || n=$((n + 1)); done; echo "$n"; }
     # clam_sum FILES [ERRORS] [INFECTED] — clamscan's summary as clamscan 1.4.6 prints it.
     clam_sum() { printf '\n----------- SCAN SUMMARY -----------\nKnown viruses: 8708930\nEngine version: 1.4.6\nScanned directories: 9\nScanned files: %s\nInfected files: %s\n%bData scanned: 1.00 MB\nData read: 1.00 MB (ratio 1.00:1)\nTime: 2.000 sec (0 m 2 s)\n' "$1" "${3:-0}" "${2:+Total errors: $2\n}"; }
 
@@ -855,7 +857,7 @@ echo "== 5b. the malware scan and ClamAV's setup"
     [[ "$(_clamav_db_dir)" == /srv/defs && "${F_TITLE[0]:-}" == "ClamAV has no virus definitions" && "${F_DETAIL[0]}" == *"/srv/defs"* ]] && echo "database-directory-from-freshclam-conf"
     # ... and clamscan, which does not read freshclam.conf, is told to use them.
     echo x > "$CR/srv/defs/main.cvd"; echo x > "$CR/srv/defs/daily.cvd"; case_
-    [[ ${#F_SEV[@]} -eq 0 ]] && grep -q -- " --database=/srv/defs " "$W/clam-scans" && echo "scan-uses-the-database-directory"
+    [[ $(nf_) -eq 0 ]] && grep -q -- " --database=/srv/defs " "$W/clam-scans" && echo "scan-uses-the-database-directory"
     # The layering fix records that it needs a restart.
     apply_change() { printf '%s' "$4" > "$W/clam-reboot"; return 0; }
     fix_clamav_install clamav clamav-freshclam
@@ -880,10 +882,10 @@ ERROR: Update failed."
        && "$(scans)" -eq 1 ]] && echo "failing-extra-source-found"
     # A later download of it that worked clears the failure.
     FCLOG+=$'\nurlhaus.ndb updated (version: custom database, sigs: 12)'; echo x > "$CR/var/lib/clamav/urlhaus.ndb"; case_
-    [[ ${#F_SEV[@]} -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"not in /var/lib/clamav yet: sigs.example/shell.ldb, api.example/…/urlhaus_clamav.ndb"* ]] && echo "later-success-clears-and-missing-is-a-note"
+    [[ $(nf_) -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"not in /var/lib/clamav yet: sigs.example/shell.ldb, api.example/…/urlhaus_clamav.ndb"* ]] && echo "later-success-clears-and-missing-is-a-note"
     # No failure in the log, nothing missing: nothing to say.
     echo x > "$CR/var/lib/clamav/shell.ldb"; echo x > "$CR/var/lib/clamav/urlhaus_clamav.ndb"; case_
-    [[ ${#F_SEV[@]} -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" != *"Extra signature"* ]] && echo "extra-sources-all-there"
+    [[ $(nf_) -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" != *"Extra signature"* ]] && echo "extra-sources-all-there"
     # The definitions fix updates only the official sets (and ExtraDatabase names that are names).
     [[ "$(_freshclam_cmd)" == "freshclam --update-db=main --update-db=daily --update-db=bytecode --update-db=safebrowsing" ]] && echo "definitions-fix-only-official-sets"
     cp "$CR/etc/freshclam.conf" "$W/clam-conf.keep"; printf 'Bytecode no\nExcludeDatabase Daily\nExtraDatabase valhalla\n' >> "$CR/etc/freshclam.conf"
@@ -894,7 +896,7 @@ ERROR: Update failed."
     FCLOG="WARNING: downloadFile: Unexpected response (503) from ${DEAD}
 ERROR: Can't download urlhaus.ndb from ${DEAD}
 Update failed for custom database URL: ${DEAD}"; case_
-    [[ ${#F_SEV[@]} -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"could not download urlhaus.example/…/urlhaus.ndb (HTTP 503); it may work next time. freshclam stopped there, so these were not updated: sigs.example/shell.ldb, api.example/…/urlhaus_clamav.ndb."* ]] && echo "passing-failure-is-a-note"
+    [[ $(nf_) -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"could not download urlhaus.example/…/urlhaus.ndb (HTTP 503); it may work next time. freshclam stopped there, so these were not updated: sigs.example/shell.ldb, api.example/…/urlhaus_clamav.ndb."* ]] && echo "passing-failure-is-a-note"
     # No connection in two updates, never worked: not coming back. Worked before: may pass.
     CONN="ERROR: Download failed (7) ERROR:  Message: Could not connect to server
 ERROR: Can't download urlhaus.ndb from ${DEAD}
@@ -903,7 +905,7 @@ Update failed for custom database URL: ${DEAD}"
     FCLOG="${RUN}"$'\n'"${CONN}"$'\n'"${RUN}"$'\n'"${CONN}"; case_
     [[ "${F_DETAIL[0]:-}" == *"urlhaus.example/…/urlhaus.ndb (download failed)"* && "${F_FIX[0]}" == fix_clamav_custom_off* ]] && echo "connection-failure-twice-is-a-finding"
     FCLOG="urlhaus.ndb updated (version: custom database, sigs: 3)"$'\n'"${RUN}"$'\n'"${CONN}"$'\n'"${RUN}"$'\n'"${CONN}"; case_
-    [[ ${#F_SEV[@]} -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"(download failed); it may work next time"* ]] && echo "worked-before-is-a-note"
+    [[ $(nf_) -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"(download failed); it may work next time"* ]] && echo "worked-before-is-a-note"
     # One address that starts another's is not blamed for the other's failure.
     P1="https://p.example/db/x.ndb"; P2="https://p.example/db/x.ndb.old"
     printf 'DatabaseCustomURL %s\nDatabaseCustomURL %s\n' "$P1" "$P2" > "$CR/etc/freshclam.conf"
@@ -917,12 +919,12 @@ Update failed for custom database URL: ${P2}"; case_
 WARNING: FreshClam received error code 403 from the ClamAV Content Delivery Network (CDN).
 WARNING: You are on cool-down until after: 2026-11-21 02:00:00"
     FCLOG="${RUN}"$'\n'"${F403}"; case_
-    [[ ${#F_SEV[@]} -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"x.ndb.old (HTTP 403); it may work next time"* ]] && echo "refusal-once-is-a-note"
+    [[ $(nf_) -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"x.ndb.old (HTTP 403); it may work next time"* ]] && echo "refusal-once-is-a-note"
     FCLOG="${RUN}"$'\n'"${F403}"$'\n'"${RUN}"$'\n'"${F403}"; case_
     [[ "${F_FIX[0]:-}" == "fix_clamav_custom_off $(printf '%q' "$P2")" ]] && echo "refusal-in-two-updates-is-a-finding"
     # A rate limit (429) is never "gone"; something that is not a database is, after two updates.
     F429="${F403//403/429}"; FCLOG="${RUN}"$'\n'"${F429}"$'\n'"${RUN}"$'\n'"${F429}"; case_
-    [[ ${#F_SEV[@]} -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"(HTTP 429); it may work next time"* ]] && echo "rate-limit-is-a-note"
+    [[ $(nf_) -eq 0 && "${CHECK_NOTE[check_deep_malware]:-}" == *"(HTTP 429); it may work next time"* ]] && echo "rate-limit-is-a-note"
     # freshclam goes on after a rate limit: the source after it is not said to be left out.
     printf 'DatabaseCustomURL %s\nDatabaseCustomURL https://later.example/after.hdb\n' "$P2" > "$CR/etc/freshclam.conf"; case_
     [[ "${CHECK_NOTE[check_deep_malware]:-}" == *"(HTTP 429); it may work next time."* && "${CHECK_NOTE[check_deep_malware]:-}" != *"stopped there"* ]] && echo "rate-limit-stops-nothing"
@@ -932,16 +934,16 @@ WARNING: You are on cool-down until after: 2026-11-21 02:00:00"
     [[ "${F_DETAIL[0]:-}" == *"x.ndb.old (not a database)"* ]] && echo "not-a-database-in-two-updates"
     # ... but not when its file is there: it worked before.
     echo x > "$CR/var/lib/clamav/x.ndb.old"; case_
-    [[ ${#F_SEV[@]} -eq 0 ]] && echo "file-there-means-it-worked"; rm -f "$CR/var/lib/clamav/x.ndb.old"
+    [[ $(nf_) -eq 0 ]] && echo "file-there-means-it-worked"; rm -f "$CR/var/lib/clamav/x.ndb.old"
     # A time stamp in front of the lines (LogTime yes).
     FCLOG="WARNING: Sat Nov 21 00:52:05 2026 -> downloadFile: Unexpected response (410) from ${P2}"; case_
     [[ "${F_FIX[0]:-}" == "fix_clamav_custom_off $(printf '%q' "$P2")" ]] && echo "logtime-failure-counts"
     FCLOG+=$'\n'"Sat Nov 21 01:52:05 2026 -> x.ndb.old updated (version: custom database, sigs: 4)"; case_
-    [[ ${#F_SEV[@]} -eq 0 ]] && echo "logtime-success-clears"
+    [[ $(nf_) -eq 0 ]] && echo "logtime-success-clears"
     # An official set's line does not clear a source whose file has the same name.
     printf 'DatabaseCustomURL https://o.example/x/daily.cld\n' > "$CR/etc/freshclam.conf"
     FCLOG="WARNING: downloadFile: Unexpected response (410) from https://o.example/x/daily.cld"$'\n'"daily.cld database is up-to-date (version: 28189, sigs: 355874, f-level: 90, builder: x)"; case_
-    [[ ${#F_SEV[@]} -eq 1 ]] && echo "official-line-clears-no-source"
+    [[ $(nf_) -eq 1 ]] && echo "official-line-clears-no-source"
     # "The others are updated again" only when no earlier source still fails.
     printf 'DatabaseCustomURL https://a.example/a.ndb\nDatabaseCustomURL https://b.example/b.ndb\nDatabaseCustomURL https://c.example/c.ndb\n' > "$CR/etc/freshclam.conf"
     FCLOG="WARNING: downloadFile: Unexpected response (503) from https://a.example/a.ndb
@@ -1215,7 +1217,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     printf 'DatabaseMirror database.clamav.net\nDatabaseCustomURL %s\n' "$OWN" > "$CR/etc/freshclam.conf"; cp "$CR/etc/freshclam.conf" "$W/extra.orig"
     for u in "${_CLAMAV_EXTRA_URLS[@]}"; do echo x > "$CR/var/lib/clamav/$(_clamav_custom_file "$u")"; done
     CLAMAV_EXTRA_SIGS=0; case_
-    [[ "$(fi_ "Extra virus signatures")" -eq 99 ]] && echo "extra-sigs-off-by-default"
+    [[ "$(fi_ "Extra virus signatures are")" -eq 99 ]] && echo "extra-sigs-off-by-default"
     CLAMAV_EXTRA_SIGS=1; case_
     add=(); for u in "${_CLAMAV_EXTRA_URLS[@]}"; do [[ "$u" == "$OWN" ]] || add+=("$u"); done
     i=$(fi_ "Extra virus signatures are turned on")
@@ -1231,7 +1233,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     [[ $rc -eq 3 ]] && cmp -s "$XF" "$W/extra.on" && echo "extra-sigs-added-once"
     # Set up and on: a note; freshclam's check of extra sources still works with the block.
     cp "$XF" "$CR/etc/freshclam.conf"; case_
-    [[ "$(fi_ "Extra virus signatures")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures (third-party, turned on in Settings): 7 list(s)"* ]] && echo "extra-sigs-on-and-set-up"
+    [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures (third-party, turned on in Settings): 7 list(s)"* ]] && echo "extra-sigs-on-and-set-up"
     FCLOG="WARNING: downloadFile: Unexpected response (410) from https://sigs.interserver.net/interserver256.hdb"; case_
     [[ "${F_FIX[0]:-}" == "fix_clamav_custom_off https://sigs.interserver.net/interserver256.hdb" ]] && echo "custom-check-reads-the-block"
     FCLOG=""
@@ -1252,7 +1254,29 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-on-undo"
     # A block without its end line is left alone.
     { cat "$W/extra.orig"; printf '%s\nDatabaseCustomURL https://x.example/a.ndb\n' "$_CLAMAV_EXTRA_BEGIN"; } > "$CR/etc/freshclam.conf"; case_
-    [[ "$(fi_ "Extra virus signatures")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"have lost their end line"* ]] && echo "extra-sigs-damaged-block-left-alone"
+    [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"have lost their end line"* ]] && echo "extra-sigs-damaged-block-left-alone"
+    # Lists that need the user's own key: never added. Two or three not there: an info finding without a fix.
+    K="Extra virus signatures that need your own key"
+    UHK="https://urlhaus-api.abuse.ch/v2/files/exports/UHSECRET42/urlhaus.ndb"
+    SIK="https://www.securiteinfo.com/get/signatures/SISECRET42/securiteinfo.hdb"
+    keyed_case() { printf 'DatabaseMirror database.clamav.net\n#DatabaseCustomURL https://lists.malwarepatrol.net/cgi/getfile?receipt=MPSECRET42\n' > "$CR/etc/freshclam.conf"
+                   for u in "$@"; do printf 'DatabaseCustomURL %s\n' "$u" >> "$CR/etc/freshclam.conf"; done
+                   case_; check_deep_malware > "$W/keyed.out" 2>&1; }
+    nosecret() { ! grep -q SECRET42 "$W/keyed.out" && [[ "${F_TITLE[*]}${F_DETAIL[*]}${F_MANUAL[*]}${F_FIX[*]}${F_NOW[*]}${F_AFTER[*]}${CHECK_NOTE[*]}${CHECK_SKIPPED[*]}" != *SECRET42* ]]; }
+    defs 0; HAVE="clamscan freshclam"; FLATPAKS=""; SVC=enabled; SCAN_OUT="$(clam_sum 10)"; SCAN_RC=0; FCLOG=""
+    keyed_case; i=$(fi_ "$K")
+    [[ $i -ne 99 && "${F_TITLE[i]}" == "$K are not set up" && "${F_SEV[i]}" == info && -z "${F_FIX[i]}" \
+       && "${F_DETAIL[i]}" == *"- URLhaus (abuse.ch)"*"- SecuriteInfo"*"- MalwarePatrol"* && "${F_DETAIL[i]}" == *"never adds them, because the key is personal"* \
+       && "${F_MANUAL[i]}" == *"YOUR-AUTH-KEY"*"YOUR-ID"*"YOUR-RECEIPT"* && "${F_MANUAL[i]##*$'\n'}" == "sudo systemctl restart clamav-freshclam.service" \
+       && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "keyed-lists-none-is-a-finding"
+    keyed_case "$UHK"; i=$(fi_ "$K")
+    [[ $i -ne 99 && "${F_SEV[i]}" == info && -z "${F_FIX[i]}" && "${F_DETAIL[i]}" != *"- URLhaus"* \
+       && "${F_DETAIL[i]}" == *"- SecuriteInfo"*"- MalwarePatrol"* && "${F_MANUAL[i]}" != *urlhaus* && "${F_MANUAL[i]}" == *"YOUR-ID"*"YOUR-RECEIPT"* ]] && nosecret && echo "keyed-lists-one-is-a-finding"
+    keyed_case "$UHK" "$SIK" "https://user:pw@URLhaus.abuse.ch/x/UHSECRET42/b.ndb"
+    [[ "$(fi_ "$K")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures with your own key: URLhaus (urlhaus-api.abuse.ch), SecuriteInfo (www.securiteinfo.com); not set up: MalwarePatrol"* ]] \
+       && nosecret && echo "keyed-lists-two-is-a-note"
+    [[ "$(_clamav_keyed_feed "https://u:p@Lists.MalwarePatrol.net:443/cgi/getfile?receipt=1")" == MalwarePatrol && -z "$(_clamav_keyed_feed "https://abuse.ch.example/urlhaus.abuse.ch/x.ndb")" \
+       && -z "$(_clamav_keyed_feed "https://notsecuriteinfo.com/x.hdb")" ]] && echo "keyed-lists-told-by-host"
 ) > "$W/clam.out" 2>&1
 for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-not-offered-again no-clamav-is-an-optional-fix \
          clamtk-alone-scans-without-setup clamtk-scans-while-clamui-is-not-set-up clamscan-without-freshclam no-definitions-offers-download \
@@ -1287,7 +1311,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
-         extra-sigs-damaged-block-left-alone helper-offered-without-clamav \
+         extra-sigs-damaged-block-left-alone keyed-lists-none-is-a-finding keyed-lists-one-is-a-finding keyed-lists-two-is-a-note keyed-lists-told-by-host helper-offered-without-clamav \
          clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member \
          helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
     expect "$W/clam.out" "$t" "$t"

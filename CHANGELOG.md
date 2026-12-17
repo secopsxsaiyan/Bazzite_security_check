@@ -43,6 +43,11 @@ All notable changes to this project are listed here. The format follows
   that block out and delete its files. They are opt-in because they have no
   formal licence (Sanesecurity: donation-ware; InterServer: none published)
   and give more false alarms. Lists that need a key are never added.
+- The deep check notes signature lists that need your own key (URLhaus,
+  SecuriteInfo, MalwarePatrol), told apart by host in `/etc/freshclam.conf`:
+  two or more missing is an info finding with the lines to add by hand (no
+  fix, since the key is personal); otherwise a note says which are set up.
+  Only the host of a configured address is shown, never its key.
 
 ### Changed
 

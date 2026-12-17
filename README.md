@@ -210,9 +210,29 @@ to add them to `/etc/freshclam.conf` as one marked block (`# Added by
 Security Check (extra signatures)` … `# End of the extra signatures added by
 Security Check`); sources you listed yourself are left as they are. To turn
 them off, untick the setting and run the deep check again: it offers to take
-the block out and delete their files. Lists that need an account or a key
-(URLhaus, SecuriteInfo, MalwarePatrol) are never added; add them yourself
-with `DatabaseCustomURL` lines if you have one.
+the block out and delete their files.
+
+Lists that need a sign-up and a key of your own are never added, because the
+key is personal. When two or more of them are missing from
+`/etc/freshclam.conf`, the deep check lists them as information (it never
+lowers the score, and there is no fix), with the `DatabaseCustomURL` line
+for each; with one or none missing it only notes which are set up. It tells
+them apart by the address's host, and shows only the host, never the key:
+
+- [URLhaus](https://urlhaus.abuse.ch/api/) (abuse.ch): sites that spread
+  malware. Free abuse.ch account and Auth-Key; free under abuse.ch's
+  [fair-use terms](https://abuse.ch/terms-of-use/), commercial use may need
+  a paid plan. Host `urlhaus-api.abuse.ch` (or the older `urlhaus.abuse.ch`).
+- [SecuriteInfo](https://www.securiteinfo.com/): malware, phishing and spam
+  signatures. Free account (its ID); the free Basic plan has only malware
+  over a year old, and newer signatures and commercial use need a paid plan.
+  Host `www.securiteinfo.com`
+  (`…/get/signatures/YOUR-ID/securiteinfo.hdb`).
+- [MalwarePatrol](https://www.malwarepatrol.net/clamav-configuration-guide/):
+  malware sites, with a subscription's receipt number. It takes no new home
+  users since October 2024. Host `lists.malwarepatrol.net`.
+
+After you add a line: `sudo systemctl restart clamav-freshclam.service`.
 
 ## What a fix can affect
 
