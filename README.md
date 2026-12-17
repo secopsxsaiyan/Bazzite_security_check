@@ -46,7 +46,7 @@ It is a desktop-friendly counterpart to [ubuntu-sec-audit](https://github.com/se
 
 - Bazzite (KDE or GNOME) or another Fedora Atomic desktop image. On other systems it says so and asks before checking anything.
 - Administrator rights (it asks through pkexec or sudo).
-- Optional: PySide6 (`python3-pyside6`) and Kirigami for the Plasma window. Bazzite's KDE images have Kirigami but not PySide6; `--install` offers to add it (on Bazzite it is layered with rpm-ostree and used after the next restart). ClamAV for the `--deep` malware scan: the system's `clamav` and `clamav-freshclam` (which ClamUI also needs), or ClamTk from Flathub. When the system's ClamAV or its virus definitions are missing, the deep check offers to set them up.
+- Optional: PySide6 (`python3-pyside6`) and Kirigami for the Plasma window. Bazzite's KDE images have Kirigami but not PySide6; `--install` offers to add it (on Bazzite it is layered with rpm-ostree and used after the next restart). ClamAV for the `--deep` malware scan: the system's `clamav` and `clamav-freshclam` (which ClamUI also needs), or ClamTk from Flathub. When the system's ClamAV or its virus definitions are missing, the deep check offers to set them up, and with ClamUI everything ClamUI uses (see [ClamAV and ClamUI](#clamav-and-clamui)).
 
 ## Quick start
 
@@ -94,7 +94,9 @@ The setup wizard, the dashboard, the fixes and Settings are pages of one
 Kirigami (Plasma) window when PySide6 and Kirigami are installed (see
 above); without them, or if that window fails, the same
 questions come as kdialog windows or on the terminal. Settings chooses the
-theme of Security Check's window (follow the system, light or dark).
+theme of Security Check's window (follow the system, light or dark), and
+whether ClamAV gets extra virus signatures (off unless you turn it on; see
+[ClamAV and ClamUI](#clamav-and-clamui)).
 
 For a background check once a week (report only, with a notification), add
 `--install-timer`.
@@ -114,6 +116,58 @@ For a background check once a week (report only, with a notification), add
 | Deep (`--deep`) | SUID/SGID files, world-writable files, autostart entries, `/etc` changes compared with the image, ClamAV malware scan (and ClamAV's setup: packages, virus definitions and their automatic update) |
 
 `bazzite-sec-audit.sh --list-checks` prints the ids for `--check` and `--skip`, and `--help` lists every option.
+
+### ClamAV and ClamUI
+
+[ClamUI](https://flathub.org/apps/io.github.linx_systems.ClamUI) is only a
+window: it scans with the system's ClamAV. When ClamUI is installed, the deep
+check (`--deep`) offers fixes for what it needs on the PC. Each one is shown
+first and runs only when you confirm it, as every fix does:
+
+1. **Packages.** `clamav`, `clamav-freshclam` and `clamd` (the ClamAV
+   daemon), layered in one rpm-ostree step. They are used after a restart.
+2. **Virus definitions.** After the restart: download them now and keep them
+   up to date (`clamav-freshclam.service`).
+3. **clamd.** ClamUI scans with clamd when it answers, which is much faster
+   than `clamscan` (that loads all the definitions again for every scan). The
+   fix turns on clamd's socket in `/etc/clamd.d/scan.conf` (only the first of
+   its two `#LocalSocket` lines), adds `NotifyClamd` to `/etc/freshclam.conf`
+   so clamd loads new definitions at once, and starts `clamd@scan.service`.
+   It waits until the definitions are there: clamd does not start without
+   them. clamd keeps the definitions in memory, about 1 GB. On Fedora the
+   socket is in a folder only the group `virusgroup` may open; when your
+   account cannot reach it, a fix adds it to that group (log in again
+   afterwards). On-access scanning (`clamav-clamonacc.service`) is never
+   turned on for you: it needs your choice of folders and can slow games.
+4. **ClamUI's helper.** ClamUI's Preferences → Database, Scanner and
+   On-Access save ClamAV's settings through a small helper that asks for your
+   password (`/usr/bin/clamui-apply-preferences`, package
+   `clamui-privileged-helper`). The fix downloads the helper of your ClamUI's
+   version from [ClamUI's releases](https://github.com/linx-systems/clamui/releases),
+   and layers it only if its signature was made by ClamUI's signing key
+   (fingerprint `0372 73A5 18BE 90BA 6EA2 7B3C DEF2 A3E4 73DE 1E26`; the key
+   comes with Security Check in `lib/keys/`) and the file matches the
+   release's checksum. Anything else stops the fix and nothing is layered.
+   A helper older than ClamUI is offered an update.
+
+Every fix has an undo step (Undo on the dashboard, or `--undo`).
+
+**Extra virus signatures.** ClamAV's own signatures (from Cisco Talos,
+through freshclam) are always used. Settings → Virus scanning → "Extra virus
+signatures (third-party, free, opt-in)" adds free lists from
+[Sanesecurity](https://sanesecurity.com/) (phishing, scams, known malware
+files) and [InterServer](https://sigs.interserver.net/) (known malware
+files). They are off unless you turn them on, because they are not ClamAV's
+and their terms are informal: Sanesecurity's lists are donation-ware without
+a formal licence, and InterServer publishes no licence. They also give more
+false alarms than ClamAV's own. When the setting is on, the deep check offers
+to add them to `/etc/freshclam.conf` as one marked block (`# Added by
+Security Check (extra signatures)` … `# End of the extra signatures added by
+Security Check`); sources you listed yourself are left as they are. To turn
+them off, untick the setting and run the deep check again: it offers to take
+the block out and delete their files. Lists that need an account or a key
+(URLhaus, SecuriteInfo, MalwarePatrol) are never added; add them yourself
+with `DatabaseCustomURL` lines if you have one.
 
 ## What a fix can affect
 

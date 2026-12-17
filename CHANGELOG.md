@@ -6,6 +6,31 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- ClamUI setup in the deep check. With the ClamUI Flatpak installed, the
+  ClamAV packages are layered with `clamd` in one rpm-ostree step; after the
+  restart a fix sets up `clamd@scan.service` for ClamUI (turns on only the
+  first of the two `#LocalSocket` lines in `/etc/clamd.d/scan.conf`, adds
+  `NotifyClamd` to `/etc/freshclam.conf`, starts clamd only once the virus
+  definitions are there), and another adds the desktop user to `virusgroup`
+  when clamd's socket cannot be reached. On-access scanning is only a note.
+- ClamUI's privileged helper (`clamui-privileged-helper`, for ClamUI's
+  Preferences): a fix downloads the helper of the installed ClamUI's version
+  from ClamUI's GitHub release and layers it only after `gpg` (in a
+  throwaway home) reports a VALIDSIG by ClamUI's pinned signing key
+  (`037273A518BE90BA6EA27B3CDEF2A3E473DE1E26`, shipped in
+  `lib/keys/clamui-signing-key.asc`) and the RPM matches the release's
+  SHA256SUMS. A helper that does not match ClamUI's version is offered an
+  update.
+- Settings → Virus scanning → "Extra virus signatures (third-party, free,
+  opt-in)", off by default (also in the kdialog and terminal settings). When
+  on, the deep check offers to add Sanesecurity's and InterServer's free
+  lists to `/etc/freshclam.conf` as one marked block; when off again, to take
+  that block out and delete its files. They are opt-in because they have no
+  formal licence (Sanesecurity: donation-ware; InterServer: none published)
+  and give more false alarms. Lists that need a key are never added.
+
 ### Changed
 
 - The front end's helper script `ui/qml/util.js` is now the ECMAScript module
