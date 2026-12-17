@@ -2683,7 +2683,9 @@ PODMAN
         check_listening_services
         [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200)  on 0.0.0.0 - Jellyfin media server"* \
            && "${F_DETAIL[0]}" == *'choose "Media server" in the setup'* && "${F_AFFECT[0]}" == "media!|"* \
-           && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding"
+           && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding" \
+           || { printf 'media-off diag: title=%s\n' "${F_TITLE[0]:-}"; printf 'media-off diag: affect=%s\n' "${F_AFFECT[0]:-}"
+                printf 'media-off diag: detail=%s\n' "${F_DETAIL[0]:-}" | head -8; printf 'media-off diag: note=%s\n' "${CHECK_NOTE["check_listening_services"]:-}" | head -4; } >&2
         [[ "${CHECK_NOTE["check_listening_services"]}" == *" Jellyfin runs as root"* && "${CHECK_NOTE["check_listening_services"]}" != *"Plex runs as root"* ]] \
             && echo "media-root-note-only-for-root"
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
