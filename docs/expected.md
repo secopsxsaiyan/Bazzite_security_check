@@ -19,6 +19,22 @@ firewall range was checked.
   what was marked Expected before.
 - The file used to be `/var/lib/bazzite-sec-audit/kept`. It is read while
   there is no `expected` file, and replaced by it at the first save.
+- A problem marked Expected in an earlier check-up shows a single
+  "✓ Expected" pill. Pressing it opens Fix, Expected and Ignore with none
+  chosen; left that way, Apply removes the mark, and the problem counts again.
+- Item keys are compared byte for byte: a "?", "*" or "[" in a file name or
+  program path is a character, never a pattern. A program path keeps its
+  bytes (spaces too); only control characters, and the separators of the file
+  (comma, brackets), are replaced.
+- When a port is blocked with a reject rule in a zone that has accept rules
+  of its own for that port limited to some sources (for example
+  `rule family="ipv4" source address="10.0.0.5" port port="8080" protocol="tcp" accept`),
+  those sources keep access: each such rule is added again at priority -2 and
+  the reject at priority -1, so firewalld checks them in that order before
+  anything else of the zone. The item's row says "addresses your rules allow
+  (10.0.0.5) keep access". Undo removes exactly the rules that were added,
+  now and permanently. After that, the port counts as open only to those
+  addresses.
 
 ## Inventory
 
@@ -107,7 +123,7 @@ chain filter_IN_fwtestzone_allow {
 From a second container on the same network: 8080 was refused and 8081
 connected. After `--remove-rich-rule` (the undo), 8080 connected again.
 
-A port blocked like this is not reachable for Security Check either: a rich rule of the zone in exactly that plain form (`rule port port="N" protocol="P" reject`, or `drop`, or with `priority="0"`) counts as closing it, unless a rule with a negative priority could let the port in first (`_fw_rich_rejects`). Anything more (a source, family, log, limit, another priority) does not count. Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
+A port blocked like this is not reachable for Security Check either: `_fw_port_verdict` reads the zone's rules in firewalld's order (see "Who can reach a port" below), so the reject rule closes the port unless a rule checked before it lets the port in. A reject or drop with a limit does not count as closing it, and the action word is read outside quoted values (a log prefix that says "reject" or "accept" is only text). Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
 
 ## Who can reach a port
 

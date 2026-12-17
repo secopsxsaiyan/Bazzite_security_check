@@ -668,7 +668,9 @@ _fw_port_entry() {
 _fw_rich_accepts() {
     local z="$1" port="$2" proto="$3" rule rp rproto svc
     while IFS= read -r rule; do
-        [[ "$rule" == *accept* ]] || continue
+        # The action word, read outside quoted values (a log prefix may say
+        # "accept").
+        [[ " $(sed -E 's/"[^"]*"/""/g' <<< "$rule") " =~ \ accept(\ |$) ]] || continue
         if [[ "$rule" =~ port\ port=\"([0-9-]+)\"\ protocol=\"([a-z]+)\" ]]; then
             rp="${BASH_REMATCH[1]}"; rproto="${BASH_REMATCH[2]}"
             _ports_cover "${rp}/${rproto}" "$port" "$proto" && return 0
@@ -947,7 +949,9 @@ _proc_exe() {
     local exe=""
     [[ "$1" =~ ^[0-9]+$ ]] && exe=$(readlink -- "$(_r "/proc/$1/exe")" 2>/dev/null || true)
     exe="${exe% (deleted)}"
-    exe="${exe//[^A-Za-z0-9._\/@:+-]/?}"
+    # The path as it is (spaces, "?" and all); only control characters go,
+    # and _item_key maps the entry separators (comma, brackets).
+    exe="${exe//[[:cntrl:]]/?}"
     printf '%s' "${exe:-$2}"
 }
 
@@ -993,9 +997,39 @@ _rejectable_in_zone() {
     (( hit ))
 }
 
-# _reject_rule PORT/PROTO — the rich rule that blocks PORT/PROTO from other
-# devices (IPv4 and IPv6).
-_reject_rule() { printf 'rule port port="%s" protocol="%s" reject' "${1%/*}" "${1#*/}"; }
+# _reject_rule PORT/PROTO [PRIORITY] — the rich rule that blocks PORT/PROTO
+# from other devices (IPv4 and IPv6), with PRIORITY when one is given.
+_reject_rule() {
+    printf 'rule %sport port="%s" protocol="%s" reject' "${2:+priority=\"$2\" }" "${1%/*}" "${1#*/}"
+}
+
+# _fw_limited_accepts ZONE PORT PROTO — ZONE's accept rules for PORT/PROTO
+# that only some sources get (an address, ipset, MAC or one family) and that
+# firewalld checks after a plain reject rule (their priority is 0 or more):
+# "WHO<TAB>RULE" per line. A plain reject would cut those sources off too.
+_fw_limited_accepts() {
+    local r pr
+    while IFS= read -r r; do
+        [[ -n "$r" ]] || continue
+        pr=0; [[ "$r" =~ priority=\"(-?[0-9]+)\" ]] && pr="${BASH_REMATCH[1]}"
+        (( pr >= 0 )) || continue
+        _fw_rule_eval "$r" "$2" "$3" || continue
+        [[ "$_FV_ACT" == accept && -n "$_FV_WHO" ]] || continue
+        printf '%s\t%s\n' "$_FV_WHO" "$r"
+    done < <(_fw_rich_rules "$1")
+    return 0
+}
+
+# _rule_at_priority RULE PRIORITY — RULE with that priority.
+_rule_at_priority() {
+    local m before after
+    if [[ "$1" =~ priority=\"-?[0-9]+\" ]]; then
+        m="${BASH_REMATCH[0]}"; before="${1%%"$m"*}"; after="${1#*"$m"}"
+        printf '%spriority="%s"%s' "$before" "$2" "$after"
+    else
+        printf 'rule priority="%s"%s' "$2" "${1#rule}"
+    fi
+}
 
 # _closable_entries PROTO ADDRESS PORT — the "zone|port/proto" entries that
 # let other devices reach this socket. Status 1 when removing them would
@@ -1325,9 +1359,13 @@ fix_close_ports() {
     for e in "${order[@]}"; do
         IFS='|' read -r risk warn on <<< "$(_port_close_risk "$e")"
         zl=""
+        local keepers=""
         for t in ${zones_of[$e]}; do
             zl+="${zl:+, }zone '${t%%:*}'$([[ ${t##*:} == reject ]] && printf ' (blocked with a firewall rule: it opens it in a range)')"
+            [[ "${t##*:}" == reject ]] && keepers+="${keepers:+ }$(_fw_limited_accepts "${t%%:*}" "${e%/*}" "${e#*/}" | cut -f1 | paste -sd' ' -)"
         done
+        keepers=$(tr ' ' '\n' <<< "$keepers" | grep -v '^$' | sort -u | paste -sd, - | sed 's/,/, /g')
+        [[ -n "$keepers" ]] && zl+=" · addresses your rules allow (${keepers}) keep access"
         items+=("$e" "${key_of[$e]}" \
             "$(ui_item "${e}" "${what_of[$e]} · ${zl}$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")" "$risk" "$warn")" \
             "$([[ $risk == high ]] && echo on || echo off)")
@@ -1352,12 +1390,28 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
         IFS='|' read -r z e how <<< "$t"
         qz=$(_q "$z"); qe=$(_q "$e")
         if [[ "$how" == reject ]]; then
-            rule=$(_reject_rule "$e"); qr=$(_q "$rule")
-            firewall-cmd --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
-                || { script+="firewall-cmd --zone=${qz} --add-rich-rule=${qr}"$'\n'; undo+="firewall-cmd --zone=${qz} --remove-rich-rule=${qr}"$'\n'; }
-            firewall-cmd --permanent --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
-                || { script+="firewall-cmd --permanent --zone=${qz} --add-rich-rule=${qr}"$'\n'; undo+="firewall-cmd --permanent --zone=${qz} --remove-rich-rule=${qr}"$'\n'; }
-            closed+=("${e} (zone '${z}', blocked by a rule)")
+            # Sources the person's own accept rules let in keep access: those
+            # rules are added again before the reject (a negative priority
+            # runs first), and the reject gets a negative priority too, so it
+            # comes after them. Nothing else of the zone changes.
+            local -a lim=() adds=()
+            local lr
+            mapfile -t lim < <(_fw_limited_accepts "$z" "${e%/*}" "${e#*/}")
+            for lr in "${lim[@]}"; do
+                [[ -n "$lr" ]] && adds+=("$(_rule_at_priority "${lr#*$'\t'}" -2)")
+            done
+            if [[ ${#adds[@]} -gt 0 ]]; then adds+=("$(_reject_rule "$e" -1)"); else adds=("$(_reject_rule "$e")"); fi
+            local u_rt="" u_pm=""
+            for rule in "${adds[@]}"; do
+                qr=$(_q "$rule")
+                firewall-cmd --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
+                    || { script+="firewall-cmd --zone=${qz} --add-rich-rule=${qr}"$'\n'; u_rt="firewall-cmd --zone=${qz} --remove-rich-rule=${qr}"$'\n'"${u_rt}"; }
+                firewall-cmd --permanent --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
+                    || { script+="firewall-cmd --permanent --zone=${qz} --add-rich-rule=${qr}"$'\n'; u_pm="firewall-cmd --permanent --zone=${qz} --remove-rich-rule=${qr}"$'\n'"${u_pm}"; }
+            done
+            # The undo takes away exactly what was added, the reject first.
+            undo+="${u_rt}${u_pm}"
+            closed+=("${e} (zone '${z}', blocked by a rule$([[ ${#adds[@]} -gt 1 ]] && printf '; the addresses your rules allow keep access'))")
             continue
         fi
         perm=0; rt=0

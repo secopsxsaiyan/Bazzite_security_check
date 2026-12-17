@@ -139,9 +139,22 @@ _feature_detect() {
                     [[ "$(_user_unit_state "$DESKTOP_USER" "$unit")" == enabled ]] && { echo "${unit} is set to start for ${DESKTOP_USER}"; return 0; }
                 done
             fi
+            # A process by that name counts only when it runs a root's
+            # program from the system (/usr) or a system Flatpak: any account
+            # can start a program it calls "xrdp". Otherwise it cannot be told.
+            local pid exe odd=""
             for p in krdpserver xrdp gnome-remote-de rustdesk anydesk; do
-                pgrep -x "$p" >/dev/null 2>&1 && { echo "${p} is running"; return 0; }
-            done ;;
+                for pid in $(pgrep -x "$p" 2>/dev/null); do
+                    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+                    exe=$(readlink -- "$(_r "/proc/${pid}/exe")" 2>/dev/null || true); exe="${exe% (deleted)}"
+                    if [[ "$(stat -L -c %U -- "$(_r "/proc/${pid}/exe")" 2>/dev/null)" == root ]] \
+                       && [[ "$exe" == /usr/* || "$exe" == /var/lib/flatpak/* || "$exe" == /app/* ]]; then
+                        echo "${p} is running"; return 0
+                    fi
+                    odd="$p"
+                done
+            done
+            [[ -n "$odd" ]] && { echo "a program named ${odd} is running, but not one installed with the system"; return 2; } ;;
         local_names|game_server)
             return 2 ;;
     esac
@@ -398,8 +411,16 @@ _entry_items() {
     printf '%s' "${l%]}"
 }
 
-# _csv_has LIST ITEM — ITEM is one of the comma-separated LIST.
-_csv_has() { [[ ",$1," == *",$2,"* ]]; }
+# _csv_has LIST ITEM — ITEM is one of the comma-separated LIST, compared
+# byte for byte (a "?", "*" or "[" in an item is a character, not a
+# pattern: "a?b" is not "axb").
+_csv_has() {
+    local -a _ch=()
+    local _c
+    IFS=, read -ra _ch <<< "$1"
+    for _c in "${_ch[@]}"; do [[ "$_c" == "$2" ]] && return 0; done
+    return 1
+}
 
 # kept_load — read the Expected entries (once STATE_DIR exists). A file that
 # is a link, not a regular file, not root's or unreadable is not used, and
@@ -625,7 +646,7 @@ _kept_migrate() {
             [[ -n "$p" ]] || continue
             if [[ "$p" != *" "* ]] && ! _csv_has "${cur[$base]#,}" "$p"; then
                 local hit=""
-                for q in "${curs[@]}"; do [[ "$q" == "$p "* ]] && hit+=",${q}"; done
+                for q in "${curs[@]}"; do [[ "${q:0:$(( ${#p} + 1 ))}" == "$p " ]] && hit+=",${q}"; done
                 if [[ -n "$hit" ]]; then n2+="$hit"; changed=1; continue; fi
             fi
             n2+=",${p}"
