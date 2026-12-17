@@ -1099,7 +1099,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
     printf '#!/bin/bash\necho "systemctl $*" >> "%s"\n' "$W/clam-fix.log" > "$W/clam-bin/systemctl"
     STATE_DIR="$W/clam-state"; RUN_ID=t5c; CURRENT_FINDING=0
-    SC="$W/clamd-scan.conf"; FC2="$W/clamd-fc.conf"; DB2="$W/clamd-db"; mkdir -p "$DB2"; rm -f "$DB2"/*
+    SC="$W/clamd-scan.conf"; FC2="$W/clamd-fc.conf"; DB2="$W/clamd-db"; mkdir -p "$DB2"; rm -f "${DB2:?}"/*
     printf '#Example\n# Path to a local socket file\n#LocalSocket /run/clamd.scan/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$SC"
     printf 'DatabaseMirror database.clamav.net\n#NotifyClamd /path/to/clamd.conf\n' > "$FC2"
     cp "$SC" "$SC.orig"; cp "$FC2" "$FC2.orig"
@@ -4401,7 +4401,7 @@ EOF
     else
         bad "get.sh --download-only: $(tr '\n' ' ' < "$G/out.txt")"
     fi
-    if [[ "$(grep -c . "$G/curl.log")" -ge 4 ]] && ! grep -v -e "--proto =https --proto-redir =https --tlsv1.2" "$G/curl.log" | grep -q .; then
+    if [[ "$(grep -c . "$G/curl.log")" -ge 4 ]] && ! grep -q -v -e "--proto =https --proto-redir =https --tlsv1.2" "$G/curl.log"; then
         ok "get.sh downloads over https only"
     else
         bad "get.sh: a curl call without the https-only options: $(cat "$G/curl.log")"
