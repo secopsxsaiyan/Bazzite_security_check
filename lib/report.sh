@@ -21,11 +21,12 @@ _finding_state_label() {
                 reboot)   echo "Fixed during this run - takes effect after a reboot" ;;
                 *)        echo "Fixed during this run (not checked again)" ;;
             esac ;;
-        kept)    echo "Kept on purpose - does not lower the score" ;;
+        expected) echo "Expected$([[ -n ${F_EXP_DATE[$i]:-} ]] && printf ' since %s' "${F_EXP_DATE[$i]}")$([[ -n ${F_EXP_FEATS[$i]:-} ]] && printf ' (for %s)' "${F_EXP_FEATS[$i]}") - not counted" ;;
         skipped) echo "Fix offered, skipped" ;;
         failed)  echo "Fix attempted, failed" ;;
         *)
-            if [[ "${F_VERIFY[$i]}" == "undone" ]]; then echo "Open (fixed during this run, then undone)"
+            if [[ -n "${F_EXP_NOTE[$i]:-}" ]]; then echo "Counts again. ${F_EXP_NOTE[$i]}"
+            elif [[ "${F_VERIFY[$i]}" == "undone" ]]; then echo "Open (fixed during this run, then undone)"
             elif [[ -n "${F_FIX[$i]}" ]]; then echo "Open - can be fixed by this tool"
             else echo "Open"; fi ;;
     esac
@@ -153,6 +154,7 @@ _write_markdown() {
     printf '| **Score** | **%s** |\n' "$(_score_line)"
     printf '| Findings | %s high · %s medium · %s low · %s info |\n' \
         "$(_sev_count high)" "$(_sev_count medium)" "$(_sev_count low)" "$(_sev_count info)"
+    [[ "$(kept_count)" -gt 0 ]] && printf '| Expected | %s (not counted) |\n' "$(kept_count)"
     if [[ "$(_open_counts)" != "$(_sev_count high) high · $(_sev_count medium) medium · $(_sev_count low) low · $(_sev_count info) info" ]]; then
         printf '| Still open | %s |\n' "$(_open_counts)"
     fi
@@ -172,11 +174,11 @@ _write_markdown() {
     fi
 
     printf '## Findings\n\n'
-    if [[ ${#F_SEV[@]} -eq 0 ]]; then
+    if [[ ${#F_SEV[@]} -eq 0 || ${#F_SEV[@]} -eq "$(kept_count)" ]]; then
         printf 'Nothing to report - well done.\n\n'
     fi
     while IFS= read -r i; do
-        [[ -n "$i" ]] || continue
+        [[ -n "$i" && "${F_STATE[$i]}" != "expected" ]] || continue
         sev=$(_sev_label "${F_SEV[$i]}")
         printf '### [%s] %s\n\n' "$sev" "$(_md "${F_TITLE[$i]}")"
         printf '*%s* · %s\n\n' "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}" "$(_finding_state_label "$i")"
@@ -204,6 +206,17 @@ _write_markdown() {
         fi
     done < <(_sorted_findings)
 
+    if [[ "$(kept_count)" -gt 0 ]]; then
+        printf '## Expected (not counted)\n\n'
+        printf 'Problems you marked Expected: they do not lower the score and are not offered as fixes. Each counts again if it gets worse.\n\n'
+        while IFS= read -r i; do
+            [[ -n "$i" && "${F_STATE[$i]}" == "expected" ]] || continue
+            printf -- '- [%s] %s (%s; %s%s)\n' "$(_sev_label "${F_SEV[$i]}")" "$(_md "${F_TITLE[$i]//$'\n'/ }")" \
+                "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}" "$(_md "$(_finding_state_label "$i")")" \
+                "$([[ -n ${F_EXP_ITEMS[$i]:-} ]] && printf '; Expected: %s' "$(_md "${F_EXP_ITEMS[$i]//,/, }")")"
+        done < <(_sorted_findings)
+        printf '\n'
+    fi
     printf '## All checks\n\n| Check | Result | Notes |\n|---|---|---|\n'
     local id note
     for id in "${CHECK_ORDER[@]}"; do
@@ -231,10 +244,11 @@ _write_markdown() {
 }
 
 # _report_group I — the report section of finding I: attention (high or
-# medium open), look (low open), notes (info, kept) or fixed.
+# medium open), look (low open), expected, notes (info) or fixed.
 _report_group() {
     if ! _still_open "$1"; then echo fixed
-    elif [[ "${F_STATE[$1]}" == kept || "${F_SEV[$1]}" == info ]]; then echo notes
+    elif [[ "${F_STATE[$1]}" == expected ]]; then echo expected
+    elif [[ "${F_SEV[$1]}" == info ]]; then echo notes
     elif [[ "${F_SEV[$1]}" == low ]]; then echo look
     else echo attention; fi
 }
@@ -260,7 +274,7 @@ _report_todo() {
 # do, what it affects, side effects; long details and the manual steps fold.
 _report_card() {
     local i="$1" sev="${F_SEV[$1]}" cls w nlines head rest
-    cls="$sev"; _still_open "$i" || cls+=" fixed"
+    cls="$sev"; _still_open "$i" || cls+=" fixed"; [[ "${F_STATE[$i]}" == expected ]] && cls+=" expected"
     printf '<div class="f %s" id="f%s"><h3>%s</h3><div class="meta">%s · %s · %s</div>' \
         "$cls" "$i" "$(_html "${F_TITLE[$i]}")" "$(_sev_label "$sev")" \
         "$(_html "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}")" "$(_html "$(_finding_state_label "$i")")"
@@ -271,7 +285,7 @@ _report_card() {
             "$([[ -n ${F_FIX[$i]} ]] && echo "After the fix" || echo "Goal")" "$(_html "${F_AFTER[$i]}")"
         printf '</table>'
     fi
-    _still_open "$i" && printf '<div class="todo"><b>What to do</b>%s</div>' "$(_html "$(_report_todo "$i")")"
+    _still_open "$i" && [[ "${F_STATE[$i]}" != expected ]] && printf '<div class="todo"><b>What to do</b>%s</div>' "$(_html "$(_report_todo "$i")")"
     # Long lists (files, apps) fold after the first lines.
     nlines=$(grep -c '' <<< "${F_DETAIL[$i]}")
     if (( nlines > 10 )); then
@@ -330,6 +344,7 @@ h1{font-size:1.6rem;margin:0 0 4px}h2{margin:32px 0 12px;font-size:1.2rem}
 .f.high{border-left-color:var(--high)}.f.medium{border-left-color:var(--medium)}.f.low{border-left-color:var(--low)}
 .f h3{margin:0 0 4px;font-size:1.02rem}.meta{color:var(--muted);font-size:.85rem;margin-bottom:6px}
 .f.fixed{opacity:.75}.f.fixed h3::after{content:" ✓ fixed";color:var(--ok);font-size:.85rem}
+.f.expected{opacity:.85}.f.expected h3::after{content:" ✓ Expected";color:var(--ok);font-size:.85rem}
 p{margin:6px 0;overflow-wrap:anywhere}
 pre{background:var(--code);border-radius:8px;padding:10px 12px;font-size:.85rem;margin:6px 0;
 white-space:pre-wrap;overflow-wrap:anywhere}
@@ -395,14 +410,15 @@ EOF
     while IFS=$'\t' read -r area ast; do
         [[ -n "$area" ]] && printf '<span class="area %s">%s %s</span>' "$ast" "$(_state_icon "$ast")" "$(_html "$area")"
     done < <(_area_states)
-    printf '</div>\n<nav><a href="#next">What to do next</a><a href="#attention">Needs attention</a><a href="#look">Worth a look</a><a href="#notes">Notes</a><a href="#checks">All checks</a><a href="#undo">Undo</a></nav>\n'
+    printf '</div>\n<nav><a href="#next">What to do next</a><a href="#attention">Needs attention</a><a href="#look">Worth a look</a>%s<a href="#notes">Notes</a><a href="#checks">All checks</a><a href="#undo">Undo</a></nav>\n' \
+        "$([[ "$(kept_count)" -gt 0 ]] && echo '<a href="#expected">Expected</a>')"
 
     # What to do next: the open problems, most severe first, each with the
     # one thing to do about it.
     printf '<h2 id="next">What to do next</h2>\n'
     local n=0 todo
     while IFS= read -r i; do
-        [[ -n "$i" ]] && _still_open "$i" && [[ "${F_SEV[$i]}" =~ ^(high|medium|low)$ ]] || continue
+        [[ -n "$i" ]] && _still_open "$i" && [[ "${F_SEV[$i]}" =~ ^(high|medium|low)$ && "${F_STATE[$i]}" != expected ]] || continue
         (( n == 0 )) && printf '<ol class="next">'
         n=$((n + 1))
         printf '<li><span class="tag t-%s">%s</span><span><a href="#f%s">%s</a><span class="do">%s</span></span></li>' \
@@ -413,11 +429,12 @@ EOF
 
     # The findings, by how urgent they are.
     local group gid gtitle any
-    for group in attention look notes fixed; do
+    for group in attention look expected notes fixed; do
         case "$group" in
             attention) gtitle="Needs attention" ;;
             look)      gtitle="Worth a look" ;;
-            notes)     gtitle="Notes and problems kept on purpose" ;;
+            expected)  gtitle="Expected (not counted)" ;;
+            notes)     gtitle="Notes" ;;
             fixed)     gtitle="Fixed in this run" ;;
         esac
         any=0
@@ -428,7 +445,7 @@ EOF
             any=1
             _report_card "$i"
         done < <(_sorted_findings)
-        (( any )) || [[ "$group" == fixed ]] || printf '<h2 id="%s">%s</h2><div class="note empty">None.</div>\n' "$group" "$gtitle"
+        (( any )) || [[ "$group" == fixed || "$group" == expected ]] || printf '<h2 id="%s">%s</h2><div class="note empty">None.</div>\n' "$group" "$gtitle"
     done
 
     printf '<h2 id="checks">All checks</h2><table><tr><th>Check</th><th>Result</th><th>Notes</th></tr>\n'
@@ -459,6 +476,7 @@ print_summary() {
     printf '  Score: %s%s%s/100 (grade %s)   %s high · %s medium · %s low · %s info\n' \
         "$(_term_color "$SCORE")$BOLD" "$SCORE" "$RESET" "$GRADE" \
         "$(_sev_count high)" "$(_sev_count medium)" "$(_sev_count low)" "$(_sev_count info)"
+    [[ "$(kept_count)" -gt 0 ]] && printf '  Expected (not counted): %s\n' "$(kept_count)"
     if [[ "$SCORE_NOW" != "$SCORE" ]]; then
         printf '  After the fixes that were checked again: %s%s%s/100 (grade %s); still open: %s\n' \
             "$(_term_color "$SCORE_NOW")$BOLD" "$SCORE_NOW" "$RESET" "$GRADE_NOW" "$(_open_counts)"

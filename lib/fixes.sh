@@ -389,11 +389,11 @@ _undo_run() { _run_logged "undo: " "$@"; }
 
 # ====================== CHOOSING AND REVIEWING ======================
 # _fix_candidates — findings with a fix that is not applied yet (open, or
-# skipped/failed earlier in this run), most severe first.
+# skipped/failed earlier in this run; not Expected), most severe first.
 _fix_candidates() {
     local i fn
     for i in "${!F_FIX[@]}"; do
-        [[ -n "${F_FIX[$i]}" && "${F_STATE[$i]}" != "fixed" && "${F_VERIFY[$i]}" != "gone" ]] || continue
+        [[ -n "${F_FIX[$i]}" && "${F_STATE[$i]}" != "fixed" && "${F_STATE[$i]}" != "expected" && "${F_VERIFY[$i]}" != "gone" ]] || continue
         fn="${F_FIX[$i]%% *}"
         declare -F "$fn" >/dev/null || continue
         printf '%s\t%s\n' "$(_sev_rank "${F_SEV[$i]}")" "$i"
@@ -474,7 +474,7 @@ review_fixes() {
     local i rc
     for i in "$@"; do
         [[ "$i" =~ ^[0-9]+$ ]] || continue
-        [[ -n "${F_FIX[$i]:-}" && "${F_STATE[$i]}" != "fixed" ]] || continue
+        [[ -n "${F_FIX[$i]:-}" && "${F_STATE[$i]}" != "fixed" && "${F_STATE[$i]}" != "expected" ]] || continue
         CURRENT_FINDING="$i"
         local -a fx=()
         # F_FIX is only ever written by finding(), which quotes every word
@@ -529,9 +529,13 @@ run_fix_session() {
         _ui_sync
         [[ ${#order[@]} -gt 0 ]] || return 0
     fi
+    _XP_DIRTY=0
     review_fixes "${order[@]}"
     [[ ${#SESSION_DONE[@]} -gt 0 ]] || return 0
     verify_fixes
+    # Items ticked as Expected in a fix's list take effect now (a problem
+    # whose items are all Expected is Expected).
+    if (( _XP_DIRTY )); then _XP_DIRTY=0; _kept_changed; fi
     update_score_now
     write_reports
     _session_summary
@@ -546,7 +550,8 @@ _recheck() {
     (
         FINDINGS_FILE=""; VERBOSE=0; QUIET=1
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
-        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_KEPT_SEV=(); F_KEPT_FROM=(); F_KEPT_DATE=(); F_KEPT_PORTS=()
+        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
         CHECK_NOTE=(); CHECK_NA=(); CHECK_SKIPPED=(); CHECK_FAILED=(); CHECK_ERRORS=()
         _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=()
         CURRENT_CHECK="$id"
@@ -556,8 +561,12 @@ _recheck() {
         else
             printf 'status\tok\n'
         fi
+        # What is Expected is not found again (the items a fix's list
+        # ticked as Expected are what is left of its problem).
+        CHECK_STATUS=(); kept_apply > /dev/null 2>&1
         local i
         for i in "${!F_TITLE[@]}"; do
+            [[ "${F_STATE[$i]}" == "expected" ]] && continue
             printf '%s\t%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_TITLE[$i]//$'\n'/ }"
         done
     )
