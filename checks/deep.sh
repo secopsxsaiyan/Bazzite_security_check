@@ -778,17 +778,19 @@ readonly _W_CLAMD_MEMORY="uses memory|clamd keeps all the virus definitions in m
 # LocalSocket line that is on (the last one, as clamd reads it), else
 # "off PATH" for the first one with a # in front (Fedora's scan.conf has
 # that line twice: only the first is turned on, or clamd would see the
-# option twice). Nothing when there is neither, or the path is not absolute.
+# option twice). Nothing when there is neither, or the path is not an
+# absolute one of plain characters (it goes into commands people paste).
+readonly _CLAMD_SOCK_RE='^/[0-9A-Za-z._@+/-]+$'
 _clamd_socket() {
     local f p
     f=$(_r "$_CLAMD_CONF")
     p=$(sed -n 's/^[[:space:]]*LocalSocket[[:space:]]\{1,\}\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' "$f" 2>/dev/null | tail -n 1)
     if [[ -n "$p" ]]; then
-        [[ "$p" == /* ]] && printf 'live %s' "$p"
+        [[ "$p" =~ $_CLAMD_SOCK_RE ]] && printf 'live %s' "$p"
         return 0
     fi
     p=$(sed -n 's/^#[[:space:]]*LocalSocket[[:space:]]\{1,\}\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' "$f" 2>/dev/null | head -n 1)
-    [[ "$p" == /* ]] && printf 'off %s' "$p"
+    [[ "$p" =~ $_CLAMD_SOCK_RE ]] && printf 'off %s' "$p"
     return 0
 }
 
@@ -913,7 +915,7 @@ is missing: the socket or its folder does not let the group in (their
 permissions, or a clamd.conf that sets them). ClamUI scans with clamscan
 instead, which loads all the virus definitions again for every scan." \
 "# See who may open the folder and the socket:
-ls -ld ${dir} ${sock}
+ls -ld $(_sq "$dir") $(_sq "$sock")
 # The folder needs the group's x, the socket the group's w. clamd sets the
 # socket's from LocalSocketGroup and LocalSocketMode in ${_CLAMD_CONF}.
 # If ${u} was added to ${grp} only lately, log out and in again first."
@@ -925,7 +927,7 @@ ls -ld ${dir} ${sock}
 group ${grp} may open. ClamUI runs as ${u}, so it cannot reach clamd and
 scans with clamscan instead, which loads all the virus definitions again
 for every scan." \
-"$([[ $in_etc -eq 1 ]] || echo "# On Fedora Atomic the group is only in /usr/lib/group: copy it to /etc/group first."$'\n'"grep -q '^${grp}:' /etc/group || getent group ${grp} | sudo tee -a /etc/group"$'\n')sudo usermod -aG ${grp} ${u}
+"$([[ $in_etc -eq 1 ]] || echo "# On Fedora Atomic the group is only in /usr/lib/group: copy it to /etc/group first."$'\n'"grep -q $(_sq "^${grp}:") /etc/group || getent group $(_sq "$grp") | sudo tee -a /etc/group"$'\n')sudo usermod -aG $(_sq "$grp") $(_sq "$u")
 # Then log out and in again." \
         fix_clamd_group "$u" "$grp" "$in_etc"
     finding_change "${u} cannot open ${sock}" "${u} in the group ${grp} (from the next login)" \
