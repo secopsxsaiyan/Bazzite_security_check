@@ -1398,10 +1398,12 @@ _clamav_keyed_feed() {
 }
 
 # _clamav_keyed_check — the lists that need a key of the user's own
-# (URLhaus, SecuriteInfo) against freshclam.conf. Both not there: an info
+# (URLhaus, SecuriteInfo) against freshclam.conf. Both not there: with
+# "Extra virus signatures" on in Settings (CLAMAV_EXTRA_SIGS), an info
 # finding that tells how to add them by hand (no fix: the key is
-# personal). The lists set up (MalwarePatrol too) are a note. A configured
-# address is shown as its host only: its path or query holds the key.
+# personal); with it off, only a note that they exist. The lists set up
+# (MalwarePatrol too) are a note. A configured address is shown as its
+# host only: its path or query holds the key.
 _clamav_keyed_check() {
     local u n h out="" absent="" counted=0
     local -A have=()
@@ -1423,6 +1425,10 @@ _clamav_keyed_check() {
         return 0
     fi
     [[ -n "$out" ]] && check_note "Extra virus signatures with your own key: ${out}"
+    if [[ "${CLAMAV_EXTRA_SIGS:-0}" -ne 1 ]]; then
+        check_note "Extra virus signatures that need a free key of your own can be added by hand: URLhaus, SecuriteInfo (see \"Extra virus signatures\" in the README)"
+        return 0
+    fi
     finding info "Extra virus signatures that need your own key are not set up" \
 "Two free extra virus signature lists need a sign-up and a key of your own.
 This tool never adds them, because the key is personal. Neither is in

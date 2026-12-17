@@ -51,8 +51,10 @@ All notable changes to this project are listed here. The format follows
   and give more false alarms. Lists that need a key are never added.
 - The deep check notes signature lists that need your own key, told apart
   by host in `/etc/freshclam.conf`: with neither URLhaus nor SecuriteInfo
-  there, an info finding with the lines to add by hand (no fix, since the
-  key is personal); otherwise a note says which are set up. MalwarePatrol
+  there and "Extra virus signatures" on in Settings, an info finding with
+  the lines to add by hand (no fix, since the key is personal); with the
+  setting off, only a note that they can be added (see the README);
+  otherwise a note says which are set up. MalwarePatrol
   (no new home users since October 2024) is never suggested, only named in
   the note when it is set up. Only the host of a configured address is
   shown, never its key.

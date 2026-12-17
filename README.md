@@ -225,9 +225,11 @@ the block out and delete their files.
 
 Lists that need a sign-up and a key of your own are never added, because the
 key is personal. When neither URLhaus nor SecuriteInfo is in
-`/etc/freshclam.conf`, the deep check lists them as information (it never
-lowers the score, and there is no fix), with the `DatabaseCustomURL` lines
-to add; when one or both are there it only notes which are set up. It tells
+`/etc/freshclam.conf` and "Extra virus signatures" is on in Settings, the
+deep check lists them as information (it never lowers the score, and there
+is no fix), with the `DatabaseCustomURL` lines to add; with the setting off
+it only notes that they can be added (as below). When one or both are there
+it only notes which are set up. It tells
 them apart by the address's host, and shows only the host, never the key:
 
 - [URLhaus](https://urlhaus.abuse.ch/api/) (abuse.ch): sites that spread
