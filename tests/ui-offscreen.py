@@ -938,6 +938,9 @@ def sc_controls():
         key(Return)                         # to "Your PC"
         yield P(0.15)
         page = prop("pageItem")
+        media = control("the media server card", lambda i: i.property("switchedOn") is not None and i.property("modelData") is not None
+                        and plain(i.property("modelData"))[0] == "media")
+        check(media is not None and media.property("switchedOn") is False, "wizard: \"Media server\" is offered as a use, not ticked unless chosen")
         off = control("a use that is not ticked", lambda i: i.property("switchedOn") is False and plain(i.property("modelData"))[0] not in wiz["use"])
         if off is None:
             return
