@@ -1117,7 +1117,7 @@ $(cat "$W/ssh-fix.sh")" 2>/dev/null && grep -qx 'PermitEmptyPasswords no' "$W/ss
     REGULAR_USERS=("$U" nokeyuser); USE_SSH=1; CURRENT_CHECK=check_ssh_server
     : > "$W/calls.log"
     check_ssh_server
-    printf '%s\n' "${F_DETAIL[@]}" | grep -q 'over SSH after this fix): nokeyuser.' && echo "nokey-listed"
+    grep -q 'over SSH after this fix): nokeyuser.' < <(printf '%s\n' "${F_DETAIL[@]}") && echo "nokey-listed"
     grep -q 'journalctl -t sshd -t sshd-session' "$W/calls.log" && echo "ssh-log-by-program"
 
     # mDNS answers on 5353/udp are expected from any program.
@@ -1906,7 +1906,7 @@ PY
             && ! _wizard_answer '{"use":[],"fix":false,"deep":true,"action":"start","report_dir":"relative"}' \
             && ! _wizard_answer '{"use":[],"fix":0,"deep":true,"action":"start","report_dir":"/x"}' \
             && echo "wizard-answer-checked"
-        OS_PRETTY="Bazzite"; CHASSIS=desktop; DISK_ENCRYPTED=yes; DETECTED=([gaming]="Steam is installed")
+        OS_PRETTY="Bazzite"; CHASSIS=desktop; DISK_ENCRYPTED=yes; DETECTED=(["gaming"]="Steam is installed")
         USE_GAMING=1; USE_DEV=1; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_PORTABLE=0; FIX_MODE=confirm; DEEP=0; REPORT_DIR=/r
         python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["answers"]["use"]==["gaming","dev"] and d["answers"]["fix"] is True and d["detected"]=={"gaming":"Steam is installed"} and d["facts"]["disk"]=="yes"' "$(_wizard_input)" \
             && echo "wizard-input-json"
@@ -3042,9 +3042,9 @@ for line in open(sys.argv[1]):
         offer_front_end_once; offer_front_end_once
         [[ "$n0" -eq 0 && "$(grep -c . "$W/fe-asked")" -eq 1 ]] && grep -q "^MSG Restart the PC to use Security Check's window" "$W/fe-msg" && echo "front-end-offered-once"
         # ... called once the run knows it may change things (after the wizard and the report-only decision).
-        sed -n '/^main() {/,/^}/p' "$TOOL" | grep -A1 -F 'ui_interactive || FIX_MODE="report"' | grep -qx '    offer_front_end_once' && echo "front-end-offer-wired"
+        grep -qx '    offer_front_end_once' < <(sed -n '/^main() {/,/^}/p' "$TOOL" | grep -A1 -F 'ui_interactive || FIX_MODE="report"') && echo "front-end-offer-wired"
         # ... and --uninstall ends with what removing the app returned.
-        sed -n '/^main() {/,/^}/p' "$TOOL" | grep -qE '^ +uninstall\) +uninstall_app \|\| exit 1; _action_end ;;$' && echo "front-end-uninstall-status-wired"
+        grep -qE '^ +uninstall\) +uninstall_app \|\| exit 1; _action_end ;;$' < <(sed -n '/^main() {/,/^}/p' "$TOOL") && echo "front-end-uninstall-status-wired"
         # Installing the app says to restart for the window.
         rm -f "$STATE_DIR/front-end-packages"; fe_clear
         _install_app_files() { return 0; }; _timer_installed() { return 1; }; install_app
@@ -3620,7 +3620,7 @@ PYEOF
     [[ $rc -eq 0 && "$a" == '"xxx'*'x"' ]] && _ui_front_up && echo "front-longest-answer"
     a=$(ui_app wizard "{\"line\":${_UI_FRONT_LINE_MAX},\"more\":50}"); rc=$?
     [[ $rc -eq 3 && -z "$a" ]] && ! _qml_ok && echo "front-cut-answer-is-3"
-    if locale -a 2>/dev/null | grep -qiE '^C\.utf-?8$'; then
+    if grep -qiE '^C\.utf-?8$' < <(locale -a 2>/dev/null); then
         # A whole line of exactly the limit in bytes, and half as many characters.
         new_run; ui_front_start
         a=$(LC_ALL=C.UTF-8; ui_app wizard "{\"line\":${_UI_FRONT_LINE_MAX},\"fill\":\"é\"}"); rc=$?
