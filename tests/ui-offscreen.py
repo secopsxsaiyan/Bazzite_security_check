@@ -1540,6 +1540,10 @@ def sc_a11y():
                 ("mnemonic", "&Fix <b>it</b> && more", [], "<u>F</u>ix &lt;b&gt;it&lt;/b&gt; &amp; more"),
                 ("mnemonic", "Fix &<b>it</b> &more", [], "Fix <u>&lt;</u>b&gt;it&lt;/b&gt; more"),
                 ("plain", "<p>One<br>two &amp; <b>three</b></p>", [], "One two & three"),
+                ("plain", "<<b>b>x</b>", [], "x"),
+                ("plain", "a &amp;lt; b", [], "a &lt; b"),
+                ("plain", "&#039;q&apos; &quot;r&quot;&nbsp;s", [], "'q' \"r\" s"),
+                ("plain", "a<br/>b</li>c", [], "a b c"),
                 ("fill", "%1 and %2", ["%2", "b"], "%2 and b"),
                 ("reflow", "a\nb\n\n- c\nd", [], "a b\n\n- c\nd")):
             util.setProperty("a", text)

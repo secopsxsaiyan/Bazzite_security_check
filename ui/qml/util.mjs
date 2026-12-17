@@ -40,8 +40,10 @@ export function mnemonic(marked) {
 // (a line break or the end of a block is a space), entities as characters.
 // Tags are removed until none is left, so "<<b>b>" cannot leave a "<b>"
 // behind, and entities are decoded in one pass, so "&amp;lt;" becomes
-// "&lt;" and not "<". The result is plain text (Accessible.name): it is
-// never shown as rich text.
+// "&lt;" and not "<". A stray "<" or ">" left after that is dropped (text
+// from the PC reaches this already escaped by esc()). Each pass removes at
+// least one tag, so the loop ends. The result is plain text
+// (Accessible.name): it is never shown as rich text.
 var _ENTITIES = { "nbsp": " ", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "amp": "&" }
 export function plain(html) {
     var s = String(html === undefined || html === null ? "" : html)
