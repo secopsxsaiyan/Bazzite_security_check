@@ -648,7 +648,7 @@ echo "== 5b. the malware scan and ClamAV's setup"
     [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav clamav-freshclam clamd" && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" ]] && echo "rollback-image-is-not-a-pending-restart"
     # Only what the waiting image lacks is offered.
     RPMOSTREE_JSON='{"deployments":[{"staged":true,"requested-packages":["clamav"]},{"booted":true}]}'; case_
-    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav-freshclam clamd" && "${CHECK_NOTE[check_deep_malware]:-}" == *"restart: clamav" \
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav-freshclam clamd" && "${CHECK_NOTE[check_deep_malware]:-}" == *"restart: clamav"$'\n'* \
        && "${CHECK_SKIPPED[check_deep_malware]:-}" == *"waits for a restart"* ]] && echo "only-the-missing-package-is-offered"
     RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
     # Nothing at all, no ClamUI: an optional note with the same fix; ClamTk alone needs nothing.
@@ -1017,6 +1017,12 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     FLATPAKS="io.github.linx_systems.ClamUI"; HAVE="clamscan freshclam"; case_
     [[ "${F_FIX[0]:-}" == "fix_clamav_install clamd" && "${F_SEV[0]}" == info && "${F_TITLE[0]}" == *"clamd is not installed" \
        && "${F_MANUAL[0]}" == *"it offers to start clamd for ClamUI." ]] && echo "clamui-offers-clamd"
+    # No ClamAV at all: the packages first, then the helper (it needs only ClamUI), both before one restart.
+    HAVE=""; case_
+    i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav clamav-freshclam clamd" && $i -eq 1 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64" \
+       && "${F_WARN[0]}" == *"needs a reboot|"* && "${F_WARN[i]}" == *"needs a reboot|"* && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" ]] && echo "helper-offered-without-clamav"
+    HAVE="clamscan freshclam"
     # Without rpm-ostree (dnf): clamd alone needs no "freshclam" step.
     IS_OSTREE=0; case_
     [[ "${F_MANUAL[0]:-}" == "sudo dnf install clamd"$'\n'"# Then run the check again: it offers to start clamd for ClamUI." && -z "${F_FIX[0]}" ]] && echo "dnf-clamd-alone-manual"
@@ -1290,7 +1296,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
-         extra-sigs-damaged-block-left-alone \
+         extra-sigs-damaged-block-left-alone helper-offered-without-clamav \
          clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-offered antivirus-boolean-on-is-fine antivirus-boolean-fix-and-undo group-undo-only-when-a-member \
          helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
     expect "$W/clam.out" "$t" "$t"

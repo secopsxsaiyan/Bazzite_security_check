@@ -1441,8 +1441,10 @@ check_deep_malware() {
         [[ -n "$pending" ]] && check_note "Layered, waiting for the restart: ${pending}"
         [[ ${#still[@]} -gt 0 ]] && _clamav_not_set_up "$clamui" "$host" "${still[@]}"
     fi
-    # ClamUI's helper for its Preferences, with the system's ClamAV.
-    [[ $clamui -eq 1 && $host -eq 1 ]] && _clamui_helper_check
+    # ClamUI's helper for its Preferences: needs only ClamUI (the system's
+    # Flatpak), so it is offered with the packages, after their fix: both
+    # are layered before the one restart.
+    [[ $clamui -eq 1 ]] && _clamui_helper_check
     if [[ ${#scanner[@]} -eq 0 && " ${pending} " == *" clamav "* ]]; then
         mark_skip "ClamAV is in the system update that waits for a restart; restart the PC, then run the check again"
         return 0
