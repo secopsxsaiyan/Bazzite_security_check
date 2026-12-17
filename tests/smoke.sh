@@ -1935,6 +1935,13 @@ PY
         _undo_available() { return 1; }
         FIX_MODE=report; ! _dashboard_offered fix 5 && FIX_MODE=confirm && ! _dashboard_offered fix 0 && _dashboard_offered fix 2 \
             && ! _dashboard_offered undo && _dashboard_offered settings && echo "dashboard-actions-offered-only"
+        # The button opens the review page: it counts what that page lists
+        # (every problem that counts, with a fix or not), not the fixes.
+        F_SEV=(high medium low info); F_CHECK=(check_sudo check_sudo check_firewall check_firewall); F_TITLE=(a b c d)
+        F_STATE=(open open open open); F_VERIFY=("" "" "" ""); F_FIX=(x x "" ""); F_KEYX=("" "" "" ""); F_DETAIL=(d d d d)
+        _CF_READY=0; _CSTATE=(); FIX_MODE=confirm
+        python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["nfix"]==2 and d["nreview"]==3, d' "$(_dashboard_input 2)" \
+            && [[ "$(_review_count)" == 3 ]] && echo "dashboard-button-counts-review"
     )
 
     # What a fix affects: each finding names the Bazzite features it
@@ -2617,6 +2624,78 @@ for line in open(sys.argv[1]):
           k=$(_port_item 8080/tcp 99 'a|b'); [[ "$k" == "8080/tcp a/b" && "$k" == "${k//|//}" ]] ) && echo "port-key-same-in-fix"
     )
 
+    # Zones bound to sources (as on a real PC): FedoraServer for 10.0.0.0/8
+    # and 192.168.0.0/16 comes before wlp3s0's FedoraWorkstation. Every
+    # device on wlp3s0's network (10.10.69.0/24, no IPv6) gets FedoraServer:
+    # 3389 is open to them, 9120 only to 10.10.69.141, 8765 not at all; the
+    # wide FedoraWorkstation is left to addresses behind a router.
+    (
+        _fw_running() { return 0; }; _fw_default_zone() { echo FedoraWorkstation; }
+        _fw_zone_of() { case "$1" in wlp3s0) echo FedoraWorkstation ;; esac; }
+        firewall-cmd() {
+            case "$*" in
+                --get-active-zones) printf 'FedoraServer\n  sources: 10.0.0.0/8 192.168.0.0/16\nFedoraWorkstation (default)\n  interfaces: wlp3s0\n' ;;
+                --info-service=ssh) printf 'ssh\n  ports: 22/tcp\n' ;;
+                --info-service=cockpit) printf 'cockpit\n  ports: 9090/tcp\n' ;;
+                --info-service=dhcpv6-client) printf 'dhcpv6-client\n  ports: 546/udp\n' ;;
+                --info-service=samba-client) printf 'samba-client\n  ports: 137/udp 138/udp\n' ;;
+            esac
+            return 0
+        }
+        ip() { printf '1: lo    inet 127.0.0.1/8 scope host lo\n3: wlp3s0    inet 10.10.69.50/24 brd 10.10.69.255 scope global dynamic noprefixroute wlp3s0\n'; }
+        fams_zones() {
+            _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
+            _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (default, active)\n  target: default\n  interfaces: wlp3s0\n  sources: \n  services: dhcpv6-client samba-client ssh\n  ports: 1025-65535/udp 1025-65535/tcp\n  protocols: \n  rich rules: \n'
+            _FW_ZONE_ALL["FedoraServer"]=$'FedoraServer (active)\n  target: default\n  interfaces: \n  sources: 10.0.0.0/8 192.168.0.0/16\n  services: cockpit dhcpv6-client ssh\n  ports: 10117/tcp 8096/tcp 3389/tcp\n  protocols: \n  rich rules: \n\trule priority="-10" family="ipv4" source address="10.10.69.141" port port="9120" protocol="tcp" accept\n\trule priority="-9" port port="9120" protocol="tcp" reject'
+        }
+        fams_run() {
+            fams_zones
+            F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+            FINDINGS_FILE=""; USE_PORTABLE=0; USE_SHARING=0; CURRENT_CHECK="$1"; "$1"; CURRENT_CHECK=""
+        }
+        _listeners() { printf 'tcp\t0.0.0.0\t3389\txrdp\t999901\ntcp\t0.0.0.0\t8765\tpython3\t999902\ntcp\t0.0.0.0\t9120\thermes\t999903\n'; }
+        fams_run check_listening_services
+        printf '%s\n' "${F_DETAIL[0]}" > "$W/fams-detail.txt"
+        printf '%s\n' "${F_FIX[0]}" > "$W/fams-fix.txt"
+        o="the firewall-cmd stub"
+        grep -qxF -- "- 3389/tcp  xrdp (pid 999901)  on 0.0.0.0: from 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer'); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router" "$W/fams-detail.txt" \
+            && grep -qxF -- "- 9120/tcp  hermes (pid 999903)  on 0.0.0.0: only from 10.10.69.141, with an accept rule (zone 'FedoraServer', for 10.0.0.0/8, 192.168.0.0/16); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router" "$W/fams-detail.txt" \
+            && grep -qF -- "- 8765/tcp  python3 (pid 999902)  on 0.0.0.0: from addresses outside" "$W/fams-detail.txt" \
+            && [[ "${F_SEV[0]}" == medium && "$o" ]] && echo "source-zone-ports-told-apart"
+        # The fix closes each port where it is let in: 3389 in FedoraServer
+        # (its own entry) and with a rule in FedoraWorkstation (the range);
+        # 9120 and 8765 with a rule in FedoraWorkstation only (FedoraServer
+        # does not let them in; its accept rule for one address stays).
+        f=$(cat "$W/fams-fix.txt")
+        [[ "$f" == *'FedoraServer\|3389/tcp\|xrdp'*'\|port\|'* && "$f" == *'FedoraWorkstation\|3389/tcp\|xrdp'*'\|reject\|'* \
+           && "$f" == *'FedoraWorkstation\|9120/tcp\|hermes'*'\|reject\|'* && "$f" == *'FedoraWorkstation\|8765/tcp\|python3'*'\|reject\|'* \
+           && "$f" != *'FedoraServer\|9120'* && "$f" != *'FedoraServer\|8765'* ]] && echo "source-zone-fix-targets-open-zones"
+        # Without 3389, nothing is open to the network's own devices: low.
+        _listeners() { printf 'tcp\t0.0.0.0\t8765\tpython3\t999902\ntcp\t0.0.0.0\t9120\thermes\t999903\n'; }
+        fams_run check_listening_services
+        [[ "${F_SEV[0]}" == low && "${F_DETAIL[0]}" == *"No device on this PC's own network can reach them freely"* ]] && echo "source-zone-routed-only-is-low"
+        # With an IPv6 address on wlp3s0, its devices can get FedoraWorkstation.
+        # (Only for a program that listens on IPv6 too: "*".)
+        ip() { printf '3: wlp3s0    inet 10.10.69.50/24 scope global wlp3s0\n3: wlp3s0    inet6 fe80::1/64 scope link\n'; }
+        _listeners() { printf 'tcp\t*\t8765\tpython3\t999902\ntcp\t0.0.0.0\t9120\thermes\t999903\n'; }
+        fams_run check_listening_services
+        [[ "${F_SEV[0]}" == medium && "${F_DETAIL[0]}" == *"8765/tcp  python3 (pid 999902)  on *: from other addresses (zone 'FedoraWorkstation')"* \
+           && "${F_DETAIL[0]}" == *"9120/tcp  hermes (pid 999903)  on 0.0.0.0: only from 10.10.69.141"*"so only through a router"* ]] \
+            && [[ "$(_others_local wlp3s0 1 1 "10.0.0.0/8 192.168.0.0/16")" == 1 && "$(_others_local wlp3s0 1 0 "10.0.0.0/8 192.168.0.0/16")" == 0 ]] \
+            && echo "source-zone-ipv6-counts"
+        ip() { printf '3: wlp3s0    inet 10.10.69.50/24 brd 10.10.69.255 scope global dynamic noprefixroute wlp3s0\n'; }
+        # The firewall zone problem names the source zone, and is low: the
+        # wide zone is left to addresses behind a router.
+        fams_run check_firewall
+        [[ "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && "${F_SEV[0]}" == low \
+           && "${F_DETAIL[0]}" == *"Devices from 10.0.0.0/8, 192.168.0.0/16 get the zone 'FedoraServer' instead (it is bound to those addresses)."* \
+           && "${F_DETAIL[0]}" == *"no device on their own network gets it"* ]] && echo "source-zone-in-firewall-finding"
+        # The verdicts themselves.
+        fams_zones
+        [[ "$(_fw_port_verdict FedoraServer 3389 tcp)" == open && "$(_fw_port_verdict FedoraServer 9120 tcp)" == "only 10.10.69.141" \
+           && "$(_fw_port_verdict FedoraServer 8765 tcp)" == closed && "$(_fw_port_verdict FedoraWorkstation 9120 tcp)" == open ]] && echo "source-zone-verdicts"
+    )
+
     # Progress: the bar shows finished checks scaled to 90%, so it never
     # reads 100% while a check still runs; the slow malware scan holds at
     # 90% with a note; 100% comes only when everything is done.
@@ -3194,7 +3273,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \

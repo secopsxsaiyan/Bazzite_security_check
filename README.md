@@ -138,7 +138,7 @@ Fixes that touch a Bazzite feature say so, in the fix list, the "Apply this fix?
 | Flatpak apps | Flatpak app permissions | the apps listed |
 | Finding this PC by name from Windows PCs | LLMNR | cannot be told; you decide |
 
-**Fix, Expected or Ignore.** In the window, *Review and fix problems* and each check's page show every problem with three choices:
+**Fix, Expected or Ignore.** In the window, *Review problems* (the dashboard's main button) and each check's page show every problem with three choices:
 
 - **Fix** runs its fix, shown first with its commands. It is greyed out when there is no automatic fix; the manual steps are on the card.
 - **Expected** means this is how you want this PC to be. From then on the problem does not lower the score and is not offered as a fix, but it is still listed with its check, marked *✓ Expected*. It counts again if it gets worse: more severe, or a new port or item. The card then says what changed.

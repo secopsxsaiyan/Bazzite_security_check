@@ -1179,6 +1179,13 @@ def sc_controls():
         check((main_button().property("text") or "").endswith("(2)"), "choose, where a tick means Expected: one more ticked, one fewer to change")
         click(main_button(), "the main button")
 
+    def review_count(rid):
+        b = main_button()
+        check(b is not None and b.property("text") == "Review problems (10)",
+              "dashboard: the main button counts the 10 problems the review page lists, not the 9 fixes (%r)" % (b.property("text") if b else None))
+        yield P(0)
+        click(b, "the main button")
+
     def check_expected_unchosen(rid):
         click(by_name("Expected, change: " + t14), "the Expected pill")
         yield P(0.2)
@@ -1249,6 +1256,8 @@ def sc_controls():
         ("dashboard: Open the full report", "dashboard", S["dashboard"], press_with("Open the full report", "mouse"), 0, lambda a: a == {"action": "report"}),
         ("dashboard: Undo changes", "dashboard", S["dashboard"], press_with("Undo changes", "space"), 0, lambda a: a == {"action": "undo"}),
         ("dashboard: Expected", "dashboard", S["dashboard"], press_with("Expected", "mouse"), 0, lambda a: a == {"action": "keep"}),
+        ("dashboard: the button counts what the review page lists", "dashboard", dict(S["dashboard"], nfix=9, nreview=10), review_count, 0,
+         lambda a: a == {"action": "fix"}),
         ("dashboard: Settings", "dashboard", S["dashboard"], press_with("Settings", "space"), 0, lambda a: a == {"action": "settings"}),
         ("dashboard: Finish", "dashboard", S["dashboard"], press_with("Finish", "mouse"), 0, lambda a: a == {"action": "finish"}),
         ("dashboard: a check is opened", "dashboard", S["dashboard"], open_check, 0, lambda a: a == {"action": "check", "check": first_check}),

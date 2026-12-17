@@ -346,6 +346,16 @@ _review_findings() {
     return 0
 }
 
+# _review_count — how many problems the review page lists that count now
+# (what its "N problem(s) count" says, and the dashboard's button).
+_review_count() {
+    local i n=0
+    while IFS= read -r i; do
+        [[ -n "$i" && "${F_STATE[$i]}" != expected ]] && n=$((n + 1))
+    done < <(_review_findings)
+    echo "$n"
+}
+
 # _review_input — the review page (the check page's layout, every problem
 # of the run): each problem with its check and its Fix | Expected | Ignore.
 _review_input() {
@@ -415,7 +425,7 @@ _apply_choices() {
     return 0
 }
 
-# run_review — the dashboard's "Review and fix problems" in the Kirigami
+# run_review — the dashboard's "Review problems" button in the Kirigami
 # window: every problem with its Fix | Expected | Ignore, one Apply. Falls
 # back to the fix list where the window cannot run.
 run_review() {
@@ -539,6 +549,9 @@ _dashboard_input() {
         [[ "$FIX_MODE" != "confirm" ]] && printf 'report_only\t1\n'
         [[ "$REPORT_FALLBACK" -eq 1 ]] && printf 'report_note\t%s\n' "$(_one_line "The report could not be saved in ${REPORT_DIR} (${DESKTOP_USER} cannot write there); it is in ${STATE_DIR}/reports.")"
         printf 'nfix\t%s\nundo\t%s\n' "$nfix" "$(_undo_available && echo 1 || echo 0)"
+        # The button opens the review page, which lists every problem that
+        # counts (with a fix or not): it says that number.
+        [[ "$nfix" -gt 0 ]] && printf 'nreview\t%s\n' "$(_review_count)"
         printf 'keep\t%s\nkept\t%s\n' "$(kept_offered && echo 1 || echo 0)" "$(kept_count)"
         while IFS=$'\t' read -r s st; do [[ -n "$s" ]] && printf 'area\t%s\t%s\n' "$(_one_line "$s")" "$st"; done < <(_area_states)
         for id in "${CHECK_ORDER[@]}"; do
@@ -549,7 +562,7 @@ _dashboard_input() {
     } | python3 -I -c '
 import json, sys
 d = {"areas": [], "checks": [], "open": {}}
-ints = {"score", "score_was", "fixed", "verified", "fixed_reboot", "gone", "new", "nfix", "kept"}
+ints = {"score", "score_was", "fixed", "verified", "fixed_reboot", "gone", "new", "nfix", "nreview", "kept"}
 for line in sys.stdin.read().split("\n"):
     f = line.split("\t")
     if not f[0]:

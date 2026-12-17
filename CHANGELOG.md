@@ -8,8 +8,8 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
-- Fix, Expected or Ignore for every problem. In the window, *Review and fix
-  problems* and each check's page show three choices per problem. **Expected**
+- Fix, Expected or Ignore for every problem. In the window, *Review problems*
+  (the dashboard's main button, which counts them) and each check's page show three choices per problem. **Expected**
   means "this is how I want it": the problem no longer lowers the score and is
   not offered as a fix, but it stays in the results, marked Expected. It counts
   again when it gets worse (more severe, or a new port or item), and then says
@@ -54,8 +54,19 @@ All notable changes to this project are listed here. The format follows
   containers with what they publish, SUID files as the file they were. Ports
   you kept on purpose with an earlier version stay Expected for the program
   that uses them at the first check-up.
-- A firewall rule counts as blocking a port only in the plain form the port
-  fix adds; one with a source, a log, a limit or another priority does not.
+- Firewall rules are read in the order firewalld applies them (rules with a
+  negative priority first, then reject rules, then what the zone allows, then
+  the rest): a port blocked by a reject rule is closed, one that a rule lets
+  in only from some addresses says so, and a rule with a log, a limit or a
+  positive priority no longer counts as blocking.
+- Zones bound to addresses ("sources", such as Fedora Server's for
+  10.0.0.0/8) are taken into account: a port says who can reach it ("from
+  10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer')", "only from
+  10.10.69.141", "from addresses outside … only through a router"). A port
+  that no device on this PC's own network can reach freely is a low problem,
+  and so is a wide zone that only addresses behind a router get. The port
+  fix closes a port in each zone that lets everyone in, and the firewall
+  problem names the zone bound to addresses.
 - Ticks in an item list are saved only when the fix is applied (or when
   everything is ticked).
 - Without the window, the dashboard's *Expected problems…* marks and unmarks

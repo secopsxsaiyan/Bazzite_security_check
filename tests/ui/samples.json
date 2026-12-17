@@ -67,6 +67,7 @@
   "new": 1,
   "new_titles": "Flatpak app with full home access",
   "nfix": 5,
+  "nreview": 6,
   "undo": true,
   "keep": true,
   "kept": 1,
@@ -488,6 +489,7 @@
   "new_titles": "Sunshine opens ports on your router (UPnP)",
   "nfix": 5,
   "undo": true,
+  "nreview": 8,
   "keep": true,
   "kept": 0
  },
