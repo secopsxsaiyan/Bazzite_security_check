@@ -1065,7 +1065,10 @@ try:
     d = json.loads(sys.stdin.read())
 except ValueError:
     sys.exit(0)
-deps = [x for x in (d.get("deployments") or []) if isinstance(x, dict)]
+if not isinstance(d, dict):
+    sys.exit(0)
+deps = d.get("deployments")
+deps = [x for x in (deps if isinstance(deps, list) else []) if isinstance(x, dict)]
 booted = next((i for i, x in enumerate(deps) if x.get("booted")), 0)
 if which == "booted":
     pick = [x for x in deps if x.get("booted")]
@@ -1151,8 +1154,9 @@ if [ "$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' "$d/$rpm" 2>/dev/null)" 
 EOS
 
 # The undo: take out the helper VERSION for ARCH layered from a file (in
-# the running image or the one waiting for the restart); nothing when the
-# fix layered nothing.
+# the running image or the one waiting for the restart, as _layered_local
+# picks them; never the rollback image, whose packages a later update no
+# longer requests); nothing when the fix layered nothing.
 read -r -d '' _CLAMUI_HELPER_UNDO << 'EOS' || true
 pk=$(rpm-ostree status --json 2>/dev/null | python3 -I -c '
 import json, re, sys
@@ -1161,9 +1165,16 @@ try:
     d = json.load(sys.stdin)
 except ValueError:
     sys.exit(0)
+if not isinstance(d, dict):
+    sys.exit(0)
+deps = d.get("deployments")
+deps = [x for x in (deps if isinstance(deps, list) else []) if isinstance(x, dict)]
+booted = next((i for i, x in enumerate(deps) if x.get("booted")), 0)
 found = set()
-for x in d.get("deployments") or [] if isinstance(d, dict) else []:
-    req = x.get("requested-local-packages") if isinstance(x, dict) else None
+for i, x in enumerate(deps):
+    if not (x.get("booted") or x.get("staged") or i < booted):
+        continue
+    req = x.get("requested-local-packages")
     found.update(p for p in (req if isinstance(req, list) else []) if isinstance(p, str) and pat.fullmatch(p))
 print(" ".join(sorted(found)))' @PKG@ @VER@ @ARCH@ || true)
 if [ -n "$pk" ]; then rpm-ostree uninstall $pk; fi

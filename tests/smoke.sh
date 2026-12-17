@@ -1163,8 +1163,13 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # Undo removes only what this fix layered (a failed fix layered nothing).
     : > "$W/helper.log"; RO_STATUS='{"deployments":[]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
     r1=$(cat "$W/helper.log")
-    RO_STATUS='{"deployments":[{"requested-local-packages":["clamui-privileged-helper-0.6.1-1.x86_64"]},{"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
+    RO_STATUS='{"deployments":[{"staged":true,"requested-local-packages":["clamui-privileged-helper-0.6.1-1.x86_64"]},{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
     [[ -z "$r1" && "$(cat "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-3.x86_64" ]] && echo "helper-undo-only-when-layered"
+    # ... and never one only the rollback image still requests (a later update replaced it); nor from a status that is not an object.
+    : > "$W/helper.log"
+    RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.3-1.x86_64"]},{"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"; r2=$?
+    RO_STATUS='[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"; r3=$?
+    [[ $r2 -eq 0 && $r3 -eq 0 && -z "$(grep '^rpm-ostree' "$W/helper.log")" ]] && echo "helper-undo-skips-the-rollback-image"
     # Refused, nothing layered: a key that is not the pinned one ...
     _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not the expected one" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-wrong-key-refused"
@@ -1325,7 +1330,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          clamd-running-notify-offered clamd-all-set clamd-group-offered clamd-other-group-only-a-note clamd-stopped-only-started \
          clamd-fix-waits-for-definitions clamd-fix-one-socket-line-and-notify clamd-fix-undo clamd-fix-twice-changes-nothing \
          notify-after-a-last-line-without-break helper-good-signature-layered helper-never-applied-live \
-         helper-update-replaces-the-old helper-undo-only-when-layered helper-wrong-key-refused helper-other-signer-refused \
+         helper-update-replaces-the-old helper-undo-only-when-layered helper-undo-skips-the-rollback-image helper-wrong-key-refused helper-other-signer-refused \
          shipped-key-is-the-pinned-one helper-changed-file-refused helper-checksum-refused helper-other-package-refused \
          helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
