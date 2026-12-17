@@ -32,7 +32,7 @@ ui_yesno "Proceed with it?" "Yes" "No" "n"; is "a yes/no question, default no: E
 sel=$(ui_radiolist "Pick one" a "Alpha" off b "Beta" on); is "a pick-one list: Enter takes the marked entry" "$?:$sel" "0:b"
 out=$(ui_app choose "$(_choose_input "<html><h3>Title</h3><p>Text</p>" t1 "One" on t2 "Two" off)")
 is "a choose page: Enter answers the ticked tag" "$?:$(printf '%s' "$out" | tr -d ' ')" '0:{"tags":["t1"]}'
-out=$(ui_app settings "$(_json version 1.0 repo x/y theme system update_check 1)")
+out=$(ui_app settings "$(_json version 1.0 repo x/y theme system update_check 1 extra_sigs 0)")
 is "a settings page: Enter saves" "$?" 0
 ui_busy_start "Working on it"; ui_busy_stop; ui_theme_changed
 is "busy and theme lines leave the window in use" "$(_ui_front_up && echo up)" up

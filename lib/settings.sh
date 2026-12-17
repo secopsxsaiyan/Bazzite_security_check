@@ -1,11 +1,17 @@
 # shellcheck shell=bash
-# Settings: the theme of Security Check's windows and whether to look for a
-# new release at start. Kept in $STATE_DIR/settings.conf (root's); only
-# known keys with valid values are read back.
+# Settings: the theme of Security Check's windows, whether to look for a
+# new release at start, and whether ClamAV gets extra (third-party)
+# signatures. Kept in $STATE_DIR/settings.conf (root's); only known keys
+# with valid values are read back.
 
 readonly APP_REPO="secopsxsaiyan/Bazzite_security_check"
 UI_THEME="system"      # system | light | dark
 UPDATE_CHECK=0         # 1: look for a new release when an interactive run starts
+# 1: the deep check offers to add free third-party signature lists to
+# freshclam.conf (Sanesecurity, InterServer: no formal licence, so only
+# when the user asks for them); 0 and they were added: it offers to take
+# them out. See _clamav_extra_check.
+CLAMAV_EXTRA_SIGS=0
 
 _settings_file() { printf '%s/settings.conf' "$STATE_DIR"; }
 
@@ -17,6 +23,7 @@ load_settings() {
         case "$key" in
             THEME)        [[ "$val" =~ ^(system|light|dark)$ ]] && UI_THEME="$val" ;;
             UPDATE_CHECK) [[ "$val" =~ ^[01]$ ]] && UPDATE_CHECK="$val" ;;
+            CLAMAV_EXTRA_SIGS) [[ "$val" =~ ^[01]$ ]] && CLAMAV_EXTRA_SIGS="$val" ;;
         esac
     done < "$f"
     return 0
@@ -25,7 +32,7 @@ load_settings() {
 save_settings() {
     local f
     f=$(_settings_file)
-    printf 'THEME=%s\nUPDATE_CHECK=%s\n' "$UI_THEME" "$UPDATE_CHECK" > "$f.tmp" && mv -f -- "$f.tmp" "$f"
+    printf 'THEME=%s\nUPDATE_CHECK=%s\nCLAMAV_EXTRA_SIGS=%s\n' "$UI_THEME" "$UPDATE_CHECK" "$CLAMAV_EXTRA_SIGS" > "$f.tmp" && mv -f -- "$f.tmp" "$f"
 }
 
 # _json KEY VALUE... — a JSON object of string values (for the front end).
@@ -40,14 +47,16 @@ _settings_input() {
     python3 -I -c '
 import json, sys
 a = sys.argv[1:]
-d = dict(zip(a[:8:2], a[1:8:2]))
-d["expected"] = json.loads(a[8])
-print(json.dumps(d))' version "$SCRIPT_VERSION" repo "$APP_REPO" theme "$UI_THEME" update_check "$UPDATE_CHECK" "$(_expected_rows_json)"
+d = dict(zip(a[:10:2], a[1:10:2]))
+d["expected"] = json.loads(a[10])
+print(json.dumps(d))' version "$SCRIPT_VERSION" repo "$APP_REPO" theme "$UI_THEME" update_check "$UPDATE_CHECK" \
+        extra_sigs "$CLAMAV_EXTRA_SIGS" "$(_expected_rows_json)"
 }
 
 # _settings_answer JSON — the settings window's answer, checked: prints
-# "THEME UPDATE_CHECK ACTION", then the Expected rows to remove, one per
-# line (status 1 for anything else). The caller keeps only rows it offered.
+# "THEME UPDATE_CHECK EXTRA_SIGS ACTION", then the Expected rows to remove,
+# one per line (status 1 for anything else). The caller keeps only rows it
+# offered.
 _settings_answer() {
     python3 -I -c '
 import json, re, sys
@@ -57,21 +66,21 @@ except ValueError:
     sys.exit(1)
 if not isinstance(d, dict):
     sys.exit(1)
-t, c, a = d.get("theme"), d.get("update_check"), d.get("action")
+t, c, x, a = d.get("theme"), d.get("update_check"), d.get("extra_sigs"), d.get("action")
 r = d.get("remove_expected", [])
-if t not in ("system", "light", "dark") or not isinstance(c, bool) or a not in ("save", "update"):
+if t not in ("system", "light", "dark") or not isinstance(c, bool) or not isinstance(x, bool) or a not in ("save", "update"):
     sys.exit(1)
-if not isinstance(r, list) or len(r) > 5000 or not all(isinstance(x, str) and re.fullmatch(r"x[0-9]{1,5}", x) for x in r):
+if not isinstance(r, list) or len(r) > 5000 or not all(isinstance(e, str) and re.fullmatch(r"x[0-9]{1,5}", e) for e in r):
     sys.exit(1)
-print(t, int(c), a)
-for x in dict.fromkeys(r):
-    print(x)' "$1"
+print(t, int(c), int(x), a)
+for e in dict.fromkeys(r):
+    print(e)' "$1"
 }
 
 # run_settings — show the settings, save them, and install an update when
 # asked to. The Kirigami window when it can run, else kdialog questions.
 run_settings() {
-    local out rc theme check action
+    local out rc theme check extra action
     local -a ans=() remove=()
     _expected_rows
     out=$(ui_app settings "$(_settings_input)")
@@ -79,7 +88,7 @@ run_settings() {
     [[ $rc -eq 3 ]] && _QML_OK=no
     if [[ $rc -eq 0 ]]; then
         if mapfile -t ans < <(_settings_answer "$out") && [[ -n "${ans[0]:-}" ]]; then
-            read -r theme check action <<< "${ans[0]}"
+            read -r theme check extra action <<< "${ans[0]}"
             remove=("${ans[@]:1}")
         else
             log "settings: front-end answer rejected; asking with kdialog"
@@ -97,6 +106,15 @@ run_settings() {
         check=0
         ui_yesno "Look for a new release of Security Check when it starts?" "Yes" "No" \
             "$([[ $UPDATE_CHECK -eq 1 ]] && echo y || echo n)" && check=1
+        extra=0
+        ui_yesno "Use extra virus signatures (third-party, free, opt-in)? Now: $([[ $CLAMAV_EXTRA_SIGS -eq 1 ]] && echo on || echo off).
+
+Adds free signature lists from Sanesecurity and InterServer to ClamAV's own
+(set up by the fixes of the deep check). They find more phishing, scams and
+known malware files, but have no formal licence (Sanesecurity's are
+donation-ware) and can give more false alarms. Turned off again, the deep
+check offers to take them out." "Yes" "No" \
+            "$([[ $CLAMAV_EXTRA_SIGS -eq 1 ]] && echo y || echo n)" && extra=1
         action=save
         ui_yesno "Check for an update now? (Security Check ${SCRIPT_VERSION})" "Check now" "Not now" "n" && action=update
         # The Expected entries, each removable (also those no problem of
@@ -113,10 +131,10 @@ run_settings() {
     else
         return 0
     fi
-    UI_THEME="$theme"; UPDATE_CHECK="$check"
+    UI_THEME="$theme"; UPDATE_CHECK="$check"; CLAMAV_EXTRA_SIGS="$extra"
     save_settings
     ui_theme_changed
-    log "settings: theme=${UI_THEME} update_check=${UPDATE_CHECK}"
+    log "settings: theme=${UI_THEME} update_check=${UPDATE_CHECK} extra_sigs=${CLAMAV_EXTRA_SIGS}"
     [[ ${#remove[@]} -gt 0 && -n "${remove[0]}" ]] && expected_remove_rows "${remove[@]}"
     [[ "$action" == update ]] && { update_run; [[ $? -eq 10 ]] && exit 0; }
     return 0

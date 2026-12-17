@@ -246,6 +246,7 @@ Or use the Firewall settings app (firewall-config)." \
         "kdeconnect?|The fix lists it and keeps it reachable from other devices if you tick it there." \
         "ssh?|The fix lists it and keeps it reachable from other devices if you tick it there." \
         "sharing?|The fix lists it and keeps it reachable from other devices if you tick it there." \
+        "media?|The fix lists the media servers set up here and keeps them reachable from other devices if you tick them there." \
         "discovery?|The fix lists mDNS (ticked); leave it ticked to keep finding printers and other devices." \
         "game_server?|Ports you opened yourself stay ticked in the fix's list; anything you untick can no longer be reached by other players."
     # Each zone with what it opens and the connections that use it: another
@@ -302,6 +303,14 @@ _fw_item_ports() {
         # 47990 (the admin web page) stays closed: pairing is done on this PC.
         sunshine)   echo "47984/tcp 47989/tcp 48010/tcp 47998-48000/udp 48002/udp 48010/udp" ;;
         localsend)  echo "53317/tcp 53317/udp" ;;
+        # Media servers, for a firewalld without a service of that name
+        # (Jellyfin's comes with RPM Fusion's package). Jellyfin's DLNA
+        # (1900/udp) is a plugin since 10.9; Emby and MiniDLNA have it built in.
+        jellyfin)   echo "8096/tcp 8920/tcp 7359/udp" ;;
+        emby)       echo "8096/tcp 8920/tcp 7359/udp 1900/udp" ;;
+        plex)       echo "32400/tcp 32469/tcp 32410/udp 32412-32414/udp 1900/udp" ;;
+        navidrome)  echo "4533/tcp" ;;
+        minidlna)   echo "8200/tcp 1900/udp" ;;
     esac
 }
 
@@ -315,7 +324,8 @@ fix_firewall_zone() {
     shift 2
     local -a ifaces=("$@") items=()
     local -A short=([dhcpv6-client]="DHCPv6" [mdns]="mDNS" [kdeconnect]="KDE Connect" [steam]="Steam Remote Play"
-                    [sunshine]="Sunshine streaming" [ssh]="SSH" [samba]="Samba" [syncthing]="Syncthing" [localsend]="LocalSend")
+                    [sunshine]="Sunshine streaming" [ssh]="SSH" [samba]="Samba" [syncthing]="Syncthing" [localsend]="LocalSend"
+                    [jellyfin]="Jellyfin" [plex]="Plex" [emby]="Emby" [navidrome]="Navidrome" [minidlna]="MiniDLNA")
     local kdc=0 steam=0 sun=0 sshd_on=0 smb=0 sync=0 lsend=0
 
     { _have kdeconnectd || [[ -x /usr/libexec/kdeconnectd ]] || pgrep -x kdeconnectd >/dev/null 2>&1; } && kdc=1
@@ -335,6 +345,14 @@ fix_firewall_zone() {
     [[ $smb -eq 1 ]] && items+=(samba "Windows file sharing from this PC (Samba)" "$(_onoff "$USE_SHARING")")
     [[ $sync -eq 1 ]] && items+=(syncthing "Syncthing file sync (22000, 21027)" "$(_onoff "$USE_SHARING")")
     [[ $lsend -eq 1 ]] && items+=(localsend "LocalSend file transfers (53317)" on)
+    local mkey mwhy
+    local -A mtext=([jellyfin]="Jellyfin media server (8096, 8920, discovery 7359)"
+                    [plex]="Plex media server (32400, discovery 32410-32414, DLNA)"
+                    [emby]="Emby media server (8096, 8920, discovery 7359, DLNA)"
+                    [navidrome]="Navidrome music server (4533)" [minidlna]="MiniDLNA media server (8200, DLNA)")
+    while IFS=$'\t' read -r mkey mwhy; do
+        [[ -n "${mtext["$mkey"]:-}" ]] && items+=("$mkey" "${mtext["$mkey"]}" "$(_onoff "$USE_MEDIA")")
+    done < <(_media_servers)
 
     # What the current zone(s) let in on purpose - their own services and
     # narrow port ranges (Fedora's samba-client, a game server port you
@@ -391,6 +409,7 @@ fix_firewall_zone() {
         case "${items[$i]}" in
             steam) fkey=remote_play ;; kdeconnect|sunshine|ssh) fkey="${items[$i]}" ;;
             samba|syncthing|localsend) fkey=sharing ;; mdns) fkey=discovery ;;
+            jellyfin|plex|emby|navidrome|minidlna) fkey=media ;;
             port:*) a2=$(_ports_affects "" x "${items[$i]#port:}"); fkey=$(_affect_key "${a2:-}") ;;
             *) fkey="" ;;
         esac
@@ -434,6 +453,9 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
                 if _fw_has_service steam-streaming; then add+=("--add-service=steam-streaming" "--add-port=27040/tcp")
                 else for p in $(_fw_item_ports steam); do add+=("--add-port=${p}"); done; fi ;;
             sunshine|localsend) for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done ;;
+            jellyfin|plex|emby|navidrome|minidlna)
+                if _fw_has_service "$t"; then add+=("--add-service=${t}")
+                else for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done; fi ;;
             port:*) add+=("--add-port=${t#port:}") ;;
             svc:*) add+=("--add-service=${t#svc:}") ;;
             *) if _fw_has_service "$t"; then add+=("--add-service=${t}"); fi ;;
@@ -521,16 +543,80 @@ _listeners() {
         }' | sort -u -t$'\t' -k1,1 -k3,3n || true
 }
 
+# _media_proc PROCESS — the media server (jellyfin, plex, emby, navidrome or
+# minidlna) whose own server process this is; status 1 for anything else,
+# players and clients included (Plexamp, Plex HTPC, Kodi). ss shows at most
+# 15 characters of a name, with "?" for a space here: "Plex Media Server"
+# is "Plex?Media?Serv", its DLNA server "Plex?DLNA?Serve".
+_media_proc() {
+    case "$1" in
+        jellyfin)                               echo jellyfin ;;
+        Plex?Media?Serv*|Plex?DLNA?Serve*)      echo plex ;;
+        EmbyServer|emby-server)                 echo emby ;;
+        navidrome)                              echo navidrome ;;
+        minidlnad|minidlna)                     echo minidlna ;;
+        *) return 1 ;;
+    esac
+}
+
+# _media_name KEY — how a media server is called.
+_media_name() {
+    case "$1" in
+        jellyfin) echo Jellyfin ;; plex) echo Plex ;; emby) echo Emby ;;
+        navidrome) echo Navidrome ;; minidlna) echo MiniDLNA ;;
+    esac
+}
+
+# _media_ports KEY — the ports a media server serves other devices on: those
+# its firewall item opens, and for Jellyfin also DLNA (1900/udp, a plugin).
+_media_ports() {
+    _fw_item_ports "$1"
+    [[ "$1" == jellyfin ]] && echo "1900/udp"
+    return 0
+}
+
+# _ctr_forwarder PROCESS — the process forwards a container's published port.
+_ctr_forwarder() {
+    case "$1" in
+        docker-proxy|rootlessport|pasta|pasta.avx2|conmon|slirp4netns) return 0 ;;
+    esac
+    return 1
+}
+
+# _media_on_port PORT PROTO — the media server found on this PC (see
+# _media_servers) that serves on PORT/PROTO; status 1 for none.
+_media_on_port() {
+    local key why
+    while IFS=$'\t' read -r key why; do
+        [[ -n "$key" ]] || continue
+        _ports_cover "$(_media_ports "$key" | tr '\n' ' ')" "$1" "$2" && { echo "$key"; return 0; }
+    done < <(_media_servers)
+    return 1
+}
+
+# _proc_owner PID — the account a process runs as.
+_proc_owner() { stat -c %U "/proc/$1" 2>/dev/null; }
+
 # _listener_known PROCESS PORT [PROTO] — print a friendly name for expected
 # desktop services (status 1 for anything else).
 _listener_known() {
-    local p="$1" port="$2" proto="${3:-}"
+    local p="$1" port="$2" proto="${3:-}" k
     # Browsers, Electron apps (Discord, VS Code, Spotify) and Chromecast
     # support listen for mDNS answers; the mdns firewall service covers it.
     if [[ "$proto" == "udp" && "$port" == "5353" ]]; then
         echo "mDNS device discovery"
         return 0
     fi
+    # A media server is there for other devices when this PC is one: its
+    # own ports are expected, other ports it opens are not.
+    if k=$(_media_proc "$p"); then
+        if [[ "${USE_MEDIA:-0}" -eq 1 ]] && _ports_cover "$(_media_ports "$k" | tr '\n' ' ')" "$port" "$proto"; then
+            echo "$(_media_name "$k") media server"
+            return 0
+        fi
+        return 1
+    fi
+    _ctr_forwarder "$p" && { echo "Container port (see the containers check)"; return 0; }
     case "$p" in
         steam|steamwebhelper)          echo "Steam" ;;
         kdeconnectd|kdeconnect*)       echo "KDE Connect" ;;
@@ -542,7 +628,6 @@ _listener_known() {
         NetworkManager|dhclient|dhcpcd) echo "Network setup (DHCP)" ;;
         chronyd)                       echo "Time sync" ;;
         dnsmasq)                       echo "VM network DNS/DHCP" ;;
-        docker-proxy|rootlessport|pasta|pasta.avx2|conmon|slirp4netns) echo "Container port (see the containers check)" ;;
         tailscaled|zerotier-one)       echo "VPN" ;;
         localsend*|LocalSend*)         echo "LocalSend" ;;
         spotify)                       echo "Spotify device discovery" ;;
@@ -1132,8 +1217,11 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local proto addr port proc pid label entries what pkey reach nlan=0
+    local proto addr port proc pid label entries what pkey reach nlan=0 m k
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=()
+    local -A media=() media_root=()
+    # Looked up once here; _media_on_port reads it in subshells.
+    _media_servers > /dev/null
     local llmnr=0
     local -A seen=() close_seen=()
     _fw_src_load
@@ -1145,7 +1233,18 @@ check_listening_services() {
             llmnr=1
             continue
         fi
+        # A media server's own process, or a container's published port on
+        # the ports of a media server found here (Jellyfin in Podman, ...).
+        m=""
+        if k=$(_media_proc "$proc"); then
+            m=$(_media_name "$k")
+            [[ -n "$pid" && "$(_proc_owner "$pid")" == root ]] && media_root["$m"]=1
+        elif _ctr_forwarder "$proc" && k=$(_media_on_port "$port" "$proto"); then
+            m=$(_media_name "$k")
+        fi
+        [[ -n "$m" ]] && media["$m"]=1
         if label=$(_listener_known "$proc" "$port" "$proto"); then
+            [[ -n "$m" ]] && _ctr_forwarder "$proc" && label+=" - ${m} media server"
             known+=("${port}/${proto} ${label}")
             continue
         fi
@@ -1153,6 +1252,8 @@ check_listening_services() {
         if grep -q $'^\\(src\\|if\\)\t' <<< "$reach" || ! _fw_running; then
             what=$(_proc_label "$proc" "$pid")
             pkey=$(_port_item "${port}/${proto}" "$pid" "$proc")
+            # The fix's list names the media server too.
+            local wlab="${what}${m:+ - ${m} media server}"
             # Who can reach it: devices from the sources of a zone bound to
             # them, everyone else on the connection's zone. The fix closes
             # it in each zone that lets everyone in: it removes the port
@@ -1203,19 +1304,19 @@ check_listening_services() {
             (( lan )) && nlan=$((nlan + 1))
             local how=""
             [[ ${#parts[@]} -gt 0 ]] && how=": $(_join '; ' "${parts[@]}")"
-            exposed+=("${port}/${proto}  ${what}  on ${addr}${how}")
+            exposed+=("${port}/${proto}  ${what}  on ${addr}${m:+ - ${m} media server}${how}")
             ekeys+=("$pkey")
             for z in "${openz[@]}"; do
                 if entries=$(_closable_in_zone "$z" "$port" "$proto"); then
                     while IFS= read -r ent; do
                         [[ -n "$ent" && -z "${close_seen[$ent]:-}" ]] || continue
                         close_seen["$ent"]=1
-                        close+=("${ent}|${what}|port|${pkey//|//}")
+                        close+=("${ent}|${wlab}|port|${pkey//|//}")
                     done <<< "$entries"
                 elif _rejectable_in_zone "$z" "$port" "$proto"; then
                     [[ -n "${close_seen[${z}|${port}/${proto}]:-}" ]] && continue
                     close_seen["${z}|${port}/${proto}"]=1
-                    close+=("${z}|${port}/${proto}|${what}|reject|${pkey//|//}")
+                    close+=("${z}|${port}/${proto}|${wlab}|reject|${pkey//|//}")
                 else
                     man=1
                 fi
@@ -1229,9 +1330,28 @@ check_listening_services() {
 
     [[ ${#known[@]} -gt 0 ]] && check_note "Expected: $(_join ', ' "${known[@]}")"
     [[ ${#limited[@]} -gt 0 ]] && check_note "Limited by your firewall rules: $(_join ', ' "${limited[@]}")"
+    if [[ ${#media[@]} -gt 0 ]]; then
+        local mnames root_note=""
+        mnames=$(printf '%s\n' "${!media[@]}" | sort | paste -sd, - | sed 's/,/, /g')
+        [[ ${#media_root[@]} -gt 0 ]] && root_note=" $(printf '%s\n' "${!media_root[@]}" | sort | paste -sd, - | sed 's/,/, /g') runs as root: if it is broken into, so is the whole PC; its own user (as its packages and most container images set up) is safer."
+        check_note "Media server (${mnames}): keep it updated and give every account a password. Its remote access (Plex Remote Access, a port forwarded on the router, UPnP) makes it reachable from the internet; leave that off unless you use it.${root_note}"
+    fi
     if [[ ${#exposed[@]} -gt 0 ]]; then
         local -a eports=() fixargs=()
-        local e after warn=""
+        local e after warn="" mtext=""
+        # A media server is meant to be reached: without the media use, say
+        # how to list it as expected; with it, this is not one of its ports.
+        if [[ "${exposed[*]}" == *" media server"* ]]; then
+            if [[ "${USE_MEDIA:-0}" -eq 1 ]]; then
+                mtext="
+A media server listens here on a port that is not one of its usual ones;
+only its usual ports are listed as expected. Check whether it should be reachable."
+            else
+                mtext="
+A media server is meant to be reached from other devices. If you use it,
+choose \"Media server\" in the setup (or --use media) and it is listed as expected."
+            fi
+        fi
         for e in "${exposed[@]}"; do eports+=("${e%%  *}"); done
         if [[ ${#close[@]} -gt 0 ]]; then
             fixargs=(fix_close_ports "${close[@]}")
@@ -1243,7 +1363,7 @@ check_listening_services() {
 "These programs listen on the network and the firewall lets other devices reach them:
 $(printf -- '- %s\n' "${exposed[@]}")
 Dev servers, databases and debug ports often have no password because they
-expect to be used from this PC only.$([[ $nlan -eq 0 ]] && printf '\nNo device on this PC'"'"'s own network can reach them freely: only the addresses named, or ranges behind a router.')" \
+expect to be used from this PC only.${mtext}$([[ $nlan -eq 0 ]] && printf '\nNo device on this PC'"'"'s own network can reach them freely: only the addresses named, or ranges behind a router.')" \
 "For each one: make it listen on 127.0.0.1 only (e.g. 'npm run dev -- --host 127.0.0.1',
 'python -m http.server --bind 127.0.0.1', 'docker run -p 127.0.0.1:5432:5432 ...',
 'ports: [\"127.0.0.1:5432:5432\"]' in a compose file), stop it if you don't need it,
@@ -1327,7 +1447,9 @@ _port_typical() {
         27017) echo "usually MongoDB" ;; 11434) echo "usually Ollama" ;; 25565) echo "usually a Minecraft server" ;;
         19132) echo "usually Minecraft Bedrock" ;; 7777) echo "usually a game server (Terraria, ARK, ...)" ;;
         2456|2457) echo "usually a Valheim server" ;; 27015|27016) echo "usually a Steam game server" ;;
-        8096) echo "usually Jellyfin" ;; 32400) echo "usually Plex" ;; 22) echo "SSH" ;;
+        8096|8920) echo "usually Jellyfin or Emby" ;; 7359) echo "usually Jellyfin or Emby discovery" ;;
+        32400|32469) echo "usually Plex" ;; 32410|32411|32412|32413|32414) echo "usually Plex discovery" ;;
+        4533) echo "usually Navidrome" ;; 8200) echo "usually MiniDLNA" ;; 22) echo "SSH" ;;
     esac
 }
 

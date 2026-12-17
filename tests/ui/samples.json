@@ -1064,6 +1064,7 @@
   "repo": "example-org/security-check",
   "theme": "system",
   "update_check": "1",
+  "extra_sigs": "0",
   "expected": [
    {
     "id": "x0",

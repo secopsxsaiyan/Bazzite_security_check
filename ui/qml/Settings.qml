@@ -1,6 +1,7 @@
 // Security Check - settings, a page of the main window. finished({action,
-// theme, update_check, remove_expected}) answers, with action "save" or
-// "update" and the Expected entries to remove; the root side validates it. The release check runs here, as
+// theme, update_check, extra_sigs, remove_expected}) answers, with action
+// "save" or "update" and the Expected entries to remove (only when there
+// are any); the root side validates it. The release check runs here, as
 // the desktop user; installing an update is done by the root side of the
 // tool, which verifies the release's signature and checksums first.
 import QtQuick
@@ -24,6 +25,7 @@ Item {
     // Anything but a known theme counts as "system", as the combo box shows it.
     property string theme: ["light", "dark"].indexOf(input.theme) >= 0 ? input.theme : "system"
     property bool updateCheck: input.update_check === true || input.update_check === "1"
+    property bool extraSigs: input.extra_sigs === true || input.extra_sigs === "1"
     property string latest: ""
     property string latestNotes: ""
     property string checkState: "idle"      // idle | checking | done | error
@@ -63,7 +65,7 @@ Item {
         xhr.send()
     }
     function save(action) {
-        var a = { "action": action, "theme": theme, "update_check": updateCheck }
+        var a = { "action": action, "theme": theme, "update_check": updateCheck, "extra_sigs": extraSigs }
         if (removeIds.length > 0) a["remove_expected"] = removeIds
         page.finished(a)
     }
@@ -308,6 +310,22 @@ Item {
                             }
                         }
                         Hint { visible: page.expected.length > 0; text: qsTr("Removed when you save. Nothing on this PC changes; only what counts.") }
+                    }
+
+                    Kirigami.Separator { Layout.fillWidth: true }
+
+                    // ---- virus scanning --------------------------------
+                    Section {
+                        title: qsTr("Virus scanning")
+                        QQC2.CheckBox {
+                            id: extraBox
+                            Layout.maximumWidth: parent.width
+                            text: qsTr("Extra virus signatures (third-party, free, opt-in)")
+                            checked: page.extraSigs
+                            onToggled: page.extraSigs = checked
+                            FocusRing { target: extraBox }
+                        }
+                        Hint { text: qsTr("Adds free lists from Sanesecurity and InterServer to ClamAV's own signatures. They find more phishing, scams and known malware files, but have no formal licence (Sanesecurity's are donation-ware) and can give more false alarms. The deep check's fixes set them up, and take them out again when this is off.") }
                     }
 
                     Kirigami.Separator { Layout.fillWidth: true }

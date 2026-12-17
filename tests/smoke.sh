@@ -13,7 +13,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOL="$HERE/../bazzite-sec-audit.sh"
 [[ $EUID -eq 0 ]] || { echo "run as root (in a throwaway container)"; exit 1; }
-for t in script runuser useradd python3; do
+for t in script runuser useradd python3 gpg; do
     command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }
 done
 
@@ -586,6 +586,15 @@ echo "== 5. every fix builds valid shell commands"
     run fix_clamav_defs masked-runtime
     run fix_clamav_defs enabled-runtime
     run fix_clamav_custom_off "https://a.example/x.ndb" "http://b.example/p/key123/y.hdb"
+    run fix_clamav_install clamav clamav-freshclam clamd
+    run fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav
+    run fix_clamd_setup 1 0 1 masked-runtime 1 /var/lib/clamav
+    run fix_clamd_setup 0 1 0 enabled 1 /var/lib/clamav
+    run fix_clamd_group "$U" virusgroup 0
+    run fix_clamui_helper 0.6.2 x86_64
+    run fix_clamui_helper 0.6.2 aarch64 clamui-privileged-helper-0.6.1-1.aarch64
+    run fix_clamav_extra_on "${_CLAMAV_EXTRA_URLS[@]}"
+    run fix_clamav_extra_off /var/lib/clamav "${_CLAMAV_EXTRA_URLS[@]}"
 ) > "$W/fix5.out" 2>&1
 n_ok=$(grep -c '^OK ' "$W/fix5.out" || true)
 if grep -q '^BAD ' "$W/fix5.out"; then bad "invalid fix commands:"; grep -A8 '^BAD ' "$W/fix5.out"
@@ -599,7 +608,7 @@ echo "== 5b. the malware scan and ClamAV's setup"
     source "$TOOL"
     _load_check_table
     RUN_LOG="$W/clam.log"; UI_MODE="none"; CURRENT_CHECK=check_deep_malware
-    CR="$W/clam-root"; mkdir -p "$CR/var/lib/clamav" "$CR/etc"; AUDIT_ROOT="$CR"
+    CR="$W/clam-root"; mkdir -p "$CR/var/lib/clamav" "$CR/etc"; AUDIT_ROOT="$CR"; CLAMAV_EXTRA_SIGS=0
     REGULAR_USERS=("$U"); DESKTOP_USER="$U"; IS_OSTREE=1; RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
     HAVE=""; FLATPAKS=""; SVC=enabled; SCAN_OUT=$'\n----------- SCAN SUMMARY -----------\nScanned files: 10\nInfected files: 0\n'; SCAN_RC=0
     _have() { [[ " $HAVE " == *" $1 "* ]]; }
@@ -626,22 +635,22 @@ echo "== 5b. the malware scan and ClamAV's setup"
     # clam_sum FILES [ERRORS] [INFECTED] — clamscan's summary as clamscan 1.4.6 prints it.
     clam_sum() { printf '\n----------- SCAN SUMMARY -----------\nKnown viruses: 8708930\nEngine version: 1.4.6\nScanned directories: 9\nScanned files: %s\nInfected files: %s\n%bData scanned: 1.00 MB\nData read: 1.00 MB (ratio 1.00:1)\nTime: 2.000 sec (0 m 2 s)\n' "$1" "${3:-0}" "${2:+Total errors: $2\n}"; }
 
-    # ClamUI without the system's ClamAV: ClamUI cannot scan; the fix layers both packages.
+    # ClamUI without the system's ClamAV: ClamUI cannot scan; the fix layers the packages (clamd too) in one go.
     HAVE=""; FLATPAKS="io.github.linx_systems.ClamUI"; defs; case_
     [[ "${F_SEV[0]:-}" == medium && "${F_TITLE[0]}" == "ClamUI is installed, but ClamAV is not set up on the system" \
-       && "${F_FIX[0]}" == "fix_clamav_install clamav clamav-freshclam" && "${F_WARN[0]}" == "downloads|"*$'\n'"needs a reboot|"* \
+       && "${F_FIX[0]}" == "fix_clamav_install clamav clamav-freshclam clamd" && "${F_WARN[0]}" == "downloads|"*$'\n'"needs a reboot|"* \
        && "${F_MANUAL[0]##*$'\n'}" == "# "* && -z "$(bash -n <<< "${F_MANUAL[0]}" 2>&1)" ]] \
        && [[ ${#F_SEV[@]} -eq 1 && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" && "$(scans)" -eq 0 ]] && echo "clamui-without-clamav-offers-the-setup"
     # ... and not again while the layered packages wait for the restart (the image is staged) ...
-    RPMOSTREE_JSON='{"deployments":[{"staged":true,"booted":false,"requested-packages":["clamav","clamav-freshclam"]},{"booted":true}]}'; case_
+    RPMOSTREE_JSON='{"deployments":[{"staged":true,"booted":false,"requested-packages":["clamav","clamav-freshclam","clamd"]},{"booted":true}]}'; case_
     [[ ${#F_SEV[@]} -eq 0 && "${CHECK_SKIPPED[check_deep_malware]:-}" == *"waits for a restart"* \
        && "${CHECK_NOTE[check_deep_malware]:-}" == *"waiting for the restart: clamav clamav-freshclam"* ]] && echo "clamav-waiting-for-restart-is-not-offered-again"
     # ... but an older image to roll back to, which still lists them, is not a restart that waits.
     RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]},{"booted":false,"requested-packages":["clamav","clamav-freshclam"]}]}'; case_
-    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav clamav-freshclam" && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" ]] && echo "rollback-image-is-not-a-pending-restart"
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav clamav-freshclam clamd" && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" ]] && echo "rollback-image-is-not-a-pending-restart"
     # Only what the waiting image lacks is offered.
     RPMOSTREE_JSON='{"deployments":[{"staged":true,"requested-packages":["clamav"]},{"booted":true}]}'; case_
-    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav-freshclam" && "${CHECK_NOTE[check_deep_malware]:-}" == *"restart: clamav" \
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav-freshclam clamd" && "${CHECK_NOTE[check_deep_malware]:-}" == *"restart: clamav"$'\n'* \
        && "${CHECK_SKIPPED[check_deep_malware]:-}" == *"waits for a restart"* ]] && echo "only-the-missing-package-is-offered"
     RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
     # Nothing at all, no ClamUI: an optional note with the same fix; ClamTk alone needs nothing.
@@ -979,6 +988,330 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$W/clam-fix.sh" > "$W/clam-fix.out" 2>&1; rc=$?
     [[ $rc -eq 0 && "$(cat "$CF")" == "# Turned off by Security Check"* ]] && grep -q "did not restart" "$W/clam-fix.out" && echo "restart-failure-keeps-the-change"
     PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$W/clam-fix.undo" > /dev/null 2>&1 && echo "undo-restart-failure-keeps-the-restore"
+    # ClamUI's setup: clamd, its helper, the extra signatures (Settings).
+    RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
+    printf 'DatabaseMirror database.clamav.net\n' > "$CR/etc/freshclam.conf"
+    FCLOG=""; SCAN_OUT="$(clam_sum 10)"; SCAN_RC=0; SVC=enabled; defs 0
+    CV=0.6.2; HV=""; CLAMD_SVC=disabled; CLAMD_ACTIVE=0; REACH=1; FAKEGRP=""
+    # ClamUI's version comes from the system's Flatpak installation only, never an account's.
+    flatpak() { [[ "$1" == --system ]] && printf 'Ref: app/x\n     Version: 0.6.3\n'; [[ " $* " == *" --user "* ]] && printf 'Version: 9.9.9\n'; return 0; }
+    v1=$(_clamui_version); flatpak() { [[ " $* " == *" --user "* ]] && printf 'Version: 9.9.9\n'; return 1; }; v2=$(_clamui_version)
+    [[ "$v1" == 0.6.3 && -z "$v2" ]] && echo "clamui-version-from-the-system-only"
+    unset -f flatpak
+    _clamui_version() { printf '%s' "$CV"; }
+    stat() { if [[ -n "$FAKEGRP" && "${*: -1}" == "$CR/run/clamd.scan" ]]; then echo "$FAKEGRP"; else command stat "$@"; fi; }
+    _clamui_arch() { printf 'x86_64'; }
+    _clamui_helper_rpm() { [[ -n "$HV" ]] && printf '%s clamui-privileged-helper-%s-1.x86_64' "$HV" "$HV"; return 0; }
+    _unit_state() { case "$1" in clamd@scan.service) printf '%s' "$CLAMD_SVC" ;; clamav-clamonacc.service) printf 'disabled' ;; *) printf '%s' "$SVC" ;; esac; }
+    _unit_active() { [[ "$1" == clamd@scan.service && "$CLAMD_ACTIVE" -eq 1 ]]; }
+    _as_user() {
+        local who="$1"; shift
+        case "$1" in
+            xdg-user-dir) printf '%s' "$UH" ;;
+            test) [[ -n "$REACH" ]] ;;
+            timeout) printf '%s %s\n' "$who" "$*" >> "$W/clam-scans"; printf '%s' "$SCAN_OUT"; return "$SCAN_RC" ;;
+        esac
+    }
+    # fi_ TITLE — the index of the first finding whose title starts with TITLE (99: none).
+    fi_() { local i; for i in "${!F_TITLE[@]}"; do [[ "${F_TITLE[i]}" == "$1"* ]] && { echo "$i"; return 0; }; done; echo 99; }
+    # ClamUI with the system's clamscan and freshclam, without clamd: clamd alone is offered, and the helper.
+    FLATPAKS="io.github.linx_systems.ClamUI"; HAVE="clamscan freshclam"; case_
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamd" && "${F_SEV[0]}" == info && "${F_TITLE[0]}" == *"clamd is not installed" \
+       && "${F_MANUAL[0]}" == *"it offers to start clamd for ClamUI." ]] && echo "clamui-offers-clamd"
+    # No ClamAV at all: the packages first, then the helper (it needs only ClamUI), both before one restart.
+    HAVE=""; case_
+    i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav clamav-freshclam clamd" && $i -eq 1 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64" \
+       && "${F_WARN[0]}" == *"needs a reboot|"* && "${F_WARN[i]}" == *"needs a reboot|"* && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" ]] && echo "helper-offered-without-clamav"
+    HAVE="clamscan freshclam"
+    # Without rpm-ostree (dnf): clamd alone needs no "freshclam" step.
+    IS_OSTREE=0; case_
+    [[ "${F_MANUAL[0]:-}" == "sudo dnf install clamd"$'\n'"# Then run the check again: it offers to start clamd for ClamUI." && -z "${F_FIX[0]}" ]] && echo "dnf-clamd-alone-manual"
+    IS_OSTREE=1; case_
+    i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64" && "${F_SEV[i]}" == info && "${F_WARN[i]}" == *"needs a reboot|"* \
+       && "${F_MANUAL[i]}" == *"VALIDSIG"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "missing-helper-is-offered"
+    # ... not while it waits for the restart, and not without ClamUI's version.
+    RPMOSTREE_JSON='{"deployments":[{"staged":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-1.x86_64"]},{"booted":true}]}'; case_
+    [[ "$(fi_ "ClamUI's helper")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"waiting for the restart: clamui-privileged-helper-0.6.2-1.x86_64"* ]] && echo "pending-helper-not-offered"
+    RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'; CV=""; case_
+    [[ "$(fi_ "ClamUI's helper")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"ClamUI's version could not be read"* ]] && echo "helper-needs-clamui-version"
+    CV=0.6.2
+    # An older helper layered from a file: a note, and an update in its place.
+    mkdir -p "$CR/usr/bin"; : > "$CR/usr/bin/clamui-apply-preferences"; HV=0.6.1
+    RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[],"requested-local-packages":["clamui-privileged-helper-0.6.1-1.x86_64"]}]}'; case_
+    i=$(fi_ "ClamUI's helper (0.6.1)")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64 clamui-privileged-helper-0.6.1-1.x86_64" \
+       && "${CHECK_NOTE[check_deep_malware]:-}" == *"ClamUI's helper is version 0.6.1, ClamUI 0.6.2"* ]] && echo "helper-mismatch-offers-update"
+    HV=0.6.2; case_
+    [[ "$(fi_ "ClamUI's helper")" -eq 99 ]] && echo "matching-helper-is-fine"
+    # A helper newer than ClamUI is never replaced by an older one.
+    HV=0.7.0; RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[],"requested-local-packages":["clamui-privileged-helper-0.7.0-1.x86_64"]}]}'; case_
+    [[ "$(fi_ "ClamUI's helper")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"helper is version 0.7.0, ClamUI 0.6.2"* ]] && echo "helper-never-goes-backwards"
+    HV=0.6.2
+    RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
+
+    # clamd installed: Fedora's scan.conf has the LocalSocket line twice, both off.
+    HAVE="clamscan freshclam clamd"; mkdir -p "$CR/etc/clamd.d" "$CR/run/clamd.scan"
+    printf '##\n#Example\n# Path to a local socket file the daemon will listen on.\n#LocalSocket /run/clamd.scan/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$CR/etc/clamd.d/scan.conf"
+    case_
+    i=$(fi_ "ClamUI cannot use clamd")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav" && "${F_SEV[i]}" == info \
+       && "${F_AFTER[i]}" == "LocalSocket /run/clamd.scan/clamd.sock; clamd@scan.service on and running; freshclam tells clamd about new definitions" \
+       && "${F_WARN[i]}" == "uses memory|"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" && "$(scans)" -eq 1 ]] && echo "clamd-not-set-up-found"
+    # ... while the definitions are missing: the finding, with manual steps only (no fix that would fail).
+    defs; case_
+    i=$(fi_ "ClamUI cannot use clamd")
+    [[ "$(fi_ "ClamAV has no virus definitions")" -lt "$i" && $i -ne 99 && -z "${F_FIX[i]}" && "${F_DETAIL[i]}" == *"once they are"*"downloaded"* \
+       && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-no-fix-without-definitions"
+    defs 0
+    # Running, its socket there, reachable: notes only; no NotifyClamd yet: a finding that only adds it.
+    printf '#LocalSocket /run/clamd.scan/clamd.sock\nLocalSocket /run/clamd.scan/clamd.sock\n' > "$CR/etc/clamd.d/scan.conf"
+    rm -f "$CR/run/clamd.scan/clamd.sock"; python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$CR/run/clamd.scan/clamd.sock"
+    CLAMD_SVC=enabled; CLAMD_ACTIVE=1; case_
+    i=$(fi_ "freshclam does not tell clamd")
+    [[ "$(fi_ "ClamUI cannot")" -eq 99 && $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 0 1 0 enabled 1 /var/lib/clamav" \
+       && "${CHECK_NOTE[check_deep_malware]:-}" == *"clamd runs (clamd@scan.service, socket /run/clamd.scan/clamd.sock)"* \
+       && "${CHECK_NOTE[check_deep_malware]:-}" == *"On-access scanning (clamav-clamonacc.service) is off"* ]] && echo "clamd-running-notify-offered"
+    printf 'NotifyClamd /etc/clamd.d/scan.conf\n' >> "$CR/etc/freshclam.conf"; case_
+    [[ "$(fi_ "freshclam does not tell clamd")" -eq 99 && "$(fi_ "ClamUI cannot")" -eq 99 && "$(fi_ "SELinux")" -eq 99 ]] && echo "clamd-all-set"
+    [[ "${CHECK_NOTE[check_deep_malware]:-}" == *"antivirus_can_scan_system can stay off"* ]] && echo "antivirus-boolean-only-a-note"
+    # The desktop user cannot open the socket: its folder belongs to clamd's group.
+    # (The folder's group is given by a stub: no group is created on the test machine.)
+    FAKEGRP=virusgroup; REACH=""; case_
+    i=$(fi_ "ClamUI cannot reach clamd")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_group ${U} virusgroup 0" && "${F_WARN[i]}" == "log in again|"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-group-offered"
+    FAKEGRP=root; case_
+    [[ "$(fi_ "ClamUI cannot reach clamd")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"${U} cannot open clamd's socket"* ]] && echo "clamd-other-group-only-a-note"
+    REACH=1; FAKEGRP=""
+    # Taking the account out of the group again: only when it is in it, and never a failed undo.
+    fix_clamd_group "$U" virusgroup 0
+    mkdir -p "$W/grp-bin"
+    printf '#!/bin/bash\necho "$IDG"\n' > "$W/grp-bin/id"; printf '#!/bin/bash\necho "gpasswd $*" >> "%s"; exit 3\n' "$W/grp.log" > "$W/grp-bin/gpasswd"; chmod 755 "$W/grp-bin/id" "$W/grp-bin/gpasswd"
+    : > "$W/grp.log"; IDG="$U wheel" PATH="$W/grp-bin:$PATH" bash "$W/clam-fix.undo"; r1=$?; l1=$(cat "$W/grp.log")
+    IDG="$U wheel virusgroup" PATH="$W/grp-bin:$PATH" bash "$W/clam-fix.undo"; r2=$?
+    [[ $r1 -eq 0 && -z "$l1" && $r2 -eq 0 && "$(cat "$W/grp.log")" == "gpasswd -d $U virusgroup" ]] && echo "group-undo-only-when-a-member"
+    # In the group already, but the socket still cannot be opened: another cause, reported without a usermod.
+    ig=$(declare -f _in_group); _in_group() { [[ "$2" == virusgroup ]]; }
+    FAKEGRP=virusgroup; REACH=""; case_
+    i=$(fi_ "ClamUI cannot reach clamd, although $U is in the group virusgroup")
+    [[ $i -ne 99 && -z "${F_FIX[i]}" && "${F_MANUAL[i]}" != *usermod* && "${F_DETAIL[i]}" == *"the group is not what"* \
+       && "${F_MANUAL[i]}" == *"ls -ld '/run/clamd.scan' '/run/clamd.scan/clamd.sock'"* \
+       && "$(fi_ "ClamUI cannot reach clamd: ")" -eq 99 && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-group-member-other-cause"
+    # The fix, run for an account that is in the group already: no usermod, and no undo that would take it out.
+    fix_clamd_group "$U" virusgroup 0
+    [[ "$(cat "$W/clam-fix.sh")" != *usermod* && -z "$(tr -d '\n' < "$W/clam-fix.undo")" ]] && echo "group-undo-never-removes-a-membership-it-did-not-add"
+    eval "$ig"; REACH=1; FAKEGRP=""
+    # Only an absolute socket path of plain characters is taken from scan.conf (it goes into pasted commands).
+    cp "$CR/etc/clamd.d/scan.conf" "$W/scan.keep"
+    printf 'LocalSocket /run/x$(id)\n' > "$CR/etc/clamd.d/scan.conf"; s1=$(_clamd_socket)
+    printf '#LocalSocket /run/a`b`\n' > "$CR/etc/clamd.d/scan.conf"; s2=$(_clamd_socket)
+    printf 'LocalSocket /run/clamd.scan/clamd@1.sock\n' > "$CR/etc/clamd.d/scan.conf"; s3=$(_clamd_socket)
+    cp "$W/scan.keep" "$CR/etc/clamd.d/scan.conf"
+    [[ -z "$s1" && -z "$s2" && "$s3" == "live /run/clamd.scan/clamd@1.sock" ]] && echo "clamd-socket-plain-paths-only"
+    # Stopped with its socket on: offered again, without touching scan.conf.
+    CLAMD_ACTIVE=0; case_
+    [[ "${F_FIX[$(fi_ "ClamUI cannot use clamd")]:-}" == "fix_clamd_setup 0 0 1 enabled 0 /var/lib/clamav" ]] && echo "clamd-stopped-only-started"
+    CLAMD_ACTIVE=1; rm -f "$CR/run/clamd.scan/clamd.sock"
+
+    # The clamd fix, run on copies: only the first "#LocalSocket" line is turned on, NotifyClamd is added once, undo puts all back.
+    apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
+    printf '#!/bin/bash\necho "systemctl $*" >> "%s"\n' "$W/clam-fix.log" > "$W/clam-bin/systemctl"
+    STATE_DIR="$W/clam-state"; RUN_ID=t5c; CURRENT_FINDING=0
+    SC="$W/clamd-scan.conf"; FC2="$W/clamd-fc.conf"; DB2="$W/clamd-db"; mkdir -p "$DB2"; rm -f "${DB2:?}"/*
+    printf '#Example\n# Path to a local socket file\n#LocalSocket /run/clamd.scan/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$SC"
+    printf 'DatabaseMirror database.clamav.net\n#NotifyClamd /path/to/clamd.conf\n' > "$FC2"
+    cp "$SC" "$SC.orig"; cp "$FC2" "$FC2.orig"
+    mkdir -p "$STATE_DIR/backups/$RUN_ID/f0$(dirname "$SC")"
+    cfix() { : > "$W/clam-fix.log"; PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$1" > "$W/clam-fix.out" 2>&1; }
+    fix_clamd_setup 1 1 1 disabled 0 "$DB2"
+    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 1 && -z "$(cat "$W/clam-fix.log")" ]] && cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" && grep -q "Nothing was changed" "$W/clam-fix.out" && echo "clamd-fix-waits-for-definitions"
+    echo x > "$DB2/main.cvd"; echo x > "$DB2/daily.cld"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(sed -n 3p "$SC")" == "LocalSocket /run/clamd.scan/clamd.sock" && "$(sed -n 4p "$SC")" == "#LocalSocket /run/clamd.scan/clamd.sock" \
+       && "$(sed -n 1p "$SC")" == "#Example" && "$(wc -l < "$SC")" -eq 5 \
+       && "$(sed -n 2p "$FC2")" == "#NotifyClamd /path/to/clamd.conf" && "$(sed -n 3p "$FC2")" == "# Added by Security Check: tell clamd when new virus definitions arrive" \
+       && "$(sed -n 4p "$FC2")" == "NotifyClamd $SC" && "$(wc -l < "$FC2")" -eq 4 \
+       && "$(tr '\n' '|' < "$W/clam-fix.log")" == "systemctl enable clamd@scan.service|systemctl restart clamd@scan.service|systemctl try-restart clamav-freshclam.service|" ]] && echo "clamd-fix-one-socket-line-and-notify"
+    cfix "$W/clam-fix.undo"
+    cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" \
+        && [[ "$(tr '\n' '|' < "$W/clam-fix.log")" == "systemctl disable clamd@scan.service|systemctl stop clamd@scan.service|systemctl try-restart clamav-freshclam.service|" ]] && echo "clamd-fix-undo"
+    # Run twice: nothing is added the second time.
+    cfix "$W/clam-fix.sh"; cp "$SC" "$SC.after"; cp "$FC2" "$FC2.after"; cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(grep -c '^LocalSocket' "$SC")" -eq 1 && "$(grep -c '^NotifyClamd' "$FC2")" -eq 1 ]] && cmp -s "$SC" "$SC.after" && cmp -s "$FC2" "$FC2.after" && echo "clamd-fix-twice-changes-nothing"
+    # A freshclam.conf without a line break at its end gets one before the new lines.
+    printf 'DatabaseMirror database.clamav.net' > "$FC2"; cfix "$W/clam-fix.sh"
+    [[ "$(sed -n 1p "$FC2")" == "DatabaseMirror database.clamav.net" && "$(sed -n 3p "$FC2")" == "NotifyClamd $SC" ]] && echo "notify-after-a-last-line-without-break"
+
+    # The helper fix, run with the real gpg against a test key; curl, rpm and rpm-ostree are stubs.
+    GH="$W/gpg-test"; rm -rf "$GH"; mkdir -m 700 "$GH"; REL="$W/rel"; mkdir -p "$REL" "$W/fixtmp" "$W/helper-bin"
+    # (Release 3, not 1: the fix finds the file name in the release's list of files.)
+    HR=clamui-privileged-helper-0.6.2-3.x86_64.rpm
+    relj() { printf '{"tag_name":"v0.6.2","assets":[%s]}' "$(printf '{"name":"%s"},' "$@" | sed 's/,$//')" > "$REL/v0.6.2"; }
+    relj "$HR" "$HR.asc" clamui-privileged-helper-0.6.2-3.aarch64.rpm SHA256SUMS clamui-privileged-helper_0.6.2_amd64.deb
+    gpg --batch --homedir "$GH" --pinentry-mode loopback --passphrase '' --quick-gen-key 'Test Signer <t@example.invalid>' ed25519 sign never > /dev/null 2>&1
+    TFPR=$(gpg --batch --homedir "$GH" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    gpg --batch --homedir "$GH" --armor --export "$TFPR" > "$W/test-key.asc" 2>/dev/null
+    hsign() { printf 'fake rpm\n' > "$REL/$HR"; rm -f "$REL/$HR.asc"
+              gpg --batch --homedir "$GH" --pinentry-mode loopback --passphrase '' --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR" 2>/dev/null
+              (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS); }
+    printf '#!/bin/bash\nout=""; u=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; *) u=$1 ;; esac; shift; done\necho "curl ${u}" >> "%s"\ncp -- "%s/${u##*/}" "$out"\n' "$W/helper.log" "$REL" > "$W/helper-bin/curl"
+    printf '#!/bin/bash\nprintf "%%s" "${RPM_SAYS:-clamui-privileged-helper 0.6.2}"\n' > "$W/helper-bin/rpm"
+    printf '#!/bin/bash\nif [ "$1" = status ]; then printf "%%s" "${RO_STATUS:-}"; exit 0; fi\necho "rpm-ostree $*" >> "%s"\n' "$W/helper.log" > "$W/helper-bin/rpm-ostree"
+    chmod 755 "$W/helper-bin/curl" "$W/helper-bin/rpm" "$W/helper-bin/rpm-ostree"
+    hrun() { : > "$W/helper.log"; fix_clamui_helper 0.6.2 x86_64 "${1:-}"
+             TMPDIR="$W/fixtmp" PATH="$W/helper-bin:$PATH" bash -c 'set -euo pipefail; umask 022; source "$1"' _ "$W/clam-fix.sh" > "$W/helper.out" 2>&1; }
+    _CLAMUI_KEY="$W/test-key.asc"; _CLAMUI_KEY_FPR="$TFPR"; hsign
+    hrun; rc=$?
+    [[ $rc -eq 0 && -n "$TFPR" && "$(grep -c '^curl https://github.com/linx-systems/clamui/releases/download/v0.6.2/' "$W/helper.log")" -eq 3 \
+       && "$(grep -c '^curl https://api.github.com/repos/linx-systems/clamui/releases/tags/v0.6.2$' "$W/helper.log")" -eq 1 \
+       && "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree install $W/fixtmp/"*"/$HR" && -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-good-signature-layered" || cat "$W/helper.out"
+    grep -q -- '--apply-live' "$W/clam-fix.sh" || echo "helper-never-applied-live"
+    hrun clamui-privileged-helper-0.6.1-1.x86_64
+    [[ "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree install --uninstall=clamui-privileged-helper-0.6.1-1.x86_64 $W/fixtmp/"*"/$HR" ]] && echo "helper-update-replaces-the-old"
+    # Undo removes only what this fix layered (a failed fix layered nothing).
+    : > "$W/helper.log"; RO_STATUS='{"deployments":[]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
+    r1=$(cat "$W/helper.log")
+    RO_STATUS='{"deployments":[{"staged":true,"requested-local-packages":["clamui-privileged-helper-0.6.1-1.x86_64"]},{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
+    [[ -z "$r1" && "$(cat "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-3.x86_64" ]] && echo "helper-undo-only-when-layered"
+    # ... and never one only the rollback image still requests (a later update replaced it); nor from a status that is not an object.
+    : > "$W/helper.log"
+    RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.3-1.x86_64"]},{"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"; r2=$?
+    RO_STATUS='[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"; r3=$?
+    [[ $r2 -eq 0 && $r3 -eq 0 && -z "$(grep '^rpm-ostree' "$W/helper.log")" ]] && echo "helper-undo-skips-the-rollback-image"
+    # Refused, nothing layered: a key that is not the pinned one ...
+    _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not the expected one" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-wrong-key-refused"
+    # ... ClamUI's real key (shipped, with the pinned fingerprint) against a signature by another key ...
+    _CLAMUI_KEY="$HERE/../lib/keys/clamui-signing-key.asc"; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "signature of $HR is not good" "$W/helper.out" && echo "helper-other-signer-refused"
+    [[ "$(gpg --batch --show-keys --with-colons "$_CLAMUI_KEY" 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }')" == 037273A518BE90BA6EA27B3CDEF2A3E473DE1E26 ]] && echo "shipped-key-is-the-pinned-one"
+    _CLAMUI_KEY="$W/test-key.asc"; _CLAMUI_KEY_FPR="$TFPR"
+    # ... a file changed after signing (with a matching checksum) ...
+    hsign; printf 'x' >> "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS); hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not good" "$W/helper.out" && echo "helper-changed-file-refused"
+    # ... a checksum that does not match ...
+    hsign; sed -i "1s/^[0-9a-f]*/$(printf '0%.0s' {1..64})/" "$REL/SHA256SUMS"; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "does not match its checksum" "$W/helper.out" && echo "helper-checksum-refused"
+    # ... another package, and a download that fails.
+    hsign; RPM_SAYS="something-else 0.6.2" hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not ClamUI's helper 0.6.2" "$W/helper.out" && echo "helper-other-package-refused"
+    # ... a release with no single helper file for this machine ...
+    relj "$HR" clamui-privileged-helper-0.6.2-4.x86_64.rpm SHA256SUMS; hrun; rc=$?
+    r1=$rc; o1=$(cat "$W/helper.out"); relj "clamui-privileged-helper-0.6.2-1.x86_64.rpm.bak" "x$HR" SHA256SUMS; hrun; rc=$?
+    [[ $r1 -ne 0 && $rc -ne 0 && "$o1" == *"no single helper file"* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && echo "helper-asset-name-strict"
+    relj "$HR" "$HR.asc" SHA256SUMS
+    # ... a signature or key that has expired, and (accepted) a signing subkey of the pinned key.
+    GH2="$W/gpg-old"; rm -rf "$GH2"; mkdir -m 700 "$GH2"
+    og() { gpg --batch --homedir "$GH2" --pinentry-mode loopback --passphrase '' "$@" > /dev/null 2>&1; }
+    og --faked-system-time 20200101T000000! --quick-gen-key 'Old Signer <o@example.invalid>' ed25519 sign 1y
+    OFPR=$(gpg --batch --homedir "$GH2" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    gpg --batch --homedir "$GH2" --armor --export "$OFPR" > "$W/old-key.asc" 2>/dev/null
+    _CLAMUI_KEY="$W/old-key.asc"; _CLAMUI_KEY_FPR="$OFPR"
+    rm -f "$REL/$HR.asc"; og --faked-system-time 20200201T000000! --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS)
+    hrun; rc=$?; st=$(gpg --batch --homedir "$GH2" --status-fd 1 --verify "$REL/$HR.asc" "$REL/$HR" 2>/dev/null)
+    [[ -n "$OFPR" && $rc -ne 0 && "$st" == *" VALIDSIG "* && "$st" == *" EXPKEYSIG "* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not good" "$W/helper.out" && echo "helper-expired-key-refused"
+    rm -rf "$GH2"; mkdir -m 700 "$GH2"
+    og --faked-system-time 20200101T000000! --quick-gen-key 'Old Signer <o@example.invalid>' ed25519 sign never
+    OFPR=$(gpg --batch --homedir "$GH2" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    gpg --batch --homedir "$GH2" --armor --export "$OFPR" > "$W/old-key.asc" 2>/dev/null; _CLAMUI_KEY_FPR="$OFPR"
+    rm -f "$REL/$HR.asc"; og --faked-system-time 20200201T000000! --default-sig-expire 1d --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS)
+    hrun; rc=$?; st=$(gpg --batch --homedir "$GH2" --status-fd 1 --verify "$REL/$HR.asc" "$REL/$HR" 2>/dev/null)
+    [[ -n "$OFPR" && $rc -ne 0 && "$st" == *" VALIDSIG "* && "$st" == *" EXPSIG "* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not good" "$W/helper.out" && echo "helper-expired-signature-refused"
+    # A key with a separate signing subkey: VALIDSIG names the subkey first, the pinned primary key last.
+    GH3="$W/gpg-sub"; rm -rf "$GH3"; mkdir -m 700 "$GH3"
+    sg() { gpg --batch --homedir "$GH3" --pinentry-mode loopback --passphrase '' "$@" > /dev/null 2>&1; }
+    sg --quick-gen-key 'Sub Signer <s@example.invalid>' ed25519 cert never
+    SFPR=$(gpg --batch --homedir "$GH3" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    sg --quick-add-key "$SFPR" ed25519 sign never
+    gpg --batch --homedir "$GH3" --armor --export "$SFPR" > "$W/sub-key.asc" 2>/dev/null
+    _CLAMUI_KEY="$W/sub-key.asc"; _CLAMUI_KEY_FPR="$SFPR"
+    rm -f "$REL/$HR.asc"; sg --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS)
+    hrun; rc=$?
+    [[ -n "$SFPR" && $rc -eq 0 && "$(grep -c '^rpm-ostree install' "$W/helper.log")" -eq 1 ]] && echo "helper-subkey-signature-accepted"
+    _CLAMUI_KEY="$W/test-key.asc"; _CLAMUI_KEY_FPR="$TFPR"; hsign
+    rm -f "$REL/$HR.asc"; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "Could not download" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-failed-download-refused"
+
+    # Extra signatures: off by default; on, the sources not listed already are offered in one block.
+    rm -f "$CR/etc/clamd.d/scan.conf"; HAVE="clamscan freshclam"; FLATPAKS=""
+    OWN="https://mirror.seichter.de/sanesecurity/phish.ndb"
+    printf 'DatabaseMirror database.clamav.net\nDatabaseCustomURL %s\n' "$OWN" > "$CR/etc/freshclam.conf"; cp "$CR/etc/freshclam.conf" "$W/extra.orig"
+    for u in "${_CLAMAV_EXTRA_URLS[@]}"; do echo x > "$CR/var/lib/clamav/$(_clamav_custom_file "$u")"; done
+    CLAMAV_EXTRA_SIGS=0; case_
+    [[ "$(fi_ "Extra virus signatures are")" -eq 99 ]] && echo "extra-sigs-off-by-default"
+    CLAMAV_EXTRA_SIGS=1; case_
+    add=(); for u in "${_CLAMAV_EXTRA_URLS[@]}"; do [[ "$u" == "$OWN" ]] || add+=("$u"); done
+    i=$(fi_ "Extra virus signatures are turned on")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_on ${add[*]}" && ${#add[@]} -eq 7 && "${F_SEV[i]}" == info && "${F_DETAIL[i]}" == *"without a formal licence"* ]] && echo "extra-sigs-on-offered"
+    XF="$W/extra-fc.conf"; cp "$W/extra.orig" "$XF"
+    fix_clamav_extra_on "${add[@]}"
+    sed -i "s|/etc/freshclam.conf|$XF|g" "$W/clam-fix.sh" "$W/clam-fix.undo"; cp "$W/clam-fix.sh" "$W/extra-on.sh"; cp "$W/clam-fix.undo" "$W/extra-on.undo"
+    cfix "$W/extra-on.sh"; rc=$?
+    [[ $rc -eq 0 && "$(sed -n 3p "$XF")" == "$_CLAMAV_EXTRA_BEGIN" && "$(sed -n 4p "$XF")" == "DatabaseCustomURL https://mirror.seichter.de/sanesecurity/sigwhitelist.ign2" \
+       && "$(tail -n 2 "$XF" | head -n 1)" == "DatabaseCustomURL https://sigs.interserver.net/interserver256.hdb" && "$(tail -n 1 "$XF")" == "$_CLAMAV_EXTRA_END" \
+       && "$(grep -c "^DatabaseCustomURL $OWN$" "$XF")" -eq 1 && "$(wc -l < "$XF")" -eq 11 && "$(cat "$W/clam-fix.log")" == "systemctl try-restart clamav-freshclam.service" ]] && echo "extra-sigs-block-added"
+    cp "$XF" "$W/extra.on"; cfix "$W/extra-on.sh"; rc=$?
+    [[ $rc -eq 3 ]] && cmp -s "$XF" "$W/extra.on" && echo "extra-sigs-added-once"
+    # Set up and on: a note; freshclam's check of extra sources still works with the block.
+    cp "$XF" "$CR/etc/freshclam.conf"; case_
+    [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures (third-party, turned on in Settings): 7 list(s)"* ]] && echo "extra-sigs-on-and-set-up"
+    FCLOG="WARNING: downloadFile: Unexpected response (410) from https://sigs.interserver.net/interserver256.hdb"; case_
+    [[ "${F_FIX[0]:-}" == "fix_clamav_custom_off https://sigs.interserver.net/interserver256.hdb" ]] && echo "custom-check-reads-the-block"
+    FCLOG=""
+    # Off again: a fix takes the block out and deletes its files (not those of the user's own line).
+    CLAMAV_EXTRA_SIGS=0; case_
+    i=$(fi_ "Extra virus signatures are turned off")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_off /var/lib/clamav ${add[*]}" ]] && echo "extra-sigs-off-offered"
+    XDB="$W/extra-db"; mkdir -p "$XDB"; for u in "${_CLAMAV_EXTRA_URLS[@]}"; do echo x > "$XDB/$(_clamav_custom_file "$u")"; done; echo x > "$XDB/main.cvd"
+    fix_clamav_extra_off "$XDB" "${add[@]}"
+    sed -i "s|/etc/freshclam.conf|$XF|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(ls "$XDB" | tr '\n' ' ')" == "main.cvd phish.ndb " ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-block-taken-out"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 3 ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-taken-out-once"
+    cfix "$W/clam-fix.undo"
+    cmp -s "$XF" "$W/extra.on" && echo "extra-sigs-off-undo"
+    cfix "$W/extra-on.undo"
+    cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-on-undo"
+    # A block without its end line is left alone.
+    { cat "$W/extra.orig"; printf '%s\nDatabaseCustomURL https://x.example/a.ndb\n' "$_CLAMAV_EXTRA_BEGIN"; } > "$CR/etc/freshclam.conf"; case_
+    [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"have lost their end line"* ]] && echo "extra-sigs-damaged-block-left-alone"
+    # Lists that need the user's own key (URLhaus, SecuriteInfo): never added. Both not there: a finding only with the setting on.
+    # MalwarePatrol takes no new home users: never suggested, only named (by host) when set up already.
+    K="Extra virus signatures that need your own key"
+    UHK="https://urlhaus-api.abuse.ch/v2/files/exports/UHSECRET42/urlhaus.ndb"
+    SIK="https://www.securiteinfo.com/get/signatures/SISECRET42/securiteinfo.hdb"
+    MPK="https://lists.malwarepatrol.net/cgi/getfile?receipt=MPSECRET42&product=41&list=clamav_basic"
+    keyed_case() { printf 'DatabaseMirror database.clamav.net\n#DatabaseCustomURL https://www.securiteinfo.com/get/signatures/OLDSECRET42/x.hdb\n' > "$CR/etc/freshclam.conf"
+                   for u in "$@"; do printf 'DatabaseCustomURL %s\n' "$u" >> "$CR/etc/freshclam.conf"; done
+                   case_; check_deep_malware > "$W/keyed.out" 2>&1; }
+    nosecret() { ! grep -q SECRET42 "$W/keyed.out" && [[ "${F_TITLE[*]}${F_DETAIL[*]}${F_MANUAL[*]}${F_FIX[*]}${F_NOW[*]}${F_AFTER[*]}${CHECK_NOTE[*]}${CHECK_SKIPPED[*]}" != *SECRET42* ]]; }
+    defs 0; HAVE="clamscan freshclam"; FLATPAKS=""; SVC=enabled; SCAN_OUT="$(clam_sum 10)"; SCAN_RC=0; FCLOG=""
+    # "Extra virus signatures" off in Settings: only a note that they can be added by hand.
+    CLAMAV_EXTRA_SIGS=0; keyed_case
+    [[ "$(fi_ "$K")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures that need a free key of your own can be added by hand: URLhaus, SecuriteInfo (see \"Extra virus signatures\" in the README)"* ]] \
+       && nosecret && echo "keyed-lists-setting-off-is-a-note"
+    # On in Settings: both not there is an info finding without a fix.
+    CLAMAV_EXTRA_SIGS=1; keyed_case; i=$(fi_ "$K")
+    [[ $i -ne 99 && "${F_TITLE[i]}" == "$K are not set up" && "${F_SEV[i]}" == info && -z "${F_FIX[i]}" \
+       && "${F_DETAIL[i]}" == *"- URLhaus (abuse.ch)"*"- SecuriteInfo"* && "${F_DETAIL[i]}" == *"never adds them, because the key is personal"* \
+       && "${F_DETAIL[i]}${F_MANUAL[i]}" != *MalwarePatrol* && "${F_MANUAL[i]}" == *"YOUR-AUTH-KEY"*"YOUR-ID"* \
+       && "${F_MANUAL[i]##*$'\n'}" == "sudo systemctl restart clamav-freshclam.service" && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" \
+       && "${CHECK_NOTE[check_deep_malware]:-}" != *"with your own key"* ]] && nosecret && echo "keyed-lists-none-is-a-finding"
+    keyed_case "$UHK"
+    [[ "$(fi_ "$K")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures with your own key: URLhaus (urlhaus-api.abuse.ch); not set up: SecuriteInfo"* \
+       && "${CHECK_NOTE[check_deep_malware]:-}" != *MalwarePatrol* ]] && nosecret && echo "keyed-lists-one-is-a-note"
+    keyed_case "$SIK" "https://user:pw@URLhaus.abuse.ch/x/UHSECRET42/b.ndb" "$UHK" "$MPK"
+    [[ "$(fi_ "$K")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures with your own key: URLhaus (URLhaus.abuse.ch), SecuriteInfo (www.securiteinfo.com), MalwarePatrol (lists.malwarepatrol.net)"* \
+       && "${CHECK_NOTE[check_deep_malware]:-}" != *"not set up"* ]] && nosecret && echo "keyed-lists-both-is-a-note"
+    keyed_case "$MPK"; i=$(fi_ "$K")
+    [[ $i -ne 99 && "${F_DETAIL[i]}" == *"- URLhaus (abuse.ch)"*"- SecuriteInfo"* && "${F_DETAIL[i]}${F_MANUAL[i]}" != *MalwarePatrol* \
+       && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures with your own key: MalwarePatrol (lists.malwarepatrol.net)"* ]] && nosecret && echo "keyed-lists-malwarepatrol-is-only-named"
+    [[ "$(_clamav_keyed_feed "https://u:p@Lists.MalwarePatrol.net:443/cgi/getfile?receipt=1")" == MalwarePatrol && -z "$(_clamav_keyed_feed "https://abuse.ch.example/urlhaus.abuse.ch/x.ndb")" \
+       && -z "$(_clamav_keyed_feed "https://notsecuriteinfo.com/x.hdb")" ]] && echo "keyed-lists-told-by-host"
 ) > "$W/clam.out" 2>&1
 for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-not-offered-again no-clamav-is-an-optional-fix \
          clamtk-alone-scans-without-setup clamtk-scans-while-clamui-is-not-set-up clamscan-without-freshclam no-definitions-offers-download \
@@ -1002,7 +1335,20 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          scan-counts-from-the-real-summary no-error-trap-on-scan-results no-summary-is-not-nothing-found empty-output-is-not-nothing-found \
          no-file-scanned-is-a-skip unlisted-hit-is-a-finding engine-error-shown-at-exit-0 hit-without-summary-noted \
          stop-at-exit-0-is-not-nothing-found error-after-summary-is-not-a-stop stop-of-one-account-named \
-         file-engine-error-is-not-broken-definitions message-of-second-account-quoted; do
+         file-engine-error-is-not-broken-definitions message-of-second-account-quoted \
+         clamui-offers-clamd missing-helper-is-offered pending-helper-not-offered helper-needs-clamui-version \
+         helper-mismatch-offers-update matching-helper-is-fine clamd-not-set-up-found clamd-no-fix-without-definitions \
+         clamd-running-notify-offered clamd-all-set clamd-group-offered clamd-other-group-only-a-note clamd-stopped-only-started \
+         clamd-fix-waits-for-definitions clamd-fix-one-socket-line-and-notify clamd-fix-undo clamd-fix-twice-changes-nothing \
+         notify-after-a-last-line-without-break helper-good-signature-layered helper-never-applied-live \
+         helper-update-replaces-the-old helper-undo-only-when-layered helper-undo-skips-the-rollback-image helper-wrong-key-refused helper-other-signer-refused \
+         shipped-key-is-the-pinned-one helper-changed-file-refused helper-checksum-refused helper-other-package-refused \
+         helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
+         extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
+         extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
+         extra-sigs-damaged-block-left-alone keyed-lists-setting-off-is-a-note keyed-lists-none-is-a-finding keyed-lists-one-is-a-note keyed-lists-both-is-a-note keyed-lists-malwarepatrol-is-only-named keyed-lists-told-by-host helper-offered-without-clamav \
+         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-socket-plain-paths-only \
+         helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
     expect "$W/clam.out" "$t" "$t"
 done
 
@@ -1892,13 +2238,16 @@ PY
     # Settings and wizard answers from the front end are checked before use;
     # settings are kept in root's state folder and read back.
     (
-        [[ "$(_settings_answer '{"theme":"dark","update_check":true,"action":"save"}')" == "dark 1 save" ]] \
-            && ! _settings_answer '{"theme":"../x","update_check":true,"action":"save"}' \
-            && ! _settings_answer '{"theme":"dark","update_check":"yes","action":"save"}' \
+        [[ "$(_settings_answer '{"theme":"dark","update_check":true,"extra_sigs":false,"action":"save"}')" == "dark 1 0 save" ]] \
+            && [[ "$(_settings_answer '{"theme":"light","update_check":false,"extra_sigs":true,"action":"update"}')" == "light 0 1 update" ]] \
+            && ! _settings_answer '{"theme":"../x","update_check":true,"extra_sigs":false,"action":"save"}' \
+            && ! _settings_answer '{"theme":"dark","update_check":"yes","extra_sigs":false,"action":"save"}' \
+            && ! _settings_answer '{"theme":"dark","update_check":true,"extra_sigs":"1","action":"save"}' \
+            && ! _settings_answer '{"theme":"dark","update_check":true,"action":"save"}' \
             && ! _settings_answer '[1]' && echo "settings-answer-checked"
-        UI_THEME=dark; UPDATE_CHECK=1; save_settings; UI_THEME=system; UPDATE_CHECK=0; load_settings
-        printf 'THEME=$(id)\nUPDATE_CHECK=7\n' >> "$(_settings_file)"; load_settings
-        [[ "$UI_THEME" == dark && "$UPDATE_CHECK" == 1 ]] && echo "settings-saved-and-loaded"
+        UI_THEME=dark; UPDATE_CHECK=1; CLAMAV_EXTRA_SIGS=1; save_settings; UI_THEME=system; UPDATE_CHECK=0; CLAMAV_EXTRA_SIGS=0; load_settings
+        printf 'THEME=$(id)\nUPDATE_CHECK=7\nCLAMAV_EXTRA_SIGS=$(id)\n' >> "$(_settings_file)"; load_settings
+        [[ "$UI_THEME" == dark && "$UPDATE_CHECK" == 1 && "$CLAMAV_EXTRA_SIGS" == 1 ]] && echo "settings-saved-and-loaded"
         a=$(_wizard_answer '{"use":["dev","gaming"],"fix":false,"deep":true,"action":"start","report_dir":"/home/x/r"}')
         [[ "$a" == $'use dev,gaming\nfix 0\ndeep 1\naction start\ndir /home/x/r' ]] \
             && ! _wizard_answer '{"use":[],"fix":false,"deep":true,"action":"start","report_dir":"/x\u0000y"}' \
@@ -2208,6 +2557,172 @@ for line in open(sys.argv[1]):
         [[ -z "$(_ports_affects "!" s 47990/tcp)" && "$(_ports_affects "!" s 47990/tcp 47989/tcp)" == "sunshine!|s" ]] && echo "sunshine-admin-port-not-streaming"
     )
 
+    # Media server: found from system and user services, Flatpaks and
+    # container images (Jellyfin, Plex, Emby); chosen with --use media, in
+    # the wizard and the saved answers; its listening ports are expected
+    # only when this PC is one, and named as a media server when it is not.
+    (
+        DESKTOP_USER="$U"; IS_PORTABLE_HW=0
+        _have() { return 1; }; _unit_state() { echo disabled; }; _user_unit_state() { echo disabled; }
+        _unit_active() { [[ "$1" == "${T_UNIT:-}" ]]; }
+        _user_unit_active() { [[ "$2" == "${T_UUNIT:-}" ]]; }
+        _flatpak_installed() { [[ "$1" == "${T_FP:-}" ]]; }
+        _ctr_images() { [[ -n "${T_IMG:-}" ]] && printf '%s\n' "$T_IMG"; return 0; }
+        got=""
+        for t in T_UNIT=jellyfin.service T_UNIT=plexmediaserver.service T_UNIT=emby-server.service T_UNIT=navidrome.service \
+                 T_UNIT=minidlna.service T_UUNIT=jellyfin.service T_FP=org.jellyfin.JellyfinServer T_FP=media.emby.EmbyServer \
+                 T_IMG=docker.io/jellyfin/jellyfin:latest T_IMG=docker.io/plexinc/pms-docker:latest T_IMG=lscr.io/linuxserver/plex:latest \
+                 T_IMG=docker.io/emby/embyserver:latest T_IMG=docker.io/plexinc/plexamp:1 T_IMG=ghcr.io/x/jellyfin-web:1 \
+                 T_IMG=localhost:5000/jellyfin T_NONE=x; do
+            T_UNIT=""; T_UUNIT=""; T_FP=""; T_IMG=""; printf -v "${t%%=*}" '%s' "${t#*=}"
+            _MEDIA_LOOKED=0; USE_MEDIA=0; detect_usecases
+            got+="${DETECTED["media"]:--}|${USE_MEDIA};"
+        done
+        want="Jellyfin is set up as a service (jellyfin.service)|1;Plex is set up as a service (plexmediaserver.service)|1;"
+        want+="Emby is set up as a service (emby-server.service)|1;Navidrome is set up as a service (navidrome.service)|1;"
+        want+="MiniDLNA is set up as a service (minidlna.service)|1;Jellyfin is set up as a service of ${U}|1;"
+        want+="Jellyfin is installed (Flatpak)|1;Emby is installed (Flatpak)|1;"
+        want+="Jellyfin runs in a container (docker.io/jellyfin/jellyfin:latest)|1;Plex runs in a container (docker.io/plexinc/pms-docker:latest)|1;"
+        want+="Plex runs in a container (lscr.io/linuxserver/plex:latest)|1;Emby runs in a container (docker.io/emby/embyserver:latest)|1;-|0;-|0;"
+        want+="Jellyfin runs in a container (localhost:5000/jellyfin)|1;-|0;"
+        [[ "$got" == "$want" ]] && echo "media-detected-with-reason" || echo "media detection gave: $got"
+        # Only the image's own name counts: not jellyfin-web, jellyfin-vue or plexamp.
+        _img_named lscr.io/linuxserver/jellyfin:10.10 jellyfin && _img_named jellyfin jellyfin \
+            && _img_named "docker.io/jellyfin/jellyfin@sha256:ab" jellyfin && ! _img_named ghcr.io/jellyfin/jellyfin-vue:unstable jellyfin \
+            && ! _img_named docker.io/x/jellyfin-web jellyfin && ! _img_named docker.io/plexinc/plexamp plex pms-docker \
+            && echo "media-image-names-anchored"
+        # Found once per run; every server found is listed for the firewall.
+        T_UNIT=plexmediaserver.service; T_FP=org.jellyfin.JellyfinServer; T_IMG=""; _MEDIA_LOOKED=0; detect_usecases
+        T_UNIT=""; T_FP=""
+        [[ "$(_media_servers | cut -f1 | tr '\n' ' ')" == "plex jellyfin " && "$(feature_status media)" == in$'\t'"Plex is set up as a service (plexmediaserver.service)" ]] \
+            && echo "media-found-once-all-listed"
+    )
+    (
+        # The container images come from root's Docker and Podman and from
+        # the desktop user's Podman; images of other apps are ignored. The
+        # user's Podman is asked only once they have used it (asking creates
+        # their container storage).
+        DESKTOP_USER="$U"; _as_desktop_user() { _as_user "$DESKTOP_USER" "$@"; }
+        DESKTOP_UID=1777; DESKTOP_HOME="$W/media-home"; rm -rf "$DESKTOP_HOME"; mkdir -p "$DESKTOP_HOME"
+        : > "$W/podman-user.log"; chmod 666 "$W/podman-user.log"
+        cp "$STUB/podman" "$W/podman.bak"
+        stub podman << PODMAN
+#!/bin/bash
+if [[ "\$*" == "ps -a --format {{.Image}}" && \$(id -u) -ne 0 ]]; then
+    echo called >> "$W/podman-user.log"; echo "ghcr.io/hotio/jellyfin:release"
+fi
+exit 0
+PODMAN
+        _MEDIA_LOOKED=0
+        out=$(_media_servers)
+        [[ -z "$out" && ! -s "$W/podman-user.log" && ! -e "$DESKTOP_HOME/.local/share/containers" ]] \
+            && echo "media-user-podman-not-asked-unused" || echo "unused podman gave: $out"
+        mkdir -p "$DESKTOP_HOME/.local/share/containers/storage"
+        _MEDIA_LOOKED=0
+        out=$(_media_servers)
+        cp "$W/podman.bak" "$STUB/podman"
+        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)' && -s "$W/podman-user.log" ]] \
+            && echo "media-user-container-found" || echo "media containers gave: $out"
+    )
+    (
+        # --use media, the saved answers, the summary, the wizard's answer.
+        ( parse_args --use media,dev; _apply_cli_use
+          [[ "$USE_MEDIA" == 1 && "$USE_DEV" == 1 && "$USE_SHARING" == 0 && "$USE_GAMING" == 0 ]] ) \
+            && [[ "$( (parse_args --use medium) 2>&1)" == "Unknown use for --use: medium" ]] && echo "media-cli-use"
+        MS="$W/media-state"; rm -rf "$MS"; STATE_DIR="$MS"; _SET_USE=0
+        USE_GAMING=1; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_MEDIA=1; USE_PORTABLE=0; FIX_MODE=confirm; DEEP=0; REPORT_DIR=/r
+        save_profile; USE_MEDIA=0; USE_GAMING=0; load_profile
+        grep -qx 'USE_MEDIA=1' "$MS/profile.conf" && [[ "$USE_MEDIA" == 1 && "$USE_GAMING" == 1 ]] \
+            && [[ "$(_usecase_summary)" == "gaming, media server" ]] && echo "media-profile-round-trip"
+        printf 'USE_MEDIA=$(id)\n' >> "$MS/profile.conf"; load_profile
+        [[ "$USE_MEDIA" == 1 ]] && echo "media-profile-checked"
+        [[ "$(_wizard_answer '{"use":["media","sharing"],"fix":true,"deep":false,"action":"start","report_dir":"/r"}')" == "use media,sharing"* ]] \
+            && OS_PRETTY="Bazzite" CHASSIS=desktop DISK_ENCRYPTED=yes && DETECTED=(["media"]="Jellyfin is installed (Flatpak)") \
+            && python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["answers"]["use"]==["gaming","media"] and d["detected"]=={"media":"Jellyfin is installed (Flatpak)"}' "$(_wizard_input)" \
+            && echo "media-wizard-answer-and-input"
+    )
+    (
+        # Listening media servers: expected with the media use, otherwise a
+        # reachable service that is named as a media server. (Its port is in
+        # the zone's 1025-65535, so the port fix can block it: "stops it".)
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        FINDINGS_FILE=""; CURRENT_CHECK=check_listening_services; CHECK_NOTE=()
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4200\nudp\t0.0.0.0\t32414\tPlex?Media?Serv\t4300\n'; }
+        _reachable() { return 0; }; _closable_entries() { return 1; }; _stale_port_entries() { :; }
+        _media_servers() { :; }
+        # Jellyfin (pid 4200) runs as root, Plex as the desktop user.
+        _proc_owner() { if [[ "$1" == 4200 ]]; then echo root; else echo "$U"; fi; }
+        [[ "$(USE_MEDIA=1 _listener_known jellyfin 8096 tcp)" == "Jellyfin media server" && "$(USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp)" == "Plex media server" ]] \
+            && ! USE_MEDIA=0 _listener_known jellyfin 8096 tcp > /dev/null && echo "media-listener-known-only-with-use"
+        # Only the server's own ports are expected (Jellyfin's DLNA plugin
+        # included), not every port its process opens.
+        [[ "$(USE_MEDIA=1 _listener_known jellyfin 1900 udp)" == "Jellyfin media server" ]] && ! USE_MEDIA=1 _listener_known jellyfin 9999 tcp > /dev/null \
+            && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 8096 tcp > /dev/null && echo "media-own-ports-only"
+        # Players and clients are not media servers: Plexamp, Plex HTPC, Kodi.
+        ! _media_proc Plexamp > /dev/null && ! _media_proc 'Plex?HTPC' > /dev/null && ! _media_proc 'Plex?Desktop' > /dev/null \
+            && ! USE_MEDIA=1 _listener_known Plexamp 32500 tcp > /dev/null && [[ "$(_media_proc 'Plex?DLNA?Serve')" == plex ]] \
+            && echo "media-plexamp-not-a-server"
+        ! _media_proc kodi > /dev/null && ! _media_proc kodi.bin > /dev/null && ! USE_MEDIA=1 _listener_known kodi.bin 8080 tcp > /dev/null \
+            && echo "media-kodi-not-a-server"
+        # mDNS answers stay mDNS whoever listens, with or without the media use.
+        [[ "$(USE_MEDIA=0 _listener_known jellyfin 5353 udp)" == "mDNS device discovery" && "$(USE_MEDIA=1 _listener_known jellyfin 5353 udp)" == "mDNS device discovery" ]] \
+            && echo "media-mdns-stays-mdns"
+        mapfile -t P < <(_ports_affects "!" s 8096/tcp 32400/tcp 32412/udp 4533/tcp)
+        [[ "${P[*]}" == "media!|s" ]] && echo "media-ports-to-feature"
+        [[ "$(_ports_affects "!" s 1900/udp)" == "media!|s" ]] && echo "media-ssdp-to-feature"
+        # With the media use, a server on a port that is not one of its own is
+        # still reported, and not told to choose the media use again.
+        _listeners() { printf 'tcp\t0.0.0.0\t9999\tjellyfin\t4200\n'; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
+        check_listening_services
+        [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"not one of its usual ones"* \
+           && "${F_DETAIL[0]}" != *"--use media"* ]] && echo "media-unusual-port-with-use"
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4200\nudp\t0.0.0.0\t32414\tPlex?Media?Serv\t4300\n'; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+        USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
+        check_listening_services
+        [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200)  on 0.0.0.0 - Jellyfin media server"* \
+           && "${F_DETAIL[0]}" == *'choose "Media server" in the setup'* && "${F_AFFECT[0]}" == "media!|"* \
+           && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding"
+        [[ "${CHECK_NOTE["check_listening_services"]}" == *" Jellyfin runs as root"* && "${CHECK_NOTE["check_listening_services"]}" != *"Plex runs as root"* ]] \
+            && echo "media-root-note-only-for-root"
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
+        _proc_owner() { echo "$U"; }
+        check_listening_services
+        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Jellyfin media server, 32414/udp Plex media server"* \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"runs as root"* ]] && echo "media-on-expected"
+        # A container's published port on the ports of a media server found
+        # here is named, with the note; other container ports are not.
+        _media_servers() { printf 'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin)\n'; }
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\tpasta\t5300\ntcp\t0.0.0.0\t5432\tpasta\t5300\n'; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=0
+        check_listening_services
+        [[ "${CHECK_NOTE["check_listening_services"]}" == *"8096/tcp Container port (see the containers check) - Jellyfin media server, 5432/tcp Container port (see the containers check)"$'\n'* \
+           && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin): keep it updated"* \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"runs as root"* ]] && echo "media-container-port-named"
+        _media_servers() { :; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+        check_listening_services
+        [[ "${CHECK_NOTE["check_listening_services"]}" != *"media server"* && "${CHECK_NOTE["check_listening_services"]}" != *"Media server"* ]] \
+            && echo "media-container-port-unnamed-without-server"
+        # The firewall zone fix lists each server found, ticked with the media
+        # use; firewalld's service when it has one, else the ports.
+        _media_servers() { printf 'jellyfin\tx\nplex\ty\n'; }
+        _fw_has_service() { [[ "$1" == jellyfin || "$1" == dhcpv6-client || "$1" == mdns ]]; }
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; echo "$1"; shift 3; done; }
+        apply_change() { printf '%s\n' "$1" > "$W/media-fw.sh"; return 1; }
+        rm -f "$W/media-items.txt"; _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
+        _FEATURE_SEEN=(); DETECTED=(["media"]="Jellyfin is installed (Flatpak)")
+        fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+        grep -qx 'jellyfin=on' "$W/media-items.txt" && grep -qx 'plex=on' "$W/media-items.txt" \
+            && grep -q -- '--add-service=jellyfin' "$W/media-fw.sh" && grep -q -- '--add-port=32400/tcp' "$W/media-fw.sh" \
+            && grep -q -- '--add-port=32412-32414/udp' "$W/media-fw.sh" && echo "media-firewall-zone-items"
+        rm -f "$W/media-items.txt"; USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; shift 3; done; }
+        fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+        grep -qx 'jellyfin=off' "$W/media-items.txt" && grep -qx 'plex=off' "$W/media-items.txt" && echo "media-firewall-zone-off-without-use"
+    )
+
     # Expected: any problem can be marked Expected. It no longer counts (no
     # score loss, not in the fix list) but stays in the results; it counts
     # again when it gets worse; old "kept" entries carry over.
@@ -2376,10 +2891,12 @@ for line in open(sys.argv[1]):
             && echo "expected-settings-rows"
         expected_remove_rows x1 x99 'x0;rm'
         [[ "$(cat "$KS/expected")" == $'check_other\tSomething #\t2026-11-01\t\t' && "${F_STATE[0]}" == open ]] && echo "expected-settings-remove"
-        [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false,"remove_expected":["x1","x0","x1"]}' | tr '\n' ' ')" == "dark 0 save x1 x0 " ]] \
-            && [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false}')" == "dark 0 save" ]] \
-            && ! _settings_answer '{"action":"save","theme":"dark","update_check":false,"remove_expected":["e1"]}' \
-            && ! _settings_answer '{"action":"save","theme":"dark","update_check":false,"remove_expected":"x1"}' && echo "expected-settings-answer-checked"
+        [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false,"extra_sigs":true,"remove_expected":["x1","x0","x1"]}' | tr '\n' ' ')" == "dark 0 1 save x1 x0 " ]] \
+            && [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false,"extra_sigs":false}')" == "dark 0 0 save" ]] \
+            && ! _settings_answer '{"action":"save","theme":"dark","update_check":false,"extra_sigs":false,"remove_expected":["e1"]}' \
+            && ! _settings_answer '{"action":"save","theme":"dark","update_check":false,"extra_sigs":false,"remove_expected":"x1"}' \
+            && python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["extra_sigs"] in ("0","1") and isinstance(d["expected"], list)' "$(_settings_input)" \
+            && echo "expected-settings-answer-checked"
         # A file that is a link, or not root's, is not used and never written.
         rm -f "$KS/expected"; ln -s "$W/elsewhere" "$KS/expected"; kept_load
         [[ "$KEPT_FILE_STATE" == locked ]] && ! _kept_save "x" && [[ ! -e "$W/elsewhere" ]] && echo "expected-symlink-refused"
@@ -3472,7 +3989,13 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          front-end-busy-rpm-keeps-list-and-app front-end-probe-unknown-offers-nothing front-end-remove-app-anyway front-end-rpm-read-in-english \
          front-end-dnf-gone-already front-end-booted-layer-offered front-end-unknown-status-keeps-list front-end-uninstall-failure-keeps-app \
          front-end-mixed-names-broken front-end-waiting-and-broken front-end-waiting-beats-installed front-end-uninstall-status-wired \
-         front-end-dnf-keep-checks-nothing; do
+         front-end-dnf-keep-checks-nothing \
+         media-detected-with-reason media-found-once-all-listed media-user-container-found media-cli-use media-profile-round-trip \
+         media-profile-checked media-wizard-answer-and-input media-listener-known-only-with-use media-ports-to-feature \
+         media-off-named-in-finding media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use \
+         media-image-names-anchored media-own-ports-only media-plexamp-not-a-server media-kodi-not-a-server media-mdns-stays-mdns \
+         media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
+         media-user-podman-not-asked-unused media-unusual-port-with-use; do
     expect "$W/t6.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"
@@ -4613,6 +5136,138 @@ if [[ -n "$want" && "$(cat "$HERE/../docs/screenshots/samples.sha256" 2>/dev/nul
     ok "the README's pictures show the current samples"
 else
     bad "docs/screenshots/samples.sha256 does not match the README samples: make the pictures again (docs/ui.md)"
+fi
+
+# ---------------------------------------------------------------- get.sh
+# The one-command download (README "Use it"): its release key is the one in
+# release-signers; it installs a release only with a good signature by that
+# key and a matching checksum, unpacks only the tool's own folder, replaces
+# only a copy it placed, and refuses root. curl is a stub that serves a
+# release made here and signed with a throwaway key.
+echo "get.sh"
+GET="$HERE/../get.sh"
+if sed -n "/<< 'KEYS'\$/,/^KEYS\$/p" "$GET" | sed '1d;$d' | cmp -s - "$HERE/../release-signers"; then
+    ok "get.sh carries the key in release-signers"
+else
+    bad "get.sh's release key (between << 'KEYS' and KEYS) differs from release-signers"
+fi
+if command -v ssh-keygen > /dev/null; then
+    G="$W/get"; mkdir -p "$G/k" "$G/bin" "$G/pkg/bazzite-sec-audit-9.9.9/lib" "$G/pkg/bazzite-sec-audit-9.9.9/checks" "$G/pkg/bazzite-sec-audit-9.9.9/ui" "$G/rel/v9.9.9" "$G/home"
+    ssh-keygen -q -t ed25519 -N '' -f "$G/k/key"; ssh-keygen -q -t ed25519 -N '' -f "$G/k/other"
+    printf 'release@bazzite-sec-audit namespaces="bazzite-sec-audit-release" %s\n' "$(cut -d' ' -f1-2 "$G/k/key.pub")" > "$G/k/signers"
+    # get.sh with the throwaway key in place of the release key.
+    awk -v s="$G/k/signers" "/<< 'KEYS'\$/ { print; while ((getline l < s) > 0) print l; skip = 1; next }
+         /^KEYS\$/ { skip = 0 } !skip" "$GET" > "$G/get.sh"
+    cp "$G/k/signers" "$G/pkg/bazzite-sec-audit-9.9.9/release-signers"
+    printf '#!/bin/bash\necho "TOOL-RAN in $PWD with: $*"\n' > "$G/pkg/bazzite-sec-audit-9.9.9/bazzite-sec-audit.sh"
+    chmod 755 "$G/pkg/bazzite-sec-audit-9.9.9/bazzite-sec-audit.sh"
+    getrel() {  # getrel [KEY] — sign the package in $G/pkg as release 9.9.9
+        tar -C "$G/pkg" -czf "$G/rel/v9.9.9/bazzite-sec-audit-9.9.9.tar.gz" bazzite-sec-audit-9.9.9
+        signrel "${1:-}"
+    }
+    signrel() {  # signrel [KEY] — sign the archive in $G/rel/v9.9.9 as it is
+        (cd "$G/rel/v9.9.9" && sha256sum bazzite-sec-audit-9.9.9.tar.gz > SHA256SUMS && rm -f SHA256SUMS.sig)
+        ssh-keygen -q -Y sign -f "${1:-$G/k/key}" -n bazzite-sec-audit-release "$G/rel/v9.9.9/SHA256SUMS"
+        chmod -R a+rX "$G/rel"
+    }
+    # curl: the release files from $G/rel; the API names v9.9.9. Every call
+    # is logged so the https-only options can be checked.
+    cat > "$G/bin/curl" << EOF
+#!/bin/bash
+echo "curl \$*" >> "$G/curl.log"
+out=""; url=""
+while ((\$#)); do case "\$1" in -o) out="\$2"; shift 2 ;; -w|-H|--proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2 ;; https://*) url="\$1"; shift ;; *) shift ;; esac; done
+case "\$url" in
+    https://api.github.com/repos/secopsxsaiyan/Bazzite_security_check/releases/latest) echo '{"tag_name": "v9.9.9"}' ;;
+    https://github.com/secopsxsaiyan/Bazzite_security_check/releases/download/*)
+        f="$G/rel/\${url#https://github.com/secopsxsaiyan/Bazzite_security_check/releases/download/}"
+        [[ -f "\$f" ]] || exit 22; cp "\$f" "\$out" ;;
+    *) exit 22 ;;
+esac
+EOF
+    chmod 755 "$G/bin/curl"; chown -R "$U" "$G/home"; chmod -R a+rX "$G/bin" "$G/rel" "$G/get.sh"; chmod a+x "$G"; touch "$G/curl.log"; chmod 666 "$G/curl.log"
+    rget() { runuser -u "$U" -- env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get.sh" "$@" < /dev/null > "$G/out.txt" 2>&1; }
+    D="$G/home/bazzite-sec-audit"
+    getrel
+    if rget --download-only && [[ -f "$D/bazzite-sec-audit.sh" && "$(cat "$D/.got-by-get-sh")" == 9.9.9 ]] \
+       && grep -q 'Good "bazzite-sec-audit-release" signature for release@bazzite-sec-audit' "$G/out.txt" \
+       && ! grep -q TOOL-RAN "$G/out.txt" && [[ "$(stat -c %U "$D")" == "$U" ]]; then
+        ok "get.sh finds the latest release, verifies it and places it"
+    else
+        bad "get.sh --download-only: $(tr '\n' ' ' < "$G/out.txt")"
+    fi
+    if [[ "$(grep -c . "$G/curl.log")" -ge 4 ]] && ! grep -q -v -e "--proto =https --proto-redir =https --tlsv1.2" "$G/curl.log"; then
+        ok "get.sh downloads over https only"
+    else
+        bad "get.sh: a curl call without the https-only options: $(cat "$G/curl.log")"
+    fi
+    rget --install --version 9.9.9 && grep -qx "TOOL-RAN in $D with: --install" "$G/out.txt" \
+        && ok "get.sh --install replaces its own copy and starts the tool with --install" \
+        || bad "get.sh --install: $(tr '\n' ' ' < "$G/out.txt")"
+    rget && grep -qx "TOOL-RAN in $D with: " "$G/out.txt" \
+        && ok "get.sh with no options starts a check-up" || bad "get.sh (no options): $(tr '\n' ' ' < "$G/out.txt")"
+    # Refused: wrong key, wrong namespace, tampered archive, a link in the
+    # archive, an unknown folder in the way, root. The copy in place stays.
+    echo old > "$D/.got-by-get-sh"
+    getrel "$G/k/other"
+    ! rget --download-only && grep -q "signature of release 9.9.9 is not good" "$G/out.txt" && g1=1
+    getrel; rm -f "$G/rel/v9.9.9/SHA256SUMS.sig"; ssh-keygen -q -Y sign -f "$G/k/key" -n file "$G/rel/v9.9.9/SHA256SUMS"
+    ! rget --download-only && grep -q "signature of release 9.9.9 is not good" "$G/out.txt" && g2=1
+    getrel; printf 'x' >> "$G/rel/v9.9.9/bazzite-sec-audit-9.9.9.tar.gz"
+    ! rget --download-only && grep -q "does not match its checksum" "$G/out.txt" && g3=1
+    ln -s /etc/shadow "$G/pkg/bazzite-sec-audit-9.9.9/shadow"; getrel; rm -f "$G/pkg/bazzite-sec-audit-9.9.9/shadow"
+    ! rget --download-only && grep -q "does not look right" "$G/out.txt" && g4=1
+    [[ "$(cat "$D/.got-by-get-sh")" == old ]] && g5=1
+    if [[ ${g1:-0}${g2:-0}${g3:-0}${g4:-0}${g5:-0} == 11111 ]]; then
+        ok "get.sh refuses a bad signature, checksum or archive and changes nothing"
+    else
+        bad "get.sh tamper checks: ${g1:-0}${g2:-0}${g3:-0}${g4:-0}${g5:-0} (want 11111)"
+    fi
+    getrel
+    rm -rf "$D"; mkdir "$D"; echo mine > "$D/notes"; chown -R "$U" "$D"
+    ! rget --download-only && grep -q "is not a copy made by this script" "$G/out.txt" && [[ "$(cat "$D/notes")" == mine ]] && g6=1
+    rm -rf "$D"; mkdir -p "$D/.git"; touch "$D/bazzite-sec-audit.sh" "$D/release-signers" "$D/my-change"; chown -R "$U" "$D"
+    rget --download-only && [[ -f "$D.git-clone/my-change" && -f "$D/.got-by-get-sh" ]] && grep -q "moved to $D.git-clone" "$G/out.txt" && g7=1
+    ! env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get.sh" --download-only > "$G/out.txt" 2>&1 \
+        && grep -q "not as root" "$G/out.txt" && g8=1
+    if [[ ${g6:-0}${g7:-0}${g8:-0} == 111 ]]; then
+        ok "get.sh keeps a folder it did not place, moves a git clone aside, refuses root"
+    else
+        bad "get.sh folder/root checks: ${g6:-0}${g7:-0}${g8:-0} (want 111)"
+    fi
+    # An archive with a ".." member is refused, though signed; nothing is changed.
+    rm -rf "$D" "$D.git-clone"; getrel; rget --download-only; echo old > "$D/.got-by-get-sh"
+    python3 -I - "$G/rel/v9.9.9/bazzite-sec-audit-9.9.9.tar.gz" "$G/pkg" << 'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as t:
+    t.add(sys.argv[2] + "/bazzite-sec-audit-9.9.9", arcname="bazzite-sec-audit-9.9.9")
+    data = b"x\n"; m = tarfile.TarInfo("bazzite-sec-audit-9.9.9/../escaped"); m.size = len(data)
+    t.addfile(m, io.BytesIO(data))
+PY
+    signrel
+    ! rget --download-only && grep -q "does not look right" "$G/out.txt" && [[ ! -e "$G/home/escaped" && "$(cat "$D/.got-by-get-sh")" == old ]] && g9=1
+    # The new copy cannot be renamed into place (mv fails): the previous copy is put back, and no temporary folder is left.
+    getrel
+    printf '#!/bin/bash\nfor a in "$@"; do [[ "$a" == */src/bazzite-sec-audit-9.9.9 ]] && exit 1; done\nexec /usr/bin/mv "$@"\n' > "$G/bin/mv"; chmod 755 "$G/bin/mv"
+    ! rget --download-only && grep -q "The previous copy is back in place" "$G/out.txt" && [[ "$(cat "$D/.got-by-get-sh")" == old ]] \
+        && [[ -z "$(find "$G/home" -maxdepth 1 -name '.bazzite-sec-audit-get.*')" ]] && g10=1
+    rm -f "$G/bin/mv"
+    rget --download-only && [[ "$(cat "$D/.got-by-get-sh")" == 9.9.9 && -z "$(find "$G/home" -maxdepth 1 -name '.bazzite-sec-audit-get.*')" ]] && g11=1
+    if [[ ${g9:-0}${g10:-0}${g11:-0} == 111 ]]; then
+        ok "get.sh refuses a \"..\" member, and a failed replace keeps the previous copy"
+    else
+        bad "get.sh replace checks: ${g9:-0}${g10:-0}${g11:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
+    fi
+    # A home folder with a single quote in its name: placed, and the temporary folder is still cleaned up.
+    QH="$G/it's home"; mkdir -p "$QH"; chown "$U" "$QH"
+    if runuser -u "$U" -- env HOME="$QH" PATH="$G/bin:$PATH" bash "$G/get.sh" --download-only < /dev/null > "$G/out.txt" 2>&1 \
+       && [[ "$(cat "$QH/bazzite-sec-audit/.got-by-get-sh" 2>/dev/null)" == 9.9.9 && -z "$(find "$QH" -maxdepth 1 -name '.bazzite-sec-audit-get.*')" ]]; then
+        ok "get.sh works and cleans up in a home folder with a single quote in its name"
+    else
+        bad "get.sh in a home with a quote: $(tr '\n' ' ' < "$G/out.txt"); left: $(find "$QH" -maxdepth 1 | tr '\n' ' ')"
+    fi
+else
+    echo "  ssh-keygen is missing: the get.sh checks cannot run"
 fi
 
 echo
