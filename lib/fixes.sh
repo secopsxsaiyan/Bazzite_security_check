@@ -557,7 +557,7 @@ _recheck() {
         F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
         CHECK_NOTE=(); CHECK_NA=(); CHECK_SKIPPED=(); CHECK_FAILED=(); CHECK_ERRORS=()
-        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=()
+        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
         CURRENT_CHECK="$id"
         _run_isolated "$id" > /dev/null 2>&1
         if [[ -n "${CHECK_SKIPPED[$id]:-}" || "${CHECK_ERRORS[$id]:-0}" -gt 0 ]]; then

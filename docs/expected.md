@@ -108,3 +108,35 @@ From a second container on the same network: 8080 was refused and 8081
 connected. After `--remove-rich-rule` (the undo), 8080 connected again.
 
 A port blocked like this is not reachable for Security Check either: a rich rule of the zone in exactly that plain form (`rule port port="N" protocol="P" reject`, or `drop`, or with `priority="0"`) counts as closing it, unless a rule with a negative priority could let the port in first (`_fw_rich_rejects`). Anything more (a source, family, log, limit, another priority) does not count. Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
+
+## Who can reach a port
+
+firewalld gives a connection from an address that a zone is bound to (its
+`sources`, e.g. FedoraServer with 10.0.0.0/8 and 192.168.0.0/16) that zone,
+before the zone of the interface it came in on. For each listening port
+Security Check asks every such zone, then the interface's zone, and reads
+each zone's rules in firewalld's order (`_fw_port_verdict`): rich rules with
+a negative priority, reject and drop rules, what the zone allows (ports,
+services, protocols, accept rules), rules with a positive priority, the
+target. A rule limited to some addresses (a source, ipset, MAC or one
+family) does not decide for everyone: an accept of that kind makes the port
+"only from" those addresses. The interface's zone counts for devices on its
+own network only when they can get it: over IPv6 (the program listens on
+IPv6 and the interface has an IPv6 address) or from an IPv4 network of the
+interface that no source zone covers; otherwise only addresses behind a
+router get it.
+
+On a PC with FedoraServer bound to 10.0.0.0/8 and 192.168.0.0/16, wlp3s0 in
+FedoraWorkstation (1025-65535 open) on 10.10.69.0/24 without IPv6, and in
+FedoraServer port 3389 open and 9120 accepted only from 10.10.69.141 then
+rejected, the problem reads:
+
+```
+- 3389/tcp  xrdp (pid …)  on 0.0.0.0: from 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer'); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router
+- 9120/tcp  hermes (pid …)  on 0.0.0.0: only from 10.10.69.141, with an accept rule (zone 'FedoraServer', for 10.0.0.0/8, 192.168.0.0/16); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router
+```
+
+The fix closes 3389 in FedoraServer (its own entry) and with a reject rule
+in FedoraWorkstation, and 9120 only with a reject rule in
+FedoraWorkstation; the accept rule for 10.10.69.141 stays.
+
