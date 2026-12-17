@@ -229,6 +229,12 @@ Or use the Firewall settings app (firewall-config)." \
         "sharing?|The fix lists it and keeps it reachable from other devices if you tick it there." \
         "discovery?|The fix lists mDNS (ticked); leave it ticked to keep finding printers and other devices." \
         "game_server?|Ports you opened yourself stay ticked in the fix's list; anything you untick can no longer be reached by other players."
+    # Each zone with what it opens and the connections that use it: another
+    # range, service or connection counts again.
+    local -a zkeys=("${desc[@]}")
+    for z in "${bad_zones[@]}"; do zkeys+=("zone '${z}' services: $(_fw_zone_field "$z" services)"); done
+    for ifc in "${bad_ifaces[@]}"; do zkeys+=("connection ${ifc}"); done
+    finding_keep_key "${zkeys[@]}"
     return 0
 }
 
@@ -382,7 +388,8 @@ fix_firewall_zone() {
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         quads+=("${items[$i]}" "${items[$i]}" "${items[$((i + 1))]}" "${items[$((i + 2))]}")
     done
-    UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_NOTE=0 UI_CHOOSE_OK="Continue" \
+    # Remembered apart from the problem's own items (a list of its own).
+    UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_NOTE=0 UI_CHOOSE_OK="Continue" XP_LIST="what stays reachable" \
         expected_pick todo "Choose what other devices on your network may reach on this PC.
 Everything not ticked is blocked for incoming connections (this PC can still
 connect out to anything, and games and browsing are not affected).
@@ -608,25 +615,39 @@ _fw_rich_accepts() {
     return 1
 }
 
-# _fw_rich_rejects ZONE PORT PROTO — a reject or drop rich rule of ZONE
-# blocks PORT/PROTO from every source, for IPv4 and IPv6 (what the port fix
-# adds). firewalld applies it before the zone's ports, services and
-# protocols, so the port is closed whatever else the zone opens. A rule
-# limited to some sources, a family or a destination does not count.
+# _fw_rich_rejects ZONE PORT PROTO — a rich rule of ZONE blocks PORT/PROTO
+# from every source, for IPv4 and IPv6, before anything the zone allows.
+# Only the plain form counts, the one the port fix adds:
+#   rule port port="8080" protocol="tcp" reject      (or drop, or priority="0")
+# Anything more (a source, destination or family, a log, audit or limit, a
+# reject type, another priority) may leave the port open: such a rule does
+# not count. Nor does a plain one when a rule with a negative priority
+# (checked first) could let the port in.
 _fw_rich_rejects() {
-    local z="$1" port="$2" proto="$3" rule
-    while IFS= read -r rule; do
-        [[ "$rule" =~ (^|[[:space:]])(reject|drop)([[:space:]]|$) ]] || continue
-        [[ "$rule" == *source* || "$rule" == *destination* || "$rule" == *family=* ]] && continue
-        [[ "$rule" =~ port\ port=\"([0-9-]+)\"\ protocol=\"([a-z]+)\" ]] || continue
-        _ports_cover "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}" "$port" "$proto" && return 0
-    done < <(awk '
-        { line = $0; sub(/^[ \t]+/, "", line) }
+    local z="$1" port="$2" proto="$3" rule blocked=0
+    local plain='^rule( priority="0")? port port="([0-9]+(-[0-9]+)?)" protocol="(tcp|udp|sctp|dccp)" (reject|drop)$'
+    local early='^rule priority="-[0-9]+"'
+    local named='port port="([0-9]+(-[0-9]+)?)" protocol="([a-z]+)"'
+    local -a rules=()
+    mapfile -t rules < <(awk '
+        { line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line) }
         /^\t/ { if (in_rich && line != "") print line; next }
         { in_rich = (index(line, "rich rules:") == 1)
           if (in_rich) { v = line; sub(/^rich rules:[ \t]*/, "", v); if (v != "") print v } }' \
         <<< "${_FW_ZONE_ALL[$z]:-}" 2>/dev/null || true)
-    return 1
+    for rule in "${rules[@]}"; do
+        [[ "$rule" =~ $plain ]] || continue
+        _ports_cover "${BASH_REMATCH[2]}/${BASH_REMATCH[4]}" "$port" "$proto" && blocked=1
+    done
+    (( blocked )) || return 1
+    for rule in "${rules[@]}"; do
+        [[ "$rule" =~ $early ]] || continue
+        [[ "$rule" =~ $plain ]] && continue
+        # A rule checked before the reject that names no port, or this one.
+        [[ "$rule" =~ $named ]] || return 1
+        _ports_cover "${BASH_REMATCH[1]}/${BASH_REMATCH[3]}" "$port" "$proto" && return 1
+    done
+    return 0
 }
 
 # _fw_lets_in ZONE PORT PROTO — ZONE lets other devices reach PORT/PROTO: it
@@ -731,7 +752,12 @@ _proc_exe() {
 
 # _port_item PORT/PROTO PID NAME — a reachable port as an item of its
 # finding: the port and the program listening on it.
-_port_item() { printf '%s %s' "$1" "$(_proc_exe "$2" "$3")"; }
+# (No "|": it separates the fields of the fix, which gets the same key.)
+_port_item() {
+    local k
+    k="$1 $(_proc_exe "$2" "$3")"
+    printf '%s' "${k//|//}"
+}
 
 # _reject_zones PROTO ADDRESS PORT — the zones that let other devices reach
 # this socket through a range of ports (such as Fedora's 1025-65535) or a
