@@ -13,7 +13,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOL="$HERE/../bazzite-sec-audit.sh"
 [[ $EUID -eq 0 ]] || { echo "run as root (in a throwaway container)"; exit 1; }
-for t in script runuser useradd python3; do
+for t in script runuser useradd python3 gpg; do
     command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }
 done
 
@@ -583,6 +583,15 @@ echo "== 5. every fix builds valid shell commands"
     run fix_clamav_defs masked-runtime
     run fix_clamav_defs enabled-runtime
     run fix_clamav_custom_off "https://a.example/x.ndb" "http://b.example/p/key123/y.hdb"
+    run fix_clamav_install clamav clamav-freshclam clamd
+    run fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav
+    run fix_clamd_setup 1 0 1 masked-runtime 1 /var/lib/clamav
+    run fix_clamd_setup 0 1 0 enabled 1 /var/lib/clamav
+    run fix_clamd_group "$U" virusgroup 0
+    run fix_clamui_helper 0.6.2 x86_64
+    run fix_clamui_helper 0.6.2 aarch64 clamui-privileged-helper-0.6.1-1.aarch64
+    run fix_clamav_extra_on "${_CLAMAV_EXTRA_URLS[@]}"
+    run fix_clamav_extra_off /var/lib/clamav "${_CLAMAV_EXTRA_URLS[@]}"
 ) > "$W/fix5.out" 2>&1
 n_ok=$(grep -c '^OK ' "$W/fix5.out" || true)
 if grep -q '^BAD ' "$W/fix5.out"; then bad "invalid fix commands:"; grep -A8 '^BAD ' "$W/fix5.out"
@@ -623,22 +632,22 @@ echo "== 5b. the malware scan and ClamAV's setup"
     # clam_sum FILES [ERRORS] [INFECTED] — clamscan's summary as clamscan 1.4.6 prints it.
     clam_sum() { printf '\n----------- SCAN SUMMARY -----------\nKnown viruses: 8708930\nEngine version: 1.4.6\nScanned directories: 9\nScanned files: %s\nInfected files: %s\n%bData scanned: 1.00 MB\nData read: 1.00 MB (ratio 1.00:1)\nTime: 2.000 sec (0 m 2 s)\n' "$1" "${3:-0}" "${2:+Total errors: $2\n}"; }
 
-    # ClamUI without the system's ClamAV: ClamUI cannot scan; the fix layers both packages.
+    # ClamUI without the system's ClamAV: ClamUI cannot scan; the fix layers the packages (clamd too) in one go.
     HAVE=""; FLATPAKS="io.github.linx_systems.ClamUI"; defs; case_
     [[ "${F_SEV[0]:-}" == medium && "${F_TITLE[0]}" == "ClamUI is installed, but ClamAV is not set up on the system" \
-       && "${F_FIX[0]}" == "fix_clamav_install clamav clamav-freshclam" && "${F_WARN[0]}" == "downloads|"*$'\n'"needs a reboot|"* \
+       && "${F_FIX[0]}" == "fix_clamav_install clamav clamav-freshclam clamd" && "${F_WARN[0]}" == "downloads|"*$'\n'"needs a reboot|"* \
        && "${F_MANUAL[0]##*$'\n'}" == "# "* && -z "$(bash -n <<< "${F_MANUAL[0]}" 2>&1)" ]] \
        && [[ ${#F_SEV[@]} -eq 1 && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" && "$(scans)" -eq 0 ]] && echo "clamui-without-clamav-offers-the-setup"
     # ... and not again while the layered packages wait for the restart (the image is staged) ...
-    RPMOSTREE_JSON='{"deployments":[{"staged":true,"booted":false,"requested-packages":["clamav","clamav-freshclam"]},{"booted":true}]}'; case_
+    RPMOSTREE_JSON='{"deployments":[{"staged":true,"booted":false,"requested-packages":["clamav","clamav-freshclam","clamd"]},{"booted":true}]}'; case_
     [[ ${#F_SEV[@]} -eq 0 && "${CHECK_SKIPPED[check_deep_malware]:-}" == *"waits for a restart"* \
        && "${CHECK_NOTE[check_deep_malware]:-}" == *"waiting for the restart: clamav clamav-freshclam"* ]] && echo "clamav-waiting-for-restart-is-not-offered-again"
     # ... but an older image to roll back to, which still lists them, is not a restart that waits.
     RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]},{"booted":false,"requested-packages":["clamav","clamav-freshclam"]}]}'; case_
-    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav clamav-freshclam" && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" ]] && echo "rollback-image-is-not-a-pending-restart"
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav clamav-freshclam clamd" && "${CHECK_SKIPPED[check_deep_malware]:-}" == "ClamAV is not installed" ]] && echo "rollback-image-is-not-a-pending-restart"
     # Only what the waiting image lacks is offered.
     RPMOSTREE_JSON='{"deployments":[{"staged":true,"requested-packages":["clamav"]},{"booted":true}]}'; case_
-    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav-freshclam" && "${CHECK_NOTE[check_deep_malware]:-}" == *"restart: clamav" \
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamav-freshclam clamd" && "${CHECK_NOTE[check_deep_malware]:-}" == *"restart: clamav" \
        && "${CHECK_SKIPPED[check_deep_malware]:-}" == *"waits for a restart"* ]] && echo "only-the-missing-package-is-offered"
     RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
     # Nothing at all, no ClamUI: an optional note with the same fix; ClamTk alone needs nothing.
@@ -976,6 +985,206 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$W/clam-fix.sh" > "$W/clam-fix.out" 2>&1; rc=$?
     [[ $rc -eq 0 && "$(cat "$CF")" == "# Turned off by Security Check"* ]] && grep -q "did not restart" "$W/clam-fix.out" && echo "restart-failure-keeps-the-change"
     PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$W/clam-fix.undo" > /dev/null 2>&1 && echo "undo-restart-failure-keeps-the-restore"
+    # ClamUI's setup: clamd, its helper, the extra signatures (Settings).
+    RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
+    printf 'DatabaseMirror database.clamav.net\n' > "$CR/etc/freshclam.conf"
+    FCLOG=""; SCAN_OUT="$(clam_sum 10)"; SCAN_RC=0; SVC=enabled; defs 0
+    CV=0.6.2; HV=""; CLAMD_SVC=disabled; CLAMD_ACTIVE=0; REACH=1
+    _clamui_version() { printf '%s' "$CV"; }
+    _clamui_arch() { printf 'x86_64'; }
+    _clamui_helper_rpm() { [[ -n "$HV" ]] && printf '%s clamui-privileged-helper-%s-1.x86_64' "$HV" "$HV"; return 0; }
+    _unit_state() { case "$1" in clamd@scan.service) printf '%s' "$CLAMD_SVC" ;; clamav-clamonacc.service) printf 'disabled' ;; *) printf '%s' "$SVC" ;; esac; }
+    _unit_active() { [[ "$1" == clamd@scan.service && "$CLAMD_ACTIVE" -eq 1 ]]; }
+    _as_user() {
+        local who="$1"; shift
+        case "$1" in
+            xdg-user-dir) printf '%s' "$UH" ;;
+            test) [[ -n "$REACH" ]] ;;
+            timeout) printf '%s %s\n' "$who" "$*" >> "$W/clam-scans"; printf '%s' "$SCAN_OUT"; return "$SCAN_RC" ;;
+        esac
+    }
+    # fi_ TITLE — the index of the first finding whose title starts with TITLE (99: none).
+    fi_() { local i; for i in "${!F_TITLE[@]}"; do [[ "${F_TITLE[i]}" == "$1"* ]] && { echo "$i"; return 0; }; done; echo 99; }
+    # ClamUI with the system's clamscan and freshclam, without clamd: clamd alone is offered, and the helper.
+    FLATPAKS="io.github.linx_systems.ClamUI"; HAVE="clamscan freshclam"; case_
+    [[ "${F_FIX[0]:-}" == "fix_clamav_install clamd" && "${F_SEV[0]}" == info && "${F_TITLE[0]}" == *"clamd is not installed" \
+       && "${F_MANUAL[0]}" == *"it offers to start clamd for ClamUI." ]] && echo "clamui-offers-clamd"
+    i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64" && "${F_SEV[i]}" == info && "${F_WARN[i]}" == *"needs a reboot|"* \
+       && "${F_MANUAL[i]}" == *"VALIDSIG"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "missing-helper-is-offered"
+    # ... not while it waits for the restart, and not without ClamUI's version.
+    RPMOSTREE_JSON='{"deployments":[{"staged":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-1.x86_64"]},{"booted":true}]}'; case_
+    [[ "$(fi_ "ClamUI's helper")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"waiting for the restart: clamui-privileged-helper-0.6.2-1.x86_64"* ]] && echo "pending-helper-not-offered"
+    RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'; CV=""; case_
+    [[ "$(fi_ "ClamUI's helper")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"ClamUI's version could not be read"* ]] && echo "helper-needs-clamui-version"
+    CV=0.6.2
+    # An older helper layered from a file: a note, and an update in its place.
+    mkdir -p "$CR/usr/bin"; : > "$CR/usr/bin/clamui-apply-preferences"; HV=0.6.1
+    RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[],"requested-local-packages":["clamui-privileged-helper-0.6.1-1.x86_64"]}]}'; case_
+    i=$(fi_ "ClamUI's helper (0.6.1)")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64 clamui-privileged-helper-0.6.1-1.x86_64" \
+       && "${CHECK_NOTE[check_deep_malware]:-}" == *"ClamUI's helper is version 0.6.1, ClamUI 0.6.2"* ]] && echo "helper-mismatch-offers-update"
+    HV=0.6.2; case_
+    [[ "$(fi_ "ClamUI's helper")" -eq 99 ]] && echo "matching-helper-is-fine"
+    RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
+
+    # clamd installed: Fedora's scan.conf has the LocalSocket line twice, both off.
+    HAVE="clamscan freshclam clamd"; mkdir -p "$CR/etc/clamd.d" "$CR/run/clamd.scan"
+    printf '##\n#Example\n# Path to a local socket file the daemon will listen on.\n#LocalSocket /run/clamd.scan/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$CR/etc/clamd.d/scan.conf"
+    case_
+    i=$(fi_ "ClamUI cannot use clamd")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav" && "${F_SEV[i]}" == info \
+       && "${F_AFTER[i]}" == "LocalSocket /run/clamd.scan/clamd.sock; clamd@scan.service on and running; freshclam tells clamd about new definitions" \
+       && "${F_WARN[i]}" == "uses memory|"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" && "$(scans)" -eq 1 ]] && echo "clamd-not-set-up-found"
+    # ... also while the definitions are missing (its fix comes after theirs and checks for them).
+    defs; case_
+    [[ "$(fi_ "ClamAV has no virus definitions")" -lt "$(fi_ "ClamUI cannot use clamd")" && "$(fi_ "ClamUI cannot use clamd")" -ne 99 ]] && echo "clamd-offered-after-definitions"
+    defs 0
+    # Running, its socket there, reachable: notes only; no NotifyClamd yet: a finding that only adds it.
+    printf '#LocalSocket /run/clamd.scan/clamd.sock\nLocalSocket /run/clamd.scan/clamd.sock\n' > "$CR/etc/clamd.d/scan.conf"
+    rm -f "$CR/run/clamd.scan/clamd.sock"; python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$CR/run/clamd.scan/clamd.sock"
+    CLAMD_SVC=enabled; CLAMD_ACTIVE=1; case_
+    i=$(fi_ "freshclam does not tell clamd")
+    [[ "$(fi_ "ClamUI cannot")" -eq 99 && $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 0 1 0 enabled 1 /var/lib/clamav" \
+       && "${CHECK_NOTE[check_deep_malware]:-}" == *"clamd runs (clamd@scan.service, socket /run/clamd.scan/clamd.sock)"* \
+       && "${CHECK_NOTE[check_deep_malware]:-}" == *"On-access scanning (clamav-clamonacc.service) is off"* ]] && echo "clamd-running-notify-offered"
+    printf 'NotifyClamd /etc/clamd.d/scan.conf\n' >> "$CR/etc/freshclam.conf"; case_
+    [[ "$(fi_ "freshclam does not tell clamd")" -eq 99 && "$(fi_ "ClamUI cannot")" -eq 99 ]] && echo "clamd-all-set"
+    # The desktop user cannot open the socket: its folder belongs to clamd's group.
+    getent group virusgroup > /dev/null || groupadd -r virusgroup
+    chgrp virusgroup "$CR/run/clamd.scan"; REACH=""; case_
+    i=$(fi_ "ClamUI cannot reach clamd")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_group ${U} virusgroup 0" && "${F_WARN[i]}" == "log in again|"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-group-offered"
+    chgrp root "$CR/run/clamd.scan"; case_
+    [[ "$(fi_ "ClamUI cannot reach clamd")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"${U} cannot open clamd's socket"* ]] && echo "clamd-other-group-only-a-note"
+    REACH=1
+    # Stopped with its socket on: offered again, without touching scan.conf.
+    CLAMD_ACTIVE=0; case_
+    [[ "${F_FIX[$(fi_ "ClamUI cannot use clamd")]:-}" == "fix_clamd_setup 0 0 1 enabled 0 /var/lib/clamav" ]] && echo "clamd-stopped-only-started"
+    CLAMD_ACTIVE=1; rm -f "$CR/run/clamd.scan/clamd.sock"
+
+    # The clamd fix, run on copies: only the first "#LocalSocket" line is turned on, NotifyClamd is added once, undo puts all back.
+    apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
+    printf '#!/bin/bash\necho "systemctl $*" >> "%s"\n' "$W/clam-fix.log" > "$W/clam-bin/systemctl"
+    STATE_DIR="$W/clam-state"; RUN_ID=t5c; CURRENT_FINDING=0
+    SC="$W/clamd-scan.conf"; FC2="$W/clamd-fc.conf"; DB2="$W/clamd-db"; mkdir -p "$DB2"; rm -f "$DB2"/*
+    printf '#Example\n# Path to a local socket file\n#LocalSocket /run/clamd.scan/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$SC"
+    printf 'DatabaseMirror database.clamav.net\n#NotifyClamd /path/to/clamd.conf\n' > "$FC2"
+    cp "$SC" "$SC.orig"; cp "$FC2" "$FC2.orig"
+    mkdir -p "$STATE_DIR/backups/$RUN_ID/f0$(dirname "$SC")"
+    cfix() { : > "$W/clam-fix.log"; PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$1" > "$W/clam-fix.out" 2>&1; }
+    fix_clamd_setup 1 1 1 disabled 0 "$DB2"
+    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 1 && -z "$(cat "$W/clam-fix.log")" ]] && cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" && grep -q "Nothing was changed" "$W/clam-fix.out" && echo "clamd-fix-waits-for-definitions"
+    echo x > "$DB2/main.cvd"; echo x > "$DB2/daily.cld"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(sed -n 3p "$SC")" == "LocalSocket /run/clamd.scan/clamd.sock" && "$(sed -n 4p "$SC")" == "#LocalSocket /run/clamd.scan/clamd.sock" \
+       && "$(sed -n 1p "$SC")" == "#Example" && "$(wc -l < "$SC")" -eq 5 \
+       && "$(sed -n 2p "$FC2")" == "#NotifyClamd /path/to/clamd.conf" && "$(sed -n 3p "$FC2")" == "# Added by Security Check: tell clamd when new virus definitions arrive" \
+       && "$(sed -n 4p "$FC2")" == "NotifyClamd $SC" && "$(wc -l < "$FC2")" -eq 4 \
+       && "$(tr '\n' '|' < "$W/clam-fix.log")" == "systemctl enable clamd@scan.service|systemctl restart clamd@scan.service|systemctl try-restart clamav-freshclam.service|" ]] && echo "clamd-fix-one-socket-line-and-notify"
+    cfix "$W/clam-fix.undo"
+    cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" \
+        && [[ "$(tr '\n' '|' < "$W/clam-fix.log")" == "systemctl disable clamd@scan.service|systemctl stop clamd@scan.service|systemctl try-restart clamav-freshclam.service|" ]] && echo "clamd-fix-undo"
+    # Run twice: nothing is added the second time.
+    cfix "$W/clam-fix.sh"; cp "$SC" "$SC.after"; cp "$FC2" "$FC2.after"; cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(grep -c '^LocalSocket' "$SC")" -eq 1 && "$(grep -c '^NotifyClamd' "$FC2")" -eq 1 ]] && cmp -s "$SC" "$SC.after" && cmp -s "$FC2" "$FC2.after" && echo "clamd-fix-twice-changes-nothing"
+    # A freshclam.conf without a line break at its end gets one before the new lines.
+    printf 'DatabaseMirror database.clamav.net' > "$FC2"; cfix "$W/clam-fix.sh"
+    [[ "$(sed -n 1p "$FC2")" == "DatabaseMirror database.clamav.net" && "$(sed -n 3p "$FC2")" == "NotifyClamd $SC" ]] && echo "notify-after-a-last-line-without-break"
+
+    # The helper fix, run with the real gpg against a test key; curl, rpm and rpm-ostree are stubs.
+    GH="$W/gpg-test"; rm -rf "$GH"; mkdir -m 700 "$GH"; REL="$W/rel"; mkdir -p "$REL" "$W/fixtmp" "$W/helper-bin"
+    HR=clamui-privileged-helper-0.6.2-1.x86_64.rpm
+    gpg --batch --homedir "$GH" --pinentry-mode loopback --passphrase '' --quick-gen-key 'Test Signer <t@example.invalid>' ed25519 sign never > /dev/null 2>&1
+    TFPR=$(gpg --batch --homedir "$GH" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    gpg --batch --homedir "$GH" --armor --export "$TFPR" > "$W/test-key.asc" 2>/dev/null
+    hsign() { printf 'fake rpm\n' > "$REL/$HR"; rm -f "$REL/$HR.asc"
+              gpg --batch --homedir "$GH" --pinentry-mode loopback --passphrase '' --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR" 2>/dev/null
+              (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS); }
+    printf '#!/bin/bash\nout=""; u=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; *) u=$1 ;; esac; shift; done\necho "curl ${u}" >> "%s"\ncp -- "%s/${u##*/}" "$out"\n' "$W/helper.log" "$REL" > "$W/helper-bin/curl"
+    printf '#!/bin/bash\nprintf "%%s" "${RPM_SAYS:-clamui-privileged-helper 0.6.2}"\n' > "$W/helper-bin/rpm"
+    printf '#!/bin/bash\nif [ "$1" = status ]; then printf "%%s" "${RO_STATUS:-}"; exit 0; fi\necho "rpm-ostree $*" >> "%s"\n' "$W/helper.log" > "$W/helper-bin/rpm-ostree"
+    chmod 755 "$W/helper-bin/curl" "$W/helper-bin/rpm" "$W/helper-bin/rpm-ostree"
+    hrun() { : > "$W/helper.log"; fix_clamui_helper 0.6.2 x86_64 "${1:-}"
+             TMPDIR="$W/fixtmp" PATH="$W/helper-bin:$PATH" bash -c 'set -euo pipefail; umask 022; source "$1"' _ "$W/clam-fix.sh" > "$W/helper.out" 2>&1; }
+    _CLAMUI_KEY="$W/test-key.asc"; _CLAMUI_KEY_FPR="$TFPR"; hsign
+    hrun; rc=$?
+    [[ $rc -eq 0 && -n "$TFPR" && "$(grep -c '^curl https://github.com/linx-systems/clamui/releases/download/v0.6.2/' "$W/helper.log")" -eq 3 \
+       && "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree install $W/fixtmp/"*"/$HR" && -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-good-signature-layered" || cat "$W/helper.out"
+    grep -q -- '--apply-live' "$W/clam-fix.sh" || echo "helper-never-applied-live"
+    hrun clamui-privileged-helper-0.6.1-1.x86_64
+    [[ "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree install --uninstall=clamui-privileged-helper-0.6.1-1.x86_64 $W/fixtmp/"*"/$HR" ]] && echo "helper-update-replaces-the-old"
+    # Undo removes only what this fix layered (a failed fix layered nothing).
+    : > "$W/helper.log"; RO_STATUS='{"deployments":[]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
+    r1=$(cat "$W/helper.log")
+    RO_STATUS='{"deployments":[{"requested-local-packages":["clamui-privileged-helper-0.6.2-1.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
+    [[ -z "$r1" && "$(cat "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-1.x86_64" ]] && echo "helper-undo-only-when-layered"
+    # Refused, nothing layered: a key that is not the pinned one ...
+    _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not the expected one" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-wrong-key-refused"
+    # ... ClamUI's real key (shipped, with the pinned fingerprint) against a signature by another key ...
+    _CLAMUI_KEY="$HERE/../lib/keys/clamui-signing-key.asc"; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "signature of $HR is not good" "$W/helper.out" && echo "helper-other-signer-refused"
+    [[ "$(gpg --batch --show-keys --with-colons "$_CLAMUI_KEY" 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }')" == 037273A518BE90BA6EA27B3CDEF2A3E473DE1E26 ]] && echo "shipped-key-is-the-pinned-one"
+    _CLAMUI_KEY="$W/test-key.asc"; _CLAMUI_KEY_FPR="$TFPR"
+    # ... a file changed after signing (with a matching checksum) ...
+    hsign; printf 'x' >> "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS); hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not good" "$W/helper.out" && echo "helper-changed-file-refused"
+    # ... a checksum that does not match ...
+    hsign; sed -i "1s/^[0-9a-f]*/$(printf '0%.0s' {1..64})/" "$REL/SHA256SUMS"; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "does not match its checksum" "$W/helper.out" && echo "helper-checksum-refused"
+    # ... another package, and a download that fails.
+    hsign; RPM_SAYS="something-else 0.6.2" hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not ClamUI's helper 0.6.2" "$W/helper.out" && echo "helper-other-package-refused"
+    rm -f "$REL/$HR.asc"; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "Could not download" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-failed-download-refused"
+
+    # Extra signatures: off by default; on, the sources not listed already are offered in one block.
+    rm -f "$CR/etc/clamd.d/scan.conf"; HAVE="clamscan freshclam"; FLATPAKS=""
+    OWN="https://mirror.seichter.de/sanesecurity/phish.ndb"
+    printf 'DatabaseMirror database.clamav.net\nDatabaseCustomURL %s\n' "$OWN" > "$CR/etc/freshclam.conf"; cp "$CR/etc/freshclam.conf" "$W/extra.orig"
+    for u in "${_CLAMAV_EXTRA_URLS[@]}"; do echo x > "$CR/var/lib/clamav/$(_clamav_custom_file "$u")"; done
+    CLAMAV_EXTRA_SIGS=0; case_
+    [[ "$(fi_ "Extra virus signatures")" -eq 99 ]] && echo "extra-sigs-off-by-default"
+    CLAMAV_EXTRA_SIGS=1; case_
+    add=(); for u in "${_CLAMAV_EXTRA_URLS[@]}"; do [[ "$u" == "$OWN" ]] || add+=("$u"); done
+    i=$(fi_ "Extra virus signatures are turned on")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_on ${add[*]}" && ${#add[@]} -eq 7 && "${F_SEV[i]}" == info && "${F_DETAIL[i]}" == *"without a formal licence"* ]] && echo "extra-sigs-on-offered"
+    XF="$W/extra-fc.conf"; cp "$W/extra.orig" "$XF"
+    fix_clamav_extra_on "${add[@]}"
+    sed -i "s|/etc/freshclam.conf|$XF|g" "$W/clam-fix.sh" "$W/clam-fix.undo"; cp "$W/clam-fix.sh" "$W/extra-on.sh"; cp "$W/clam-fix.undo" "$W/extra-on.undo"
+    cfix "$W/extra-on.sh"; rc=$?
+    [[ $rc -eq 0 && "$(sed -n 3p "$XF")" == "$_CLAMAV_EXTRA_BEGIN" && "$(sed -n 4p "$XF")" == "DatabaseCustomURL https://mirror.seichter.de/sanesecurity/sigwhitelist.ign2" \
+       && "$(tail -n 2 "$XF" | head -n 1)" == "DatabaseCustomURL https://sigs.interserver.net/interserver256.hdb" && "$(tail -n 1 "$XF")" == "$_CLAMAV_EXTRA_END" \
+       && "$(grep -c "^DatabaseCustomURL $OWN$" "$XF")" -eq 1 && "$(wc -l < "$XF")" -eq 11 && "$(cat "$W/clam-fix.log")" == "systemctl try-restart clamav-freshclam.service" ]] && echo "extra-sigs-block-added"
+    cp "$XF" "$W/extra.on"; cfix "$W/extra-on.sh"; rc=$?
+    [[ $rc -eq 3 ]] && cmp -s "$XF" "$W/extra.on" && echo "extra-sigs-added-once"
+    # Set up and on: a note; freshclam's check of extra sources still works with the block.
+    cp "$XF" "$CR/etc/freshclam.conf"; case_
+    [[ "$(fi_ "Extra virus signatures")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures (third-party, turned on in Settings): 7 list(s)"* ]] && echo "extra-sigs-on-and-set-up"
+    FCLOG="WARNING: downloadFile: Unexpected response (410) from https://sigs.interserver.net/interserver256.hdb"; case_
+    [[ "${F_FIX[0]:-}" == "fix_clamav_custom_off https://sigs.interserver.net/interserver256.hdb" ]] && echo "custom-check-reads-the-block"
+    FCLOG=""
+    # Off again: a fix takes the block out and deletes its files (not those of the user's own line).
+    CLAMAV_EXTRA_SIGS=0; case_
+    i=$(fi_ "Extra virus signatures are turned off")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_off /var/lib/clamav ${add[*]}" ]] && echo "extra-sigs-off-offered"
+    XDB="$W/extra-db"; mkdir -p "$XDB"; for u in "${_CLAMAV_EXTRA_URLS[@]}"; do echo x > "$XDB/$(_clamav_custom_file "$u")"; done; echo x > "$XDB/main.cvd"
+    fix_clamav_extra_off "$XDB" "${add[@]}"
+    sed -i "s|/etc/freshclam.conf|$XF|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(ls "$XDB" | tr '\n' ' ')" == "main.cvd phish.ndb " ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-block-taken-out"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 3 ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-taken-out-once"
+    cfix "$W/clam-fix.undo"
+    cmp -s "$XF" "$W/extra.on" && echo "extra-sigs-off-undo"
+    cfix "$W/extra-on.undo"
+    cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-on-undo"
+    # A block without its end line is left alone.
+    { cat "$W/extra.orig"; printf '%s\nDatabaseCustomURL https://x.example/a.ndb\n' "$_CLAMAV_EXTRA_BEGIN"; } > "$CR/etc/freshclam.conf"; case_
+    [[ "$(fi_ "Extra virus signatures")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"have lost their end line"* ]] && echo "extra-sigs-damaged-block-left-alone"
 ) > "$W/clam.out" 2>&1
 for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-not-offered-again no-clamav-is-an-optional-fix \
          clamtk-alone-scans-without-setup clamtk-scans-while-clamui-is-not-set-up clamscan-without-freshclam no-definitions-offers-download \
@@ -999,7 +1208,18 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          scan-counts-from-the-real-summary no-error-trap-on-scan-results no-summary-is-not-nothing-found empty-output-is-not-nothing-found \
          no-file-scanned-is-a-skip unlisted-hit-is-a-finding engine-error-shown-at-exit-0 hit-without-summary-noted \
          stop-at-exit-0-is-not-nothing-found error-after-summary-is-not-a-stop stop-of-one-account-named \
-         file-engine-error-is-not-broken-definitions message-of-second-account-quoted; do
+         file-engine-error-is-not-broken-definitions message-of-second-account-quoted \
+         clamui-offers-clamd missing-helper-is-offered pending-helper-not-offered helper-needs-clamui-version \
+         helper-mismatch-offers-update matching-helper-is-fine clamd-not-set-up-found clamd-offered-after-definitions \
+         clamd-running-notify-offered clamd-all-set clamd-group-offered clamd-other-group-only-a-note clamd-stopped-only-started \
+         clamd-fix-waits-for-definitions clamd-fix-one-socket-line-and-notify clamd-fix-undo clamd-fix-twice-changes-nothing \
+         notify-after-a-last-line-without-break helper-good-signature-layered helper-never-applied-live \
+         helper-update-replaces-the-old helper-undo-only-when-layered helper-wrong-key-refused helper-other-signer-refused \
+         shipped-key-is-the-pinned-one helper-changed-file-refused helper-checksum-refused helper-other-package-refused \
+         helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
+         extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
+         extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
+         extra-sigs-damaged-block-left-alone; do
     expect "$W/clam.out" "$t" "$t"
 done
 
