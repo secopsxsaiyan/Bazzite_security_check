@@ -1090,6 +1090,16 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     : > "$W/grp.log"; IDG="$U wheel" PATH="$W/grp-bin:$PATH" bash "$W/clam-fix.undo"; r1=$?; l1=$(cat "$W/grp.log")
     IDG="$U wheel virusgroup" PATH="$W/grp-bin:$PATH" bash "$W/clam-fix.undo"; r2=$?
     [[ $r1 -eq 0 && -z "$l1" && $r2 -eq 0 && "$(cat "$W/grp.log")" == "gpasswd -d $U virusgroup" ]] && echo "group-undo-only-when-a-member"
+    # In the group already, but the socket still cannot be opened: another cause, reported without a usermod.
+    ig=$(declare -f _in_group); _in_group() { [[ "$2" == virusgroup ]]; }
+    FAKEGRP=virusgroup; REACH=""; case_
+    i=$(fi_ "ClamUI cannot reach clamd, although $U is in the group virusgroup")
+    [[ $i -ne 99 && -z "${F_FIX[i]}" && "${F_MANUAL[i]}" != *usermod* && "${F_DETAIL[i]}" == *"the group is not what"* \
+       && "$(fi_ "ClamUI cannot reach clamd: ")" -eq 99 && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-group-member-other-cause"
+    # The fix, run for an account that is in the group already: no usermod, and no undo that would take it out.
+    fix_clamd_group "$U" virusgroup 0
+    [[ "$(cat "$W/clam-fix.sh")" != *usermod* && -z "$(tr -d '\n' < "$W/clam-fix.undo")" ]] && echo "group-undo-never-removes-a-membership-it-did-not-add"
+    eval "$ig"; REACH=1; FAKEGRP=""
     # Stopped with its socket on: offered again, without touching scan.conf.
     CLAMD_ACTIVE=0; case_
     [[ "${F_FIX[$(fi_ "ClamUI cannot use clamd")]:-}" == "fix_clamd_setup 0 0 1 enabled 0 /var/lib/clamav" ]] && echo "clamd-stopped-only-started"
@@ -1318,7 +1328,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
          extra-sigs-damaged-block-left-alone keyed-lists-none-is-a-finding keyed-lists-one-is-a-note keyed-lists-both-is-a-note keyed-lists-malwarepatrol-is-only-named keyed-lists-told-by-host helper-offered-without-clamav \
-         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member \
+         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add \
          helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
     expect "$W/clam.out" "$t" "$t"
 done

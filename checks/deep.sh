@@ -865,12 +865,25 @@ rm -f -- \"\$tmp\""
         "$([[ $start -eq 1 ]] && echo "Starting clamd can take a minute: it loads all the virus definitions first. ClamUI uses it from its next scan (its scan backend \"auto\" picks clamd when it answers). On-access scanning (clamav-clamonacc.service) is not turned on.")"
 }
 
+# _in_group USER GROUP — USER is a member of GROUP (as id -nG lists it:
+# the account database, not the groups of a session already running).
+_in_group() {
+    [[ " $(id -nG -- "$1" 2>/dev/null) " == *" $2 "* ]]
+}
+
 # fix_clamd_group USER GROUP IN_ETC — let USER reach clamd's socket: add
 # USER to GROUP, which owns the socket's folder. On Fedora Atomic the
 # group is defined in /usr/lib/group only (IN_ETC 0), and usermod changes
-# /etc/group, so its line is copied there first.
+# /etc/group, so its line is copied there first. Undo takes USER out of
+# GROUP only when this fix adds it: a USER who is a member already when
+# the fix runs is left as it is, with no undo step.
 fix_clamd_group() {
     local u="$1" g="$2" in_etc="$3" script=""
+    if _in_group "$u" "$g"; then
+        apply_change "echo $(_q "${u} is in the group ${g} already: nothing to change.")" "" \
+            "${u} was in the group ${g} already, so nothing was changed. If ClamUI still cannot reach clamd, log out and in again."
+        return
+    fi
     [[ "$in_etc" -eq 1 ]] || script="grep -q $(_sq "^${g}:") /etc/group || getent group $(_q "$g") >> /etc/group"$'\n'
     script+="usermod -aG $(_q "$g") $(_q "$u")"
     apply_change "$script" "case \" \$(id -nG $(_q "$u") 2>/dev/null) \" in *$(_q " $g ")*) gpasswd -d $(_q "$u") $(_q "$g") || true ;; esac" \
@@ -879,7 +892,9 @@ fix_clamd_group() {
 
 # _clamd_reach_check SOCKET — the desktop user (who runs ClamUI) can open
 # clamd's socket. Fedora keeps it in a folder only clamd's group may
-# enter; the fix adds the user to that group (only a ClamAV group).
+# enter; the fix adds the user to that group (only a ClamAV group). A user
+# in that group already who still cannot open it has another cause (the
+# socket's or the folder's own permissions): reported, never a usermod.
 _clamd_reach_check() {
     local sock="$1" u="${DESKTOP_USER:-}" dir grp in_etc=0
     [[ -n "$u" ]] || return 0
@@ -890,6 +905,20 @@ _clamd_reach_check() {
         virusgroup|clamav|clamscan) ;;
         *) check_note "${u} cannot open clamd's socket ${sock}, so ClamUI scans with clamscan (see: ls -ld ${dir})"; return 0 ;;
     esac
+    if _in_group "$u" "$grp"; then
+        finding info "ClamUI cannot reach clamd, although ${u} is in the group ${grp}" \
+"clamd runs, and ${u} is in the group ${grp}, which owns the folder of its
+socket ${sock}. Still ${u} cannot open the socket, so the group is not what
+is missing: the socket or its folder does not let the group in (their
+permissions, or a clamd.conf that sets them). ClamUI scans with clamscan
+instead, which loads all the virus definitions again for every scan." \
+"# See who may open the folder and the socket:
+ls -ld ${dir} ${sock}
+# The folder needs the group's x, the socket the group's w. clamd sets the
+# socket's from LocalSocketGroup and LocalSocketMode in ${_CLAMD_CONF}.
+# If ${u} was added to ${grp} only lately, log out and in again first."
+        return 0
+    fi
     grep -q "^${grp}:" "$(_r /etc/group)" 2>/dev/null && in_etc=1
     finding info "ClamUI cannot reach clamd: ${u} is not in the group ${grp}" \
 "clamd runs, but its socket ${sock} is in a folder (${dir}) that only the
