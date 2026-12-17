@@ -264,9 +264,10 @@ Keep the ones you need; consider a Flatpak, Homebrew or Distrobox for the rest."
 "rpm-ostree uninstall PACKAGE ...   (then reboot)
 Alternatives: flatpak install, brew install, or distrobox create" \
             fix_layered_remove "${layered[@]}"
-        finding_change "layered: $(_join ', ' "${layered[@]}")" "the packages you tick are removed" \
+        finding_change "layered: $(_join ', ' "${layered[@]}")" "the packages not ticked as Expected are removed" \
             "$W_REBOOT" \
             "programs go away|Programs from removed packages are gone after the reboot. Install them as a Flatpak, with Homebrew or in a Distrobox if you still need them."
+        finding_keep_key "${layered[@]}"
     fi
     if (( removals + overrides > 0 )); then
         finding medium "${removals} removed and ${overrides} replaced base package(s)" \
@@ -280,7 +281,9 @@ rpm-ostree override reset PACKAGE    (or --all), then reboot"
     return 0
 }
 
-# fix_layered_remove PACKAGE... — let the user pick layered packages to remove.
+# fix_layered_remove PACKAGE... — remove the layered packages that are not
+# ticked as Expected (drivers, services that run and Security Check's own
+# window start ticked, as do packages marked Expected before).
 fix_layered_remove() {
     local -a items=() pick=()
     local p
@@ -306,10 +309,11 @@ fix_layered_remove() {
             steam*|sunshine*|tailscale*|*virt*|qemu*|docker*|podman*) risk=high; warn="Removing it stops the service or app it provides (games, streaming, VPN, VMs or containers)." ;;
         esac
         [[ -n "$running" ]] && { risk=high; warn="Running now: ${running% }. ${warn}"; }
-        items+=("$p" "$(ui_item "$p" "${sum:-layered on the system image}" "$risk" "$warn")" off)
+        items+=("$p" "$p" "$(ui_item "$p" "${sum:-layered on the system image}" "$risk" "$warn")" "$([[ $risk == high ]] && echo on || echo off)")
     done
-    mapfile -t pick < <(ui_checklist "Which layered packages do you want to remove?
-Leave a package unticked to keep it. Removal takes effect after a reboot." "${items[@]}") || return 1
+    UI_CHOOSE_TITLE="Which layered packages do you keep?" UI_CHOOSE_OK="Remove the others" \
+        expected_pick pick "Which layered packages do you keep?
+$(_expected_pick_text "is removed (after a reboot)")" "${items[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
     local q=""
     for p in "${pick[@]}"; do q+=" $(_q "$p")"; done

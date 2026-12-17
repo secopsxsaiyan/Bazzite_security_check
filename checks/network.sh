@@ -288,7 +288,7 @@ _fw_has_service() { firewall-cmd --get-services 2>/dev/null | tr ' ' '\n' | grep
 fix_firewall_zone() {
     local old_def="$1" zones_str="$2"
     shift 2
-    local -a ifaces=("$@") items=() pick=()
+    local -a ifaces=("$@") items=()
     local -A short=([dhcpv6-client]="DHCPv6" [mdns]="mDNS" [kdeconnect]="KDE Connect" [steam]="Steam Remote Play"
                     [sunshine]="Sunshine streaming" [ssh]="SSH" [samba]="Samba" [syncthing]="Syncthing" [localsend]="LocalSend")
     local kdc=0 steam=0 sun=0 sshd_on=0 smb=0 sync=0 lsend=0
@@ -343,7 +343,8 @@ fix_firewall_zone() {
     done
 
     # Other services listening right now that the current zone lets in.
-    while IFS=$'\t' read -r proto port proc; do
+    local lpid
+    while IFS=$'\t' read -r proto port proc lpid; do
         [[ -n "$port" ]] || continue
         key="${port}/${proto}"
         [[ -n "${done_ports[$key]:-}" ]] && continue
@@ -352,12 +353,12 @@ fix_firewall_zone() {
         for z in $zones_str; do
             open=$(_fw_zone_open "$z")
             if _ports_cover "$open" "$port" "$proto"; then
-                items+=("port:${key}" "Keep ${key} open for ${proc} (listening now - only if other devices must reach it)" off)
+                items+=("port:${key}" "Keep ${key} open for $(_proc_label "$proc" "$lpid") (listening now - only if other devices must reach it)" off)
                 short["port:${key}"]="${key} (${proc})"
                 break
             fi
         done
-    done < <(_listeners | awk -F'\t' '{print $1 "\t" $3 "\t" $4}')
+    done < <(_listeners | awk -F'\t' '{print $1 "\t" $3 "\t" $4 "\t" $5}')
 
     # Each item says what unticking it stops when this PC uses it.
     local fkey fst fwhy a2
@@ -375,19 +376,26 @@ fix_firewall_zone() {
             unknown) items[i + 1]=$(ui_item "${items[$((i + 1))]}" "" medium "Untick it only if you do not use ${FEATURE_NAME[$fkey]}${fwhy:+ (${fwhy})}.") ;;
         esac
     done
-    local chosen
-    chosen=$(UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_ALLOW_NONE=1 UI_CHOOSE_LOWONLY=0 UI_CHOOSE_NOTE=0 ui_checklist "Choose what other devices on your network may reach on this PC.
+    # A tick keeps the item reachable: it is Expected, and saved as such
+    # (ticked again the next time). Everything not ticked is blocked.
+    local -a quads=() todo=()
+    for (( i = 0; i < ${#items[@]}; i += 3 )); do
+        quads+=("${items[$i]}" "${items[$i]}" "${items[$((i + 1))]}" "${items[$((i + 2))]}")
+    done
+    UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_NOTE=0 UI_CHOOSE_OK="Continue" \
+        expected_pick todo "Choose what other devices on your network may reach on this PC.
 Everything not ticked is blocked for incoming connections (this PC can still
 connect out to anything, and games and browsing are not affected).
-Pre-selected from what is installed and how you said you use the PC." "${items[@]}") || return 1
-    mapfile -t pick <<< "$chosen"
+Pre-selected from what is installed, how you said you use the PC and what you
+ticked before. What you tick is remembered as Expected." "${quads[@]}" || return 1
 
     local -a add=() kept=() dropped=() missing=()
     local t n_add
-    local -A picked=()
-    # ui_checklist only returns tags it offered, and only the offered items
-    # below are looked up.
-    for t in "${pick[@]}"; do [[ -n "$t" ]] && picked["$t"]=1; done
+    local -A picked=() unpicked=()
+    for t in "${todo[@]}"; do [[ -n "$t" ]] && unpicked["$t"]=1; done
+    for (( i = 0; i < ${#items[@]}; i += 3 )); do
+        [[ -n "${unpicked[${items[$i]}]:-}" ]] || picked["${items[$i]}"]=1
+    done
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         t="${items[$i]}"
         if [[ -z "${picked[$t]:-}" ]]; then dropped+=("${short[$t]:-$t}"); continue; fi
@@ -620,6 +628,78 @@ _fw_open_besides() {
     _fw_rich_accepts "$z" "$port" "$proto"
 }
 
+# _proc_what PID — what a process is, when that can be told: "Flatpak app
+# ID", "container NAME" or "unit NAME.service" ("" when nothing is known).
+# Read from /proc as root: a Flatpak's sandbox has its own .flatpak-info,
+# a container and a systemd unit have their own cgroup.
+_proc_what() {
+    local pid="$1" cg app="" id="" name="" uid="" u="" unit
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    app=$(sed -n 's/^name=//p' "$(_r "/proc/${pid}/root/.flatpak-info")" 2>/dev/null | head -n1 || true)
+    cg=$(cat "$(_r "/proc/${pid}/cgroup")" 2>/dev/null || true)
+    if [[ -z "$app" && "$cg" =~ app-flatpak-([A-Za-z0-9._-]+)-[0-9]+\.scope ]]; then app="${BASH_REMATCH[1]}"; fi
+    app="${app//[^A-Za-z0-9._-]/}"
+    if [[ -n "$app" ]]; then printf 'Flatpak app %s' "$app"; return 0; fi
+    if [[ "$cg" =~ (docker|libpod)-([0-9a-f]{12,64})\.scope ]]; then
+        id="${BASH_REMATCH[2]}"
+        if [[ "${BASH_REMATCH[1]}" == docker ]]; then
+            _have docker && name=$(timeout 5 docker inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
+        elif _have podman; then
+            [[ "$cg" =~ user@([0-9]+)\.service ]] && uid="${BASH_REMATCH[1]}"
+            if [[ -n "$uid" && "$uid" != 0 ]]; then
+                u=$(getent passwd "$uid" 2>/dev/null | cut -d: -f1 || true)
+                [[ -n "$u" ]] && name=$(_as_user "$u" timeout 5 podman inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
+            else
+                name=$(timeout 5 podman inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
+            fi
+        fi
+        name="${name#/}"; name="${name//[^A-Za-z0-9_.-]/}"
+        printf 'container %s' "${name:-${id:0:12}}"
+        return 0
+    fi
+    unit=$(grep -oE '[A-Za-z0-9@:._-]+\.service' <<< "$cg" | grep -v '^user@[0-9]*\.service$' | tail -n1 || true)
+    [[ -n "$unit" ]] && printf 'unit %s' "$unit"
+    return 0
+}
+
+# _proc_label PROCESS PID — "PROCESS (pid PID, what it is)" for a port's
+# line; never a "|" (it separates the fix's fields).
+_proc_label() {
+    local what out
+    what=$(_proc_what "$2")
+    out="${1}${2:+ (pid ${2}${what:+, ${what}})}"
+    printf '%s' "${out//|//}"
+}
+
+# _reject_zones PROTO ADDRESS PORT — the zones that let other devices reach
+# this socket through a range of ports (such as Fedora's 1025-65535) or a
+# whole protocol, which removing a port entry cannot close: one per line.
+# Status 1 when there is none (or firewalld is not running). The fix blocks
+# the port there with a reject rich rule: firewalld checks a zone's reject
+# rules before the ports and services it allows.
+_reject_zones() {
+    local proto="$1" addr="$2" port="$3" z e p n=0 hit
+    _fw_running || return 1
+    [[ "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
+    while IFS= read -r z; do
+        [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        _fw_zone_load "$z"
+        hit=0
+        for e in $(_fw_zone_field "$z" ports); do
+            [[ "$e" =~ ^([0-9]+)-([0-9]+)/ ]] && (( BASH_REMATCH[2] > BASH_REMATCH[1] )) || continue
+            _ports_cover "$e" "$port" "$proto" && { hit=1; break; }
+        done
+        for p in $(_fw_zone_field "$z" protocols); do [[ "$p" == "$proto" ]] && hit=1; done
+        (( hit )) || continue
+        printf '%s\n' "$z"; n=$((n + 1))
+    done < <(_listener_zones "$addr")
+    (( n > 0 ))
+}
+
+# _reject_rule PORT/PROTO — the rich rule that blocks PORT/PROTO from other
+# devices (IPv4 and IPv6).
+_reject_rule() { printf 'rule port port="%s" protocol="%s" reject' "${1%/*}" "${1#*/}"; }
+
 # _closable_entries PROTO ADDRESS PORT — the "zone|port/proto" entries that
 # let other devices reach this socket. Status 1 when removing them would
 # not block it (see _fw_open_besides; wide ranges are the firewall zone
@@ -691,7 +771,7 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local proto addr port proc pid label entries
+    local proto addr port proc pid label entries what
     local -a exposed=() blocked=() known=() close=() manual=()
     local llmnr=0
     local -A seen=() close_seen=()
@@ -708,15 +788,24 @@ check_listening_services() {
             continue
         fi
         if _reachable "$proto" "$addr" "$port"; then
-            exposed+=("${port}/${proto}  ${proc}${pid:+ (pid ${pid})}  on ${addr}")
-            # The fix can close the firewall when the zone opens this port
-            # by itself; otherwise the person changes the program (manual).
+            what=$(_proc_label "$proc" "$pid")
+            exposed+=("${port}/${proto}  ${what}  on ${addr}")
+            # The fix removes the port from the firewall zone when the zone
+            # opens it by itself, and blocks it with a rule when the zone
+            # opens it with others (a range like 1025-65535); otherwise the
+            # person changes the program (manual).
+            local ent
             if entries=$(_closable_entries "$proto" "$addr" "$port"); then
-                local ent
                 while IFS= read -r ent; do
                     [[ -n "$ent" && -z "${close_seen[$ent]:-}" ]] || continue
                     close_seen["$ent"]=1
-                    close+=("${ent}|${proc}")
+                    close+=("${ent}|${what}|port")
+                done <<< "$entries"
+            elif entries=$(_reject_zones "$proto" "$addr" "$port"); then
+                while IFS= read -r ent; do
+                    [[ -n "$ent" && -z "${close_seen[${ent}|${port}/${proto}]:-}" ]] || continue
+                    close_seen["${ent}|${port}/${proto}"]=1
+                    close+=("${ent}|${port}/${proto}|${what}|reject")
                 done <<< "$entries"
             else
                 manual+=("${port}/${proto}")
@@ -747,9 +836,9 @@ or close the port in the firewall: firewall-cmd --permanent --zone=ZONE --remove
 then firewall-cmd --reload (see also the firewall finding)." \
             "${fixargs[@]}"
         if [[ ${#close[@]} -gt 0 && ${#manual[@]} -eq 0 ]]; then
-            after="blocked by the firewall; programs on this PC still reach them"
+            after="blocked by the firewall, except the ports you tick as Expected; programs on this PC still reach them"
         elif [[ ${#close[@]} -gt 0 ]]; then
-            after="firewall closes the ports it opens by itself; $(_join ', ' "${manual[@]}"): listen on 127.0.0.1 only (manual)"
+            after="firewall blocks the ports it can, except those you tick as Expected; $(_join ', ' "${manual[@]}"): listen on 127.0.0.1 only (manual)"
         else
             after="listening on 127.0.0.1 only, or blocked by the firewall (manual)"
         fi
@@ -775,7 +864,7 @@ then firewall-cmd --reload (see also the firewall finding)." \
     local s
     while IFS= read -r s; do
         [[ -n "$s" ]] || continue
-        stale+=("${s}|nothing listening now")
+        stale+=("${s}|nothing listening now|port")
         stale_desc+=("${s#*|} (zone '${s%%|*}')")
     done < <(_stale_port_entries)
     if [[ ${#stale[@]} -gt 0 ]]; then
@@ -844,33 +933,56 @@ _port_close_risk() {
     echo "low|A program you start on this port later is only reachable from this PC until you open it again.|on"
 }
 
-# fix_close_ports "ZONE|PORT/PROTO|WHAT"... — remove ports a firewall zone
-# opens by itself, now and permanently (the person unticks any to keep).
-# No reload: that would also drop other runtime-only changes.
+# fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW"... — block ports in the
+# firewall, now and permanently: HOW "port" removes a port the zone opens by
+# itself, "reject" adds a rich rule that blocks it where the zone opens it
+# with others (a range like 1025-65535). The person ticks the ports that are
+# Expected to stay open (those of a feature in use start ticked, as do
+# ports marked Expected before); every other port is blocked. No reload:
+# that would also drop other runtime-only changes.
 fix_close_ports() {
-    local -a items=() pick=()
-    local a z e what risk warn on
-    local -A by_tag=()
+    local -a items=() todo=()
+    local a z e what how risk warn on t
+    local -A how_of=()
     for a in "$@"; do
-        IFS='|' read -r z e what <<< "$a"
-        [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] && _fw_port_entry "$e" || continue
+        IFS='|' read -r z e what how <<< "$a"
+        [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        if [[ "$how" == reject ]]; then
+            [[ "$e" =~ ^[0-9]{1,5}/(tcp|udp)$ ]] || continue
+        else
+            _fw_port_entry "$e" || continue
+            how=port
+        fi
         IFS='|' read -r risk warn on <<< "$(_port_close_risk "$e")"
-        items+=("${z}|${e}" "$(ui_item "${e}" "zone '${z}' - ${what}$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")" "$risk" "$warn")" "$on")
-        by_tag["${z}|${e}"]="$z"
+        how_of["${z}|${e}"]="$how"
+        items+=("${z}|${e}" "$e" \
+            "$(ui_item "${e}" "${what} · zone '${z}'$([[ $how == reject ]] && printf ' · blocked with a firewall rule (the zone opens it in a range)')$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")" "$risk" "$warn")" \
+            "$([[ $risk == high ]] && echo on || echo off)")
     done
     [[ ${#items[@]} -gt 0 ]] || return 1
-    local chosen t
-    chosen=$(ui_checklist "Choose the ports to close in the firewall.
-Other devices on your network can then no longer connect to them; programs
-on this PC still can. Untick a port another device really needs." "${items[@]}") || return 1
-    mapfile -t pick <<< "$chosen"
+    UI_CHOOSE_TITLE="Which ports should other devices still reach?" UI_CHOOSE_OK="Block the others" \
+        expected_pick todo "Choose the ports other devices on your network should still reach.
+Other devices can no longer connect to a blocked port; programs on this PC
+still can.
+$(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
+    # Everything ticked: nothing to block (the ticks are saved).
+    [[ ${#todo[@]} -gt 0 ]] || return 1
 
-    local script="" undo="" perm rt qz qe
+    local script="" undo="" perm rt qz qe rule qr
     local -a closed=()
-    for t in "${pick[@]}"; do
-        [[ -n "$t" && -n "${by_tag[$t]:-}" ]] || continue
+    for t in "${todo[@]}"; do
+        [[ -n "$t" && -n "${how_of[$t]:-}" ]] || continue
         z="${t%%|*}"; e="${t#*|}"
         qz=$(_q "$z"); qe=$(_q "$e")
+        if [[ "${how_of[$t]}" == reject ]]; then
+            rule=$(_reject_rule "$e"); qr=$(_q "$rule")
+            firewall-cmd --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
+                || { script+="firewall-cmd --zone=${qz} --add-rich-rule=${qr}"$'\n'; undo+="firewall-cmd --zone=${qz} --remove-rich-rule=${qr}"$'\n'; }
+            firewall-cmd --permanent --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
+                || { script+="firewall-cmd --permanent --zone=${qz} --add-rich-rule=${qr}"$'\n'; undo+="firewall-cmd --permanent --zone=${qz} --remove-rich-rule=${qr}"$'\n'; }
+            closed+=("${e} (zone '${z}', blocked by a rule)")
+            continue
+        fi
         perm=0; rt=0
         firewall-cmd --permanent --zone="$z" --query-port="$e" >/dev/null 2>&1 && perm=1
         firewall-cmd --zone="$z" --query-port="$e" >/dev/null 2>&1 && rt=1
@@ -884,8 +996,8 @@ on this PC still can. Untick a port another device really needs." "${items[@]}")
         fi
         [[ $rt -eq 1 || $perm -eq 1 ]] && closed+=("${e} (zone '${z}')")
     done
-    [[ ${#closed[@]} -gt 0 ]] || return 1
-    CHANGE_AFTER="closed: $(_join ', ' "${closed[@]}")"
+    [[ -n "$script" ]] || return 1
+    CHANGE_AFTER="blocked: $(_join ', ' "${closed[@]}")"
     apply_change "${script%$'\n'}" "${undo%$'\n'}" \
         "Open a port again in the Firewall app (firewall-config), or undo this with --undo."
 }

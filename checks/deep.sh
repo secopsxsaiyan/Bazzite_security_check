@@ -60,25 +60,31 @@ Bazzite ships none there. They may come from a game installer, an AppImage
 extracted by hand or a tool you installed - or they can be a backdoor." \
 "Check where each came from; if not needed: sudo chmod u-s,g-s FILE" \
         "${fix[@]}"
-    finding_change "$(( ${#files[@]} + ${#odd[@]} )) SUID/SGID file(s) in /etc, /var or /opt" "the files you tick lose the SUID/SGID bit" \
+    finding_change "$(( ${#files[@]} + ${#odd[@]} )) SUID/SGID file(s) in /etc, /var or /opt" "the files not ticked as Expected lose the SUID/SGID bit" \
         "programs may break|A program that needs the bit (some game helpers, sandboxes, VPN clients) stops working until you undo it."
+    finding_keep_key "${files[@]}" "${odd[@]}"
     return 0
 }
 
+# fix_strip_suid MODE|PATH... — take the SUID/SGID bit from the files not
+# ticked as Expected (system tools and helpers that need it start ticked,
+# as do files marked Expected before).
 fix_strip_suid() {
     local -a list=() pick=()
     local e m p
     for e in "$@"; do
         IFS='|' read -r m p <<< "$e"
         if [[ "${p##*/}" =~ ^(passwd|sudo|su|pkexec|mount|umount|newgrp|chsh|chfn|gpasswd|fusermount3?|unix_chkpwd|ping|polkit-agent-helper-1|newuidmap|newgidmap|ssh-keysign)$ ]]; then
-            list+=("$e" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" off)
+            list+=("$e" "$p" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" on)
         elif [[ "$p" =~ [Ss]team|vpn|VPN|sandbox|chrome|chromium|electron|bwrap ]]; then
-            list+=("$e" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" off)
+            list+=("$e" "$p" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" on)
         else
-            list+=("$e" "$(ui_item "$p" "mode ${m}" medium "A program that needs the bit stops working until you undo this.")" off)
+            list+=("$e" "$p" "$(ui_item "$p" "mode ${m}" medium "A program that needs the bit stops working until you undo this.")" off)
         fi
     done
-    mapfile -t pick < <(ui_checklist "Remove the SUID/SGID bit from which files?" "${list[@]}") || return 1
+    UI_CHOOSE_TITLE="Which files keep the SUID/SGID bit?" UI_CHOOSE_OK="Remove it from the others" \
+        expected_pick pick "Which files keep the SUID/SGID bit?
+$(_expected_pick_text "loses the bit")" "${list[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
     local script="" undo="" u root=0
     local -a names=() byhand=()
@@ -142,7 +148,8 @@ If one of them is a script or config that something runs, that is a way to take
 over whatever runs it." \
 "chmod o-w FILE   (for each file above)" \
             "${fix[@]}"
-        finding_change "$(( ${#files[@]} + ${#odd[@]} )) file(s) writable by every account" "other accounts can no longer change them"
+        finding_change "$(( ${#files[@]} + ${#odd[@]} )) file(s) writable by every account" "other accounts can no longer change them (except files ticked as Expected)"
+        finding_keep_key "${files[@]}" "${odd[@]}"
     fi
     if [[ ${#dirs[@]} -gt 0 ]]; then
         finding low "${#dirs[@]} folder(s) anyone can write to without protection" \
@@ -150,14 +157,25 @@ over whatever runs it." \
 delete or replace files of other accounts in them:
 $(printf -- '- %s\n' "${dirs[@]}")" \
 "chmod o-w DIR  (or chmod +t DIR if it is meant to be shared, like /tmp)"
+        finding_keep_key "${dirs[@]}"
     fi
     return 0
 }
 
+# fix_remove_world_write OWNER|MODE|PATH... — take write access for every
+# account from the files not ticked as Expected.
 fix_remove_world_write() {
     local e u m p script="" undo="" root=0
-    local -a names=() byhand=()
+    local -a names=() byhand=() list=() pick=()
     for e in "$@"; do
+        IFS='|' read -r u m p <<< "$e"
+        list+=("$e" "$p" "$(ui_item "$p" "mode ${m}, owner ${u}" medium "A program that shares this file with other accounts on purpose can no longer let them change it.")" off)
+    done
+    UI_CHOOSE_TITLE="Which files may every account still change?" UI_CHOOSE_OK="Fix the others" \
+        expected_pick pick "Which files may every account still change?
+$(_expected_pick_text "can then only be changed by its owner")" "${list[@]}" || return 1
+    [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
+    for e in "${pick[@]}"; do
         IFS='|' read -r u m p <<< "$e"
         # As in fix_strip_suid: as the owner, or as root only on a path
         # that no other account can swap - now and when it is undone.

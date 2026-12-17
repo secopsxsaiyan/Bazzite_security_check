@@ -531,7 +531,9 @@ echo "== 5. every fix builds valid shell commands"
     detect_desktop_user
     RUN_ID="test"; RUN_LOG="$W/fix5.log"; STATE_DIR="$STATE"; UI_MODE="none"
     F_SEV=(medium); F_TITLE=(t); F_DETAIL=(d); F_MANUAL=(m); F_FIX=(x); F_STATE=(open); CURRENT_FINDING=0
-    ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+    # Nothing ticked: in an item list a tick means Expected (left as it is),
+    # so every item is fixed.
+    ui_checklist() { return 0; }
     ui_yesno() { return 1; }
     apply_change() {
         if bash -n <<< "$1" 2>"$W/err" && bash -n <<< "$2" 2>>"$W/err"; then
@@ -556,6 +558,7 @@ echo "== 5. every fix builds valid shell commands"
     run fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
     run fix_llmnr
     run fix_close_ports "devzone|3000/tcp|node" "devzone|8000/tcp|nothing listening now" "dev zone|1-65535/tcp|ignored"
+    run fix_close_ports "FedoraWorkstation|8080/tcp|node (pid 4242, unit dev.service)|reject"
     run fix_disable_units sshd.service sshd.socket
     run fix_ssh_dropin "PasswordAuthentication no" "KbdInteractiveAuthentication no"
     run fix_lock_account root
@@ -1098,7 +1101,7 @@ $(cat "$W/ssh-fix.sh")" 2>/dev/null && grep -qx 'PermitEmptyPasswords no' "$W/ss
     # answer to the SUID fix's list names a file it never listed, which
     # would end up in the stored undo step.
     UI_MODE=kde
-    _as_desktop_user() { printf '4777|/etc/shadow\n4755|/opt/game/helper\n'; }
+    _as_desktop_user() { printf '4777|/etc/shadow\n'; }
     apply_change() { printf '%s\n%s\n' "$1" "$2" > "$W/suid-fix.txt"; return 1; }
     fix_strip_suid "4755|/opt/game/helper"
     grep -q '/opt/game/helper' "$W/suid-fix.txt" && ! grep -q shadow "$W/suid-fix.txt" && echo "checklist-unoffered-dropped"
@@ -1114,7 +1117,7 @@ $(cat "$W/ssh-fix.sh")" 2>/dev/null && grep -qx 'PermitEmptyPasswords no' "$W/ss
     REGULAR_USERS=("$U" nokeyuser); USE_SSH=1; CURRENT_CHECK=check_ssh_server
     : > "$W/calls.log"
     check_ssh_server
-    grep -q 'over SSH after this fix): nokeyuser.' < <(printf '%s\n' "${F_DETAIL[@]}") && echo "nokey-listed"
+    printf '%s\n' "${F_DETAIL[@]}" | grep -q 'over SSH after this fix): nokeyuser.' && echo "nokey-listed"
     grep -q 'journalctl -t sshd -t sshd-session' "$W/calls.log" && echo "ssh-log-by-program"
 
     # mDNS answers on 5353/udp are expected from any program.
@@ -1314,7 +1317,7 @@ PODMAN
            && "$(local_reason unit)" == *"systemd unit ollama.service"* && "$(local_reason dv)" == *combines* \
            && "$(local_reason envvar)" == *"TOKEN from the shell"* && "$(local_reason range)" == *"port range"* ]] && echo "ctr-unsafe-cases-manual"
 
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+        ui_checklist() { return 0; }    # nothing Expected: every container is fixed
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/ctr/fix.txt"; }
         CTR_JSON=run fix_containers_localhost 0 "podman|ollama"
         grep -qx "podman run --detach --name ollama --restart always -p 127.0.0.1:11434:11434 -v models:/m img serve -p 9" "$W/ctr/fix.txt" \
@@ -1903,7 +1906,7 @@ PY
             && ! _wizard_answer '{"use":[],"fix":false,"deep":true,"action":"start","report_dir":"relative"}' \
             && ! _wizard_answer '{"use":[],"fix":0,"deep":true,"action":"start","report_dir":"/x"}' \
             && echo "wizard-answer-checked"
-        OS_PRETTY="Bazzite"; CHASSIS=desktop; DISK_ENCRYPTED=yes; DETECTED=(["gaming"]="Steam is installed")
+        OS_PRETTY="Bazzite"; CHASSIS=desktop; DISK_ENCRYPTED=yes; DETECTED=([gaming]="Steam is installed")
         USE_GAMING=1; USE_DEV=1; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_PORTABLE=0; FIX_MODE=confirm; DEEP=0; REPORT_DIR=/r
         python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["answers"]["use"]==["gaming","dev"] and d["answers"]["fix"] is True and d["detected"]=={"gaming":"Steam is installed"} and d["facts"]["disk"]=="yes"' "$(_wizard_input)" \
             && echo "wizard-input-json"
@@ -1990,8 +1993,10 @@ assert i[1]["risk"]=="" and i[1]["on"] is False and d["allow_none"] is False' "$
         APP_RC=0; UI_MODE=kde
         [[ "$(_confirm_answer '{"choice":"apply"}')" == 0 && "$(_confirm_answer '{"choice":"stop"}')" == 2 ]] \
             && ! _confirm_answer '{"choice":"rm"}' && ! _confirm_answer 'x' && echo "confirm-answer-checked"
-        [[ "$(_check_answer '{"action":"fix","ids":["3","5"]}' | tr '\n' ' ')" == "fix 3 5 " && "$(_check_answer '{"action":"back"}')" == back ]] \
-            && ! _check_answer '{"action":"fix","ids":["1;rm"]}' && ! _check_answer '{"action":"fix","ids":[3]}' && echo "check-answer-checked"
+        [[ "$(_check_answer '{"action":"apply","choices":{"3":"fix","5":"expected","7":"none"}}' | tr '\n\t' '  ')" == "apply 3 fix 5 expected 7 none " \
+           && "$(_check_answer '{"action":"back"}')" == back ]] \
+            && ! _check_answer '{"action":"apply","choices":{"1;rm":"fix"}}' && ! _check_answer '{"action":"apply","choices":{"3":"rm -rf"}}' \
+            && ! _check_answer '{"action":"apply","choices":["3"]}' && ! _check_answer '{"action":"fix","ids":["3"]}' && echo "check-answer-checked"
         # The check page: findings as JSON; only offered fixes run.
         F_SEV=(medium low); F_CHECK=(check_firewall check_firewall); F_TITLE=("Wide <zone>" "Other"); F_DETAIL=(d d); F_MANUAL=(m m)
         F_FIX=(true ""); F_STATE=(open open); F_NOW=(now ""); F_AFTER=(after ""); F_WARN=("" ""); F_VERIFY=("" ""); F_AFFECT=("remote_play?|x" "")
@@ -1999,13 +2004,25 @@ assert i[1]["risk"]=="" and i[1]["on"] is False and d["allow_none"] is False' "$
         true() { :; }
         python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); f=d["findings"]
 assert d["title"]=="Firewall" and d["notes"]==["seen 1","seen 2"] and [x["id"] for x in f]==["0","1"]
-assert f[0]["fixable"] is True and f[0]["on"] is True and f[0]["title"]=="Wide <zone>" and f[0]["affects"][0]["how"]=="you choose in the fix"
-assert f[1]["fixable"] is False' "$(_check_input check_firewall)" && echo "check-input-json"
+assert f[0]["fixable"] is True and f[0]["choice"]=="fix" and f[0]["pill"] is True and f[0]["expected"] is False
+assert f[0]["title"]=="Wide <zone>" and f[0]["affects"][0]["how"]=="you choose in the fix"
+assert f[1]["fixable"] is False and f[1]["pill"] is True and f[1]["choice"]=="ignore"' "$(_check_input check_firewall)" && echo "check-input-json"
         # shellcheck disable=SC2120
         run_fix_session() { printf '%s\n' "$@" > "$W/fixrun"; }
-        APP_OUT='{"action":"fix","ids":["1","0","9"]}'; : > "$W/fixrun"
+        APP_OUT='{"action":"apply","choices":{"1":"fix","0":"fix","9":"fix"}}'; : > "$W/fixrun"
         show_check check_firewall
         [[ "$(cat "$W/fixrun")" == 0 ]] && echo "check-page-fixes-offered-only"
+        # The review page (the dashboard's "Review and fix problems"):
+        # every problem with its check and its choice; Apply runs the fixes
+        # chosen there; where the window cannot run, the fix list does.
+        python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); f=d["findings"]
+assert d["review"] is True and [x["id"] for x in f]==["0","1"] and f[0]["check"]=="Firewall" and f[0]["choice"]=="fix" and f[1]["choice"]=="ignore"' "$(_review_input)" \
+            && echo "review-input-json"
+        APP_OUT='{"action":"apply","choices":{"0":"fix","1":"ignore"}}'; : > "$W/fixrun"
+        run_review
+        r1=$(cat "$W/fixrun")
+        APP_RC=3; : > "$W/fixrun"; run_review; APP_RC=0
+        [[ "$r1" == 0 && -s "$W/fixrun" && -z "$(tr -d '\n' < "$W/fixrun")" ]] && echo "review-fixes-chosen-or-list"
         # Closing a port of a feature in use is high risk and starts unticked.
         feature_status() { [[ "$1" == remote_play ]] && printf 'in\tSteam is installed' || printf 'out'; }
         [[ "$(_port_close_risk 27036/tcp)" == "high|"*"in use here: Steam is installed"*"|off" && "$(_port_close_risk 8000/tcp)" == low\|*\|on ]] \
@@ -2015,7 +2032,8 @@ assert f[1]["fixable"] is False' "$(_check_input check_firewall)" && echo "check
         # feature medium, with a warning.
         python3 -I -c 'import json,sys; assert json.loads(sys.argv[1])["low_only"] is False and json.loads(sys.argv[2])["low_only"] is True' \
             "$(UI_CHOOSE_LOWONLY=0 _choose_input t a A on)" "$(_choose_input t a A on)" \
-            && grep -q 'UI_CHOOSE_LOWONLY=0 UI_CHOOSE_NOTE=0 ui_checklist "Choose what other devices' "$HERE/../checks/network.sh" && echo "firewall-list-no-low-only"
+            && grep -q 'UI_CHOOSE_LOWONLY=0 UI_CHOOSE_OK=' "$HERE/../lib/features.sh" \
+            && grep -q 'expected_pick todo "Choose what other devices' "$HERE/../checks/network.sh" && echo "firewall-list-no-low-only"
         feature_status() { [[ "$1" == remote_play ]] && printf 'unknown\tSteam is installed' || printf 'out'; }
         F_AFFECT[0]="remote_play!|x"; F_WARN[0]=""
         [[ "$(_ui_item_part "$(_fix_item 0)" 2)" == medium && "$(_ui_item_part "$(_fix_item 0)" 3)" == "May stop Steam Remote Play"* ]] && echo "fix-item-maybe-medium"
@@ -2182,111 +2200,193 @@ for line in open(sys.argv[1]):
         [[ -z "$(_ports_affects "!" s 47990/tcp)" && "$(_ports_affects "!" s 47990/tcp 47989/tcp)" == "sunshine!|s" ]] && echo "sunshine-admin-port-not-streaming"
     )
 
-    # Kept on purpose: a kept finding becomes a note that does not lower the
-    # score and offers no fix; counts in titles do not matter; the file is
-    # root's and a symlink is refused; unticking counts it again.
+    # Expected: any problem can be marked Expected. It no longer counts (no
+    # score loss, not in the fix list) but stays in the results; it counts
+    # again when it gets worse; old "kept" entries carry over.
     (
         _feature_detect() { [[ "$1" == remote_play ]] && { echo "Steam is installed"; return 0; }; return 1; }
         USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=()
-        KS="$W/kept-state"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"
-        printf 'check_firewall\tThe firewall opens # port(s) that nothing uses\t2026-11-12\tSteam Remote Play\nbad line\ncheck_other\tSomething\t2026-11-01\t\n' > "$KS/kept"
-        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEPT_SEV=()
-        CHECK_FAILED=(); CHECK_STATUS=(); CHECK_ORDER=(check_firewall check_ssh_server); CHECK_WEIGHT=(["check_firewall"]=10 ["check_ssh_server"]=10)
-        FINDINGS_FILE=""; CURRENT_CHECK=check_firewall
+        KS="$W/exp-state"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""
+        ui_msg() { :; }; ui_error() { echo "error: $1" >> "$KS/errors"; }; log() { :; }; write_reports() { :; }
+        reset_findings() {
+            F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=()
+            F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
+            CHECK_FAILED=(); CHECK_STATUS=()
+        }
+        reset_findings
+        CHECK_ORDER=(check_firewall check_ssh_server check_listening_services check_sudo)
+        CHECK_WEIGHT=([check_firewall]=10 [check_ssh_server]=10 [check_listening_services]=10 [check_sudo]=10)
+        FINDINGS_FILE=""; CHECKS_RAN=1; FIX_MODE=confirm
+        # The old file: a last line without a line break, a bad line.
+        printf 'check_firewall\tThe firewall opens # port(s) that nothing uses\t2026-11-12\tSteam Remote Play\t\nbad line\ncheck_other\tSomething\t2026-11-01\t\t' > "$KS/kept"
+        chmod 600 "$KS/kept"; cp "$KS/kept" "$KS/kept.orig"
+        kept_load
+        [[ "$KEPT_FROM" == "$KS/kept" && ${#KEPT[@]} -eq 2 && $KEPT_BAD -eq 1 && "$KEPT_FILE_STATE" == ok ]] && echo "expected-reads-old-kept-file"
+        CURRENT_CHECK=check_firewall
         finding low "The firewall opens 3 port(s) that nothing uses" "d" "m" true
-        finding_affects "remote_play!|closes Remote Play ports"
-        CHECK_STATUS["check_firewall"]=fail
+        CHECK_STATUS[check_firewall]=fail
         CURRENT_CHECK=check_ssh_server
+        # Not tied to any feature: any problem can be Expected.
         finding medium "SSH accepts passwords" "d" "m" true
-        finding_affects "remote_play!|x"
-        CHECK_STATUS["check_ssh_server"]=fail
-        kept_load; kept_apply
-        [[ "${F_STATE[0]}" == kept && "${F_SEV[0]}" == info && -z "${F_FIX[0]}" && "${F_KEPT_SEV[0]}" == low \
-           && "${F_DETAIL[0]}" == "Kept on purpose since 2026-11-12 (for Steam Remote Play)"* \
-           && "${CHECK_STATUS[check_firewall]}" == pass && -z "${CHECK_FAILED[check_firewall]:-}" \
-           && "${F_STATE[1]}" == open && "${CHECK_STATUS[check_ssh_server]}" == fail ]] && echo "kept-becomes-note"
-        # Two checks of weight 10: the kept low finding costs nothing, the
-        # open medium one 5 points: 100 * 15 / 20 = 75.
-        [[ "$(_score found)" == 75 ]] && echo "kept-not-scored"
-        [[ "$(_finding_state_label 0)" == "Kept on purpose"* && "$(kept_count)" == 1 ]] && kept_offered && echo "kept-labelled"
-        # A kept entry without a date says no "since".
-        printf 'check_sudo\tsudo works without a password\t\t\thigh\n' > "$KS/kept.nodate"
-        ( KEPT_FILE=""; STATE_DIR="$KS"; cp "$KS/kept.nodate" "$KS/kept"; kept_load
-          F_SEV=(medium); F_CHECK=(check_sudo); F_TITLE=("sudo works without a password"); F_DETAIL=(d); F_FIX=(x); F_STATE=(open); F_VERIFY=(""); F_AFFECT=(""); F_KEYX=("")
-          kept_apply; [[ "${F_STATE[0]}" == kept && "${F_DETAIL[0]}" == "Kept on purpose: this does not lower"* ]] ) && echo "kept-no-date-no-since"
-        # The dialog: the kept one is ticked, the SSH one offered; keep both,
-        # and the entry of a check that did not run stays.
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
-        ui_msg() { :; }; log() { :; }; write_reports() { :; }
-        manage_kept
-        grep -q $'^check_other\tSomething\t2026-11-01' "$KS/kept" && grep -q $'^check_firewall\tThe firewall opens # port(s) that nothing uses\t2026-11-12' "$KS/kept" \
-           && grep -q $'^check_ssh_server\tSSH accepts passwords\t' "$KS/kept" && ! grep -q 'bad line' "$KS/kept" \
-           && [[ "$(stat -c %a "$KS/kept")" == 600 ]] && echo "kept-saved"
-        # Untick everything: only the entry of the check that did not run is left.
-        ui_checklist() { return 0; }
-        manage_kept
-        [[ "$(grep -c . "$KS/kept")" == 1 ]] && grep -q '^check_other' "$KS/kept" && echo "kept-untick-counts-again"
-        # Reopened in the same session, the unticked problems stay unticked.
-        [[ "${F_STATE[0]}" == kept && -z "$(_keep_candidates | grep $'\ton$')" && "$(_keep_candidates | grep -c $'\toff$')" == 2 ]] && echo "kept-untick-holds-in-session"
-        # Kept ports cover exactly those ports: a new port counts again; a
-        # kept problem that got worse counts again too.
-        printf 'check_listening_services\t# service(s) can be reached from your network [22/tcp,27036/tcp]\t2026-11-12\tSSH\tmedium\ncheck_sudo\tsudo works without a password\t2026-11-12\t\tlow\n' > "$KS/kept"; kept_load
-        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_FIX=(); F_STATE=(); F_VERIFY=(); F_AFFECT=(); F_KEYX=(); F_KEPT_SEV=()
-        CURRENT_CHECK=check_listening_services
-        finding medium "1 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp"
-        finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "4444/tcp" "22/tcp"
+        CHECK_STATUS[check_ssh_server]=fail
         CURRENT_CHECK=check_sudo
-        finding medium "sudo works without a password" d m true
+        finding high "sudo works without a password" "d" "m" true
+        CHECK_STATUS[check_sudo]=fail
+        CHECK_STATUS[check_listening_services]=pass
         kept_apply
-        # 22 alone is covered by the kept 22+27036 (27036 is closed now, Steam
-        # not running); 22+4444 is not (4444 is new).
-        [[ "${F_STATE[0]}" == kept && "${F_STATE[1]}" == open && "${F_SEV[1]}" == medium && "${F_STATE[2]}" == open ]] && echo "kept-exact-ports-and-severity"
-        # Saving again keeps the entry that covered it (22+27036), not just 22.
-        _feature_detect() { [[ "$1" == ssh ]] && { echo x; return 0; }; return 1; }; _FEATURE_SEEN=()
-        F_AFFECT[0]="ssh!|x"; F_AFFECT[1]="ssh!|x"
-        ui_checklist() { echo 0; }
-        manage_kept
-        grep -q '\[22/tcp,27036/tcp\]' "$KS/kept" && ! grep -q '\[22/tcp\]' "$KS/kept" && ! grep -q '4444' "$KS/kept" && echo "kept-subset-entry-kept"
-        # Ticking a kept problem that got worse keeps it at its new severity.
-        F_AFFECT[2]="ssh!|x"; ui_checklist() { echo 0; echo 2; }
-        manage_kept
-        grep -q $'^check_sudo\tsudo works without a password\t.*\tmedium$' "$KS/kept" && [[ "${F_STATE[2]}" == kept ]] && echo "kept-worse-reticked"
-        # Overlapping entries: a narrower one kept at medium and a broader one
-        # at high. The high problem is kept (the broader entry allows it);
-        # saving it ticked merges them into one entry (all ports, high, the
-        # earliest date); unticking removes every entry that kept it.
-        printf 'check_listening_services\t# service(s) can be reached from your network [22/tcp]\t2026-11-01\tSSH\tmedium\ncheck_listening_services\t# service(s) can be reached from your network [22/tcp,27036/tcp]\t2026-11-05\tSSH\thigh\n' > "$KS/kept"; kept_load
-        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_FIX=(); F_STATE=(); F_VERIFY=(); F_AFFECT=(); F_KEYX=(); F_KEPT_SEV=(); F_KEPT_FROM=()
+        # Expected keeps its severity and fix, stays in the results, and
+        # does not count: firewall 0, SSH 5, sudo 10 of 40 lost = 63.
+        [[ "${F_STATE[0]}" == expected && "${F_SEV[0]}" == low && "${F_FIX[0]}" == true && "${CHECK_STATUS[check_firewall]}" == pass \
+           && "$(_score found)" == 63 && "$(_open_count low)" == 0 && "$(kept_count)" == 1 \
+           && "$(_finding_state_label 0)" == "Expected since 2026-11-12 (for Steam Remote Play) - not counted" \
+           && "$(_report_group 0)" == expected && -z "$(_fix_candidates | grep -x 0)" && "$(_pill_default 0)" == expected ]] && echo "expected-not-scored-still-listed"
+        # Mark the SSH problem (no feature involved) Expected: saved at once,
+        # in the new file; the old one goes, and its entries come along.
+        expected_change add 1
+        [[ ! -e "$KS/kept" && -f "$KS/expected" && "$(stat -c %a "$KS/expected")" == 600 ]] \
+            && grep -qx $'check_other\tSomething\t2026-11-01\t\t' "$KS/expected" \
+            && grep -qx $'check_firewall\tThe firewall opens # port(s) that nothing uses\t2026-11-12\tSteam Remote Play\t' "$KS/expected" \
+            && grep -q $'^check_ssh_server\tSSH accepts passwords\t[0-9-]*\t\tmedium$' "$KS/expected" && ! grep -q 'bad line' "$KS/expected" \
+            && [[ "${F_STATE[1]}" == expected && "${CHECK_STATUS[check_ssh_server]}" == pass && "$(_score found)" == 75 ]] && echo "expected-any-problem-migrates-file"
+        # Un-mark: it counts at once; its earlier state comes back.
+        F_EXP_PREV[1]=skipped
+        expected_change drop 1
+        [[ "${F_STATE[1]}" == skipped && "${CHECK_STATUS[check_ssh_server]}" == fail && "$(_score found)" == 63 ]] \
+            && ! grep -q 'SSH accepts' "$KS/expected" && grep -q '^check_other' "$KS/expected" && echo "expected-unmark-counts-at-once"
+        # Gets worse: marked at MEDIUM, HIGH now: counts again, says why.
+        printf 'check_sudo\tsudo works without a password\t2026-11-12\t\tmedium\n' > "$KS/expected"; kept_load
+        _kept_unapply; kept_apply
+        [[ "${F_STATE[2]}" == open && "$(_finding_state_label 2)" == "Counts again. Changed since you marked it Expected on 2026-11-12: it is HIGH now, and was marked Expected at MEDIUM." ]] \
+            && _expectable 2 && echo "expected-worse-counts-again"
+        # Items: Expected while every item it reports is marked; a new item
+        # counts again and is named; entries of one problem add up.
+        reset_findings
+        printf 'check_listening_services\t# service(s) can be reached from your network [22/tcp,27036/tcp]\t2026-11-12\tSSH\tmedium\ncheck_listening_services\t# service(s) can be reached from your network [8080/tcp]\t2026-11-20\t\tmedium\n' > "$KS/expected"; kept_load
         CURRENT_CHECK=check_listening_services
-        finding high "1 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp"; finding_affects "ssh!|x"
+        finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp  sshd (pid 1)" "8080/tcp"
+        finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp" "4444/tcp"
+        CHECK_STATUS[check_listening_services]=fail
         kept_apply
-        ui_checklist() { echo 0; }; manage_kept
-        [[ "${F_STATE[0]}" == kept && "$(grep -c . "$KS/kept")" == 1 ]] \
-            && grep -q $'^check_listening_services\t# service(s) can be reached from your network \\[22/tcp,27036/tcp\\]\t2026-11-01\t[^\t]*\thigh$' "$KS/kept" && echo "kept-overlap-merged"
-        printf 'check_listening_services\t# service(s) can be reached from your network [22/tcp]\t2026-11-01\tSSH\tmedium\ncheck_listening_services\t# service(s) can be reached from your network [22/tcp,27036/tcp]\t2026-11-05\tSSH\thigh\n' > "$KS/kept"; kept_load
-        ui_checklist() { return 0; }; manage_kept
-        [[ ! -s "$KS/kept" && -z "$(_keep_candidates | grep $'\ton$')" ]] && echo "kept-overlap-untick-all"
-        # The session remembers the widest keep: [1] medium + [1,22] high keep
-        # a low finding; untick, then tick again: high, both ports, the
-        # earliest date come back.
-        printf 'check_listening_services\t# service(s) can be reached from your network [1/tcp]\t2026-10-01\tSSH\tmedium\ncheck_listening_services\t# service(s) can be reached from your network [1/tcp,22/tcp]\t2026-10-05\tSSH\thigh\n' > "$KS/kept"; kept_load
-        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_FIX=(); F_STATE=(); F_VERIFY=(); F_AFFECT=(); F_KEYX=(); F_KEPT_SEV=(); F_KEPT_FROM=(); F_KEPT_DATE=(); F_KEPT_PORTS=()
-        finding low "1 service(s) can be reached from your network" d m true; finding_keep_key "1/tcp"; finding_affects "ssh!|x"
+        [[ "${F_STATE[0]}" == expected && "${F_EXP_DATE[0]}" == 2026-11-12 && "${F_EXP_ITEMS[0]}" == "22/tcp,27036/tcp,8080/tcp" ]] && echo "expected-items-add-up"
+        [[ "${F_STATE[1]}" == open && "${F_EXP_NOTE[1]}" == *"new: 4444/tcp (Expected: 22/tcp, 27036/tcp, 8080/tcp)." ]] && echo "expected-new-item-counts-again"
+        # Choices of a check page: Expected saved, an Expected one
+        # un-chosen loses its mark, Fix goes to the fix review.
+        reset_findings
+        printf 'check_sudo\tsudo works without a password\t2026-11-12\t\tmedium\n' > "$KS/expected"; kept_load
+        # shellcheck disable=SC2120
+        run_fix_session() { printf '%s\n' "$@" > "$KS/fixrun"; }
+        fixable_t() { :; }
+        CURRENT_CHECK=check_sudo; finding medium "sudo works without a password" d m true
+        CURRENT_CHECK=check_ssh_server; finding medium "SSH accepts passwords" d m true
+        CURRENT_CHECK=check_firewall; finding low "Wide zone" d m fixable_t
+        CHECK_STATUS=([check_sudo]=fail [check_ssh_server]=fail [check_firewall]=fail)
         kept_apply
-        ui_checklist() { return 0; }; manage_kept
-        ui_checklist() { echo 0; }; manage_kept
-        grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[1/tcp,22/tcp\\]\t2026-10-01\t[^\t]*\thigh' "$KS/kept" \
-            && [[ "$(grep -c . "$KS/kept")" == 1 && "${F_STATE[0]}" == kept ]] && echo "kept-retick-restores-widest"
-        # An entry without a level keeps any level; saving it again does not
-        # narrow it to the finding's level.
-        printf 'check_sudo\tsudo works without a password\t2026-10-01\t\t\n' > "$KS/kept"; kept_load
-        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_FIX=(); F_STATE=(); F_VERIFY=(); F_AFFECT=(); F_KEYX=(); F_KEPT_SEV=(); F_KEPT_FROM=(); F_KEPT_DATE=(); F_KEPT_PORTS=()
-        CURRENT_CHECK=check_sudo; finding low "sudo works without a password" d m true; finding_affects "ssh!|x"
-        kept_apply; manage_kept
-        grep -q $'^check_sudo\tsudo works without a password\t2026-10-01\t.*\thigh$' "$KS/kept" && echo "kept-any-level-stays-any"
-        rm -f "$KS/kept"; ln -s "$W/elsewhere" "$KS/kept"; kept_load
-        ! _kept_save "x" && [[ ! -e "$W/elsewhere" ]] && echo "kept-symlink-refused"
+        _AC_OFFERED=([0]=1 [1]=1 [2]=1)
+        _apply_choices $'0\tnone' $'1\texpected' $'2\tfix' $'9\texpected'
+        [[ "${F_STATE[0]}" == open && "${F_STATE[1]}" == expected && "$(cat "$KS/fixrun")" == 2 ]] \
+            && grep -q $'^check_ssh_server\tSSH accepts passwords\t[0-9-]*\t\tmedium$' "$KS/expected" \
+            && [[ "$(grep -c . "$KS/expected")" == 1 ]] && echo "expected-choices-applied"
+        # The item list of a fix: a tick means Expected and is saved; the
+        # others are fixed; items not shown stay Expected; a saved item
+        # starts ticked the next time.
+        reset_findings
+        printf 'check_listening_services\t# service(s) can be reached from your network [27036/tcp]\t2026-10-01\t\tmedium\n' > "$KS/expected"; kept_load
+        CURRENT_CHECK=check_listening_services
+        finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp" "8080/tcp"
+        kept_apply
+        CURRENT_FINDING=0; todo=()
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$3" >> "$KS/list"; [[ "$1" == z\|22/tcp ]] && echo "$1"; shift 3; done; }
+        : > "$KS/list"
+        expected_pick todo "t" "z|22/tcp" "22/tcp" "22" off "z|8080/tcp" "8080/tcp" "8080" off
+        [[ "${todo[*]}" == "z|8080/tcp" ]] \
+            && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[22/tcp,27036/tcp\\]\t2026-10-01\t\tmedium' "$KS/expected" \
+            && [[ "$_XP_DIRTY" == 1 && "$(_expected_item_saved 0 22/tcp && echo y)" == y ]] && echo "expected-pick-saves-ticks"
+        : > "$KS/list"
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$3" >> "$KS/list"; shift 3; done; }
+        expected_pick todo "t" "z|22/tcp" "22/tcp" "22" off "z|8080/tcp" "8080/tcp" "8080" off
+        [[ "$(tr '\n' ' ' < "$KS/list")" == "z|22/tcp=on z|8080/tcp=off " && "${todo[*]}" == "z|22/tcp z|8080/tcp" ]] \
+            && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[27036/tcp\\]\t2026-10-01\t\tmedium' "$KS/expected" \
+            && echo "expected-pick-preticks-and-untick-drops"
+        # Port fix: block every port except the Expected one: a port the
+        # zone opens itself is removed, one in a range gets a reject rich
+        # rule (runtime and permanent), and the undo takes them away again.
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == FedoraWorkstation\|8080/tcp ]] && echo "$1"; shift 3; done; }
+        apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$KS/ports-fix.txt"; }
+        firewall-cmd() { case "$*" in *--query-rich-rule*) return 1 ;; *"--query-port=8000/tcp"*) return 0 ;; esac; return 1; }
+        fix_close_ports "FedoraWorkstation|3000/tcp|node (pid 4000, unit dev.service)|reject" "FedoraWorkstation|8080/tcp|jellyfin (pid 5)|reject" "devzone|8000/tcp|nothing listening now|port"
+        r=$(printf '%q' 'rule port port="3000" protocol="tcp" reject')
+        grep -qxF "firewall-cmd --zone=FedoraWorkstation --add-rich-rule=${r}" "$KS/ports-fix.txt" \
+            && grep -qxF "firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule=${r}" "$KS/ports-fix.txt" \
+            && grep -qxF "firewall-cmd --zone=FedoraWorkstation --remove-rich-rule=${r}" "$KS/ports-fix.txt" \
+            && grep -qxF "firewall-cmd --permanent --zone=FedoraWorkstation --remove-rich-rule=${r}" "$KS/ports-fix.txt" \
+            && grep -qx 'firewall-cmd --zone=devzone --remove-port=8000/tcp' "$KS/ports-fix.txt" \
+            && grep -qx 'firewall-cmd --zone=devzone --add-port=8000/tcp' "$KS/ports-fix.txt" \
+            && ! grep -q '8080' "$KS/ports-fix.txt" && bash -n <(sed '/^--$/d' "$KS/ports-fix.txt") \
+            && _expected_item_saved 0 8080/tcp && echo "ports-blocked-except-expected-rich-rules-undo"
+        # Everything ticked: nothing to block (the ticks are kept).
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+        : > "$KS/ports-fix.txt"
+        ! fix_close_ports "FedoraWorkstation|3000/tcp|node|reject" && [[ ! -s "$KS/ports-fix.txt" ]] && echo "ports-all-expected-nothing-blocked"
+        unset -f firewall-cmd
+        # A re-check after a fix does not find what is left only of Expected
+        # items: the fix is checked as working.
+        check_t() { finding medium "2 thing(s)" d m true; finding_keep_key a b; }
+        CHECK_TITLE["check_t"]="T"
+        printf 'check_t\t# thing(s) [a,b]\t2026-10-01\t\tmedium\n' > "$KS/expected"; kept_load
+        [[ "$(_recheck check_t | tr '\n' ' ')" == $'status\tok ' ]] && echo "expected-recheck-skips-expected"
+        # The report has an "Expected (not counted)" section.
+        reset_findings; CURRENT_CHECK=check_sudo
+        finding medium "sudo <b>works</b> without a password" d m true; CHECK_STATUS[check_sudo]=fail
+        printf 'check_sudo\tsudo <b>works</b> without a password\t2026-11-12\t\tmedium\n' > "$KS/expected"; kept_load; kept_apply
+        # (write_reports is stubbed above: take the real one.)
+        eval "$(sed -n '/^write_reports() {/,/^}/p' "$HERE/../lib/report.sh")"
+        RUN_ID=exptest; RUN_LOG="$KS/log"; REPORT_DIR=""; DESKTOP_USER=""; compute_score; update_score_now
+        write_reports
+        grep -q '^## Expected (not counted)$' "$REPORT_MD" && grep -qF -- '- [MEDIUM] sudo \<b>works\</b> without a password (sudo rules; Expected since 2026-11-12 - not counted)' "$REPORT_MD" \
+            && grep -q '<h2 id="expected">Expected (not counted)</h2>' "$REPORT_HTML" && grep -q 'sudo &lt;b&gt;works' "$REPORT_HTML" \
+            && grep -q 'href="#expected"' "$REPORT_HTML" && echo "expected-report-section"
+        write_reports() { :; }
+        # The history comparison: an Expected problem is neither resolved
+        # nor new.
+        mkdir -p "$KS/history"; RUN_ID=exp2
+        printf '{"check_id": "check_sudo", "title": "sudo <b>works</b> without a password", "status": "medium", "evidence": "", "time": "x"}\n' > "$KS/history/findings-exp1.jsonl"
+        compute_delta
+        [[ ${#DELTA_GONE[@]} -eq 0 && ${#DELTA_NEW[@]} -eq 0 ]] && echo "expected-not-resolved-not-new"
+        # Settings: every entry is listed, also one no problem matches, and
+        # one can be removed there.
+        printf 'check_sudo\tsudo <b>works</b> without a password\t2026-11-12\t\tmedium\ncheck_other\tSomething #\t2026-11-01\t\t\n' > "$KS/expected"; kept_load
+        _expected_rows
+        [[ ${#_XR_ORDER[@]} -eq 2 && "${_XR_TITLE[x0]}" == "Something …" && "${_XR_CHECK[x0]}" == "Unknown check (check_other)" \
+           && "${_XR_TITLE[x1]}" == "sudo <b>works</b> without a password" && "${_XR_STATUS[x1]}" == "Expected: it does not lower the score in this check-up." ]] \
+            && python3 -I -c 'import json,sys; r=json.loads(sys.argv[1]); assert [x["id"] for x in r]==["x0","x1"] and r[1]["since"]=="2026-11-12"' "$(_expected_rows_json)" \
+            && echo "expected-settings-rows"
+        expected_remove_rows x1 x99 'x0;rm'
+        [[ "$(cat "$KS/expected")" == $'check_other\tSomething #\t2026-11-01\t\t' && "${F_STATE[0]}" == open ]] && echo "expected-settings-remove"
+        [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false,"remove_expected":["x1","x0","x1"]}' | tr '\n' ' ')" == "dark 0 save x1 x0 " ]] \
+            && [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false}')" == "dark 0 save" ]] \
+            && ! _settings_answer '{"action":"save","theme":"dark","update_check":false,"remove_expected":["e1"]}' \
+            && ! _settings_answer '{"action":"save","theme":"dark","update_check":false,"remove_expected":"x1"}' && echo "expected-settings-answer-checked"
+        # A file that is a link, or not root's, is not used and never written.
+        rm -f "$KS/expected"; ln -s "$W/elsewhere" "$KS/expected"; kept_load
+        [[ "$KEPT_FILE_STATE" == locked ]] && ! _kept_save "x" && [[ ! -e "$W/elsewhere" ]] && echo "expected-symlink-refused"
+        rm -f "$KS/expected"; printf 'check_sudo\tx\t\t\t\n' > "$KS/expected"; chown nobody "$KS/expected" 2>/dev/null || chown 65534 "$KS/expected"
+        cp "$KS/expected" "$KS/expected.before"; kept_load
+        [[ "$KEPT_FILE_STATE" == locked && ${#KEPT[@]} -eq 0 ]] && ! expected_change add 0 2>/dev/null && cmp -s "$KS/expected" "$KS/expected.before" && echo "expected-not-root-locked"
+        rm -f "$KS/expected"; kept_load
+        ! _kept_save $'check_x\t\t\t\t' && ! _kept_save $'Check\tk\t\t\t' && ! _kept_save $'check_x\tk\t\t\trm' && ! _kept_save $'check_x\tk\t\t' \
+            && [[ ! -e "$KS/expected" ]] && _kept_save $'check_x\tk\t\t\t' && echo "expected-save-validates-lines"
         [[ "$(_dashboard_answer '{"action":"keep"}')" == keep ]] && echo "dashboard-keep-action"
+        # Which processes the ports belong to: a Flatpak app (its cgroup or
+        # its .flatpak-info), a systemd unit.
+        mkdir -p "$KS/fx/proc/41/root" "$KS/fx/proc/42" "$KS/fx/proc/43"
+        printf '0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.example.Game-2211.scope\n' > "$KS/fx/proc/41/cgroup"
+        printf '[Application]\nname=org.example.Real\n' > "$KS/fx/proc/41/root/.flatpak-info"
+        printf '0::/system.slice/jellyfin.service\n' > "$KS/fx/proc/42/cgroup"
+        printf '0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.example.Game-2211.scope\n' > "$KS/fx/proc/43/cgroup"
+        ( AUDIT_ROOT="$KS/fx"
+          [[ "$(_proc_what 41)" == "Flatpak app org.example.Real" && "$(_proc_what 43)" == "Flatpak app org.example.Game" \
+             && "$(_proc_what 42)" == "unit jellyfin.service" && -z "$(_proc_what 44)" && -z "$(_proc_what '1;x')" \
+             && "$(_proc_label node 42)" == "node (pid 42, unit jellyfin.service)" ]] ) && echo "port-process-named"
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -2322,14 +2422,14 @@ for line in open(sys.argv[1]):
         check_listening_services
         rm -f "$W/iface-zone"
         for i in "${!F_TITLE[@]}"; do printf '%s|%s|%s\n' "${F_TITLE[$i]}" "${F_FIX[$i]}" "${F_AFTER[$i]}"; done > "$W/close.txt"
-        grep -qF '1 service(s) can be reached from your network|fix_close_ports devzone\|3000/tcp\|node|blocked by the firewall' "$W/close.txt" \
+        grep -F '1 service(s) can be reached from your network|fix_close_ports devzone\|3000/tcp\|node' "$W/close.txt" | grep -qF '|blocked by the firewall' \
             && grep -qF 'The firewall opens 1 port(s) that nothing uses|fix_close_ports devzone\|8000/tcp\|' "$W/close.txt" \
             && ! grep -qF '47984/tcp' "$W/close.txt" && ! grep -qF '9000/tcp' "$W/close.txt" \
             && ! grep -qF '1720/udp' "$W/close.txt" && echo "exposed-port-fix-offered"
         _fw_running() { return 0; }
         _listener_zones() { echo devzone; }
         ! _closable_entries tcp 0.0.0.0 22 && echo "service-port-not-closable"
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+        ui_checklist() { return 0; }        # nothing Expected: every port is closed
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/close-fix.txt"; }
         fix_close_ports "devzone|3000/tcp|node"
         grep -qx 'firewall-cmd --zone=devzone --remove-port=3000/tcp' "$W/close-fix.txt" \
@@ -2541,9 +2641,9 @@ for line in open(sys.argv[1]):
         offer_front_end_once; offer_front_end_once
         [[ "$n0" -eq 0 && "$(grep -c . "$W/fe-asked")" -eq 1 ]] && grep -q "^MSG Restart the PC to use Security Check's window" "$W/fe-msg" && echo "front-end-offered-once"
         # ... called once the run knows it may change things (after the wizard and the report-only decision).
-        grep -qx '    offer_front_end_once' < <(sed -n '/^main() {/,/^}/p' "$TOOL" | grep -A1 -F 'ui_interactive || FIX_MODE="report"') && echo "front-end-offer-wired"
+        sed -n '/^main() {/,/^}/p' "$TOOL" | grep -A1 -F 'ui_interactive || FIX_MODE="report"' | grep -qx '    offer_front_end_once' && echo "front-end-offer-wired"
         # ... and --uninstall ends with what removing the app returned.
-        grep -qE '^ +uninstall\) +uninstall_app \|\| exit 1; _action_end ;;$' < <(sed -n '/^main() {/,/^}/p' "$TOOL") && echo "front-end-uninstall-status-wired"
+        sed -n '/^main() {/,/^}/p' "$TOOL" | grep -qE '^ +uninstall\) +uninstall_app \|\| exit 1; _action_end ;;$' && echo "front-end-uninstall-status-wired"
         # Installing the app says to restart for the window.
         rm -f "$STATE_DIR/front-end-packages"; fe_clear
         _install_app_files() { return 0; }; _timer_installed() { return 1; }; install_app
@@ -2636,7 +2736,7 @@ for line in open(sys.argv[1]):
     # Undo steps run as root, later: a path swapped for a symlink since the
     # fix must not hand the old mode to the file it now points to.
     UI_MODE=none
-    ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+    ui_checklist() { return 0; }    # nothing Expected: every file is fixed
     apply_change() { printf '%s\n' "$2" >> "$W/undo-swap.sh"; return 1; }
     printf 'x\n' > "$W/swap-target"; chmod 600 "$W/swap-target"
     ln -sfn "$W/swap-target" "$W/swapped"
@@ -2866,7 +2966,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         kept-becomes-note kept-not-scored kept-labelled kept-saved kept-untick-counts-again kept-symlink-refused dashboard-keep-action affects-change-not-unticked kept-exact-ports-and-severity anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming kept-untick-holds-in-session kept-subset-entry-kept kept-worse-reticked kept-overlap-merged kept-overlap-untick-all kept-retick-restores-widest kept-any-level-stays-any ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range kept-no-date-no-since \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
@@ -3119,7 +3219,7 @@ PYEOF
     [[ $rc -eq 0 && "$a" == '"xxx'*'x"' ]] && _ui_front_up && echo "front-longest-answer"
     a=$(ui_app wizard "{\"line\":${_UI_FRONT_LINE_MAX},\"more\":50}"); rc=$?
     [[ $rc -eq 3 && -z "$a" ]] && ! _qml_ok && echo "front-cut-answer-is-3"
-    if grep -qiE '^C\.utf-?8$' < <(locale -a 2>/dev/null); then
+    if locale -a 2>/dev/null | grep -qiE '^C\.utf-?8$'; then
         # A whole line of exactly the limit in bytes, and half as many characters.
         new_run; ui_front_start
         a=$(LC_ALL=C.UTF-8; ui_app wizard "{\"line\":${_UI_FRONT_LINE_MAX},\"fill\":\"é\"}"); rc=$?

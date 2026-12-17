@@ -413,6 +413,10 @@ or close the port in the firewall (see the firewall finding)."
         finding_affects \
             "containers!|Other devices can no longer reach these containers. A game server or media server in one stops working for other players and devices." \
             "game_server!|A game server running in one of these containers can no longer be joined from other PCs."
+        local r
+        local -a rkeys=()
+        for r in "${rootless[@]}"; do rkeys+=("${r%%:*}"); done
+        finding_keep_key "${rkeys[@]}"
     fi
     if [[ ${#pub[@]} -gt 0 ]]; then
         local daemon_ip="" want_ip=0
@@ -449,6 +453,10 @@ Make that the default for new Docker containers: set \"ip\": \"127.0.0.1\" in /e
         finding_affects \
             "containers!|Other devices can no longer reach these containers. A game server or media server in one stops working for other players and devices." \
             "game_server!|A game server running in one of these containers can no longer be joined from other PCs."
+        local pk
+        local -a pkeys=()
+        for pk in "${pub[@]}"; do pkeys+=("${pk%%:*}"); done
+        finding_keep_key "${pkeys[@]}"
     fi
     return 0
 }
@@ -496,7 +504,8 @@ fix_docker_default_ip() {
 fix_containers_localhost() {
     local want_ip="$1" e engine name plan method f1 f2 f3 f4 f5 f6 f7 f8 f9 f10
     shift
-    local -a items=() pick=()
+    local -a items=() pick=() quads=()
+    local i
     local -A plans=()
     for e in "$@"; do
         IFS='|' read -r engine name <<< "$e"
@@ -510,9 +519,20 @@ fix_containers_localhost() {
     done
     [[ "$want_ip" == 1 ]] && items=("docker-default" "$(ui_item "Make 127.0.0.1 the default for new Docker containers" "daemon.json gets \"ip\": \"127.0.0.1\"" medium "Docker restarts: running containers without a restart policy stop.")" on "${items[@]}")
     [[ ${#items[@]} -gt 0 ]] || return 1
-    mapfile -t pick < <(ui_checklist "Choose the containers to publish on this PC only.
-Each one is created again from the same image and settings, with
-127.0.0.1 in front of its ports. Leave out a container other devices need." "${items[@]}") || return 1
+    # A tick means Expected: the container stays reachable as it is.
+    for (( i = 0; i < ${#items[@]}; i += 3 )); do
+        e="${items[$i]}"
+        case "$e" in
+            docker-default) quads+=("$e" "Docker default address" "${items[$((i + 1))]}" off) ;;
+            docker\|*) quads+=("$e" "docker ${e#*|}" "${items[$((i + 1))]}" off) ;;
+            *) quads+=("$e" "podman (root) ${e#*|}" "${items[$((i + 1))]}" off) ;;
+        esac
+    done
+    UI_CHOOSE_TITLE="Which containers should other devices still reach?" UI_CHOOSE_OK="Publish the others on this PC only" \
+        expected_pick pick "Choose the containers other devices should still reach.
+The others are created again from the same image and settings, with
+127.0.0.1 in front of their ports.
+$(_expected_pick_text "is published on this PC only")" "${quads[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
 
     local pre="" dflt="" edits="" ups="" runs="" u_dflt="" u_files="" u_ups="" u_runs=""
