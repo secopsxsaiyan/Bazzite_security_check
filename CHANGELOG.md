@@ -8,6 +8,10 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- The window's screen-reader text for rich dialogs (`plain()` in
+  `ui/qml/util.mjs`) removes tags until none is left and decodes entities in
+  one pass, so `&amp;lt;` stays `&lt;`. CodeQL now scans the QML helpers as
+  JavaScript, and this was its finding.
 - CI and the release workflow lint with ShellCheck 0.12.0, downloaded at a
   pinned SHA-256, instead of Ubuntu's 0.9.0. The newer version found five
   `grep -q` calls at the end of a pipe in the smoke test, which can fail at

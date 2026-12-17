@@ -38,12 +38,23 @@ export function mnemonic(marked) {
 
 // Rich text as the plain text a screen reader should get: tags removed
 // (a line break or the end of a block is a space), entities as characters.
+// Tags are removed until none is left, so "<<b>b>" cannot leave a "<b>"
+// behind, and entities are decoded in one pass, so "&amp;lt;" becomes
+// "&lt;" and not "<". The result is plain text (Accessible.name): it is
+// never shown as rich text.
+var _ENTITIES = { "nbsp": " ", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "amp": "&" }
 export function plain(html) {
-    return String(html === undefined || html === null ? "" : html)
+    var s = String(html === undefined || html === null ? "" : html)
         .replace(/<(br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, " ")
-        .replace(/<[^>]*>/g, "")
-        .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
-        .replace(/&quot;/g, "\"").replace(/&#0*39;|&apos;/g, "'").replace(/&amp;/g, "&")
+    var prev
+    do {
+        prev = s
+        s = s.replace(/<[^<>]*>/g, "")
+    } while (s !== prev)
+    return s.replace(/[<>]/g, "")
+        .replace(/&(nbsp|lt|gt|quot|apos|amp|#0*39);/g, function (m, name) {
+            return name.charAt(0) === "#" ? "'" : _ENTITIES[name]
+        })
         .replace(/\s+/g, " ").trim()
 }
 
