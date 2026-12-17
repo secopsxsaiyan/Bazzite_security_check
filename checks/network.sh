@@ -352,7 +352,7 @@ fix_firewall_zone() {
         _listener_known "$proc" "$port" "$proto" >/dev/null && continue
         for z in $zones_str; do
             open=$(_fw_zone_open "$z")
-            if _ports_cover "$open" "$port" "$proto"; then
+            if _ports_cover "$open" "$port" "$proto" && ! _fw_rich_rejects "$z" "$port" "$proto"; then
                 items+=("port:${key}" "Keep ${key} open for $(_proc_label "$proc" "$lpid") (listening now - only if other devices must reach it)" off)
                 short["port:${key}"]="${key} (${proc})"
                 break
@@ -544,13 +544,13 @@ _reachable() {
     if [[ -n "$ifc" ]]; then
         _virtual_iface "$ifc" && return 1
         z=$(_fw_zone_of "$ifc")
-        _ports_cover "$(_fw_zone_open "$z")" "$port" "$proto"
+        _fw_lets_in "$z" "$port" "$proto"
         return $?
     fi
     while IFS= read -r ifc; do
         [[ -n "$ifc" ]] || continue
         z=$(_fw_zone_of "$ifc")
-        _ports_cover "$(_fw_zone_open "$z")" "$port" "$proto" && return 0
+        _fw_lets_in "$z" "$port" "$proto" && return 0
     done < <(_lan_ifaces)
     return 1
 }
@@ -608,6 +608,35 @@ _fw_rich_accepts() {
     return 1
 }
 
+# _fw_rich_rejects ZONE PORT PROTO — a reject or drop rich rule of ZONE
+# blocks PORT/PROTO from every source, for IPv4 and IPv6 (what the port fix
+# adds). firewalld applies it before the zone's ports, services and
+# protocols, so the port is closed whatever else the zone opens. A rule
+# limited to some sources, a family or a destination does not count.
+_fw_rich_rejects() {
+    local z="$1" port="$2" proto="$3" rule
+    while IFS= read -r rule; do
+        [[ "$rule" =~ (^|[[:space:]])(reject|drop)([[:space:]]|$) ]] || continue
+        [[ "$rule" == *source* || "$rule" == *destination* || "$rule" == *family=* ]] && continue
+        [[ "$rule" =~ port\ port=\"([0-9-]+)\"\ protocol=\"([a-z]+)\" ]] || continue
+        _ports_cover "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}" "$port" "$proto" && return 0
+    done < <(awk '
+        { line = $0; sub(/^[ \t]+/, "", line) }
+        /^\t/ { if (in_rich && line != "") print line; next }
+        { in_rich = (index(line, "rich rules:") == 1)
+          if (in_rich) { v = line; sub(/^rich rules:[ \t]*/, "", v); if (v != "") print v } }' \
+        <<< "${_FW_ZONE_ALL[$z]:-}" 2>/dev/null || true)
+    return 1
+}
+
+# _fw_lets_in ZONE PORT PROTO — ZONE lets other devices reach PORT/PROTO: it
+# opens it (ports, services, protocols, its target) and no reject rule of
+# its own blocks it.
+_fw_lets_in() {
+    _fw_zone_load "$1"
+    _ports_cover "$(_fw_zone_open "$1")" "$2" "$3" && ! _fw_rich_rejects "$1" "$2" "$3"
+}
+
 # _fw_open_besides ZONE PORT PROTO [ENTRY...] — ZONE still lets PORT/PROTO
 # in without the port ENTRYs: through another port entry, a service, a
 # whole protocol, an accept-all target or an accept rich rule.
@@ -630,16 +659,30 @@ _fw_open_besides() {
 
 # _proc_what PID — what a process is, when that can be told: "Flatpak app
 # ID", "container NAME" or "unit NAME.service" ("" when nothing is known).
-# Read from /proc as root: a Flatpak's sandbox has its own .flatpak-info,
-# a container and a systemd unit have their own cgroup.
+# Read from /proc as root. Its cgroup says which unit, scope or container
+# it runs in; the name of a Flatpak app or of a unit an account starts
+# itself is chosen by that account, so it is shown as what the process
+# says ("says"), never as a fact. A Flatpak's .flatpak-info is read only
+# for a process in an app-flatpak scope, only when it is a plain file (not
+# a link, which would be followed in root's view of the files, nor a pipe
+# or device), and at most 4 KiB within 2 seconds. Only letters, digits and
+# ._@:- are kept, so nothing of it can be markup.
 _proc_what() {
-    local pid="$1" cg app="" id="" name="" uid="" u="" unit
+    local pid="$1" cg app="" id="" name="" uid="" u="" unit info
     [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-    app=$(sed -n 's/^name=//p' "$(_r "/proc/${pid}/root/.flatpak-info")" 2>/dev/null | head -n1 || true)
-    cg=$(cat "$(_r "/proc/${pid}/cgroup")" 2>/dev/null || true)
-    if [[ -z "$app" && "$cg" =~ app-flatpak-([A-Za-z0-9._-]+)-[0-9]+\.scope ]]; then app="${BASH_REMATCH[1]}"; fi
-    app="${app//[^A-Za-z0-9._-]/}"
-    if [[ -n "$app" ]]; then printf 'Flatpak app %s' "$app"; return 0; fi
+    cg=$(timeout 2 head -c 4096 -- "$(_r "/proc/${pid}/cgroup")" 2>/dev/null || true)
+    if [[ "$cg" =~ app-flatpak-([A-Za-z0-9._-]+)-[0-9]+\.scope ]]; then
+        app="${BASH_REMATCH[1]}"
+        info=$(_r "/proc/${pid}/root/.flatpak-info")
+        if [[ -f "$info" && ! -L "$info" ]]; then
+            name=$(timeout 2 head -c 4096 -- "$info" 2>/dev/null | sed -n 's/^name=//p' | head -n1 || true)
+            name="${name//[^A-Za-z0-9._-]/}"
+            [[ -n "$name" ]] && app="$name"
+        fi
+        app="${app//[^A-Za-z0-9._-]/}"
+        [[ -n "$app" ]] && { printf 'says Flatpak app %s' "$app"; return 0; }
+    fi
+    name=""
     if [[ "$cg" =~ (docker|libpod)-([0-9a-f]{12,64})\.scope ]]; then
         id="${BASH_REMATCH[2]}"
         if [[ "${BASH_REMATCH[1]}" == docker ]]; then
@@ -654,11 +697,15 @@ _proc_what() {
             fi
         fi
         name="${name#/}"; name="${name//[^A-Za-z0-9_.-]/}"
-        printf 'container %s' "${name:-${id:0:12}}"
+        # An account's own (rootless) container: named by that account.
+        printf '%scontainer %s' "$([[ -n $uid && $uid != 0 ]] && echo 'says ')" "${name:-${id:0:12}}"
         return 0
     fi
     unit=$(grep -oE '[A-Za-z0-9@:._-]+\.service' <<< "$cg" | grep -v '^user@[0-9]*\.service$' | tail -n1 || true)
-    [[ -n "$unit" ]] && printf 'unit %s' "$unit"
+    if [[ -n "$unit" ]]; then
+        # A unit under user@UID.service is one the account named itself.
+        if [[ "$cg" == *user@*.service/* ]]; then printf 'says user unit %s' "$unit"; else printf 'unit %s' "$unit"; fi
+    fi
     return 0
 }
 
@@ -670,6 +717,21 @@ _proc_label() {
     out="${1}${2:+ (pid ${2}${what:+, ${what}})}"
     printf '%s' "${out//|//}"
 }
+
+# _proc_exe PID NAME — the program a process runs (the path of its
+# executable as the kernel has it), else NAME: part of a port's Expected
+# key, so another program on an Expected port counts again.
+_proc_exe() {
+    local exe=""
+    [[ "$1" =~ ^[0-9]+$ ]] && exe=$(readlink -- "$(_r "/proc/$1/exe")" 2>/dev/null || true)
+    exe="${exe% (deleted)}"
+    exe="${exe//[^A-Za-z0-9._\/@:+-]/?}"
+    printf '%s' "${exe:-$2}"
+}
+
+# _port_item PORT/PROTO PID NAME — a reachable port as an item of its
+# finding: the port and the program listening on it.
+_port_item() { printf '%s %s' "$1" "$(_proc_exe "$2" "$3")"; }
 
 # _reject_zones PROTO ADDRESS PORT — the zones that let other devices reach
 # this socket through a range of ports (such as Fedora's 1025-65535) or a
@@ -684,6 +746,8 @@ _reject_zones() {
     while IFS= read -r z; do
         [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
         _fw_zone_load "$z"
+        # Blocked there already (by an earlier fix).
+        _fw_rich_rejects "$z" "$port" "$proto" && continue
         hit=0
         for e in $(_fw_zone_field "$z" ports); do
             [[ "$e" =~ ^([0-9]+)-([0-9]+)/ ]] && (( BASH_REMATCH[2] > BASH_REMATCH[1] )) || continue
@@ -711,6 +775,7 @@ _closable_entries() {
     while IFS= read -r z; do
         [[ -n "$z" ]] || continue
         _fw_zone_load "$z"
+        _fw_rich_rejects "$z" "$port" "$proto" && continue
         _ports_cover "$(_fw_zone_open "$z")" "$port" "$proto" || _fw_rich_accepts "$z" "$port" "$proto" || continue
         mine=()
         for e in $(_fw_zone_field "$z" ports); do
@@ -771,8 +836,8 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local proto addr port proc pid label entries what
-    local -a exposed=() blocked=() known=() close=() manual=()
+    local proto addr port proc pid label entries what pkey
+    local -a exposed=() blocked=() known=() close=() manual=() ekeys=()
     local llmnr=0
     local -A seen=() close_seen=()
     while IFS=$'\t' read -r proto addr port proc pid; do
@@ -789,7 +854,9 @@ check_listening_services() {
         fi
         if _reachable "$proto" "$addr" "$port"; then
             what=$(_proc_label "$proc" "$pid")
+            pkey=$(_port_item "${port}/${proto}" "$pid" "$proc")
             exposed+=("${port}/${proto}  ${what}  on ${addr}")
+            ekeys+=("$pkey")
             # The fix removes the port from the firewall zone when the zone
             # opens it by itself, and blocks it with a rule when the zone
             # opens it with others (a range like 1025-65535); otherwise the
@@ -799,13 +866,13 @@ check_listening_services() {
                 while IFS= read -r ent; do
                     [[ -n "$ent" && -z "${close_seen[$ent]:-}" ]] || continue
                     close_seen["$ent"]=1
-                    close+=("${ent}|${what}|port")
+                    close+=("${ent}|${what}|port|${pkey//|//}")
                 done <<< "$entries"
             elif entries=$(_reject_zones "$proto" "$addr" "$port"); then
                 while IFS= read -r ent; do
                     [[ -n "$ent" && -z "${close_seen[${ent}|${port}/${proto}]:-}" ]] || continue
                     close_seen["${ent}|${port}/${proto}"]=1
-                    close+=("${ent}|${port}/${proto}|${what}|reject")
+                    close+=("${ent}|${port}/${proto}|${what}|reject|${pkey//|//}")
                 done <<< "$entries"
             else
                 manual+=("${port}/${proto}")
@@ -852,7 +919,7 @@ then firewall-cmd --reload (see also the firewall finding)." \
         finding_affects "${aff[@]}"
         # Kept on purpose covers these ports (a subset of kept ones): a new
         # port counts again.
-        finding_keep_key "${eports[@]}"
+        finding_keep_key "${ekeys[@]}"
     fi
     if [[ ${#blocked[@]} -gt 0 ]]; then
         check_note "Listening but blocked by the firewall: $(_join ', ' "${blocked[@]}")"
@@ -933,7 +1000,7 @@ _port_close_risk() {
     echo "low|A program you start on this port later is only reachable from this PC until you open it again.|on"
 }
 
-# fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW"... — block ports in the
+# fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW[|KEY]"... — block ports in the
 # firewall, now and permanently: HOW "port" removes a port the zone opens by
 # itself, "reject" adds a rich rule that blocks it where the zone opens it
 # with others (a range like 1025-65535). The person ticks the ports that are
@@ -942,10 +1009,11 @@ _port_close_risk() {
 # that would also drop other runtime-only changes.
 fix_close_ports() {
     local -a items=() todo=()
-    local a z e what how risk warn on t
+    local a z e what how risk warn on t key
     local -A how_of=()
     for a in "$@"; do
-        IFS='|' read -r z e what how <<< "$a"
+        # KEY: what the port is Expected as (the port and its program).
+        IFS='|' read -r z e what how key <<< "$a"
         [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
         if [[ "$how" == reject ]]; then
             [[ "$e" =~ ^[0-9]{1,5}/(tcp|udp)$ ]] || continue
@@ -955,7 +1023,7 @@ fix_close_ports() {
         fi
         IFS='|' read -r risk warn on <<< "$(_port_close_risk "$e")"
         how_of["${z}|${e}"]="$how"
-        items+=("${z}|${e}" "$e" \
+        items+=("${z}|${e}" "${key:-$e}" \
             "$(ui_item "${e}" "${what} · zone '${z}'$([[ $how == reject ]] && printf ' · blocked with a firewall rule (the zone opens it in a range)')$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")" "$risk" "$warn")" \
             "$([[ $risk == high ]] && echo on || echo off)")
     done
