@@ -88,8 +88,10 @@ print(t[1:] if t.startswith("v") else t)' 2>/dev/null) || version=""
     # The temporary folder sits next to $dest, on the same file system, so
     # that the new copy and the old one are only renamed, never copied.
     tmp=$(mktemp -d "$(dirname -- "$dest")/.bazzite-sec-audit-get.XXXXXX") || die "could not create a temporary folder in $(dirname -- "$dest")."
-    # shellcheck disable=SC2064  # $tmp is fixed from here on
-    trap "rm -rf -- '$tmp'" EXIT
+    # A global for the trap (it may run outside main): the path is never
+    # put into the trap's text, so any character in it is safe.
+    GET_TMP="$tmp"
+    trap 'rm -rf -- "${GET_TMP:-}"' EXIT
     trap 'exit 130' INT TERM
 
     local tarball="bazzite-sec-audit-${version}.tar.gz" top="bazzite-sec-audit-${version}" f

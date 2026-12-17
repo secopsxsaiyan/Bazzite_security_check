@@ -4484,6 +4484,14 @@ PY
     else
         bad "get.sh replace checks: ${g9:-0}${g10:-0}${g11:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
     fi
+    # A home folder with a single quote in its name: placed, and the temporary folder is still cleaned up.
+    QH="$G/it's home"; mkdir -p "$QH"; chown "$U" "$QH"
+    if runuser -u "$U" -- env HOME="$QH" PATH="$G/bin:$PATH" bash "$G/get.sh" --download-only < /dev/null > "$G/out.txt" 2>&1 \
+       && [[ "$(cat "$QH/bazzite-sec-audit/.got-by-get-sh" 2>/dev/null)" == 9.9.9 && -z "$(find "$QH" -maxdepth 1 -name '.bazzite-sec-audit-get.*')" ]]; then
+        ok "get.sh works and cleans up in a home folder with a single quote in its name"
+    else
+        bad "get.sh in a home with a quote: $(tr '\n' ' ' < "$G/out.txt"); left: $(find "$QH" -maxdepth 1 | tr '\n' ' ')"
+    fi
 else
     echo "  ssh-keygen is missing: the get.sh checks cannot run"
 fi
