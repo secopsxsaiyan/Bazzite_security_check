@@ -178,10 +178,9 @@ first and runs only when you confirm it, as every fix does:
    account cannot reach it, a fix adds it to that group (log in again
    afterwards). On-access scanning (`clamav-clamonacc.service`) is never
    turned on for you: it needs your choice of folders and can slow games.
-   SELinux runs clamd confined and, by default, may keep it from files in
-   home folders (`antivirus_can_scan_system` off). A separate fix turns that
-   on, only if you choose it: it lets the confined antivirus domain read
-   every file, so a clamd taken over by a crafted file could read them too.
+   SELinux's `antivirus_can_scan_system` can stay off: ClamUI hands files
+   to clamd already open (`--fdpass` or `--stream`). A `clamdscan` by path
+   cannot scan files in home folders, since clamd runs as its own account.
 4. **ClamUI's helper.** ClamUI's Preferences → Database, Scanner and
    On-Access save ClamAV's settings through a small helper that asks for your
    password (`/usr/bin/clamui-apply-preferences`, package

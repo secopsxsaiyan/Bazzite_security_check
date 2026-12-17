@@ -902,48 +902,9 @@ for every scan." \
         "log in again|${u} has to log out and in again (or restart the PC) before it takes effect."
 }
 
-# _sebool NAME — "on" or "off": SELinux boolean NAME (nothing when SELinux
-# or the boolean is not there).
-_sebool() {
-    local v
-    v=$(getsebool "$1" 2>/dev/null || true)
-    case "$v" in
-        *" --> on") echo on ;;
-        *" --> off") echo off ;;
-    esac
-    return 0
-}
-
-# fix_antivirus_sebool — let SELinux's confined antivirus domain (clamd)
-# read every file (antivirus_can_scan_system). Undo turns it off again.
-fix_antivirus_sebool() {
-    apply_change "setsebool -P antivirus_can_scan_system 1" "setsebool -P antivirus_can_scan_system 0" \
-        "Only clamd and the other programs SELinux runs as antivirus (antivirus_t) gain this; your own programs do not. -P keeps it after a restart."
-}
-
-# _clamd_selinux_check — clamd@scan runs confined (antivirus_t). With the
-# boolean antivirus_can_scan_system off (Fedora's default) it may be
-# denied files in home folders that ClamUI asks it to scan. Opt-in: the
-# fix lets the confined domain read all files, which is a real trade-off.
-_clamd_selinux_check() {
-    [[ "$(_sebool antivirus_can_scan_system)" == off ]] || return 0
-    finding info "SELinux may stop clamd from scanning your files" \
-"clamd runs in SELinux's confined antivirus domain (antivirus_t). The
-SELinux setting antivirus_can_scan_system is off (Fedora's default), so
-SELinux may deny clamd files in home folders that ClamUI asks it to scan;
-those files are then reported as errors, not scanned.
-Turning it on lets that confined domain read every file on the PC. That is
-what a virus scanner needs, but if clamd were ever taken over (by a crafted
-file it scans), SELinux would no longer keep it from reading your files.
-Leave it off if you scan only with clamscan, which runs as you." \
-"sudo setsebool -P antivirus_can_scan_system 1" fix_antivirus_sebool
-    finding_change "antivirus_can_scan_system: off" "antivirus_can_scan_system: on (clamd may read all files)"
-}
-
 # _clamd_check DB DEFS — ClamUI with clamd installed: is clamd@scan set up
 # and running (its socket on in scan.conf), can the desktop user reach it,
-# may clamd read the files it is asked to scan (SELinux), and does
-# freshclam tell it about new definitions? clamd is not needed, so this is
+# and does freshclam tell it about new definitions? clamd is not needed, so this is
 # never more than "info". DEFS 0: DB lacks the definitions, without which
 # clamd does not start, so the finding has no fix yet (its fix would only
 # fail and leave an undo step behind): it is offered in the run after the
@@ -978,7 +939,10 @@ _clamd_check() {
     if [[ $edit -eq 0 && $active -eq 1 && -S "$(_r "$sock")" ]]; then
         check_note "clamd runs (${_CLAMD_UNIT}, socket ${sock}): ClamUI scans with it"
         _clamd_reach_check "$sock"
-        _clamd_selinux_check
+        # (Checked on Fedora: with antivirus_can_scan_system off, clamd
+        # still scans what ClamUI passes it as open files; only a scan by
+        # path fails, for clamd's own account, whatever the boolean.)
+        check_note "ClamUI hands files to clamd already open (clamdscan --fdpass or --stream), so SELinux's antivirus_can_scan_system can stay off. A clamdscan by path cannot scan files in home folders: clamd runs as its own account (clamscan), which may not open them."
         [[ "$(_freshclam_plan "$(_unit_state clamav-clamonacc.service)")" == on ]] \
             || check_note "On-access scanning (clamav-clamonacc.service) is off. It is left to you: it needs OnAccessIncludePath lines in ${_CLAMD_CONF}, and it checks every file as it is opened, which can slow games and builds."
         if [[ $notify -eq 1 ]]; then

@@ -588,7 +588,6 @@ echo "== 5. every fix builds valid shell commands"
     run fix_clamd_setup 1 0 1 masked-runtime 1 /var/lib/clamav
     run fix_clamd_setup 0 1 0 enabled 1 /var/lib/clamav
     run fix_clamd_group "$U" virusgroup 0
-    run fix_antivirus_sebool
     run fix_clamui_helper 0.6.2 x86_64
     run fix_clamui_helper 0.6.2 aarch64 clamui-privileged-helper-0.6.1-1.aarch64
     run fix_clamav_extra_on "${_CLAMAV_EXTRA_URLS[@]}"
@@ -990,14 +989,13 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
     printf 'DatabaseMirror database.clamav.net\n' > "$CR/etc/freshclam.conf"
     FCLOG=""; SCAN_OUT="$(clam_sum 10)"; SCAN_RC=0; SVC=enabled; defs 0
-    CV=0.6.2; HV=""; CLAMD_SVC=disabled; CLAMD_ACTIVE=0; REACH=1; SEB=""; FAKEGRP=""
+    CV=0.6.2; HV=""; CLAMD_SVC=disabled; CLAMD_ACTIVE=0; REACH=1; FAKEGRP=""
     # ClamUI's version comes from the system's Flatpak installation only, never an account's.
     flatpak() { [[ "$1" == --system ]] && printf 'Ref: app/x\n     Version: 0.6.3\n'; [[ " $* " == *" --user "* ]] && printf 'Version: 9.9.9\n'; return 0; }
     v1=$(_clamui_version); flatpak() { [[ " $* " == *" --user "* ]] && printf 'Version: 9.9.9\n'; return 1; }; v2=$(_clamui_version)
     [[ "$v1" == 0.6.3 && -z "$v2" ]] && echo "clamui-version-from-the-system-only"
     unset -f flatpak
     _clamui_version() { printf '%s' "$CV"; }
-    _sebool() { printf '%s' "$SEB"; }
     stat() { if [[ -n "$FAKEGRP" && "${*: -1}" == "$CR/run/clamd.scan" ]]; then echo "$FAKEGRP"; else command stat "$@"; fi; }
     _clamui_arch() { printf 'x86_64'; }
     _clamui_helper_rpm() { [[ -n "$HV" ]] && printf '%s clamui-privileged-helper-%s-1.x86_64' "$HV" "$HV"; return 0; }
@@ -1074,14 +1072,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
        && "${CHECK_NOTE[check_deep_malware]:-}" == *"On-access scanning (clamav-clamonacc.service) is off"* ]] && echo "clamd-running-notify-offered"
     printf 'NotifyClamd /etc/clamd.d/scan.conf\n' >> "$CR/etc/freshclam.conf"; case_
     [[ "$(fi_ "freshclam does not tell clamd")" -eq 99 && "$(fi_ "ClamUI cannot")" -eq 99 && "$(fi_ "SELinux")" -eq 99 ]] && echo "clamd-all-set"
-    # SELinux keeps the confined clamd from home files: an opt-in fix, with its trade-off; nothing when on.
-    SEB=off; case_
-    i=$(fi_ "SELinux may stop clamd")
-    [[ $i -ne 99 && "${F_FIX[i]}" == fix_antivirus_sebool && "${F_SEV[i]}" == info && "${F_DETAIL[i]}" == *"read every file"* ]] && echo "antivirus-boolean-offered"
-    SEB=on; case_; [[ "$(fi_ "SELinux")" -eq 99 ]] && echo "antivirus-boolean-on-is-fine"; SEB=""
-    apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
-    fix_antivirus_sebool
-    [[ "$(cat "$W/clam-fix.sh")" == "setsebool -P antivirus_can_scan_system 1" && "$(cat "$W/clam-fix.undo")" == "setsebool -P antivirus_can_scan_system 0" ]] && echo "antivirus-boolean-fix-and-undo"
+    [[ "${CHECK_NOTE[check_deep_malware]:-}" == *"antivirus_can_scan_system can stay off"* ]] && echo "antivirus-boolean-only-a-note"
     # The desktop user cannot open the socket: its folder belongs to clamd's group.
     # (The folder's group is given by a stub: no group is created on the test machine.)
     FAKEGRP=virusgroup; REACH=""; case_
@@ -1297,7 +1288,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
          extra-sigs-damaged-block-left-alone helper-offered-without-clamav \
-         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-offered antivirus-boolean-on-is-fine antivirus-boolean-fix-and-undo group-undo-only-when-a-member \
+         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member \
          helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
     expect "$W/clam.out" "$t" "$t"
 done

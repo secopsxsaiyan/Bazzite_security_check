@@ -23,9 +23,9 @@ All notable changes to this project are listed here. The format follows
   `NotifyClamd` to `/etc/freshclam.conf`, starts clamd only once the virus
   definitions are there; until then the finding has manual steps only), and
   another adds the desktop user to `virusgroup` when clamd's socket cannot
-  be reached. An opt-in fix turns on the SELinux boolean
-  `antivirus_can_scan_system`, with its trade-off explained. On-access
-  scanning is only a note.
+  be reached. On-access scanning, and why SELinux's
+  `antivirus_can_scan_system` can stay off (ClamUI passes files with
+  `--fdpass`/`--stream`), are only notes.
 - ClamUI's privileged helper (`clamui-privileged-helper`, for ClamUI's
   Preferences): a fix downloads the helper of the installed ClamUI's version
   (read from the system's Flatpak installation) from ClamUI's GitHub release,
