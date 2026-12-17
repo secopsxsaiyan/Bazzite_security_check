@@ -6,6 +6,25 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Fix, Expected or Ignore for every problem. In the window, *Review and fix
+  problems* and each check's page show three choices per problem. **Expected**
+  means "this is how I want it": the problem no longer lowers the score and is
+  not offered as a fix, but it stays in the results, marked Expected. It counts
+  again when it gets worse (more severe, or a new port or item), and then says
+  what changed. **Ignore** leaves it for this check-up. One Apply saves the
+  Expected marks and then shows the chosen fixes. Any problem can be marked
+  Expected, not only one whose fix would stop a feature you use.
+- Settings lists every Expected problem, also ones this check-up did not find,
+  each with a Remove button.
+- Reports have an "Expected (not counted)" section.
+- An open port shows the program behind it: name, process ID, and its
+  service, Flatpak app or container when that can be told.
+- A port inside a range the firewall zone opens (Fedora's 1025-65535) can now
+  be blocked: with a firewall rule for that port alone, now and after a
+  restart. Undo removes the rule. Before, such a port had manual steps only.
+
 ### Changed
 
 - CI and the release workflow lint with ShellCheck 0.12.0, downloaded at a
@@ -14,6 +33,28 @@ All notable changes to this project are listed here. The format follows
   random under `pipefail` (the cause of an occasional
   `front-end-uninstall-status-wired` failure), and four unquoted associative
   array keys. They are fixed.
+- "Kept on purpose" is now "Expected". The marks are stored in
+  `/var/lib/bazzite-sec-audit/expected`; the old `kept` file is read and
+  replaced by it the first time the marks are saved, so nothing is lost.
+- Fixes that work on a list of items (open and unused firewall ports, the
+  firewall zone, Flatpak permissions, layered packages, kernel arguments,
+  kernel settings, containers, readable key files, SUID files, world-writable
+  files) now ask what is Expected: a ticked item stays as it is and is
+  remembered, everything else is fixed. What this PC uses starts ticked. The
+  list of every such problem, and why a few lists stay as they were, is in
+  `docs/expected.md`.
+- Unmarking a problem takes effect at once (before: from the next check-up).
+- Without the window, the dashboard's *Expected problems…* marks and unmarks
+  whole problems; the report page is unchanged.
+
+### Fixed
+
+- An Expected (kept) problem was reported as "resolved" in every later
+  check-up.
+- A last line without a line break in the kept file was lost, a kept file that
+  was not root's was still read, and saving into a folder named `kept`
+  reported success.
+
 - The front end's helper script `ui/qml/util.js` is now the ECMAScript module
   `ui/qml/util.mjs`. Its `.pragma library` line is QML-only syntax, so
   CodeQL's JavaScript analysis failed on it and the file was never scanned.

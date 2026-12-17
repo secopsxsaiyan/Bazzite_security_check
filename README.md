@@ -16,7 +16,7 @@
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue"></a>
 </p>
 
-A KDE wizard asks how you use the PC. The checks then adapt to that and to what is actually installed, and a dashboard shows the result of every check. You pick fixes from a checklist; each one shows the setting now and after the fix, its side effects and its exact commands, runs only after you confirm it, is checked again afterwards, and can be undone later.
+A KDE wizard asks how you use the PC. The checks then adapt to that and to what is actually installed, and a dashboard shows the result of every check. For each problem you choose **Fix**, **Expected** (this is how you want it) or **Ignore** (for now); each fix shows the setting now and after the fix, its side effects and its exact commands, runs only after you confirm it, is checked again afterwards, and can be undone later.
 
 It is a desktop-friendly counterpart to [ubuntu-sec-audit](https://github.com/secopsxsaiyan/ubuntu-sec-audit), which audits servers against NIST/CIS. This tool leaves out server rules that cost more than they protect on a personal machine, and it never applies a change in bulk.
 
@@ -138,7 +138,15 @@ Fixes that touch a Bazzite feature say so, in the fix list, the "Apply this fix?
 | Flatpak apps | Flatpak app permissions | the apps listed |
 | Finding this PC by name from Windows PCs | LLMNR | cannot be told; you decide |
 
-**Kept on purpose.** On the dashboard, *Kept on purpose…* lists the problems whose fix would stop a feature you use. Tick the ones you accept: they are listed as kept, do not lower the score and are not offered as fixes, now and in later checks. A kept problem counts again if it gets more severe, and for open ports a kept problem is covered while every port it reports is one you kept - a kept port that is closed right now (Steam not running) is still covered, a new port counts again. Untick one to count it again from the next check. The choices are stored in `/var/lib/bazzite-sec-audit/kept`, which only root can change.
+**Fix, Expected or Ignore.** In the window, *Review and fix problems* and each check's page show every problem with three choices:
+
+- **Fix** runs its fix, shown first with its commands. It is greyed out when there is no automatic fix; the manual steps are on the card.
+- **Expected** means this is how you want this PC to be. From then on the problem does not lower the score and is not offered as a fix, but it is still listed with its check, marked *✓ Expected*. It counts again if it gets worse: more severe, or a new port or item. The card then says what changed.
+- **Ignore** leaves it for now. It still counts, and comes back at the next check-up.
+
+Problems start on Fix when they are high or medium and have a fix (unless the fix would stop a feature this PC uses), otherwise on Ignore. A problem marked Expected earlier shows only *✓ Expected*; press it to choose again. One **Apply** saves the Expected marks and then shows the chosen fixes one by one. Settings lists every Expected problem, also ones this check-up did not find, and each can be removed there. Without the window, *Expected problems…* on the dashboard marks and unmarks whole problems. The marks are stored in `/var/lib/bazzite-sec-audit/expected`, which only root can change; problems you kept on purpose with an earlier version carry over.
+
+**Lists of items.** Some fixes work on a list: ports, apps, packages, files. There you tick what is Expected, and everything you leave unticked is fixed. What this PC uses starts ticked (for example Steam's ports when you stream games), and so does what you ticked before. For an open port the list shows the program behind it: its name and process ID, and its service, Flatpak app or container when that can be told. A port inside a range the firewall opens (Fedora's 1025-65535) is blocked with a firewall rule of its own, which Undo removes again.
 
 ## Install from a release
 
