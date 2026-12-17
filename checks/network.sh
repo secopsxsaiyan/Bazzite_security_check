@@ -1375,6 +1375,9 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
     done
     [[ -n "$script" ]] || return 1
     CHANGE_AFTER="blocked: $(_join ', ' "${closed[@]}")"
+    # What blocking these ports (not the Expected ones) stops.
+    CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${todo[@]}")
+    CHANGE_AFFECT_SET=1
     apply_change "${script%$'\n'}" "${undo%$'\n'}" \
         "Open a port again in the Firewall app (firewall-config), or undo this with --undo."
 }

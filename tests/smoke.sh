@@ -2754,6 +2754,42 @@ for line in open(sys.argv[1]):
             && echo "remote-desktop-feature"
     )
 
+    # After a port fix: the re-check does not call Expected items "still";
+    # the Apply page names only what the blocked ports affect; the undo
+    # question is HTML in the window too.
+    (
+        KS="$W/exp5-state"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""
+        ui_msg() { :; }; ui_error() { :; }; log() { :; }
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        FINDINGS_FILE=""
+        printf 'check_t5\t# service(s) can be reached from your network [3389/tcp /usr/bin/krdpserver]\t2026-12-17\t\tmedium\n' > "$KS/expected"; kept_load
+        check_t5() { finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "3389/tcp /usr/bin/krdpserver" "8765/tcp /usr/bin/python3"; }
+        CHECK_TITLE["check_t5"]="T5"
+        [[ "$(_recheck check_t5 | sed -n 2p | cut -f2)" == "2 service(s) can be reached from your network (still: 8765/tcp /usr/bin/python3; Expected: 3389/tcp /usr/bin/krdpserver)" ]] \
+            && echo "recheck-still-leaves-out-expected"
+        # The Apply page: 3389 (Remote desktop, in use) is ticked Expected and
+        # stays open, so the page does not say it stops remote desktop.
+        USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=(); DESKTOP_USER=""
+        pgrep() { [[ "$*" == "-x krdpserver" ]]; }
+        CURRENT_CHECK=check_t5; check_t5; CURRENT_CHECK=""; CURRENT_FINDING=0
+        F_AFFECT[0]=$'remote_desktop!|Other devices can no longer reach it.\nsharing~|x'
+        # (Earlier tests stubbed these; take the real ones.)
+        eval "$(sed -n '/^apply_change() {/,/^}/p' "$HERE/../lib/fixes.sh")"
+        eval "$(sed -n '/^ui_checklist() {/,/^}/p;/^ui_choice3() {/,/^}/p;/^_ui_dialog() {/,/^}/p' "$HERE/../lib/ui.sh")"
+        _qml_ok() { return 0; }
+        ui_app() { [[ "$1" == confirm ]] && printf '%s' "$2" > "$W/exp5-confirm.json"; [[ "$1" == choose ]] && printf '{"tags":["3389/tcp"]}'; [[ "$1" == confirm ]] && printf '{"choice":"skip"}'; return 0; }
+        firewall-cmd() { return 1; }
+        fix_close_ports "Z|3389/tcp|krdpserver (pid 1)|reject|3389/tcp /usr/bin/krdpserver" "Z|8765/tcp|python3 (pid 2)|reject|8765/tcp /usr/bin/python3" || true
+        unset -f firewall-cmd
+        python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["affects"]==[], d["affects"]; assert "8765" in d["commands"] and "3389" not in d["commands"]' "$W/exp5-confirm.json" \
+            && [[ "${F_AFFECT[0]}" == $'remote_desktop!|Other devices can no longer reach it.\nsharing~|x' ]] && echo "confirm-affects-only-what-changes"
+        # The undo question: HTML in the window (title and commands), as in kdialog.
+        ui_app() { printf '%s' "$2" > "$W/exp5-dialog.json"; printf '{"button": 1}'; return 0; }
+        ui_choice3 "<h3>Undo: 3 service(s)</h3>$(_pre 'firewall-cmd --zone=Z --remove-rich-rule="x"' 30)" "" "Undo it" "Keep it" "Stop" careful || true
+        python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["title"]=="Undo: 3 service(s)", d["title"]; assert "<pre style" in d["html"] and "&lt;pre" not in d["html"] and "<h3>" not in d["html"], d["html"]' "$W/exp5-dialog.json" \
+            && echo "undo-question-rich-in-window"
+    )
+
     # Progress: the bar shows finished checks scaled to 90%, so it never
     # reads 100% while a check still runs; the slow malware scan holds at
     # 90% with a note; 100% comes only when everything is done.
@@ -3331,7 +3367,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \

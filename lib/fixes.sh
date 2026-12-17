@@ -15,6 +15,11 @@ declare -ga SESSION_DONE=()     # findings reviewed in the current fix session
 # firewall services, which packages) sets these before apply_change.
 CHANGE_AFTER=""
 declare -ga CHANGE_WARN=()
+# A fix that changes only some of its problem's items (the others ticked as
+# Expected) sets CHANGE_AFFECT_SET=1 and CHANGE_AFFECT to what those items
+# affect ("KEY|sentence" lines, as finding_affects): the Apply page shows
+# that, not everything the problem touches.
+CHANGE_AFFECT=""; CHANGE_AFFECT_SET=0
 
 # ====================== INTERRUPTIONS ======================
 # A fix runs in its own session (see _no_tty), so Ctrl-C, a closed terminal
@@ -231,6 +236,9 @@ apply_change() {
     mapfile -t warns < <(_fix_warnings "$i" "$undo" "$reboot")
     [[ -n "${warns[0]:-}" ]] || warns=()
     CHANGE_AFTER=""; CHANGE_WARN=()
+    local affect_was="${F_AFFECT[$i]:-}" affect_set="$CHANGE_AFFECT_SET"
+    if (( affect_set )); then F_AFFECT[i]="$CHANGE_AFFECT"; fi
+    CHANGE_AFFECT=""; CHANGE_AFFECT_SET=0
 
     html="<h3>$(_badge "$sev") &nbsp;$(_html "$title")</h3>"
     html+="$(_now_after_html "$now" "$after")"
@@ -258,6 +266,7 @@ apply_change() {
             1) rc=1 ;;   # closing the window skips this fix
         esac
     fi
+    if (( affect_set )); then F_AFFECT[i]="$affect_was"; fi
     if [[ "$rc" == 255 ]]; then
         # Apply changes the PC: never the button a stray Enter presses.
         ui_choice3 "$html" "" "Apply" "Skip" "Stop reviewing" \
@@ -486,7 +495,7 @@ review_fixes() {
         fi
         SESSION_DONE+=("$i")
         F_VERIFY[i]=""
-        CHANGE_AFTER=""; CHANGE_WARN=()
+        CHANGE_AFTER=""; CHANGE_WARN=(); CHANGE_AFFECT=""; CHANGE_AFFECT_SET=0
         _expected_pending_drop
         rc=0
         "${fx[@]}" || rc=$?
@@ -576,8 +585,17 @@ _recheck() {
                 printf 'x:%s\t%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_KEYX[$i]:-}"
                 continue
             fi
+            # What is still there, apart from what is Expected (saved
+            # earlier or ticked in this run's list).
+            local exp="" left="" p
+            local -a its=()
+            if [[ -n "${F_KEYX[$i]:-}" ]]; then
+                exp=$(_kept_expected_of "$i")
+                IFS=, read -ra its <<< "${F_KEYX[$i]}"
+                for p in "${its[@]}"; do _csv_has "$exp" "$p" || left+="${left:+, }${p}"; done
+            fi
             printf '%s\t%s%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_TITLE[$i]//$'\n'/ }" \
-                "$([[ -n ${F_KEYX[$i]:-} ]] && printf ' (still: %s)' "${F_KEYX[$i]//,/, }")"
+                "$([[ -n $left ]] && printf ' (still: %s%s)' "$left" "$([[ -n $exp ]] && printf '; Expected: %s' "${exp//,/, }")")"
         done
     )
 }

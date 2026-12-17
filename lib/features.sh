@@ -534,6 +534,23 @@ _kept_match() {
     printf '%s' "$first"
 }
 
+# _kept_expected_of I — the items of finding I that are Expected (in an
+# entry that accepts its severity now), comma-separated.
+_kept_expected_of() {
+    local kind k v sev union="" p out=""
+    local -a cur=()
+    [[ -n "${F_KEYX[$1]:-}" ]] || return 0
+    sev=$(_orig_sev "$1")
+    while IFS=$'\t' read -r kind k; do
+        [[ -n "$k" ]] || continue
+        v="${KEPT[$k]##*$'\t'}"
+        _sev_allows "$v" "$sev" && union+=",$(_entry_items "$k")"
+    done < <(_kept_related "$1")
+    IFS=, read -ra cur <<< "${F_KEYX[$1]}"
+    for p in "${cur[@]}"; do _csv_has "$union" "$p" && out+="${out:+,}${p}"; done
+    printf '%s' "$out"
+}
+
 # _kept_changed_text I — finding I has entries but counts again: what
 # changed since it was marked Expected (it got more severe, new items).
 _kept_changed_text() {

@@ -1098,7 +1098,8 @@ ui_choice3() {
     local html="$1" text="$2" yes="$3" no="$4" cancel="$5" how="${6:-}" kind="--yesnocancel" def="${7:-n}" primary=2 a rc
     [[ -z "$how" ]] || { kind="--warningyesnocancel"; primary=-1; }
     [[ "$def" == y ]] || primary=1
-    a=$(UI_DIALOG_PRIMARY="$primary" _ui_dialog "$([[ $how == warn ]] && echo warning || echo question)" "$html" "" "$cancel" "$no" "$yes")
+    # HTML (as kdialog gets it): the window shows it as rich text too.
+    a=$(UI_DIALOG_PRIMARY="$primary" _ui_dialog "$([[ $how == warn ]] && echo warning || echo question)" "<html>${html#<html>}" "" "$cancel" "$no" "$yes")
     case $? in
         0) case "$a" in 2) return 0 ;; 1) return 1 ;; *) return 2 ;; esac ;;
         1) return 2 ;;
