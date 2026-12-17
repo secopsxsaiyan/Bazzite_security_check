@@ -65,10 +65,13 @@ curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_chec
 ```
 
 Both download the latest release into `~/bazzite-sec-audit` and start it
-there; it asks for your administrator password itself. Before anything runs,
-`get.sh` checks the release's signature against the project's release key
-(the same key the app's updater trusts) and the archive's SHA-256 checksum,
-and stops without changing anything if either is wrong. To read it first:
+there; it asks for your administrator password itself. `get.sh` itself comes
+straight from the `main` branch and is not signed: it is the small starter
+you can read below. The release it downloads is checked before it is even
+unpacked: the signature over its `SHA256SUMS` must be good for the project's
+release key (the same key the app's updater trusts, carried inside
+`get.sh`), and the archive must match its SHA-256 checksum there. If either
+is wrong, it stops without unpacking or changing anything. To read it first:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh -o get.sh
@@ -79,7 +82,9 @@ bash get.sh            # or: bash get.sh --install
 Do you use ClamUI? Run the deep check once (`--deep`, for example
 `bash get.sh --deep` or `~/bazzite-sec-audit/bazzite-sec-audit.sh --deep`):
 it offers to set up ClamAV, clamd and ClamUI's helper (see
-[ClamAV and ClamUI](#clamav-and-clamui)).
+[ClamAV and ClamUI](#clamav-and-clamui)). This needs the first release after
+1.6.0: `get.sh` downloads the latest release, and 1.6.0 does not have the
+ClamUI setup (or `get.sh`) yet.
 
 With git (for developers). Stock Bazzite does not include git; use a
 toolbox or distrobox, or layer it with `rpm-ostree install git`.
@@ -176,7 +181,10 @@ first and runs only when you confirm it, as every fix does:
    without them. clamd keeps the definitions in memory, about 1 GB. On Fedora the
    socket is in a folder only the group `virusgroup` may open; when your
    account cannot reach it, a fix adds it to that group (log in again
-   afterwards). On-access scanning (`clamav-clamonacc.service`) is never
+   afterwards; its undo takes the account out only if the fix added it). If
+   your account is in that group already and still cannot reach it, the
+   check says so and offers no fix: the cause is the socket's or folder's
+   permissions. On-access scanning (`clamav-clamonacc.service`) is never
    turned on for you: it needs your choice of folders and can slow games.
    SELinux's `antivirus_can_scan_system` can stay off: ClamUI hands files
    to clamd already open (`--fdpass` or `--stream`). A `clamdscan` by path
@@ -193,7 +201,10 @@ first and runs only when you confirm it, as every fix does:
    comes with Security Check in `lib/keys/`) and the file matches the
    release's checksum. Anything else stops the fix and nothing is layered.
    An expired or revoked signature or key is refused too. A helper older
-   than ClamUI is offered an update; a newer one is never replaced.
+   than ClamUI is offered an update only when it was layered from a file,
+   as this fix does; any other older helper (from a package repository, for
+   example) is only named in the check's notes. A newer one is never
+   replaced.
 
 Every fix has an undo step (Undo on the dashboard, or `--undo`).
 

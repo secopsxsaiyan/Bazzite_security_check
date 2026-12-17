@@ -13,8 +13,11 @@ All notable changes to this project are listed here. The format follows
   --install`; see "Use it" in the README). It downloads the latest release
   (or `--version`), verifies the SSH signature over SHA256SUMS with its own
   copy of the release key and the archive's checksum, unpacks only the
-  tool's own folder into `~/bazzite-sec-audit`, replaces only a copy it
-  placed (a git clone there is moved aside), and refuses to run as root.
+  tool's own folder into `~/bazzite-sec-audit` (never a `..` or a link),
+  replaces only a copy it placed (a git clone there is moved aside), and
+  refuses to run as root. The old copy is renamed aside on the same file
+  system and deleted only once the new one is in place; if that fails, it
+  is put back.
   `make lint` and the smoke test check that its key equals `release-signers`.
 - ClamUI setup in the deep check. With the ClamUI Flatpak installed, the
   ClamAV packages are layered with `clamd` in one rpm-ostree step; after the
@@ -23,7 +26,9 @@ All notable changes to this project are listed here. The format follows
   `NotifyClamd` to `/etc/freshclam.conf`, starts clamd only once the virus
   definitions are there; until then the finding has manual steps only), and
   another adds the desktop user to `virusgroup` when clamd's socket cannot
-  be reached. On-access scanning, and why SELinux's
+  be reached (an account in that group already that still cannot reach it
+  is reported, without a fix; undo takes the account out of the group only
+  when the fix added it). On-access scanning, and why SELinux's
   `antivirus_can_scan_system` can stay off (ClamUI passes files with
   `--fdpass`/`--stream`), are only notes.
 - ClamUI's privileged helper (`clamui-privileged-helper`, for ClamUI's
@@ -34,8 +39,9 @@ All notable changes to this project are listed here. The format follows
   ClamUI's pinned signing key, with no expired or revoked signature or key
   (`037273A518BE90BA6EA27B3CDEF2A3E473DE1E26`, shipped in
   `lib/keys/clamui-signing-key.asc`) and the RPM matches the release's
-  SHA256SUMS. A helper older than ClamUI is offered an update (never a
-  downgrade).
+  SHA256SUMS. A helper older than ClamUI is offered an update only when it
+  was layered from a file, as the fix does; any other is only named in a
+  note (never a downgrade).
 - Settings → Virus scanning → "Extra virus signatures (third-party, free,
   opt-in)", off by default (also in the kdialog and terminal settings). When
   on, the deep check offers to add Sanesecurity's and InterServer's free
