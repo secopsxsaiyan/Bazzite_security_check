@@ -24,7 +24,7 @@ _flatpak_installed() {
 }
 
 # _ctr_images — the image of every container, running or stopped: root's
-# Docker (when it runs) and Podman, and the desktop user's Podman. Root's
+# Docker (when it runs) and Podman, and the desktop user's Podman. Each
 # Podman is asked only when it has been used (its storage exists, or its
 # socket or service is on): asking creates that storage.
 _ctr_images() {
@@ -34,9 +34,18 @@ _ctr_images() {
             if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
                 timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
             fi
-            [[ -n "$DESKTOP_USER" ]] && _as_desktop_user timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
         fi
     } | sort -u || true
+}
+
+# _user_podman_used — the desktop user has used Podman: their container
+# storage exists or their Podman socket is there.
+_user_podman_used() {
+    local uid="${DESKTOP_UID:-}"
+    [[ -n "$uid" ]] || uid=$(id -u "$DESKTOP_USER" 2>/dev/null) || uid=""
+    [[ -n "${DESKTOP_HOME:-}" && -d "${DESKTOP_HOME}/.local/share/containers/storage" ]] && return 0
+    [[ -n "$uid" && -S "/run/user/${uid}/podman/podman.sock" ]]
 }
 
 # _img_named IMAGE NAME... — the image's own name (without registry, owner,

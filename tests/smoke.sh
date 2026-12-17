@@ -2224,18 +2224,30 @@ for line in open(sys.argv[1]):
     )
     (
         # The container images come from root's Docker and Podman and from
-        # the desktop user's Podman; images of other apps are ignored.
+        # the desktop user's Podman; images of other apps are ignored. The
+        # user's Podman is asked only once they have used it (asking creates
+        # their container storage).
         DESKTOP_USER="$U"; _as_desktop_user() { _as_user "$DESKTOP_USER" "$@"; }
+        DESKTOP_UID=1777; DESKTOP_HOME="$W/media-home"; rm -rf "$DESKTOP_HOME"; mkdir -p "$DESKTOP_HOME"
+        : > "$W/podman-user.log"; chmod 666 "$W/podman-user.log"
         cp "$STUB/podman" "$W/podman.bak"
-        stub podman << 'PODMAN'
+        stub podman << PODMAN
 #!/bin/bash
-[[ "$*" == "ps -a --format {{.Image}}" && $(id -u) -ne 0 ]] && echo "ghcr.io/hotio/jellyfin:release"
+if [[ "\$*" == "ps -a --format {{.Image}}" && \$(id -u) -ne 0 ]]; then
+    echo called >> "$W/podman-user.log"; echo "ghcr.io/hotio/jellyfin:release"
+fi
 exit 0
 PODMAN
         _MEDIA_LOOKED=0
         out=$(_media_servers)
+        [[ -z "$out" && ! -s "$W/podman-user.log" && ! -e "$DESKTOP_HOME/.local/share/containers" ]] \
+            && echo "media-user-podman-not-asked-unused" || echo "unused podman gave: $out"
+        mkdir -p "$DESKTOP_HOME/.local/share/containers/storage"
+        _MEDIA_LOOKED=0
+        out=$(_media_servers)
         cp "$W/podman.bak" "$STUB/podman"
-        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)' ]] && echo "media-user-container-found" || echo "media containers gave: $out"
+        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)' && -s "$W/podman-user.log" ]] \
+            && echo "media-user-container-found" || echo "media containers gave: $out"
     )
     (
         # --use media, the saved answers, the summary, the wizard's answer.
@@ -2282,6 +2294,15 @@ PODMAN
         mapfile -t P < <(_ports_affects "!" s 8096/tcp 32400/tcp 32412/udp 4533/tcp)
         [[ "${P[*]}" == "media!|s" ]] && echo "media-ports-to-feature"
         [[ "$(_ports_affects "!" s 1900/udp)" == "media!|s" ]] && echo "media-ssdp-to-feature"
+        # With the media use, a server on a port that is not one of its own is
+        # still reported, and not told to choose the media use again.
+        _listeners() { printf 'tcp\t0.0.0.0\t9999\tjellyfin\t4200\n'; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
+        check_listening_services
+        [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"not one of its usual ones"* \
+           && "${F_DETAIL[0]}" != *"--use media"* ]] && echo "media-unusual-port-with-use"
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4200\nudp\t0.0.0.0\t32414\tPlex?Media?Serv\t4300\n'; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
         check_listening_services
         [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200)  on 0.0.0.0 - Jellyfin media server"* \
@@ -3029,7 +3050,8 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          media-profile-checked media-wizard-answer-and-input media-listener-known-only-with-use media-ports-to-feature \
          media-off-named-in-finding media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use \
          media-image-names-anchored media-own-ports-only media-plexamp-not-a-server media-kodi-not-a-server media-mdns-stays-mdns \
-         media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server; do
+         media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
+         media-user-podman-not-asked-unused media-unusual-port-with-use; do
     expect "$W/t6.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"

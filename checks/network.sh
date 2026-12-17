@@ -835,10 +835,19 @@ check_listening_services() {
     if [[ ${#exposed[@]} -gt 0 ]]; then
         local -a eports=() fixargs=()
         local e after warn="" mtext=""
-        # A media server is meant to be reached; say how to list it as expected.
-        [[ "${exposed[*]}" == *" media server"* ]] && mtext="
+        # A media server is meant to be reached: without the media use, say
+        # how to list it as expected; with it, this is not one of its ports.
+        if [[ "${exposed[*]}" == *" media server"* ]]; then
+            if [[ "${USE_MEDIA:-0}" -eq 1 ]]; then
+                mtext="
+A media server listens here on a port that is not one of its usual ones;
+only its usual ports are listed as expected. Check whether it should be reachable."
+            else
+                mtext="
 A media server is meant to be reached from other devices. If you use it,
 choose \"Media server\" in the setup (or --use media) and it is listed as expected."
+            fi
+        fi
         for e in "${exposed[@]}"; do eports+=("${e%%  *}"); done
         if [[ ${#close[@]} -gt 0 ]]; then
             fixargs=(fix_close_ports "${close[@]}")
