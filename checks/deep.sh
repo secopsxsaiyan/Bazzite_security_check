@@ -366,6 +366,7 @@ readonly _CLAMD_CONF="/etc/clamd.d/scan.conf"
 readonly _CLAMUI_HELPER="/usr/bin/clamui-apply-preferences"
 readonly _CLAMUI_HELPER_PKG="clamui-privileged-helper"
 readonly _CLAMUI_RELEASES="https://github.com/linx-systems/clamui/releases/download"
+readonly _CLAMUI_API="https://api.github.com/repos/linx-systems/clamui/releases/tags"
 _CLAMUI_KEY="${SCRIPT_DIR:-.}/lib/keys/clamui-signing-key.asc"
 _CLAMUI_KEY_FPR="037273A518BE90BA6EA27B3CDEF2A3E473DE1E26"
 # Extra signatures (Settings: off unless the user turns them on). Free
@@ -673,8 +674,7 @@ systemctl reboot
             fix_clamav_install "${missing[@]}"
         finding_change "not installed: ${missing[*]}" "layered on the system image: ${missing[*]} (after a restart)" "$W_DOWNLOAD" "$W_REBOOT"
     else
-        finding "$sev" "$title" "$detail" "sudo dnf install ${missing[*]}
-sudo freshclam"
+        finding "$sev" "$title" "$detail" "sudo dnf install ${missing[*]}$([[ "${missing[*]}" == clamd ]] && echo $'\n'"# Then run the check again: ${next}" || echo $'\n'"sudo freshclam")"
     fi
     return 0
 }
@@ -872,8 +872,8 @@ fix_clamd_group() {
     local u="$1" g="$2" in_etc="$3" script=""
     [[ "$in_etc" -eq 1 ]] || script="grep -q $(_sq "^${g}:") /etc/group || getent group $(_q "$g") >> /etc/group"$'\n'
     script+="usermod -aG $(_q "$g") $(_q "$u")"
-    apply_change "$script" "gpasswd -d $(_q "$u") $(_q "$g")" \
-        "${u} has to log out and in again (or restart the PC) before ClamUI can use clamd.$([[ $in_etc -eq 1 ]] || echo " Undo takes ${u} out of the group again; the group's line copied to /etc/group stays (it is the system's own).")"
+    apply_change "$script" "case \" \$(id -nG $(_q "$u") 2>/dev/null) \" in *$(_q " $g ")*) gpasswd -d $(_q "$u") $(_q "$g") || true ;; esac" \
+        "${u} has to log out and in again (or restart the PC) before ClamUI can use clamd. Undo takes ${u} out of the group again (if it is still in it).$([[ $in_etc -eq 1 ]] || echo " The group's line copied to /etc/group stays (it is the system's own), and so does one usermod may add to /etc/gshadow.")"
 }
 
 # _clamd_reach_check SOCKET — the desktop user (who runs ClamUI) can open
@@ -902,13 +902,55 @@ for every scan." \
         "log in again|${u} has to log out and in again (or restart the PC) before it takes effect."
 }
 
-# _clamd_check DB — ClamUI with clamd installed: is clamd@scan set up and
-# running (its socket on in scan.conf), can the desktop user reach it, and
-# does freshclam tell it about new definitions? clamd is not needed, so
-# this is never more than "info". On-access scanning is only a note: it
-# needs choices (which folders) and can slow the PC.
+# _sebool NAME — "on" or "off": SELinux boolean NAME (nothing when SELinux
+# or the boolean is not there).
+_sebool() {
+    local v
+    v=$(getsebool "$1" 2>/dev/null || true)
+    case "$v" in
+        *" --> on") echo on ;;
+        *" --> off") echo off ;;
+    esac
+    return 0
+}
+
+# fix_antivirus_sebool — let SELinux's confined antivirus domain (clamd)
+# read every file (antivirus_can_scan_system). Undo turns it off again.
+fix_antivirus_sebool() {
+    apply_change "setsebool -P antivirus_can_scan_system 1" "setsebool -P antivirus_can_scan_system 0" \
+        "Only clamd and the other programs SELinux runs as antivirus (antivirus_t) gain this; your own programs do not. -P keeps it after a restart."
+}
+
+# _clamd_selinux_check — clamd@scan runs confined (antivirus_t). With the
+# boolean antivirus_can_scan_system off (Fedora's default) it may be
+# denied files in home folders that ClamUI asks it to scan. Opt-in: the
+# fix lets the confined domain read all files, which is a real trade-off.
+_clamd_selinux_check() {
+    [[ "$(_sebool antivirus_can_scan_system)" == off ]] || return 0
+    finding info "SELinux may stop clamd from scanning your files" \
+"clamd runs in SELinux's confined antivirus domain (antivirus_t). The
+SELinux setting antivirus_can_scan_system is off (Fedora's default), so
+SELinux may deny clamd files in home folders that ClamUI asks it to scan;
+those files are then reported as errors, not scanned.
+Turning it on lets that confined domain read every file on the PC. That is
+what a virus scanner needs, but if clamd were ever taken over (by a crafted
+file it scans), SELinux would no longer keep it from reading your files.
+Leave it off if you scan only with clamscan, which runs as you." \
+"sudo setsebool -P antivirus_can_scan_system 1" fix_antivirus_sebool
+    finding_change "antivirus_can_scan_system: off" "antivirus_can_scan_system: on (clamd may read all files)"
+}
+
+# _clamd_check DB DEFS — ClamUI with clamd installed: is clamd@scan set up
+# and running (its socket on in scan.conf), can the desktop user reach it,
+# may clamd read the files it is asked to scan (SELinux), and does
+# freshclam tell it about new definitions? clamd is not needed, so this is
+# never more than "info". DEFS 0: DB lacks the definitions, without which
+# clamd does not start, so the finding has no fix yet (its fix would only
+# fail and leave an undo step behind): it is offered in the run after the
+# definitions are there. On-access scanning is only a note: it needs
+# choices (which folders) and can slow the PC.
 _clamd_check() {
-    local db="$1" conf line sock svc active=0 edit=0 notify=0 what now after manual=""
+    local db="$1" defs="${2:-1}" conf line sock svc active=0 edit=0 notify=0 what now after manual=""
     conf=$(_r "$_CLAMD_CONF")
     if [[ ! -f "$conf" ]]; then
         check_note "clamd is installed, but ${_CLAMD_CONF} is missing, so ${_CLAMD_UNIT} cannot run (ClamUI scans with clamscan)"
@@ -936,6 +978,7 @@ _clamd_check() {
     if [[ $edit -eq 0 && $active -eq 1 && -S "$(_r "$sock")" ]]; then
         check_note "clamd runs (${_CLAMD_UNIT}, socket ${sock}): ClamUI scans with it"
         _clamd_reach_check "$sock"
+        _clamd_selinux_check
         [[ "$(_freshclam_plan "$(_unit_state clamav-clamonacc.service)")" == on ]] \
             || check_note "On-access scanning (clamav-clamonacc.service) is off. It is left to you: it needs OnAccessIncludePath lines in ${_CLAMD_CONF}, and it checks every file as it is opened, which can slow games and builds."
         if [[ $notify -eq 1 ]]; then
@@ -966,25 +1009,33 @@ sudo systemctl try-restart clamav-freshclam.service" \
     [[ "$svc" == masked ]] && manual+="sudo systemctl unmask ${_CLAMD_UNIT}"$'\n'
     [[ "$svc" == masked-runtime ]] && manual+="sudo systemctl unmask --runtime ${_CLAMD_UNIT}"$'\n'
     manual+="sudo systemctl enable ${_CLAMD_UNIT}"$'\n'"sudo systemctl restart ${_CLAMD_UNIT}"
-    finding info "ClamUI cannot use clamd: ${_CLAMD_UNIT} is not running" \
-"ClamUI scans with the ClamAV daemon (clamd) when it answers, and otherwise
+    local detail="ClamUI scans with the ClamAV daemon (clamd) when it answers, and otherwise
 with clamscan, which loads all the virus definitions again for every scan:
 slower, and it needs much memory each time. clamd is installed, but
-${_CLAMD_UNIT} is ${what}." \
-        "$manual" fix_clamd_setup "$edit" "$notify" 1 "$svc" "$active" "$db"
+${_CLAMD_UNIT} is ${what}."
+    if [[ "$defs" -eq 0 ]]; then
+        finding info "ClamUI cannot use clamd: ${_CLAMD_UNIT} is not running" \
+"${detail}
+clamd does not start without the virus definitions: once they are
+downloaded, run the check again and it offers to set clamd up." \
+            "# First download the virus definitions (see the finding about them), then:"$'\n'"$manual"
+    else
+        finding info "ClamUI cannot use clamd: ${_CLAMD_UNIT} is not running" "$detail" \
+            "$manual" fix_clamd_setup "$edit" "$notify" 1 "$svc" "$active" "$db"
+    fi
     finding_change "$now" "$after" "$_W_CLAMD_MEMORY"
     return 0
 }
 
 # ---- ClamUI's privileged helper
 
-# _clamui_version — the installed ClamUI's version ("0.6.2"), from Flatpak
-# (the system's installation, else the desktop user's); nothing when it
-# cannot be read or is not a plain version number.
+# _clamui_version — the installed ClamUI's version ("0.6.2"), from the
+# system's Flatpak installation only: a root fix that installs a helper
+# does not take the version from what an account installed for itself.
+# Nothing when it cannot be read or is not a plain version number.
 _clamui_version() {
     local v
-    v=$( { flatpak info "$_CLAMUI_APP" 2>/dev/null < /dev/null \
-           || { [[ -n "${DESKTOP_USER:-}" ]] && _as_desktop_user flatpak info --user "$_CLAMUI_APP" 2>/dev/null < /dev/null; }; } \
+    v=$(flatpak --system info "$_CLAMUI_APP" 2>/dev/null < /dev/null \
          | sed -n 's/^[[:space:]]*Version:[[:space:]]*\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' | head -n 1)
     [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] && printf '%s' "$v"
     return 0
@@ -1035,69 +1086,124 @@ for x in pick:
             sys.exit(0)' "$1" "$2" <<< "$RPMOSTREE_JSON" 2>/dev/null || true
 }
 
-# _clamui_helper_manual VERSION ARCH [OLD] — the manual steps: download,
-# check the signature against ClamUI's key, install.
+# _clamui_helper_manual VERSION ARCH [OLD] — the manual steps: find the
+# helper's file in ClamUI's release, download it, check the signature
+# against ClamUI's key, install.
 _clamui_helper_manual() {
-    local v="$1" a="$2" old="${3:-}" rpm base inst
-    rpm="${_CLAMUI_HELPER_PKG}-${v}-1.${a}.rpm"
+    local v="$1" a="$2" old="${3:-}" base inst
     base="${_CLAMUI_RELEASES}/v${v}"
     if [[ "$IS_OSTREE" -eq 1 ]]; then
-        inst="sudo rpm-ostree install${old:+ --uninstall=${old}} ./${rpm}"$'\n'"systemctl reboot"
+        inst="sudo rpm-ostree install${old:+ --uninstall=${old}} \"./\$rpm\""$'\n'"systemctl reboot"
     else
-        inst="sudo dnf install ./${rpm}"
+        inst="sudo dnf install \"./\$rpm\""
     fi
     printf '%s\n' "# From ClamUI's release on GitHub, checked against ClamUI's signing key:" \
         "cd \"\$(mktemp -d)\"" \
-        "curl -fLO ${base}/${rpm}" \
-        "curl -fLO ${base}/${rpm}.asc" \
+        "rpm=\$(curl -fsSL ${_CLAMUI_API}/v${v} | grep -oE '${_CLAMUI_HELPER_PKG}-${v//./\\.}-[0-9]+\\.${a}\\.rpm' | sort -u)" \
+        "curl -fLO \"${base}/\$rpm\"" \
+        "curl -fLO \"${base}/\$rpm.asc\"" \
         "curl -fsSLo key.asc https://raw.githubusercontent.com/linx-systems/clamui/master/signing-key.asc" \
         "mkdir -m 700 gnupg && gpg --homedir gnupg --import key.asc" \
         "# Go on only if this prints a line that ends with ${_CLAMUI_KEY_FPR}:" \
-        "gpg --homedir gnupg --status-fd 1 --verify ${rpm}.asc ${rpm} | grep VALIDSIG" \
+        "gpg --homedir gnupg --status-fd 1 --verify \"\$rpm.asc\" \"\$rpm\" | grep VALIDSIG" \
         "$inst"
 }
 
-# fix_clamui_helper VERSION ARCH [OLD] — download ClamUI's helper VERSION
-# from ClamUI's GitHub release, check it, and layer it on the system image
-# (in place of OLD, the NEVRA of an older one layered from a file). It is
-# layered only when the detached signature is good and made by the pinned
-# key (gpg's VALIDSIG line names its fingerprint; gpg's exit status alone is
-# not enough), the RPM matches its line in the release's SHA256SUMS and is
-# the helper of that version. The key comes with this tool; gpg works in a
-# throwaway folder, deleted with the downloads at the end. Any failure
-# stops the fix before rpm-ostree runs, so nothing is layered.
-fix_clamui_helper() {
-    local v="$1" a="$2" old="${3:-}" rpm base nevra script inst="rpm-ostree install"
-    [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,3}$ && "$a" =~ ^(x86_64|aarch64)$ ]] || return 3
-    rpm="${_CLAMUI_HELPER_PKG}-${v}-1.${a}.rpm"
-    nevra="${_CLAMUI_HELPER_PKG}-${v}-1.${a}"
-    base="${_CLAMUI_RELEASES}/v${v}"
-    [[ -n "$old" ]] && inst+=" --uninstall=$(_q "$old")"
-    script="d=\$(mktemp -d)
-trap 'rm -rf -- \"\$d\"' EXIT
-get() { curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 600 --max-filesize 200000000 -o \"\$d/\$1\" $(_q "$base")/\"\$1\"; }
-for f in ${rpm} ${rpm}.asc SHA256SUMS; do
-    get \"\$f\" || { echo \"Could not download \$f of ClamUI ${v} from GitHub. Nothing was installed.\"; exit 1; }
+# The fix's script (see fix_clamui_helper); @NAME@ are filled in, quoted.
+# The helper's file is found in the release's list of files (GitHub's API)
+# by its exact form: the package, VERSION, a release number, the machine.
+read -r -d '' _CLAMUI_HELPER_SCRIPT << 'EOS' || true
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+get() { curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 600 --max-filesize 200000000 "$@"; }
+get -H 'Accept: application/vnd.github+json' -o "$d/release.json" @API@ \
+    || { echo "Could not read the list of files of ClamUI's release "@VER@" from GitHub. Nothing was installed."; exit 1; }
+rpm=$(python3 -I -c '
+import json, re, sys
+pat = re.compile(re.escape(sys.argv[2] + "-" + sys.argv[3] + "-") + r"[0-9]+\." + re.escape(sys.argv[4]) + r"\.rpm")
+try:
+    assets = json.load(open(sys.argv[1])).get("assets") or []
+except (ValueError, AttributeError):
+    sys.exit(1)
+names = [a.get("name") for a in assets if isinstance(a, dict)]
+found = [n for n in names if isinstance(n, str) and pat.fullmatch(n)]
+if len(found) != 1:
+    sys.exit(1)
+print(found[0])' "$d/release.json" @PKG@ @VER@ @ARCH@) \
+    || { echo "ClamUI's release "@VER@" has no single helper file for "@ARCH@". Nothing was installed."; exit 1; }
+for f in "$rpm" "$rpm.asc" SHA256SUMS; do
+    get -o "$d/$f" @BASE@/"$f" || { echo "Could not download $f of ClamUI "@VER@" from GitHub. Nothing was installed."; exit 1; }
 done
 # gpg with a throwaway home: only ClamUI's key, which comes with Security Check.
-mkdir -m 700 \"\$d/gnupg\"
-g() { gpg --batch --no-options --homedir \"\$d/gnupg\" \"\$@\"; }
-fpr=\$(g --show-keys --with-colons $(_q "$_CLAMUI_KEY") 2>/dev/null | awk -F: '\$1 == \"pub\" { p = 1; next } p && \$1 == \"fpr\" { print \$10; p = 0 }' || true)
-if [ \"\$fpr\" != $(_q "$_CLAMUI_KEY_FPR") ]; then echo \"The ClamUI signing key that comes with Security Check is not the expected one (${_CLAMUI_KEY_FPR}). Nothing was installed.\"; exit 1; fi
-g --quiet --import $(_q "$_CLAMUI_KEY") 2>/dev/null
-g --status-fd 1 --verify \"\$d/${rpm}.asc\" \"\$d/${rpm}\" > \"\$d/status\" 2>/dev/null || true
-# Good only with a VALIDSIG line for the pinned key (its last field: the primary key) and no bad signature.
-if ! awk -v f=$(_q "$_CLAMUI_KEY_FPR") '\$1 == \"[GNUPG:]\" && \$2 == \"VALIDSIG\" && \$NF == f { ok = 1 } \$1 == \"[GNUPG:]\" && (\$2 == \"BADSIG\" || \$2 == \"ERRSIG\" || \$2 == \"EXPKEYSIG\" || \$2 == \"REVKEYSIG\") { bad = 1 } END { exit !(ok && !bad) }' \"\$d/status\"; then
-    echo \"The signature of ${rpm} is not good: it was not made by ClamUI's signing key (${_CLAMUI_KEY_FPR}), or the file was changed. Nothing was installed.\"; exit 1
+mkdir -m 700 "$d/gnupg"
+g() { gpg --batch --no-options --homedir "$d/gnupg" "$@"; }
+fpr=$(g --show-keys --with-colons @KEY@ 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }' || true)
+if [ "$fpr" != @FPR@ ]; then echo "The ClamUI signing key that comes with Security Check is not the expected one ("@FPR@"). Nothing was installed."; exit 1; fi
+g --quiet --import @KEY@ 2>/dev/null
+g --status-fd 1 --verify "$d/$rpm.asc" "$d/$rpm" > "$d/status" 2>/dev/null || true
+# Good only with a VALIDSIG line for the pinned key (its last field: the
+# primary key, also for a signing subkey) and no bad, expired or revoked
+# signature or key.
+if ! awk -v f=@FPR@ '$1 == "[GNUPG:]" && $2 == "VALIDSIG" && $NF == f { ok = 1 }
+    $1 == "[GNUPG:]" && ($2 == "BADSIG" || $2 == "ERRSIG" || $2 == "EXPSIG" || $2 == "EXPKEYSIG" || $2 == "REVKEYSIG") { bad = 1 }
+    END { exit !(ok && !bad) }' "$d/status"; then
+    echo "The signature of $rpm is not good: it was not made by ClamUI's signing key ("@FPR@"), it or the key has expired or was revoked, or the file was changed. Nothing was installed."; exit 1
 fi
-want=\$(awk -v f=${rpm} '\$2 == f || \$2 == \"*\" f { print \$1 }' \"\$d/SHA256SUMS\")
-got=\$(sha256sum -- \"\$d/${rpm}\" | cut -d' ' -f1)
-if [ \"\$(printf '%s\\n' \"\$want\" | grep -c .)\" != 1 ] || [ \"\$got\" != \"\$want\" ]; then echo \"${rpm} does not match its checksum in the release's SHA256SUMS. Nothing was installed.\"; exit 1; fi
-if [ \"\$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' \"\$d/${rpm}\" 2>/dev/null)\" != '${_CLAMUI_HELPER_PKG} ${v}' ]; then echo \"${rpm} is not ClamUI's helper ${v}. Nothing was installed.\"; exit 1; fi
-${inst} \"\$d/${rpm}\""
-    apply_change "$script" \
-        "# Only when this fix layered it (in the running image or the one waiting for the restart).
-if rpm-ostree status --json 2>/dev/null | grep -F '\"${nevra}\"' > /dev/null; then rpm-ostree uninstall ${nevra}; fi" \
+want=$(awk -v f="$rpm" '$2 == f || $2 == "*" f { print $1 }' "$d/SHA256SUMS")
+got=$(sha256sum -- "$d/$rpm" | cut -d' ' -f1)
+if [ "$(printf '%s\n' "$want" | grep -c .)" != 1 ] || [ "$got" != "$want" ]; then echo "$rpm does not match its checksum in the release's SHA256SUMS. Nothing was installed."; exit 1; fi
+if [ "$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' "$d/$rpm" 2>/dev/null)" != @PKG@" "@VER@ ]; then echo "$rpm is not ClamUI's helper "@VER@". Nothing was installed."; exit 1; fi
+@INSTALL@ "$d/$rpm"
+EOS
+
+# The undo: take out the helper VERSION for ARCH layered from a file (in
+# the running image or the one waiting for the restart); nothing when the
+# fix layered nothing.
+read -r -d '' _CLAMUI_HELPER_UNDO << 'EOS' || true
+pk=$(rpm-ostree status --json 2>/dev/null | python3 -I -c '
+import json, re, sys
+pat = re.compile(re.escape(sys.argv[1] + "-" + sys.argv[2] + "-") + r"[0-9]+\." + re.escape(sys.argv[3]))
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+found = set()
+for x in d.get("deployments") or [] if isinstance(d, dict) else []:
+    req = x.get("requested-local-packages") if isinstance(x, dict) else None
+    found.update(p for p in (req if isinstance(req, list) else []) if isinstance(p, str) and pat.fullmatch(p))
+print(" ".join(sorted(found)))' @PKG@ @VER@ @ARCH@ || true)
+if [ -n "$pk" ]; then rpm-ostree uninstall $pk; fi
+EOS
+
+# fix_clamui_helper VERSION ARCH [OLD] — download ClamUI's helper VERSION
+# from ClamUI's GitHub release, check it, and layer it on the system image
+# (in place of OLD, the NEVRA of an older one layered from a file). Its
+# file is the one asset of the release named like the helper of VERSION
+# for ARCH. It is layered only when the detached signature is good and
+# made by the pinned key (gpg's VALIDSIG line names its fingerprint; gpg's
+# exit status alone is not enough), the RPM matches its line in the
+# release's SHA256SUMS and is the helper of that version. The key comes
+# with this tool; gpg works in a throwaway folder, deleted with the
+# downloads at the end. Any failure stops the fix before rpm-ostree runs,
+# so nothing is layered.
+fix_clamui_helper() {
+    local v="$1" a="$2" old="${3:-}" script undo inst="rpm-ostree install"
+    [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,3}$ && "$a" =~ ^(x86_64|aarch64)$ ]] || return 3
+    [[ -n "$old" ]] && inst+=" --uninstall=$(_q "$old")"
+    script="$_CLAMUI_HELPER_SCRIPT"
+    script="${script//@API@/"$(_q "${_CLAMUI_API}/v${v}")"}"
+    script="${script//@BASE@/"$(_q "${_CLAMUI_RELEASES}/v${v}")"}"
+    script="${script//@KEY@/"$(_q "$_CLAMUI_KEY")"}"
+    script="${script//@FPR@/"$(_q "$_CLAMUI_KEY_FPR")"}"
+    script="${script//@INSTALL@/"$inst"}"
+    undo="# Only when this fix layered it."$'\n'"$_CLAMUI_HELPER_UNDO"
+    local x
+    for x in script undo; do
+        printf -v "$x" '%s' "${!x//@PKG@/"$(_q "$_CLAMUI_HELPER_PKG")"}"
+        printf -v "$x" '%s' "${!x//@VER@/"$(_q "$v")"}"
+        printf -v "$x" '%s' "${!x//@ARCH@/"$(_q "$a")"}"
+    done
+    apply_change "$script" "$undo" \
         "The helper changes only ClamAV's settings, and asks for your password each time (polkit). It is updated by running this check again after ClamUI's next version.$([[ -n $old ]] && echo " Undo takes the new helper out; the older one is not put back.")" \
         "layer ClamUI's helper on the system image"
 }
@@ -1114,6 +1220,8 @@ _clamui_helper_check() {
         read -r hv nevra <<< "$(_clamui_helper_rpm)"
         [[ -n "$v" && -n "$hv" && "$hv" != "$v" ]] || return 0
         check_note "ClamUI's helper is version ${hv}, ClamUI ${v}"
+        # Only ever forward: never a helper older than the one installed.
+        _version_newer "$v" "$hv" || return 0
         [[ -n "$pend" ]] && { check_note "Layered, waiting for the restart: ${pend}"; return 0; }
         # Only a helper layered from a file (as this fix does) is replaced.
         old=$(_layered_local "$_CLAMUI_HELPER_PKG" booted)
@@ -1129,7 +1237,7 @@ version; an older one may not know all of its settings." \
     [[ -n "$pend" ]] && { check_note "Layered, waiting for the restart: ${pend}"; return 0; }
     title="ClamUI's helper for changing ClamAV settings is not installed"
     if [[ -z "$v" || -z "$a" ]]; then
-        check_note "${title}; $([[ -z $v ]] && echo "ClamUI's version could not be read" || echo "ClamUI has no helper for this kind of PC"), so it is not offered"
+        check_note "${title}; $([[ -z $v ]] && echo "ClamUI's version could not be read from the system's Flatpak installation" || echo "ClamUI has no helper for this kind of PC"), so it is not offered"
         return 0
     fi
     detail="ClamUI changes ClamAV's settings (Preferences → Database, Scanner and
@@ -1356,10 +1464,10 @@ check_deep_malware() {
             _clamav_defs_finding medium "$([[ $age == partial ]] && echo "ClamAV's virus definitions are incomplete" || echo "ClamAV has no virus definitions")" \
 "ClamAV is installed, but ${db} holds ${what}, so it cannot
 scan$([[ $clamui -eq 1 ]] && echo " - in ClamUI either" || true). The malware scan was left out." "$db" "$what"
-            # Offered after the definitions, whose fix comes first: clamd's
-            # fix stops before it changes anything while they are missing.
+            # clamd does not start without the definitions: until they are
+            # there, its finding has only the manual steps (no fix).
             _clamav_extra_check "$db"
-            [[ $clamui -eq 1 ]] && _have clamd && _clamd_check "$db"
+            [[ $clamui -eq 1 ]] && _have clamd && _clamd_check "$db" 0
             mark_skip "ClamAV has ${what} in ${db}"
             return 0
         fi
@@ -1370,7 +1478,7 @@ scan$([[ $clamui -eq 1 ]] && echo " - in ClamUI either" || true). The malware sc
             [[ ${#curls[@]} -gt 0 ]] && _clamav_custom_check "$db" "${curls[@]}"
             _clamav_extra_check "$db"
         fi
-        [[ $clamui -eq 1 ]] && _have clamd && _clamd_check "$db"
+        [[ $clamui -eq 1 ]] && _have clamd && _clamd_check "$db" 1
         if (( age > _CLAMAV_DEFS_OLD )) && _have freshclam; then
             _clamav_defs_finding low "ClamAV's virus definitions are ${age} days old" \
 "New malware is added to the definitions every day; with definitions ${age} days old

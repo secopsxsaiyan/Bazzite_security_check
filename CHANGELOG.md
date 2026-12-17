@@ -13,16 +13,21 @@ All notable changes to this project are listed here. The format follows
   restart a fix sets up `clamd@scan.service` for ClamUI (turns on only the
   first of the two `#LocalSocket` lines in `/etc/clamd.d/scan.conf`, adds
   `NotifyClamd` to `/etc/freshclam.conf`, starts clamd only once the virus
-  definitions are there), and another adds the desktop user to `virusgroup`
-  when clamd's socket cannot be reached. On-access scanning is only a note.
+  definitions are there; until then the finding has manual steps only), and
+  another adds the desktop user to `virusgroup` when clamd's socket cannot
+  be reached. An opt-in fix turns on the SELinux boolean
+  `antivirus_can_scan_system`, with its trade-off explained. On-access
+  scanning is only a note.
 - ClamUI's privileged helper (`clamui-privileged-helper`, for ClamUI's
   Preferences): a fix downloads the helper of the installed ClamUI's version
-  from ClamUI's GitHub release and layers it only after `gpg` (in a
-  throwaway home) reports a VALIDSIG by ClamUI's pinned signing key
+  (read from the system's Flatpak installation) from ClamUI's GitHub release,
+  its file found in the release's asset list by a strict name pattern, and
+  layers it only after `gpg` (in a throwaway home) reports a VALIDSIG by
+  ClamUI's pinned signing key, with no expired or revoked signature or key
   (`037273A518BE90BA6EA27B3CDEF2A3E473DE1E26`, shipped in
   `lib/keys/clamui-signing-key.asc`) and the RPM matches the release's
-  SHA256SUMS. A helper that does not match ClamUI's version is offered an
-  update.
+  SHA256SUMS. A helper older than ClamUI is offered an update (never a
+  downgrade).
 - Settings → Virus scanning → "Extra virus signatures (third-party, free,
   opt-in)", off by default (also in the kdialog and terminal settings). When
   on, the deep check offers to add Sanesecurity's and InterServer's free

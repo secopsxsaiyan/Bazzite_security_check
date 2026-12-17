@@ -588,6 +588,7 @@ echo "== 5. every fix builds valid shell commands"
     run fix_clamd_setup 1 0 1 masked-runtime 1 /var/lib/clamav
     run fix_clamd_setup 0 1 0 enabled 1 /var/lib/clamav
     run fix_clamd_group "$U" virusgroup 0
+    run fix_antivirus_sebool
     run fix_clamui_helper 0.6.2 x86_64
     run fix_clamui_helper 0.6.2 aarch64 clamui-privileged-helper-0.6.1-1.aarch64
     run fix_clamav_extra_on "${_CLAMAV_EXTRA_URLS[@]}"
@@ -989,8 +990,15 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
     printf 'DatabaseMirror database.clamav.net\n' > "$CR/etc/freshclam.conf"
     FCLOG=""; SCAN_OUT="$(clam_sum 10)"; SCAN_RC=0; SVC=enabled; defs 0
-    CV=0.6.2; HV=""; CLAMD_SVC=disabled; CLAMD_ACTIVE=0; REACH=1
+    CV=0.6.2; HV=""; CLAMD_SVC=disabled; CLAMD_ACTIVE=0; REACH=1; SEB=""; FAKEGRP=""
+    # ClamUI's version comes from the system's Flatpak installation only, never an account's.
+    flatpak() { [[ "$1" == --system ]] && printf 'Ref: app/x\n     Version: 0.6.3\n'; [[ " $* " == *" --user "* ]] && printf 'Version: 9.9.9\n'; return 0; }
+    v1=$(_clamui_version); flatpak() { [[ " $* " == *" --user "* ]] && printf 'Version: 9.9.9\n'; return 1; }; v2=$(_clamui_version)
+    [[ "$v1" == 0.6.3 && -z "$v2" ]] && echo "clamui-version-from-the-system-only"
+    unset -f flatpak
     _clamui_version() { printf '%s' "$CV"; }
+    _sebool() { printf '%s' "$SEB"; }
+    stat() { if [[ -n "$FAKEGRP" && "${*: -1}" == "$CR/run/clamd.scan" ]]; then echo "$FAKEGRP"; else command stat "$@"; fi; }
     _clamui_arch() { printf 'x86_64'; }
     _clamui_helper_rpm() { [[ -n "$HV" ]] && printf '%s clamui-privileged-helper-%s-1.x86_64' "$HV" "$HV"; return 0; }
     _unit_state() { case "$1" in clamd@scan.service) printf '%s' "$CLAMD_SVC" ;; clamav-clamonacc.service) printf 'disabled' ;; *) printf '%s' "$SVC" ;; esac; }
@@ -1009,6 +1017,10 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     FLATPAKS="io.github.linx_systems.ClamUI"; HAVE="clamscan freshclam"; case_
     [[ "${F_FIX[0]:-}" == "fix_clamav_install clamd" && "${F_SEV[0]}" == info && "${F_TITLE[0]}" == *"clamd is not installed" \
        && "${F_MANUAL[0]}" == *"it offers to start clamd for ClamUI." ]] && echo "clamui-offers-clamd"
+    # Without rpm-ostree (dnf): clamd alone needs no "freshclam" step.
+    IS_OSTREE=0; case_
+    [[ "${F_MANUAL[0]:-}" == "sudo dnf install clamd"$'\n'"# Then run the check again: it offers to start clamd for ClamUI." && -z "${F_FIX[0]}" ]] && echo "dnf-clamd-alone-manual"
+    IS_OSTREE=1; case_
     i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
     [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64" && "${F_SEV[i]}" == info && "${F_WARN[i]}" == *"needs a reboot|"* \
        && "${F_MANUAL[i]}" == *"VALIDSIG"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "missing-helper-is-offered"
@@ -1026,6 +1038,10 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
        && "${CHECK_NOTE[check_deep_malware]:-}" == *"ClamUI's helper is version 0.6.1, ClamUI 0.6.2"* ]] && echo "helper-mismatch-offers-update"
     HV=0.6.2; case_
     [[ "$(fi_ "ClamUI's helper")" -eq 99 ]] && echo "matching-helper-is-fine"
+    # A helper newer than ClamUI is never replaced by an older one.
+    HV=0.7.0; RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[],"requested-local-packages":["clamui-privileged-helper-0.7.0-1.x86_64"]}]}'; case_
+    [[ "$(fi_ "ClamUI's helper")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"helper is version 0.7.0, ClamUI 0.6.2"* ]] && echo "helper-never-goes-backwards"
+    HV=0.6.2
     RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[]}]}'
 
     # clamd installed: Fedora's scan.conf has the LocalSocket line twice, both off.
@@ -1036,9 +1052,11 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav" && "${F_SEV[i]}" == info \
        && "${F_AFTER[i]}" == "LocalSocket /run/clamd.scan/clamd.sock; clamd@scan.service on and running; freshclam tells clamd about new definitions" \
        && "${F_WARN[i]}" == "uses memory|"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" && "$(scans)" -eq 1 ]] && echo "clamd-not-set-up-found"
-    # ... also while the definitions are missing (its fix comes after theirs and checks for them).
+    # ... while the definitions are missing: the finding, with manual steps only (no fix that would fail).
     defs; case_
-    [[ "$(fi_ "ClamAV has no virus definitions")" -lt "$(fi_ "ClamUI cannot use clamd")" && "$(fi_ "ClamUI cannot use clamd")" -ne 99 ]] && echo "clamd-offered-after-definitions"
+    i=$(fi_ "ClamUI cannot use clamd")
+    [[ "$(fi_ "ClamAV has no virus definitions")" -lt "$i" && $i -ne 99 && -z "${F_FIX[i]}" && "${F_DETAIL[i]}" == *"once they are"*"downloaded"* \
+       && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-no-fix-without-definitions"
     defs 0
     # Running, its socket there, reachable: notes only; no NotifyClamd yet: a finding that only adds it.
     printf '#LocalSocket /run/clamd.scan/clamd.sock\nLocalSocket /run/clamd.scan/clamd.sock\n' > "$CR/etc/clamd.d/scan.conf"
@@ -1049,15 +1067,30 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
        && "${CHECK_NOTE[check_deep_malware]:-}" == *"clamd runs (clamd@scan.service, socket /run/clamd.scan/clamd.sock)"* \
        && "${CHECK_NOTE[check_deep_malware]:-}" == *"On-access scanning (clamav-clamonacc.service) is off"* ]] && echo "clamd-running-notify-offered"
     printf 'NotifyClamd /etc/clamd.d/scan.conf\n' >> "$CR/etc/freshclam.conf"; case_
-    [[ "$(fi_ "freshclam does not tell clamd")" -eq 99 && "$(fi_ "ClamUI cannot")" -eq 99 ]] && echo "clamd-all-set"
+    [[ "$(fi_ "freshclam does not tell clamd")" -eq 99 && "$(fi_ "ClamUI cannot")" -eq 99 && "$(fi_ "SELinux")" -eq 99 ]] && echo "clamd-all-set"
+    # SELinux keeps the confined clamd from home files: an opt-in fix, with its trade-off; nothing when on.
+    SEB=off; case_
+    i=$(fi_ "SELinux may stop clamd")
+    [[ $i -ne 99 && "${F_FIX[i]}" == fix_antivirus_sebool && "${F_SEV[i]}" == info && "${F_DETAIL[i]}" == *"read every file"* ]] && echo "antivirus-boolean-offered"
+    SEB=on; case_; [[ "$(fi_ "SELinux")" -eq 99 ]] && echo "antivirus-boolean-on-is-fine"; SEB=""
+    apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
+    fix_antivirus_sebool
+    [[ "$(cat "$W/clam-fix.sh")" == "setsebool -P antivirus_can_scan_system 1" && "$(cat "$W/clam-fix.undo")" == "setsebool -P antivirus_can_scan_system 0" ]] && echo "antivirus-boolean-fix-and-undo"
     # The desktop user cannot open the socket: its folder belongs to clamd's group.
-    getent group virusgroup > /dev/null || groupadd -r virusgroup
-    chgrp virusgroup "$CR/run/clamd.scan"; REACH=""; case_
+    # (The folder's group is given by a stub: no group is created on the test machine.)
+    FAKEGRP=virusgroup; REACH=""; case_
     i=$(fi_ "ClamUI cannot reach clamd")
     [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_group ${U} virusgroup 0" && "${F_WARN[i]}" == "log in again|"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-group-offered"
-    chgrp root "$CR/run/clamd.scan"; case_
+    FAKEGRP=root; case_
     [[ "$(fi_ "ClamUI cannot reach clamd")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"${U} cannot open clamd's socket"* ]] && echo "clamd-other-group-only-a-note"
-    REACH=1
+    REACH=1; FAKEGRP=""
+    # Taking the account out of the group again: only when it is in it, and never a failed undo.
+    fix_clamd_group "$U" virusgroup 0
+    mkdir -p "$W/grp-bin"
+    printf '#!/bin/bash\necho "$IDG"\n' > "$W/grp-bin/id"; printf '#!/bin/bash\necho "gpasswd $*" >> "%s"; exit 3\n' "$W/grp.log" > "$W/grp-bin/gpasswd"; chmod 755 "$W/grp-bin/id" "$W/grp-bin/gpasswd"
+    : > "$W/grp.log"; IDG="$U wheel" PATH="$W/grp-bin:$PATH" bash "$W/clam-fix.undo"; r1=$?; l1=$(cat "$W/grp.log")
+    IDG="$U wheel virusgroup" PATH="$W/grp-bin:$PATH" bash "$W/clam-fix.undo"; r2=$?
+    [[ $r1 -eq 0 && -z "$l1" && $r2 -eq 0 && "$(cat "$W/grp.log")" == "gpasswd -d $U virusgroup" ]] && echo "group-undo-only-when-a-member"
     # Stopped with its socket on: offered again, without touching scan.conf.
     CLAMD_ACTIVE=0; case_
     [[ "${F_FIX[$(fi_ "ClamUI cannot use clamd")]:-}" == "fix_clamd_setup 0 0 1 enabled 0 /var/lib/clamav" ]] && echo "clamd-stopped-only-started"
@@ -1096,7 +1129,10 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
 
     # The helper fix, run with the real gpg against a test key; curl, rpm and rpm-ostree are stubs.
     GH="$W/gpg-test"; rm -rf "$GH"; mkdir -m 700 "$GH"; REL="$W/rel"; mkdir -p "$REL" "$W/fixtmp" "$W/helper-bin"
-    HR=clamui-privileged-helper-0.6.2-1.x86_64.rpm
+    # (Release 3, not 1: the fix finds the file name in the release's list of files.)
+    HR=clamui-privileged-helper-0.6.2-3.x86_64.rpm
+    relj() { printf '{"tag_name":"v0.6.2","assets":[%s]}' "$(printf '{"name":"%s"},' "$@" | sed 's/,$//')" > "$REL/v0.6.2"; }
+    relj "$HR" "$HR.asc" clamui-privileged-helper-0.6.2-3.aarch64.rpm SHA256SUMS clamui-privileged-helper_0.6.2_amd64.deb
     gpg --batch --homedir "$GH" --pinentry-mode loopback --passphrase '' --quick-gen-key 'Test Signer <t@example.invalid>' ed25519 sign never > /dev/null 2>&1
     TFPR=$(gpg --batch --homedir "$GH" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
     gpg --batch --homedir "$GH" --armor --export "$TFPR" > "$W/test-key.asc" 2>/dev/null
@@ -1112,6 +1148,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     _CLAMUI_KEY="$W/test-key.asc"; _CLAMUI_KEY_FPR="$TFPR"; hsign
     hrun; rc=$?
     [[ $rc -eq 0 && -n "$TFPR" && "$(grep -c '^curl https://github.com/linx-systems/clamui/releases/download/v0.6.2/' "$W/helper.log")" -eq 3 \
+       && "$(grep -c '^curl https://api.github.com/repos/linx-systems/clamui/releases/tags/v0.6.2$' "$W/helper.log")" -eq 1 \
        && "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree install $W/fixtmp/"*"/$HR" && -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-good-signature-layered" || cat "$W/helper.out"
     grep -q -- '--apply-live' "$W/clam-fix.sh" || echo "helper-never-applied-live"
     hrun clamui-privileged-helper-0.6.1-1.x86_64
@@ -1119,8 +1156,8 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # Undo removes only what this fix layered (a failed fix layered nothing).
     : > "$W/helper.log"; RO_STATUS='{"deployments":[]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
     r1=$(cat "$W/helper.log")
-    RO_STATUS='{"deployments":[{"requested-local-packages":["clamui-privileged-helper-0.6.2-1.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
-    [[ -z "$r1" && "$(cat "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-1.x86_64" ]] && echo "helper-undo-only-when-layered"
+    RO_STATUS='{"deployments":[{"requested-local-packages":["clamui-privileged-helper-0.6.1-1.x86_64"]},{"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
+    [[ -z "$r1" && "$(cat "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-3.x86_64" ]] && echo "helper-undo-only-when-layered"
     # Refused, nothing layered: a key that is not the pinned one ...
     _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not the expected one" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-wrong-key-refused"
@@ -1138,6 +1175,40 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # ... another package, and a download that fails.
     hsign; RPM_SAYS="something-else 0.6.2" hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not ClamUI's helper 0.6.2" "$W/helper.out" && echo "helper-other-package-refused"
+    # ... a release with no single helper file for this machine ...
+    relj "$HR" clamui-privileged-helper-0.6.2-4.x86_64.rpm SHA256SUMS; hrun; rc=$?
+    r1=$rc; o1=$(cat "$W/helper.out"); relj "clamui-privileged-helper-0.6.2-1.x86_64.rpm.bak" "x$HR" SHA256SUMS; hrun; rc=$?
+    [[ $r1 -ne 0 && $rc -ne 0 && "$o1" == *"no single helper file"* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && echo "helper-asset-name-strict"
+    relj "$HR" "$HR.asc" SHA256SUMS
+    # ... a signature or key that has expired, and (accepted) a signing subkey of the pinned key.
+    GH2="$W/gpg-old"; rm -rf "$GH2"; mkdir -m 700 "$GH2"
+    og() { gpg --batch --homedir "$GH2" --pinentry-mode loopback --passphrase '' "$@" > /dev/null 2>&1; }
+    og --faked-system-time 20200101T000000! --quick-gen-key 'Old Signer <o@example.invalid>' ed25519 sign 1y
+    OFPR=$(gpg --batch --homedir "$GH2" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    gpg --batch --homedir "$GH2" --armor --export "$OFPR" > "$W/old-key.asc" 2>/dev/null
+    _CLAMUI_KEY="$W/old-key.asc"; _CLAMUI_KEY_FPR="$OFPR"
+    rm -f "$REL/$HR.asc"; og --faked-system-time 20200201T000000! --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS)
+    hrun; rc=$?; st=$(gpg --batch --homedir "$GH2" --status-fd 1 --verify "$REL/$HR.asc" "$REL/$HR" 2>/dev/null)
+    [[ -n "$OFPR" && $rc -ne 0 && "$st" == *" VALIDSIG "* && "$st" == *" EXPKEYSIG "* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not good" "$W/helper.out" && echo "helper-expired-key-refused"
+    rm -rf "$GH2"; mkdir -m 700 "$GH2"
+    og --faked-system-time 20200101T000000! --quick-gen-key 'Old Signer <o@example.invalid>' ed25519 sign never
+    OFPR=$(gpg --batch --homedir "$GH2" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    gpg --batch --homedir "$GH2" --armor --export "$OFPR" > "$W/old-key.asc" 2>/dev/null; _CLAMUI_KEY_FPR="$OFPR"
+    rm -f "$REL/$HR.asc"; og --faked-system-time 20200201T000000! --default-sig-expire 1d --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS)
+    hrun; rc=$?; st=$(gpg --batch --homedir "$GH2" --status-fd 1 --verify "$REL/$HR.asc" "$REL/$HR" 2>/dev/null)
+    [[ -n "$OFPR" && $rc -ne 0 && "$st" == *" VALIDSIG "* && "$st" == *" EXPSIG "* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not good" "$W/helper.out" && echo "helper-expired-signature-refused"
+    # A key with a separate signing subkey: VALIDSIG names the subkey first, the pinned primary key last.
+    GH3="$W/gpg-sub"; rm -rf "$GH3"; mkdir -m 700 "$GH3"
+    sg() { gpg --batch --homedir "$GH3" --pinentry-mode loopback --passphrase '' "$@" > /dev/null 2>&1; }
+    sg --quick-gen-key 'Sub Signer <s@example.invalid>' ed25519 cert never
+    SFPR=$(gpg --batch --homedir "$GH3" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+    sg --quick-add-key "$SFPR" ed25519 sign never
+    gpg --batch --homedir "$GH3" --armor --export "$SFPR" > "$W/sub-key.asc" 2>/dev/null
+    _CLAMUI_KEY="$W/sub-key.asc"; _CLAMUI_KEY_FPR="$SFPR"
+    rm -f "$REL/$HR.asc"; sg --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS)
+    hrun; rc=$?
+    [[ -n "$SFPR" && $rc -eq 0 && "$(grep -c '^rpm-ostree install' "$W/helper.log")" -eq 1 ]] && echo "helper-subkey-signature-accepted"
+    _CLAMUI_KEY="$W/test-key.asc"; _CLAMUI_KEY_FPR="$TFPR"; hsign
     rm -f "$REL/$HR.asc"; hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "Could not download" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-failed-download-refused"
 
@@ -1210,7 +1281,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          stop-at-exit-0-is-not-nothing-found error-after-summary-is-not-a-stop stop-of-one-account-named \
          file-engine-error-is-not-broken-definitions message-of-second-account-quoted \
          clamui-offers-clamd missing-helper-is-offered pending-helper-not-offered helper-needs-clamui-version \
-         helper-mismatch-offers-update matching-helper-is-fine clamd-not-set-up-found clamd-offered-after-definitions \
+         helper-mismatch-offers-update matching-helper-is-fine clamd-not-set-up-found clamd-no-fix-without-definitions \
          clamd-running-notify-offered clamd-all-set clamd-group-offered clamd-other-group-only-a-note clamd-stopped-only-started \
          clamd-fix-waits-for-definitions clamd-fix-one-socket-line-and-notify clamd-fix-undo clamd-fix-twice-changes-nothing \
          notify-after-a-last-line-without-break helper-good-signature-layered helper-never-applied-live \
@@ -1219,7 +1290,9 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
-         extra-sigs-damaged-block-left-alone; do
+         extra-sigs-damaged-block-left-alone \
+         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-offered antivirus-boolean-on-is-fine antivirus-boolean-fix-and-undo group-undo-only-when-a-member \
+         helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
     expect "$W/clam.out" "$t" "$t"
 done
 

@@ -133,22 +133,29 @@ first and runs only when you confirm it, as every fix does:
    fix turns on clamd's socket in `/etc/clamd.d/scan.conf` (only the first of
    its two `#LocalSocket` lines), adds `NotifyClamd` to `/etc/freshclam.conf`
    so clamd loads new definitions at once, and starts `clamd@scan.service`.
-   It waits until the definitions are there: clamd does not start without
-   them. clamd keeps the definitions in memory, about 1 GB. On Fedora the
+   It is offered only once the definitions are there: clamd does not start
+   without them. clamd keeps the definitions in memory, about 1 GB. On Fedora the
    socket is in a folder only the group `virusgroup` may open; when your
    account cannot reach it, a fix adds it to that group (log in again
    afterwards). On-access scanning (`clamav-clamonacc.service`) is never
    turned on for you: it needs your choice of folders and can slow games.
+   SELinux runs clamd confined and, by default, may keep it from files in
+   home folders (`antivirus_can_scan_system` off). A separate fix turns that
+   on, only if you choose it: it lets the confined antivirus domain read
+   every file, so a clamd taken over by a crafted file could read them too.
 4. **ClamUI's helper.** ClamUI's Preferences → Database, Scanner and
    On-Access save ClamAV's settings through a small helper that asks for your
    password (`/usr/bin/clamui-apply-preferences`, package
    `clamui-privileged-helper`). The fix downloads the helper of your ClamUI's
-   version from [ClamUI's releases](https://github.com/linx-systems/clamui/releases),
+   version (from the system's Flatpak installation) from
+   [ClamUI's releases](https://github.com/linx-systems/clamui/releases),
+   finding its file in the release's list of files,
    and layers it only if its signature was made by ClamUI's signing key
    (fingerprint `0372 73A5 18BE 90BA 6EA2 7B3C DEF2 A3E4 73DE 1E26`; the key
    comes with Security Check in `lib/keys/`) and the file matches the
    release's checksum. Anything else stops the fix and nothing is layered.
-   A helper older than ClamUI is offered an update.
+   An expired or revoked signature or key is refused too. A helper older
+   than ClamUI is offered an update; a newer one is never replaced.
 
 Every fix has an undo step (Undo on the dashboard, or `--undo`).
 
