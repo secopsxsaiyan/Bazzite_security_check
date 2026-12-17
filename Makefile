@@ -1,11 +1,14 @@
 .PHONY: lint test test-ui shellcheck.sarif
 
-SHELLCHECK_ARGS := -x -S warning -e SC2034 bazzite-sec-audit.sh lib/*.sh checks/*.sh tests/smoke.sh tests/ui-e2e.sh tests/ui/readme-samples.sh
+SHELLCHECK_ARGS := -x -S warning -e SC2034 bazzite-sec-audit.sh get.sh lib/*.sh checks/*.sh tests/smoke.sh tests/ui-e2e.sh tests/ui/readme-samples.sh
 
 # ShellCheck every script (modules are followed from the entry script).
 lint:
 	shellcheck $(SHELLCHECK_ARGS)
 	python3 -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" ui/app.py tests/ui-offscreen.py tests/ui/e2e-front.py
+	@# get.sh carries its own copy of the release key: it must be release-signers.
+	sed -n "/<< 'KEYS'\$$/,/^KEYS\$$/p" get.sh | sed '1d;$$d' | cmp - release-signers \
+	  || { echo "get.sh: the key between << 'KEYS' and KEYS must equal release-signers"; exit 1; }
 
 # The same findings as SARIF, for GitHub code scanning. ShellCheck exits
 # non-zero when it finds something; the file is still written then, and

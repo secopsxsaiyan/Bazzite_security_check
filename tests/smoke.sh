@@ -4325,6 +4325,104 @@ else
     bad "docs/screenshots/samples.sha256 does not match the README samples: make the pictures again (docs/ui.md)"
 fi
 
+# ---------------------------------------------------------------- get.sh
+# The one-command download (README "Use it"): its release key is the one in
+# release-signers; it installs a release only with a good signature by that
+# key and a matching checksum, unpacks only the tool's own folder, replaces
+# only a copy it placed, and refuses root. curl is a stub that serves a
+# release made here and signed with a throwaway key.
+echo "get.sh"
+GET="$HERE/../get.sh"
+if sed -n "/<< 'KEYS'\$/,/^KEYS\$/p" "$GET" | sed '1d;$d' | cmp -s - "$HERE/../release-signers"; then
+    ok "get.sh carries the key in release-signers"
+else
+    bad "get.sh's release key (between << 'KEYS' and KEYS) differs from release-signers"
+fi
+if command -v ssh-keygen > /dev/null; then
+    G="$W/get"; mkdir -p "$G/k" "$G/bin" "$G/pkg/bazzite-sec-audit-9.9.9/lib" "$G/pkg/bazzite-sec-audit-9.9.9/checks" "$G/pkg/bazzite-sec-audit-9.9.9/ui" "$G/rel/v9.9.9" "$G/home"
+    ssh-keygen -q -t ed25519 -N '' -f "$G/k/key"; ssh-keygen -q -t ed25519 -N '' -f "$G/k/other"
+    printf 'release@bazzite-sec-audit namespaces="bazzite-sec-audit-release" %s\n' "$(cut -d' ' -f1-2 "$G/k/key.pub")" > "$G/k/signers"
+    # get.sh with the throwaway key in place of the release key.
+    awk -v s="$G/k/signers" "/<< 'KEYS'\$/ { print; while ((getline l < s) > 0) print l; skip = 1; next }
+         /^KEYS\$/ { skip = 0 } !skip" "$GET" > "$G/get.sh"
+    cp "$G/k/signers" "$G/pkg/bazzite-sec-audit-9.9.9/release-signers"
+    printf '#!/bin/bash\necho "TOOL-RAN in $PWD with: $*"\n' > "$G/pkg/bazzite-sec-audit-9.9.9/bazzite-sec-audit.sh"
+    chmod 755 "$G/pkg/bazzite-sec-audit-9.9.9/bazzite-sec-audit.sh"
+    getrel() {  # getrel [KEY] — sign the package in $G/pkg as release 9.9.9
+        tar -C "$G/pkg" -czf "$G/rel/v9.9.9/bazzite-sec-audit-9.9.9.tar.gz" bazzite-sec-audit-9.9.9
+        (cd "$G/rel/v9.9.9" && sha256sum bazzite-sec-audit-9.9.9.tar.gz > SHA256SUMS && rm -f SHA256SUMS.sig)
+        ssh-keygen -q -Y sign -f "${1:-$G/k/key}" -n bazzite-sec-audit-release "$G/rel/v9.9.9/SHA256SUMS"
+        chmod -R a+rX "$G/rel"
+    }
+    # curl: the release files from $G/rel; the API names v9.9.9. Every call
+    # is logged so the https-only options can be checked.
+    cat > "$G/bin/curl" << EOF
+#!/bin/bash
+echo "curl \$*" >> "$G/curl.log"
+out=""; url=""
+while ((\$#)); do case "\$1" in -o) out="\$2"; shift 2 ;; -w|-H|--proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2 ;; https://*) url="\$1"; shift ;; *) shift ;; esac; done
+case "\$url" in
+    https://api.github.com/repos/secopsxsaiyan/Bazzite_security_check/releases/latest) echo '{"tag_name": "v9.9.9"}' ;;
+    https://github.com/secopsxsaiyan/Bazzite_security_check/releases/download/*)
+        f="$G/rel/\${url#https://github.com/secopsxsaiyan/Bazzite_security_check/releases/download/}"
+        [[ -f "\$f" ]] || exit 22; cp "\$f" "\$out" ;;
+    *) exit 22 ;;
+esac
+EOF
+    chmod 755 "$G/bin/curl"; chown -R "$U" "$G/home"; chmod -R a+rX "$G/bin" "$G/rel" "$G/get.sh"; chmod a+x "$G"; touch "$G/curl.log"; chmod 666 "$G/curl.log"
+    rget() { runuser -u "$U" -- env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get.sh" "$@" < /dev/null > "$G/out.txt" 2>&1; }
+    D="$G/home/bazzite-sec-audit"
+    getrel
+    if rget --download-only && [[ -f "$D/bazzite-sec-audit.sh" && "$(cat "$D/.got-by-get-sh")" == 9.9.9 ]] \
+       && grep -q 'Good "bazzite-sec-audit-release" signature for release@bazzite-sec-audit' "$G/out.txt" \
+       && ! grep -q TOOL-RAN "$G/out.txt" && [[ "$(stat -c %U "$D")" == "$U" ]]; then
+        ok "get.sh finds the latest release, verifies it and places it"
+    else
+        bad "get.sh --download-only: $(tr '\n' ' ' < "$G/out.txt")"
+    fi
+    if [[ "$(grep -c . "$G/curl.log")" -ge 4 ]] && ! grep -v -e "--proto =https --proto-redir =https --tlsv1.2" "$G/curl.log" | grep -q .; then
+        ok "get.sh downloads over https only"
+    else
+        bad "get.sh: a curl call without the https-only options: $(cat "$G/curl.log")"
+    fi
+    rget --install --version 9.9.9 && grep -qx "TOOL-RAN in $D with: --install" "$G/out.txt" \
+        && ok "get.sh --install replaces its own copy and starts the tool with --install" \
+        || bad "get.sh --install: $(tr '\n' ' ' < "$G/out.txt")"
+    rget && grep -qx "TOOL-RAN in $D with: " "$G/out.txt" \
+        && ok "get.sh with no options starts a check-up" || bad "get.sh (no options): $(tr '\n' ' ' < "$G/out.txt")"
+    # Refused: wrong key, wrong namespace, tampered archive, a link in the
+    # archive, an unknown folder in the way, root. The copy in place stays.
+    echo old > "$D/.got-by-get-sh"
+    getrel "$G/k/other"
+    ! rget --download-only && grep -q "signature of release 9.9.9 is not good" "$G/out.txt" && g1=1
+    getrel; rm -f "$G/rel/v9.9.9/SHA256SUMS.sig"; ssh-keygen -q -Y sign -f "$G/k/key" -n file "$G/rel/v9.9.9/SHA256SUMS"
+    ! rget --download-only && grep -q "signature of release 9.9.9 is not good" "$G/out.txt" && g2=1
+    getrel; printf 'x' >> "$G/rel/v9.9.9/bazzite-sec-audit-9.9.9.tar.gz"
+    ! rget --download-only && grep -q "does not match its checksum" "$G/out.txt" && g3=1
+    ln -s /etc/shadow "$G/pkg/bazzite-sec-audit-9.9.9/shadow"; getrel; rm -f "$G/pkg/bazzite-sec-audit-9.9.9/shadow"
+    ! rget --download-only && grep -q "does not look right" "$G/out.txt" && g4=1
+    [[ "$(cat "$D/.got-by-get-sh")" == old ]] && g5=1
+    if [[ ${g1:-0}${g2:-0}${g3:-0}${g4:-0}${g5:-0} == 11111 ]]; then
+        ok "get.sh refuses a bad signature, checksum or archive and changes nothing"
+    else
+        bad "get.sh tamper checks: ${g1:-0}${g2:-0}${g3:-0}${g4:-0}${g5:-0} (want 11111)"
+    fi
+    getrel
+    rm -rf "$D"; mkdir "$D"; echo mine > "$D/notes"; chown -R "$U" "$D"
+    ! rget --download-only && grep -q "is not a copy made by this script" "$G/out.txt" && [[ "$(cat "$D/notes")" == mine ]] && g6=1
+    rm -rf "$D"; mkdir -p "$D/.git"; touch "$D/bazzite-sec-audit.sh" "$D/release-signers" "$D/my-change"; chown -R "$U" "$D"
+    rget --download-only && [[ -f "$D.git-clone/my-change" && -f "$D/.got-by-get-sh" ]] && grep -q "moved to $D.git-clone" "$G/out.txt" && g7=1
+    ! env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get.sh" --download-only > "$G/out.txt" 2>&1 \
+        && grep -q "not as root" "$G/out.txt" && g8=1
+    if [[ ${g6:-0}${g7:-0}${g8:-0} == 111 ]]; then
+        ok "get.sh keeps a folder it did not place, moves a git clone aside, refuses root"
+    else
+        bad "get.sh folder/root checks: ${g6:-0}${g7:-0}${g8:-0} (want 111)"
+    fi
+else
+    echo "  ssh-keygen is missing: the get.sh checks cannot run"
+fi
+
 echo
 echo "passed: $PASS  failed: $FAIL   (work dir: $W)"
 [[ $FAIL -eq 0 ]]

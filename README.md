@@ -48,12 +48,50 @@ It is a desktop-friendly counterpart to [ubuntu-sec-audit](https://github.com/se
 - Administrator rights (it asks through pkexec or sudo).
 - Optional: PySide6 (`python3-pyside6`) and Kirigami for the Plasma window. Bazzite's KDE images have Kirigami but not PySide6; `--install` offers to add it (on Bazzite it is layered with rpm-ostree and used after the next restart). ClamAV for the `--deep` malware scan: the system's `clamav` and `clamav-freshclam` (which ClamUI also needs), or ClamTk from Flathub. When the system's ClamAV or its virus definitions are missing, the deep check offers to set them up, and with ClamUI everything ClamUI uses (see [ClamAV and ClamUI](#clamav-and-clamui)).
 
-## Quick start
+## Use it
+
+Paste one of these into a terminal (Konsole), as yourself, not as root.
+
+Run a check-up once (nothing is installed):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash
+```
+
+Install it as an app, then start it from the application menu:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash -s -- --install
+```
+
+Both download the latest release into `~/bazzite-sec-audit` and start it
+there; it asks for your administrator password itself. Before anything runs,
+`get.sh` checks the release's signature against the project's release key
+(the same key the app's updater trusts) and the archive's SHA-256 checksum,
+and stops without changing anything if either is wrong. To read it first:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh -o get.sh
+less get.sh
+bash get.sh            # or: bash get.sh --install
+```
+
+Do you use ClamUI? Run the deep check once (`--deep`, for example
+`bash get.sh --deep` or `~/bazzite-sec-audit/bazzite-sec-audit.sh --deep`):
+it offers to set up ClamAV, clamd and ClamUI's helper (see
+[ClamAV and ClamUI](#clamav-and-clamui)).
+
+With git (for developers). Stock Bazzite does not include git; use a
+toolbox or distrobox, or layer it with `rpm-ostree install git`.
 
 ```bash
 git clone https://github.com/secopsxsaiyan/Bazzite_security_check.git ~/bazzite-sec-audit
 ~/bazzite-sec-audit/bazzite-sec-audit.sh
 ```
+
+`get.sh` replaces only a copy it placed itself. It moves a git clone in
+`~/bazzite-sec-audit` to `~/bazzite-sec-audit.git-clone`, and leaves any
+other folder of that name alone.
 
 ### Install it as an app
 
@@ -61,10 +99,11 @@ git clone https://github.com/secopsxsaiyan/Bazzite_security_check.git ~/bazzite-
 ~/bazzite-sec-audit/bazzite-sec-audit.sh --install
 ```
 
-Recommended once you have tried it. Run from the clone, the tool runs as
-administrator from a folder your account can change, so a program running as
-you could alter it first; the tool says so when it asks for administrator
-rights. The installed app does not have that weakness.
+(`get.sh --install` does the same.) Recommended once you have tried it. Run
+from `~/bazzite-sec-audit`, the tool runs as administrator from a folder your
+account can change, so a program running as you could alter it first; the
+tool says so when it asks for administrator rights. The installed app does
+not have that weakness.
 
 This adds **Security Check** to the application menu (System) and the
 `bazzite-sec-audit` command for every user on the PC. When you start it, KDE

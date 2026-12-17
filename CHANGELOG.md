@@ -8,6 +8,14 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- `get.sh`: one command to run a check-up or install the app without git,
+  which stock Bazzite does not include (`curl … | bash`, `… | bash -s --
+  --install`; see "Use it" in the README). It downloads the latest release
+  (or `--version`), verifies the SSH signature over SHA256SUMS with its own
+  copy of the release key and the archive's checksum, unpacks only the
+  tool's own folder into `~/bazzite-sec-audit`, replaces only a copy it
+  placed (a git clone there is moved aside), and refuses to run as root.
+  `make lint` and the smoke test check that its key equals `release-signers`.
 - ClamUI setup in the deep check. With the ClamUI Flatpak installed, the
   ClamAV packages are layered with `clamd` in one rpm-ostree step; after the
   restart a fix sets up `clamd@scan.service` for ClamUI (turns on only the
