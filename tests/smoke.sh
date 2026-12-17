@@ -4371,6 +4371,9 @@ if command -v ssh-keygen > /dev/null; then
     chmod 755 "$G/pkg/bazzite-sec-audit-9.9.9/bazzite-sec-audit.sh"
     getrel() {  # getrel [KEY] — sign the package in $G/pkg as release 9.9.9
         tar -C "$G/pkg" -czf "$G/rel/v9.9.9/bazzite-sec-audit-9.9.9.tar.gz" bazzite-sec-audit-9.9.9
+        signrel "${1:-}"
+    }
+    signrel() {  # signrel [KEY] — sign the archive in $G/rel/v9.9.9 as it is
         (cd "$G/rel/v9.9.9" && sha256sum bazzite-sec-audit-9.9.9.tar.gz > SHA256SUMS && rm -f SHA256SUMS.sig)
         ssh-keygen -q -Y sign -f "${1:-$G/k/key}" -n bazzite-sec-audit-release "$G/rel/v9.9.9/SHA256SUMS"
         chmod -R a+rX "$G/rel"
@@ -4439,6 +4442,29 @@ EOF
         ok "get.sh keeps a folder it did not place, moves a git clone aside, refuses root"
     else
         bad "get.sh folder/root checks: ${g6:-0}${g7:-0}${g8:-0} (want 111)"
+    fi
+    # An archive with a ".." member is refused, though signed; nothing is changed.
+    rm -rf "$D" "$D.git-clone"; getrel; rget --download-only; echo old > "$D/.got-by-get-sh"
+    python3 -I - "$G/rel/v9.9.9/bazzite-sec-audit-9.9.9.tar.gz" "$G/pkg" << 'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as t:
+    t.add(sys.argv[2] + "/bazzite-sec-audit-9.9.9", arcname="bazzite-sec-audit-9.9.9")
+    data = b"x\n"; m = tarfile.TarInfo("bazzite-sec-audit-9.9.9/../escaped"); m.size = len(data)
+    t.addfile(m, io.BytesIO(data))
+PY
+    signrel
+    ! rget --download-only && grep -q "does not look right" "$G/out.txt" && [[ ! -e "$G/home/escaped" && "$(cat "$D/.got-by-get-sh")" == old ]] && g9=1
+    # The new copy cannot be renamed into place (mv fails): the previous copy is put back, and no temporary folder is left.
+    getrel
+    printf '#!/bin/bash\nfor a in "$@"; do [[ "$a" == */src/bazzite-sec-audit-9.9.9 ]] && exit 1; done\nexec /usr/bin/mv "$@"\n' > "$G/bin/mv"; chmod 755 "$G/bin/mv"
+    ! rget --download-only && grep -q "The previous copy is back in place" "$G/out.txt" && [[ "$(cat "$D/.got-by-get-sh")" == old ]] \
+        && [[ -z "$(find "$G/home" -maxdepth 1 -name '.bazzite-sec-audit-get.*')" ]] && g10=1
+    rm -f "$G/bin/mv"
+    rget --download-only && [[ "$(cat "$D/.got-by-get-sh")" == 9.9.9 && -z "$(find "$G/home" -maxdepth 1 -name '.bazzite-sec-audit-get.*')" ]] && g11=1
+    if [[ ${g9:-0}${g10:-0}${g11:-0} == 111 ]]; then
+        ok "get.sh refuses a \"..\" member, and a failed replace keeps the previous copy"
+    else
+        bad "get.sh replace checks: ${g9:-0}${g10:-0}${g11:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
     fi
 else
     echo "  ssh-keygen is missing: the get.sh checks cannot run"

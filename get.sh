@@ -85,7 +85,9 @@ print(t[1:] if t.startswith("v") else t)' 2>/dev/null) || version=""
     fi
     [[ "$version" =~ $v_re ]] || die "not a version: $version (for example 1.6.0)"
 
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/bazzite-sec-audit-get.XXXXXX") || die "could not create a temporary folder."
+    # The temporary folder sits next to $dest, on the same file system, so
+    # that the new copy and the old one are only renamed, never copied.
+    tmp=$(mktemp -d "$(dirname -- "$dest")/.bazzite-sec-audit-get.XXXXXX") || die "could not create a temporary folder in $(dirname -- "$dest")."
     # shellcheck disable=SC2064  # $tmp is fixed from here on
     trap "rm -rf -- '$tmp'" EXIT
     trap 'exit 130' INT TERM
@@ -130,12 +132,18 @@ PY
     printf '%s\n' "$version" > "$tmp/src/$top/$marker"
 
     # Replace only a copy this script placed; a git clone is kept aside.
-    local aside=""
+    # The old copy is renamed into $tmp first and deleted (with $tmp) only
+    # once the new one is in place; if that fails, it is renamed back.
+    local aside="" old=""
     if [[ -L "$dest" ]]; then
         die "$dest is a link. Move it away and run this again."
-    elif [[ -e "$dest" ]]; then
+    fi
+    # No Ctrl+C between the two renames (it would leave neither copy).
+    trap '' INT TERM
+    if [[ -e "$dest" ]]; then
         if [[ -f "$dest/$marker" && -f "$dest/bazzite-sec-audit.sh" ]]; then
-            rm -rf -- "$dest" || die "could not remove the old copy in $dest."
+            old="$tmp/old"
+            mv -- "$dest" "$old" || die "could not move the old copy in $dest aside. Nothing was changed."
         elif [[ -d "$dest/.git" && -f "$dest/bazzite-sec-audit.sh" && -f "$dest/release-signers" ]]; then
             aside="${dest}.git-clone"
             [[ ! -e "$aside" && ! -L "$aside" ]] || die "$dest is a git clone and $aside exists too. Move one of them away and run this again."
@@ -144,7 +152,22 @@ PY
             die "$dest exists and is not a copy made by this script or a git clone of Security Check. Move it away and run this again."
         fi
     fi
-    mv -- "$tmp/src/$top" "$dest" || die "could not put Security Check in $dest."
+    if ! mv -T -- "$tmp/src/$top" "$dest"; then
+        if [[ -n "$old" ]]; then
+            if [[ ! -e "$dest" ]] && mv -T -- "$old" "$dest"; then
+                die "could not put Security Check ${version} in $dest. The previous copy is back in place."
+            fi
+            trap - EXIT
+            die "could not put Security Check ${version} in $dest, nor move the previous copy back: it is in $old."
+        elif [[ -n "$aside" ]]; then
+            if [[ ! -e "$dest" ]] && mv -T -- "$aside" "$dest"; then
+                die "could not put Security Check ${version} in $dest. Your git clone is back in place."
+            fi
+            die "could not put Security Check ${version} in $dest. Your git clone is in $aside."
+        fi
+        die "could not put Security Check ${version} in $dest."
+    fi
+    trap 'exit 130' INT TERM
     [[ -z "$aside" ]] || say "Your git clone of Security Check was moved to $aside."
     say "Security Check ${version} is in $dest"
 
