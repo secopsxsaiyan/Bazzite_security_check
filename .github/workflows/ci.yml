@@ -23,8 +23,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install ShellCheck
-        run: sudo apt-get update -qq && sudo apt-get install -y shellcheck
+      # Ubuntu 24.04 ships ShellCheck 0.9.0 (2022), which misses newer
+      # warnings such as SC2337 (grep -q in a pipe races under pipefail).
+      # The release is pinned by its SHA-256, as GitHub lists it for the
+      # asset: a changed file stops the job.
+      - name: Install ShellCheck 0.12.0
+        env:
+          SC_VERSION: v0.12.0
+          SC_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/shellcheck.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/${SC_VERSION}/shellcheck-${SC_VERSION}.linux.x86_64.tar.xz"
+          echo "${SC_SHA256}  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/shellcheck-${SC_VERSION}/shellcheck" /usr/local/bin/shellcheck
       - name: make lint
         run: |
           shellcheck --version
