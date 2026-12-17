@@ -6,6 +6,59 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `get.sh`: one command to run a check-up or install the app without git,
+  which stock Bazzite does not include (`curl … | bash`, `… | bash -s --
+  --install`; see "Use it" in the README). It downloads the latest release
+  (or `--version`), verifies the SSH signature over SHA256SUMS with its own
+  copy of the release key and the archive's checksum, unpacks only the
+  tool's own folder into `~/bazzite-sec-audit` (never a `..` or a link),
+  replaces only a copy it placed (a git clone there is moved aside), and
+  refuses to run as root. The old copy is renamed aside on the same file
+  system and deleted only once the new one is in place; if that fails, it
+  is put back.
+  `make lint` and the smoke test check that its key equals `release-signers`.
+- ClamUI setup in the deep check. With the ClamUI Flatpak installed, the
+  ClamAV packages are layered with `clamd` in one rpm-ostree step; after the
+  restart a fix sets up `clamd@scan.service` for ClamUI (turns on only the
+  first of the two `#LocalSocket` lines in `/etc/clamd.d/scan.conf`, adds
+  `NotifyClamd` to `/etc/freshclam.conf`, starts clamd only once the virus
+  definitions are there; until then the finding has manual steps only), and
+  another adds the desktop user to `virusgroup` when clamd's socket cannot
+  be reached (an account in that group already that still cannot reach it
+  is reported, without a fix; undo takes the account out of the group only
+  when the fix added it). On-access scanning, and why SELinux's
+  `antivirus_can_scan_system` can stay off (ClamUI passes files with
+  `--fdpass`/`--stream`), are only notes.
+- ClamUI's privileged helper (`clamui-privileged-helper`, for ClamUI's
+  Preferences): a fix downloads the helper of the installed ClamUI's version
+  (read from the system's Flatpak installation) from ClamUI's GitHub release,
+  its file found in the release's asset list by a strict name pattern, and
+  layers it only after `gpg` (in a throwaway home) reports a VALIDSIG by
+  ClamUI's pinned signing key, with no expired or revoked signature or key
+  (`037273A518BE90BA6EA27B3CDEF2A3E473DE1E26`, shipped in
+  `lib/keys/clamui-signing-key.asc`) and the RPM matches the release's
+  SHA256SUMS. A helper older than ClamUI is offered an update only when it
+  was layered from a file, as the fix does; any other is only named in a
+  note (never a downgrade).
+- Settings → Virus scanning → "Extra virus signatures (third-party, free,
+  opt-in)", off by default (also in the kdialog and terminal settings). When
+  on, the deep check offers to add Sanesecurity's and InterServer's free
+  lists to `/etc/freshclam.conf` as one marked block; when off again, to take
+  that block out and delete its files. They are opt-in because they have no
+  formal licence (Sanesecurity: donation-ware; InterServer: none published)
+  and give more false alarms. Lists that need a key are never added.
+- The deep check notes signature lists that need your own key, told apart
+  by host in `/etc/freshclam.conf`: with neither URLhaus nor SecuriteInfo
+  there and "Extra virus signatures" on in Settings, an info finding with
+  the lines to add by hand (no fix, since the key is personal); with the
+  setting off, only a note that they can be added (see the README);
+  otherwise a note says which are set up. MalwarePatrol
+  (no new home users since October 2024) is never suggested, only named in
+  the note when it is set up. Only the host of a configured address is
+  shown, never its key.
+
 ### Changed
 
 - CI and the release workflow lint with ShellCheck 0.12.0, downloaded at a
