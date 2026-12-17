@@ -67,6 +67,15 @@ All notable changes to this project are listed here. The format follows
   and so is a wide zone that only addresses behind a router get. The port
   fix closes a port in each zone that lets everyone in, and the firewall
   problem names the zone bound to addresses.
+- A port that the firewall lets in only from a few addresses you named
+  (an accept rule for one address or a small network) is a note, not a
+  problem.
+- The port fix's list has one row per port, closed in every zone that lets
+  it in. After the fix, ports left as Expected count as fixed, and the
+  summary says which ports were blocked and which are Expected.
+- Remote desktop (KDE's, GNOME's, xrdp, RustDesk, AnyDesk) is a feature:
+  while it runs or is set to start, its port starts ticked as Expected, and
+  blocking it is marked high risk.
 - Ticks in an item list are saved only when the fix is applied (or when
   everything is ticked).
 - Without the window, the dashboard's *Expected problems…* marks and unmarks

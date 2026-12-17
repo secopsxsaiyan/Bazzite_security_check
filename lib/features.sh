@@ -36,6 +36,7 @@ declare -grA FEATURE_NAME=(
     [couch]="Controller-only play and watching videos"
     [dev_tools]="Developer tools and scripts"
     [flatpak_apps]="Flatpak apps"
+    [remote_desktop]="Remote desktop"
 )
 
 KEPT_FILE=""                    # the Expected entries' file, once STATE_DIR is ready (kept_load)
@@ -124,6 +125,23 @@ _feature_detect() {
             [[ -n "${DETECTED[dev]:-}" ]] && { echo "${DETECTED[dev]}"; return 0; } ;;
         flatpak_apps)
             echo "the apps listed are installed"; return 0 ;;
+        remote_desktop)
+            # KDE's (krdpserver), GNOME's, xrdp, RustDesk, AnyDesk: running
+            # or set to start, for the system or the desktop user.
+            local unit p
+            for unit in xrdp.service gnome-remote-desktop.service rustdesk.service anydesk.service; do
+                if _unit_active "$unit"; then echo "${unit} is running"; return 0; fi
+                [[ "$(_unit_state "$unit")" == enabled ]] && { echo "${unit} is set to start"; return 0; }
+            done
+            if [[ -n "${DESKTOP_USER:-}" ]]; then
+                for unit in app-org.kde.krdpserver.service plasma-krdp_server.service gnome-remote-desktop.service; do
+                    if _user_unit_active "$DESKTOP_USER" "$unit"; then echo "${unit} runs for ${DESKTOP_USER}"; return 0; fi
+                    [[ "$(_user_unit_state "$DESKTOP_USER" "$unit")" == enabled ]] && { echo "${unit} is set to start for ${DESKTOP_USER}"; return 0; }
+                done
+            fi
+            for p in krdpserver xrdp gnome-remote-de rustdesk anydesk; do
+                pgrep -x "$p" >/dev/null 2>&1 && { echo "${p} is running"; return 0; }
+            done ;;
         local_names|game_server)
             return 2 ;;
     esac
@@ -291,6 +309,7 @@ _ports_affects() {
         elif (( n == 22 ));                  then key=ssh
         elif (( n == 445 || n == 139 || n == 53317 || n == 22000 || n == 21027 )); then key=sharing
         elif (( n == 5353 ));                then key=discovery
+        elif (( n == 3389 || n == 7070 || (n >= 21115 && n <= 21119) )); then key=remote_desktop   # RDP, AnyDesk, RustDesk
         elif (( n == 25565 || n == 19132 || n == 2456 || n == 2457 || n == 7777 || n == 27015 || n == 27016 )); then key=game_server
         fi
         [[ -n "$key" && -z "${seen[$key]:-}" ]] || continue

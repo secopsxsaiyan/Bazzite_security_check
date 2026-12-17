@@ -140,3 +140,15 @@ The fix closes 3389 in FedoraServer (its own entry) and with a reject rule
 in FedoraWorkstation, and 9120 only with a reject rule in
 FedoraWorkstation; the accept rule for 10.10.69.141 stays.
 
+A port that every zone lets in only from a few addresses named in accept
+rules (single addresses, an IPv4 /24 or narrower, an IPv6 /64 or narrower,
+a MAC address or an ipset) is a choice, not a problem: it is listed as a
+note ("Limited by your firewall rules: 9120/tcp hermes only from
+10.10.69.141 …") and is not an item of the problem. A broad one (a /8, a
+whole address family) still counts.
+
+The fix's list has one row per port, closed in every zone listed for it,
+with one Expected key. After the fix the re-check counts what is left of
+Expected items as fixed and says so: "checked again: fixed (fixed: 8765/tcp
+/usr/bin/python3; Expected: 3389/tcp /usr/bin/krdpserver)".
+

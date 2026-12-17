@@ -137,6 +137,7 @@ Fixes that touch a Bazzite feature say so, in the fix list, the "Apply this fix?
 | Developer tools and scripts | sudo without a password, SSH keys without a passphrase | development tools were detected, or you chose development |
 | Flatpak apps | Flatpak app permissions | the apps listed |
 | Finding this PC by name from Windows PCs | LLMNR | cannot be told; you decide |
+| Remote desktop (KDE's, GNOME's, xrdp, RustDesk, AnyDesk) | ports reachable from the network (3389, 7070, 21115-21119) | its service runs or is set to start (also KDE's `krdpserver` for your account), or the program is running |
 
 **Fix, Expected or Ignore.** In the window, *Review problems* (the dashboard's main button) and each check's page show every problem with three choices:
 

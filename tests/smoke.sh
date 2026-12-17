@@ -2320,7 +2320,7 @@ for line in open(sys.argv[1]):
         # Port fix: block every port except the Expected one: a port the
         # zone opens itself is removed, one in a range gets a reject rich
         # rule (runtime and permanent), and the undo takes them away again.
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == FedoraWorkstation\|8080/tcp ]] && echo "$1"; shift 3; done; }
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == 8080/tcp ]] && echo "$1"; shift 3; done; }
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$KS/ports-fix.txt"; }
         firewall-cmd() { case "$*" in *--query-rich-rule*) return 1 ;; *"--query-port=8000/tcp"*) return 0 ;; esac; return 1; }
         fix_close_ports "FedoraWorkstation|3000/tcp|node (pid 4000, unit dev.service)|reject" "FedoraWorkstation|8080/tcp|jellyfin (pid 5)|reject" "devzone|8000/tcp|nothing listening now|port"
@@ -2344,7 +2344,7 @@ for line in open(sys.argv[1]):
         check_t() { finding medium "2 thing(s)" d m true; finding_keep_key a b; }
         CHECK_TITLE["check_t"]="T"
         printf 'check_t\t# thing(s) [a,b]\t2026-10-01\t\tmedium\n' > "$KS/expected"; kept_load
-        [[ "$(_recheck check_t | tr '\n' ' ')" == $'status\tok ' ]] && echo "expected-recheck-skips-expected"
+        [[ "$(_recheck check_t | tr '\n' ' ')" == $'status\tok x:check_t | # thing(s)\ta,b ' ]] && echo "expected-recheck-skips-expected"
         # The report has an "Expected (not counted)" section.
         reset_findings; CURRENT_CHECK=check_sudo
         finding medium "sudo <b>works</b> without a password" d m true; CHECK_STATUS["check_sudo"]=fail
@@ -2694,6 +2694,64 @@ for line in open(sys.argv[1]):
         fams_zones
         [[ "$(_fw_port_verdict FedoraServer 3389 tcp)" == open && "$(_fw_port_verdict FedoraServer 9120 tcp)" == "only 10.10.69.141" \
            && "$(_fw_port_verdict FedoraServer 8765 tcp)" == closed && "$(_fw_port_verdict FedoraWorkstation 9120 tcp)" == open ]] && echo "source-zone-verdicts"
+        # As on the real PC: the rules for 9120 in both zones. It is let in
+        # only from 10.10.69.141, which the person named: not a problem, a
+        # note. A broad "only from" (a /8) still counts.
+        _listeners() { printf 'tcp\t0.0.0.0\t3389\tkrdpserver\t999901\ntcp\t0.0.0.0\t8765\tpython3\t999902\ntcp\t0.0.0.0\t9120\thermes\t999903\n'; }
+        fams_zones() {
+            _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
+            _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (default, active)\n  target: default\n  interfaces: wlp3s0\n  sources: \n  services: dhcpv6-client samba-client ssh\n  ports: 1025-65535/udp 1025-65535/tcp\n  protocols: \n  rich rules: \n'
+            _FW_ZONE_ALL["FedoraServer"]=$'FedoraServer (active)\n  target: default\n  interfaces: \n  sources: 10.0.0.0/8 192.168.0.0/16\n  services: cockpit dhcpv6-client ssh\n  ports: 10117/tcp 8096/tcp 3389/tcp\n  protocols: \n  rich rules: \n\trule priority="-10" family="ipv4" source address="10.10.69.141" port port="9120" protocol="tcp" accept\n\trule priority="-9" port port="9120" protocol="tcp" reject'
+            [[ "${BOTH:-0}" == 1 ]] && _FW_ZONE_ALL["FedoraWorkstation"]+=$'\trule priority="-10" family="ipv4" source address="10.10.69.141" port port="9120" protocol="tcp" accept\n\trule priority="-9" port port="9120" protocol="tcp" reject'
+            return 0
+        }
+        BOTH=1; fams_run check_listening_services
+        notes="${CHECK_NOTE[check_listening_services]:-}"
+        [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" != *9120* && "${F_KEYX[0]}" != *9120* \
+           && "$notes" == *"Limited by your firewall rules: 9120/tcp hermes only from 10.10.69.141 (zone 'FedoraServer'); 10.10.69.141 (zone 'FedoraWorkstation')"* ]] \
+            && _narrow_sources 10.10.69.141 192.168.5.0/24 mac:aa:bb ipset:lan fd00::/64 && ! _narrow_sources 10.0.0.0/8 && ! _narrow_sources IPv4 \
+            && ! _narrow_sources not:10.0.0.0/8 && ! _narrow_sources 0.0.0.0/0 && echo "only-from-few-addresses-is-a-note"
+        BOTH=0; CHECK_NOTE=()
+        # The fix's list: one row per port, closed in every zone listed.
+        : > "$W/fams-rows"
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/fams-rows"; shift 3; done; }
+        apply_change() { printf '%s\n' "$1" > "$W/fams-close.txt"; }
+        firewall-cmd() { case "$*" in *--query-port=3389/tcp*) return 0 ;; esac; return 1; }
+        CURRENT_FINDING=""
+        fix_close_ports "FedoraServer|3389/tcp|krdpserver (pid 1)|port|3389/tcp /usr/bin/krdpserver" "FedoraWorkstation|3389/tcp|krdpserver (pid 1)|reject|3389/tcp /usr/bin/krdpserver" \
+            "FedoraWorkstation|8765/tcp|python3 (pid 2)|reject|8765/tcp /usr/bin/python3"
+        [[ "$(grep -c . "$W/fams-rows")" == 2 ]] && grep -q "^3389/tcp=krdpserver (pid 1) · zone 'FedoraServer', zone 'FedoraWorkstation' (blocked with a firewall rule" "$W/fams-rows" \
+            && grep -qx 'firewall-cmd --permanent --zone=FedoraServer --remove-port=3389/tcp' "$W/fams-close.txt" \
+            && grep -q "^firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule=.*3389" "$W/fams-close.txt" \
+            && grep -q "^firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule=.*8765" "$W/fams-close.txt" && echo "ports-one-row-per-port-all-zones"
+        unset -f firewall-cmd apply_change
+    )
+
+    # A fix's re-check leaves only what was ticked Expected in its list:
+    # it is fixed, and says what it fixed and what is Expected. Remote
+    # desktop is a feature: its port is high risk to close while in use.
+    (
+        KS="$W/exp4-state"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""
+        ui_msg() { :; }; ui_error() { :; }; log() { :; }; write_reports() { :; }; ui_busy_start() { :; }; ui_busy_stop() { :; }
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        FINDINGS_FILE=""; CHECK_STATUS=(["check_t4"]=fail); CHECK_TITLE["check_t4"]="T4"
+        CURRENT_CHECK=check_t4; finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "3389/tcp /usr/bin/krdpserver" "8765/tcp /usr/bin/python3"
+        CURRENT_CHECK=""
+        printf 'check_t4\t# service(s) can be reached from your network [3389/tcp /usr/bin/krdpserver]\t2026-12-17\t\tmedium\n' > "$KS/expected"; kept_load
+        # After the fix only 3389 is left, which was ticked Expected.
+        check_t4() { finding medium "1 service(s) can be reached from your network" d m true; finding_keep_key "3389/tcp /usr/bin/krdpserver"; }
+        F_STATE[0]=fixed; SESSION_DONE=(0)
+        verify_fixes
+        [[ "${F_VERIFY[0]}" == verified && "${F_RECHECK[0]}" == "fixed: 8765/tcp /usr/bin/python3; Expected: 3389/tcp /usr/bin/krdpserver" \
+           && "$(_verify_label 0)" == "checked again: fixed (fixed: 8765/tcp /usr/bin/python3; Expected: 3389/tcp /usr/bin/krdpserver)" ]] && echo "recheck-says-fixed-and-expected"
+        # Remote desktop: 3389 (and AnyDesk's, RustDesk's ports) belong to it;
+        # KDE's krdpserver running makes it "in use".
+        USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=(); DESKTOP_USER=""
+        pgrep() { [[ "$*" == "-x krdpserver" ]]; }
+        [[ "$(_ports_affects "!" s 3389/tcp 7070/tcp 21116/tcp)" == "remote_desktop!|s" \
+           && "$(feature_status remote_desktop)" == in$'\t'"krdpserver is running" \
+           && "$(_port_close_risk 3389/tcp)" == "high|Closing it stops Remote desktop from other devices (in use here: krdpserver is running).|off" ]] \
+            && echo "remote-desktop-feature"
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -3273,7 +3331,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
