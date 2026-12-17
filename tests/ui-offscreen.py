@@ -662,7 +662,8 @@ def sc_pages():
          [Return, Return, Return, Escape], 1, None),
         ("confirm: Esc cancels", "confirm", S["confirm"], [Escape], 1, None),
         ("settings: Enter saves", "settings", S["settings"], [Return], 0,
-         lambda a: set(a) == {"action", "theme", "update_check"} and a["action"] == "save" and a["theme"] == "system"),
+         lambda a: set(a) == {"action", "theme", "update_check", "extra_sigs"} and a["action"] == "save" and a["theme"] == "system"
+         and a["extra_sigs"] is False),
         ("settings: Esc cancels", "settings", S["settings"], [Escape], 1, None),
         ("dialog, question: Enter is the last button", "dialog", S["dialog"], [Return], 0, lambda a: a == {"button": 1}),
         ("dialog, question: Esc cancels", "dialog", S["dialog"], [Escape], 1, None),
@@ -973,6 +974,11 @@ def sc_controls():
         yield P(0.1)
         key(Return, text="\r")              # Enter on a tick box is the page's main action
 
+    def settings_extra(rid):
+        click(button("Extra virus signatures"), "the extra signatures tick box")
+        yield P(0.1)
+        key(Return, text="\r")
+
     def settings_update(rid):
         page = prop("pageItem")
         page.setProperty("latest", "99.0.0")        # as if "Check now" had found a newer release
@@ -1166,9 +1172,11 @@ def sc_controls():
          and a["fix"] is False and a["deep"] is True and a["report_dir"] == wiz["report_dir"]),
         ("wizard: Quit", "wizard", S["wizard"], press_with("Quit", "mouse"), 1, None),
         ("settings: another theme and the tick box", "settings", S["settings"], settings_changed, 0,
-         lambda a: a == {"action": "save", "theme": "light", "update_check": False}),
+         lambda a: a == {"action": "save", "theme": "light", "update_check": False, "extra_sigs": False}),
+        ("settings: extra virus signatures turned on", "settings", S["settings"], settings_extra, 0,
+         lambda a: a == {"action": "save", "theme": "system", "update_check": True, "extra_sigs": True}),
         ("settings: Install update", "settings", S["settings"], settings_update, 0,
-         lambda a: a == {"action": "update", "theme": "system", "update_check": True}),
+         lambda a: a == {"action": "update", "theme": "system", "update_check": True, "extra_sigs": False}),
         ("settings: Cancel", "settings", S["settings"], press_with("Cancel", "space"), 1, None),
         ("dashboard: Open the full report", "dashboard", S["dashboard"], press_with("Open the full report", "mouse"), 0, lambda a: a == {"action": "report"}),
         ("dashboard: Undo changes", "dashboard", S["dashboard"], press_with("Undo changes", "space"), 0, lambda a: a == {"action": "undo"}),
