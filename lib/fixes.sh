@@ -567,11 +567,17 @@ _recheck() {
         fi
         # What is Expected is not found again (the items a fix's list
         # ticked as Expected are what is left of its problem).
+        # An Expected one is said as "x:KEY<TAB>its items", so that the fix
+        # can say what it fixed and what is left as Expected.
         CHECK_STATUS=(); _KEPT_MIGRATE=0; kept_apply > /dev/null 2>&1
         local i
         for i in "${!F_TITLE[@]}"; do
-            [[ "${F_STATE[$i]}" == "expected" ]] && continue
-            printf '%s\t%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_TITLE[$i]//$'\n'/ }"
+            if [[ "${F_STATE[$i]}" == "expected" ]]; then
+                printf 'x:%s\t%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_KEYX[$i]:-}"
+                continue
+            fi
+            printf '%s\t%s%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_TITLE[$i]//$'\n'/ }" \
+                "$([[ -n ${F_KEYX[$i]:-} ]] && printf ' (still: %s)' "${F_KEYX[$i]//,/, }")"
         done
     )
 }
@@ -602,11 +608,13 @@ verify_fixes() {
     [[ ${#checks[@]} -gt 0 ]] || return 0
     ui_busy_start "Checking that the changes worked…"
     for id in "${!checks[@]}"; do
-        local -A found=()
+        local -A found=() xitems=()
         status=""
         while IFS=$'\t' read -r key line; do
             [[ -n "$key" ]] || continue
-            if [[ "$key" == "status" ]]; then status="$line"; else found["$key"]="$line"; fi
+            if [[ "$key" == "status" ]]; then status="$line"
+            elif [[ "$key" == x:* ]]; then xitems["${key#x:}"]="$line"
+            else found["$key"]="$line"; fi
         done < <(_recheck "$id")
         for i in "${SESSION_DONE[@]}"; do
             [[ "${F_CHECK[$i]}" == "$id" && "${F_STATE[$i]}" == "fixed" && "${F_VERIFY[$i]}" != "reboot" ]] || continue
@@ -619,6 +627,9 @@ verify_fixes() {
             else
                 F_VERIFY[i]="verified"
                 F_RECHECK[i]=""
+                # What is left of it is Expected (ticked in its list): say
+                # what was fixed and what is Expected.
+                [[ -n "${xitems[$key]+x}" ]] && F_RECHECK[i]=$(_fixed_and_expected "${F_KEYX[$i]:-}" "${xitems[$key]}")
             fi
             log "Re-check of ${id} after fixing \"${F_TITLE[$i]}\": ${F_VERIFY[$i]}"
         done
@@ -627,7 +638,7 @@ verify_fixes() {
             for i in "${!F_CHECK[@]}"; do
                 [[ "${F_CHECK[$i]}" == "$id" && "${F_STATE[$i]}" != "fixed" ]] || continue
                 key=$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")
-                if [[ -z "${found[$key]:-}" ]]; then
+                if [[ -z "${found[$key]:-}" && -z "${xitems[$key]+x}" ]]; then
                     F_VERIFY[i]="gone"
                 elif [[ "${F_VERIFY[$i]}" == "gone" ]]; then
                     F_VERIFY[i]=""
@@ -639,10 +650,20 @@ verify_fixes() {
     ui_busy_stop
 }
 
+# _fixed_and_expected BEFORE LEFT — "fixed: A, B; Expected: C" from the
+# items a problem had (BEFORE) and those its re-check left, all Expected.
+_fixed_and_expected() {
+    local p
+    local -a before=() fixed=()
+    IFS=, read -ra before <<< "$1"
+    for p in "${before[@]}"; do [[ -n "$p" ]] && ! _csv_has "$2" "$p" && fixed+=("$p"); done
+    printf '%s%s' "$([[ ${#fixed[@]} -gt 0 ]] && printf 'fixed: %s; ' "$(_join ', ' "${fixed[@]}")")" "Expected: ${2//,/, }"
+}
+
 # _verify_label I — what the re-check said about finding I's applied fix.
 _verify_label() {
     case "${F_VERIFY[$1]}" in
-        verified)  echo "checked again: fixed" ;;
+        verified)  echo "checked again: fixed${F_RECHECK[$1]:+ (${F_RECHECK[$1]})}" ;;
         still)     echo "checked again: still found${F_RECHECK[$1]:+ (${F_RECHECK[$1]})}" ;;
         reboot)    echo "takes effect after a reboot" ;;
         *)         echo "applied (not checked again)" ;;

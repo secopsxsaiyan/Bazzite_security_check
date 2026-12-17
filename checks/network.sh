@@ -607,6 +607,26 @@ _listener_reach() {
     return 0
 }
 
+# _narrow_sources SOURCE... — every SOURCE is a single address or a small
+# network (an IPv4 /24 or narrower, an IPv6 /64 or narrower), a MAC address
+# or an ipset: the person allowed these on purpose. A whole address family,
+# a "not ..." or a destination is not narrow.
+_narrow_sources() {
+    local s n
+    [[ $# -gt 0 ]] || return 1
+    for s in "$@"; do
+        case "$s" in
+            mac:*|ipset:*) continue ;;
+            not:*|destination|IPv4|IPv6) return 1 ;;
+        esac
+        n=""; [[ "$s" == */* ]] && n="${s##*/}"
+        [[ -z "$n" || "$n" =~ ^[0-9]+$ ]] || return 1
+        if [[ "$s" == *:* ]]; then (( ${n:-128} >= 64 )) || return 1
+        else [[ "${s%/*}" =~ ^[0-9.]+$ ]] && (( ${n:-32} >= 24 )) || return 1; fi
+    done
+    return 0
+}
+
 # _reachable PROTO ADDRESS PORT — true when the firewall lets some other
 # device reach this socket (see _listener_reach), or does not run.
 _reachable() {
@@ -1060,7 +1080,7 @@ check_listening_services() {
         return 0
     fi
     local proto addr port proc pid label entries what pkey reach nlan=0
-    local -a exposed=() blocked=() known=() close=() manual=() ekeys=()
+    local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=()
     local llmnr=0
     local -A seen=() close_seen=()
     _fw_src_load
@@ -1088,22 +1108,29 @@ check_listening_services() {
             # 1025-65535); otherwise the person changes the program
             # (manual). An "only from" (the person's own accept rule for some
             # addresses) is left as it is.
-            local kind z v x y ent srcs="" lan=0 man=0
-            local -a parts=() openz=()
+            local kind z v x y ent srcs="" lan=0 man=0 other=0 narrow=0
+            local -a parts=() openz=() onlys=()
             ! _fw_running && lan=1
             while IFS=$'\t' read -r kind z v x y; do
                 case "$kind" in
                     srcs) srcs="$z" ;;
                     src)
                         if [[ "$v" == open ]]; then
-                            parts+=("from ${x// /, } (zone '${z}')"); openz+=("$z"); lan=1
+                            parts+=("from ${x// /, } (zone '${z}')"); openz+=("$z"); lan=1; other=1
                         else
                             parts+=("only from ${v#only }, with an accept rule (zone '${z}', for ${x// /, })")
+                            # shellcheck disable=SC2086
+                            if _narrow_sources ${v#only }; then narrow=1; onlys+=("${v#only } (zone '${z}')"); else other=1; fi
                         fi ;;
                     if)
                         if [[ "$v" != open ]]; then
                             parts+=("only from ${v#only }, with an accept rule (zone '${z}')")
-                        elif [[ -z "$srcs" ]]; then
+                            # shellcheck disable=SC2086
+                            if _narrow_sources ${v#only }; then narrow=1; onlys+=("${v#only } (zone '${z}')"); else other=1; fi
+                            continue
+                        fi
+                        other=1
+                        if [[ -z "$srcs" ]]; then
                             openz+=("$z"); lan=1
                         elif [[ "$x" == 1 ]]; then
                             parts+=("from other addresses (zone '${z}')"); openz+=("$z"); lan=1
@@ -1113,6 +1140,13 @@ check_listening_services() {
                         fi ;;
                 esac
             done <<< "$reach"
+            _fw_running || other=1
+            # Let in only from a few addresses the person named in an accept
+            # rule: on purpose, not a problem.
+            if (( narrow && ! other )); then
+                limited+=("${port}/${proto} ${proc} only from $(_join '; ' "${onlys[@]}")")
+                continue
+            fi
             (( lan )) && nlan=$((nlan + 1))
             local how=""
             [[ ${#parts[@]} -gt 0 ]] && how=": $(_join '; ' "${parts[@]}")"
@@ -1141,6 +1175,7 @@ check_listening_services() {
     done < <(_listeners)
 
     [[ ${#known[@]} -gt 0 ]] && check_note "Expected: $(_join ', ' "${known[@]}")"
+    [[ ${#limited[@]} -gt 0 ]] && check_note "Limited by your firewall rules: $(_join ', ' "${limited[@]}")"
     if [[ ${#exposed[@]} -gt 0 ]]; then
         local -a eports=() fixargs=()
         local e after warn=""
@@ -1268,9 +1303,10 @@ _port_close_risk() {
 # ports marked Expected before); every other port is blocked. No reload:
 # that would also drop other runtime-only changes.
 fix_close_ports() {
-    local -a items=() todo=()
-    local a z e what how risk warn on t key
-    local -A how_of=()
+    local -a items=() todo=() order=()
+    local a z e what how risk warn on t key zl
+    # One row per port: closing it applies to every zone listed for it.
+    local -A zones_of=() what_of=() key_of=()
     for a in "$@"; do
         # KEY: what the port is Expected as (the port and its program).
         IFS='|' read -r z e what how key <<< "$a"
@@ -1281,10 +1317,19 @@ fix_close_ports() {
             _fw_port_entry "$e" || continue
             how=port
         fi
+        [[ -n "${zones_of[$e]+x}" ]] || order+=("$e")
+        [[ " ${zones_of[$e]:-} " == *" ${z}:${how} "* ]] || zones_of["$e"]+="${zones_of[$e]:+ }${z}:${how}"
+        [[ -n "${what_of[$e]:-}" ]] || what_of["$e"]="$what"
+        [[ -n "${key_of[$e]:-}" ]] || key_of["$e"]="${key:-$e}"
+    done
+    for e in "${order[@]}"; do
         IFS='|' read -r risk warn on <<< "$(_port_close_risk "$e")"
-        how_of["${z}|${e}"]="$how"
-        items+=("${z}|${e}" "${key:-$e}" \
-            "$(ui_item "${e}" "${what} · zone '${z}'$([[ $how == reject ]] && printf ' · blocked with a firewall rule (the zone opens it in a range)')$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")" "$risk" "$warn")" \
+        zl=""
+        for t in ${zones_of[$e]}; do
+            zl+="${zl:+, }zone '${t%%:*}'$([[ ${t##*:} == reject ]] && printf ' (blocked with a firewall rule: it opens it in a range)')"
+        done
+        items+=("$e" "${key_of[$e]}" \
+            "$(ui_item "${e}" "${what_of[$e]} · ${zl}$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")" "$risk" "$warn")" \
             "$([[ $risk == high ]] && echo on || echo off)")
     done
     [[ ${#items[@]} -gt 0 ]] || return 1
@@ -1295,14 +1340,18 @@ still can.
 $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
     # Everything ticked: nothing to block (the ticks are saved).
     [[ ${#todo[@]} -gt 0 ]] || return 1
+    # Each port to block, once per zone it is closed in.
+    local -a pairs=()
+    for e in "${todo[@]}"; do
+        for t in ${zones_of[$e]:-}; do pairs+=("${t%%:*}|${e}|${t##*:}"); done
+    done
 
     local script="" undo="" perm rt qz qe rule qr
     local -a closed=()
-    for t in "${todo[@]}"; do
-        [[ -n "$t" && -n "${how_of[$t]:-}" ]] || continue
-        z="${t%%|*}"; e="${t#*|}"
+    for t in "${pairs[@]}"; do
+        IFS='|' read -r z e how <<< "$t"
         qz=$(_q "$z"); qe=$(_q "$e")
-        if [[ "${how_of[$t]}" == reject ]]; then
+        if [[ "$how" == reject ]]; then
             rule=$(_reject_rule "$e"); qr=$(_q "$rule")
             firewall-cmd --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
                 || { script+="firewall-cmd --zone=${qz} --add-rich-rule=${qr}"$'\n'; undo+="firewall-cmd --zone=${qz} --remove-rich-rule=${qr}"$'\n'; }

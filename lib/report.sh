@@ -16,7 +16,7 @@ _finding_state_label() {
     case "${F_STATE[$i]}" in
         fixed)
             case "${F_VERIFY[$i]}" in
-                verified) echo "Fixed during this run - checked again: gone" ;;
+                verified) echo "Fixed during this run - checked again: gone${F_RECHECK[$i]:+ (${F_RECHECK[$i]})}" ;;
                 still)    echo "Fix applied during this run, but the check still finds it${F_RECHECK[$i]:+: ${F_RECHECK[$i]}}" ;;
                 reboot)   echo "Fixed during this run - takes effect after a reboot" ;;
                 *)        echo "Fixed during this run (not checked again)" ;;
