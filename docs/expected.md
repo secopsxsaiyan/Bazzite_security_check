@@ -37,14 +37,27 @@ firewall range was checked.
 | World-writable files (deep) | N file(s) anyone can change | files | `fix_remove_world_write` | **Converted** (the fix had no list before). |
 | Docker and containers | N rootless container(s) are reachable from your network | containers | none | No fix. Its items count for Expected: a new container counts again. |
 | World-writable files (deep) | N folder(s) anyone can write to | folders | none | No fix. Items count for Expected. |
-| Keys and secrets | N SSH private key(s) have no passphrase | keys | none | No fix (a passphrase is set by hand). Not converted. |
-| Autostart (deep) | Autostart entries run code from suspicious places; N entries to review | entries | none | No fix (and the second is only a note). Not converted. |
+| Keys and secrets | N SSH private key(s) have no passphrase | key files | none | No fix (a passphrase is set by hand). Items count for Expected: a new key counts again. |
+| Autostart (deep) | Autostart entries run code from suspicious places | entries | none | No fix. Items count for Expected (each entry with its command). The "N entries to review" note does not count. |
 | SSH server | The SSH server is on, but you don't log in remotely | `sshd.service`, `sshd.socket` | `fix_disable_units` | **Not converted**: both units are one SSH server; turning off one of them alone keeps it on. |
 | Game streaming | Sunshine starts automatically, but you don't stream games | Sunshine's units | `fix_user_units_off` | **Not converted**: the units are one program. |
 | Flatpak updates | updates for the system and each account | installations | `fix_flatpak_update` | **Not converted**: an update is not something to keep; updating is all or nothing per installation. |
 | Malware scan (deep) | ClamAV packages to install | packages | `fix_clamav_install` | **Not converted**: the fix adds packages, it does not remove anything. |
 | Screen locking | settings of one account | lock settings | `fix_screen_lock` | **Not converted**: the settings form one lock policy. |
 | User accounts | one problem per account | - | per account | Nothing to convert: each account is its own problem, marked Expected on its own. |
+| sudo rules | sudo works without a password (one problem per rule, all with this title) | the file and the rule | `fix_sudo_line` | One rule per problem, no list. Its rule is its item: marking one rule Expected does not cover a rule added later. |
+| sudo rules | A polkit rule approves admin actions without asking (one per file) | the file and a hash of what is in it | none | No fix. Another file, or this one changed, counts again. |
+| Malware scan (deep) | ClamAV found N infected file(s) | each file with what ClamAV calls it (or, without a list, the count from its summary) | none | No fix. Another infected file counts again. |
+| Malware scan (deep) | freshclam cannot download N extra signature source(s) | sources | `fix_clamav_custom_off` | Turns off every failing source; no list (a failing source is not something to keep). Items count for Expected. |
+| Layered packages | N removed and M replaced base package(s) | packages | none | No fix. Items count for Expected. |
+| Docker and containers | The Docker API listens on the network (port N) | ports | none | No fix. Items count for Expected. |
+| System updates | The system is pinned to a fixed build / to Fedora N | the tag | `fix_rebase` / none | One tag; another tag counts again. |
+
+Item keys say what makes an item worse: a port is keyed with the program that listens on it (the path of its executable), a container with what it publishes, a SUID file with its owner, mode, inode, size and change time. Numbers that are part of a name stay in a problem's key (`player1` is not `player2`); numbers that stand alone (counts, ages) do not.
+
+Ticks in an item list are saved when the fix is applied, or at once when every item is ticked (then there is nothing to apply). A fix skipped or cancelled on its "Apply" page saves none.
+
+Entries of earlier versions carry over at the first check-up: an entry without items, for a problem that now lists items, becomes an entry of the items the problem has then; an entry whose key had every number as "#" moves to the name it belongs to, unless two problems of the check-up could be meant (then it stays, and can be removed in Settings).
 
 ## A port inside a firewall range: the reject rich rule
 
@@ -90,3 +103,5 @@ chain filter_IN_fwtestzone_allow {
 
 From a second container on the same network: 8080 was refused and 8081
 connected. After `--remove-rich-rule` (the undo), 8080 connected again.
+
+A port blocked like this is not reachable for Security Check either: a reject or drop rich rule of the zone that names the port and has no source, destination or family counts as closing it (`_fw_rich_rejects`), so the port is not reported again, not offered again, and the re-check after the fix finds it gone.

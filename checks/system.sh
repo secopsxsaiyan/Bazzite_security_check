@@ -199,6 +199,7 @@ release, but not as a permanent setting." \
                 fix_rebase "$stable" "$ref" "move back to the updating '${stable##*:}' channel"
             finding_change "tag '${tag}' (one fixed build, never updates)" "tag '${stable##*:}' (receives updates)" \
                 "$W_DOWNLOAD" "$W_REBOOT"
+            finding_keep_key "$tag"
         elif [[ "$tag" =~ ^(([a-z]+)-)?([0-9]{2})$ ]]; then
             # "42", or "stable-42": that channel, but only on Fedora 42.
             local fedora="${BASH_REMATCH[3]}" channel="${BASH_REMATCH[2]:-stable}"
@@ -207,6 +208,7 @@ release, but not as a permanent setting." \
 that release reaches its end of life." \
 "When you are ready: rpm-ostree rebase ${ref%:*}:${channel}"
             finding_change "tag '${tag}' (stays on Fedora ${fedora})" "tag '${channel}' (manual, when you are ready)"
+            finding_keep_key "$tag"
         fi
     fi
     return 0
@@ -277,6 +279,9 @@ leave dependencies broken." \
 "rpm-ostree status -v                 (shows the overrides)
 rpm-ostree override reset PACKAGE    (or --all), then reboot"
         finding_change "${removals} removed, ${overrides} replaced" "the image's own packages (manual)"
+        local -a bkeys=()
+        mapfile -t bkeys < <(_deploy '["removed " + str(x) for x in (b.get("requested-base-removals") or [])] + ["replaced " + str(x) for x in (b.get("requested-base-local-replacements") or [])] + ["replaced " + str(x) for x in (b.get("base-remote-replacements") or {})]')
+        finding_keep_key "${bkeys[@]}" "${removals} removed, ${overrides} replaced"
     fi
     return 0
 }

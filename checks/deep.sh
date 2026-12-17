@@ -41,6 +41,15 @@ _odd_names_text() {
     printf -- '- %s\n' "$@"
 }
 
+# _suid_item PATH — a SUID/SGID file as an item of its finding: the path
+# with its owner, mode, inode, size and change time. Another file put under
+# the same name (or the same file changed) is a new item and counts again.
+_suid_item() {
+    local s
+    s=$(stat -c '%U %a %i %s %Y' -- "$1" 2>/dev/null) || s="?"
+    printf '%s (%s)' "$1" "$s"
+}
+
 # ====================== SUID / SGID ======================
 check_deep_suid() {
     local -a files=() odd=() items=() fix=()
@@ -62,7 +71,9 @@ extracted by hand or a tool you installed - or they can be a backdoor." \
         "${fix[@]}"
     finding_change "$(( ${#files[@]} + ${#odd[@]} )) SUID/SGID file(s) in /etc, /var or /opt" "the files not ticked as Expected lose the SUID/SGID bit" \
         "programs may break|A program that needs the bit (some game helpers, sandboxes, VPN clients) stops working until you undo it."
-    finding_keep_key "${files[@]}" "${odd[@]}"
+    local -a skeys=()
+    for f in "${files[@]}"; do skeys+=("$(_suid_item "$f")"); done
+    finding_keep_key "${skeys[@]}" "${odd[@]}"
     return 0
 }
 
@@ -75,11 +86,11 @@ fix_strip_suid() {
     for e in "$@"; do
         IFS='|' read -r m p <<< "$e"
         if [[ "${p##*/}" =~ ^(passwd|sudo|su|pkexec|mount|umount|newgrp|chsh|chfn|gpasswd|fusermount3?|unix_chkpwd|ping|polkit-agent-helper-1|newuidmap|newgidmap|ssh-keysign)$ ]]; then
-            list+=("$e" "$p" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" on)
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" on)
         elif [[ "$p" =~ [Ss]team|vpn|VPN|sandbox|chrome|chromium|electron|bwrap ]]; then
-            list+=("$e" "$p" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" on)
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" on)
         else
-            list+=("$e" "$p" "$(ui_item "$p" "mode ${m}" medium "A program that needs the bit stops working until you undo this.")" off)
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" medium "A program that needs the bit stops working until you undo this.")" off)
         fi
     done
     UI_CHOOSE_TITLE="Which files keep the SUID/SGID bit?" UI_CHOOSE_OK="Remove it from the others" \
@@ -266,6 +277,7 @@ Malware commonly persists like this: running from /tmp or a hidden folder, or
 downloading a script and piping it into a shell." \
 "Look at each entry; if you don't recognise it, disable it (System Settings →
 Autostart, systemctl --user disable UNIT, crontab -e) and scan your files."
+        finding_keep_key "${bad[@]}"
     fi
     if [[ ${#all[@]} -gt 0 ]]; then
         finding info "${#all[@]} autostart/persistence entr(y/ies) to review" \
@@ -587,6 +599,9 @@ can no longer be downloaded:
 ${labels}$([[ -n $after ]] && printf '\nfreshclam stops at a source that fails, so these, listed after it, are no longer updated:\n%s' "$after" || true)
 Each update of the definitions ends in an error while they stay listed." \
         "$manual" fix_clamav_custom_off "${gone[@]}"
+    local -a gkeys=()
+    for u in "${gone[@]}"; do gkeys+=("$(_clamav_url_label "$u")"); done
+    finding_keep_key "${gkeys[@]}"
     finding_change "${n} extra source(s) fail to download" "turned off in /etc/freshclam.conf$([[ -n $after && $firstgone == 1 && -z $passing ]] && echo "; the others are updated again" || true)"
     return 0
 }
@@ -919,6 +934,10 @@ the scan misses what came since. They are not being updated$([[ $(_freshclam_pla
 "${found}" \
 "Delete the files (or check them on virustotal.com if you think it is a false
 alarm), then change passwords used on this PC if one of them was run."
+        # Each file with what ClamAV calls it: another file counts again.
+        local -a fkeys=()
+        mapfile -t fkeys <<< "$found"
+        finding_keep_key "${fkeys[@]}"
         if (( rc == 124 )); then
             check_note "The scan was stopped after $(( _CLAMAV_SCAN_LIMIT / 60 )) minutes, before it finished: other files may not have been scanned."
         elif [[ -n "$stopped" ]]; then
@@ -937,6 +956,9 @@ alarm), then change passwords used on this PC if one of them was run."
 files: $(_join ', ' "${targets[@]}"). Then delete them (or check them on
 virustotal.com if you think it is a false alarm), and change passwords used on
 this PC if one of them was run."
+        # No list of files: what the summary says is the item, so more
+        # infected files count again.
+        finding_keep_key "${ninfected} in the summary of $(_join ' ' "${targets[@]}")"
     elif (( rc == 124 )); then
         mark_skip "the scan was stopped after $(( _CLAMAV_SCAN_LIMIT / 60 )) minutes, before it finished (it scans $(_join ', ' "${targets[@]}"); many files there make it slow)"
     elif [[ $rc -ne 0 && $rc -ne 1 && $nfiles -eq 0 ]] \

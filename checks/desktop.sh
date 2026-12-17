@@ -210,6 +210,7 @@ drive - can use the key (GitHub pushes, servers, ...)." \
 "ssh-keygen -p -f KEY   (adds a passphrase; KDE Wallet can remember it via ksshaskpass,
 so you only type it once per login)"
         finding_change "${#nopass[@]} key(s) without a passphrase" "passphrase set (ssh-keygen -p - manual)"
+        finding_keep_key "${nopass[@]}"
         finding_affects \
             "dev_tools|git, backup scripts and other tools using these keys ask for the passphrase (an SSH agent or KDE Wallet can remember it)."
     fi

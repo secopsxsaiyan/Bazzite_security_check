@@ -334,11 +334,20 @@ declare -ga F_EXP_ITEMS=()      # every item of its entries
 declare -ga F_EXP_FEATS=()      # the features its entries name
 declare -ga F_EXP_NOTE=()       # a problem that counts again: what changed
 
-# _finding_key TITLE — the stable part of a finding's title. Numbers become
-# "#", so two findings of one check whose titles differ only in numbers
-# share a key; checks that can report such findings separately give
-# evidence with finding_keep_key (the ports) to tell them apart.
+# _finding_key TITLE — the stable part of a finding's title. Numbers that
+# stand alone (counts, ages) become "#", so "3 day(s)" and "4 day(s)" are
+# the same problem; digits that are part of a name ('player1', 'copr:foo2')
+# stay, as in the history (_delta_key). A problem about several things says
+# which with finding_keep_key (its items), so that a new one counts again.
 _finding_key() {
+    local k
+    k=$(_delta_key "" "${1//$'\t'/ }")
+    printf '%s' "${k# | }"
+}
+
+# _finding_key_legacy TITLE — the key earlier versions wrote: every number
+# as "#" (read only to carry their entries over).
+_finding_key_legacy() {
     local t="${1//$'\t'/ }"
     t="${t//$'\n'/ }"
     sed -E 's/[0-9]+/#/g' <<< "$t"
@@ -527,6 +536,58 @@ _kept_changed_text() {
     printf 'Changed since you marked it Expected%s: %s' "$d" "$out"
 }
 
+_KEPT_MIGRATE=1     # 0 in a re-check: never write the file there
+
+# _kept_migrate — carry entries of earlier versions over, once: an entry
+# without items for a problem that now lists items (the sudo rules, the
+# infected files, ...) becomes an entry of the items it has in this run;
+# an entry under the old key, where every number was "#" ('player#'), moves
+# to the problem's key now ('player1') when exactly one problem of this
+# run has that old key. Saved at once; nothing else changes.
+_kept_migrate() {
+    (( _KEPT_MIGRATE && ${#KEPT[@]} > 0 )) && [[ "$KEPT_FILE_STATE" == ok ]] || return 0
+    local i base leg old k items
+    local -A from=() newitems=() bases_of=() seen=()
+    for i in "${!F_TITLE[@]}"; do
+        base=$(_kept_base "$i"); leg="${F_CHECK[$i]}"$'\t'"$(_finding_key_legacy "${F_TITLE[$i]}")"
+        [[ "$leg" != "$base" && -z "${seen[$base]:-}" ]] && bases_of["$leg"]+="x"
+        seen["$base"]=1
+    done
+    for i in "${!F_TITLE[@]}"; do
+        base=$(_kept_base "$i"); leg="${F_CHECK[$i]}"$'\t'"$(_finding_key_legacy "${F_TITLE[$i]}")"
+        old=""
+        if [[ -n "${KEPT[$base]+x}" ]]; then old="$base"
+        elif [[ "$leg" != "$base" && -n "${KEPT[$leg]+x}" && "${bases_of[$leg]:-}" == x ]]; then old="$leg"; fi
+        [[ -n "$old" ]] || continue
+        if [[ -n "${F_KEYX[$i]:-}" ]]; then
+            # Only while the problem has no entry with items yet.
+            for k in "${!KEPT[@]}"; do [[ "$k" == "$base ["*"]" ]] && { old=""; break; }; done
+            [[ -n "$old" ]] || continue
+            from["$base"]="$old"; newitems["$base"]+=",${F_KEYX[$i]}"
+        elif [[ "$old" != "$base" ]]; then
+            from["$base"]="$old"
+        fi
+    done
+    [[ ${#from[@]} -gt 0 ]] || return 0
+    local -a rows=()
+    for base in "${!from[@]}"; do
+        old="${from[$base]}"
+        [[ -n "${KEPT[$old]+x}" ]] || continue
+        if [[ -n "${newitems[$base]:-}" ]]; then
+            items=$(tr ',' '\n' <<< "${newitems[$base]}" | grep -v '^$' | sort -u | paste -sd, -)
+            KEPT["$base [${items}]"]="${KEPT[$old]}"
+        else
+            KEPT["$base"]="${KEPT[$old]}"
+        fi
+        unset 'KEPT[$old]'
+        log "expected: an entry of an earlier version now covers: ${base//$'\t'/ | }${items:+ [${items}]}"
+        items=""
+    done
+    for k in "${!KEPT[@]}"; do rows+=("${k}"$'\t'"${KEPT[$k]}"); done
+    _kept_save "${rows[@]}" || log "expected: could not save the carried-over entries"
+    return 0
+}
+
 # kept_apply — mark the Expected findings: they no longer lower the score,
 # are not offered as fixes, and keep everything else (severity, fix,
 # details) so that un-marking them in this session brings them back as they
@@ -542,6 +603,7 @@ kept_apply() {
             [[ -n "$a" ]] && feature_status "$(_affect_key "$a")" >/dev/null
         done <<< "${F_AFFECT[$i]}"
     done
+    _kept_migrate
     for i in "${!F_SEV[@]}"; do
         F_EXP_NOTE[i]=""
         [[ "${F_STATE[$i]}" =~ ^(open|skipped|failed)$ && "${F_SEV[$i]}" != "info" && "${F_VERIFY[$i]:-}" != "gone" ]] || continue
@@ -726,6 +788,10 @@ _expected_item_saved() {
 }
 
 _XP_DIRTY=0      # item marks were saved in this fix session
+# Ticks of an item list wait here until the fix is applied (review_fixes):
+# a fix skipped or cancelled on its "Apply" page saves none of them.
+_XP_P_I=""; _XP_P_OFF=""
+declare -ga _XP_P_KEYS=()
 
 # expected_items_save I OFFERED TICKED... — after the item list of finding
 # I's fix: OFFERED (one item per line) were shown, TICKED are Expected.
@@ -800,9 +866,24 @@ expected_pick() {
     for _xp_t in "${_xp_tags[@]}"; do
         if [[ -n "${_xp_picked[$_xp_t]:-}" ]]; then _xp_exp+=("${_xp_key[$_xp_t]}"); else _xp_out+=("$_xp_t"); fi
     done
-    expected_items_save "${CURRENT_FINDING:-x}" "$_xp_offered" "${_xp_exp[@]}" || true
+    if [[ ${#_xp_out[@]} -eq 0 ]]; then
+        # Everything ticked: there is nothing to apply, so the main button
+        # was the person's yes.
+        expected_items_save "${CURRENT_FINDING:-x}" "$_xp_offered" "${_xp_exp[@]}" || true
+    else
+        # Saved once the fix is applied (_expected_pending_commit).
+        _XP_P_I="${CURRENT_FINDING:-x}"; _XP_P_OFF="$_xp_offered"; _XP_P_KEYS=("${_xp_exp[@]}")
+    fi
     return 0
 }
+
+# _expected_pending_commit / _expected_pending_drop — the ticks of the last
+# item list: saved (the fix was applied) or forgotten.
+_expected_pending_commit() {
+    [[ -n "$_XP_P_I" ]] && expected_items_save "$_XP_P_I" "$_XP_P_OFF" "${_XP_P_KEYS[@]}"
+    _expected_pending_drop
+}
+_expected_pending_drop() { _XP_P_I=""; _XP_P_OFF=""; _XP_P_KEYS=(); }
 
 # _expected_pick_text WHAT — the line under an item list's own text.
 _expected_pick_text() {

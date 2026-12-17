@@ -487,9 +487,13 @@ review_fixes() {
         SESSION_DONE+=("$i")
         F_VERIFY[i]=""
         CHANGE_AFTER=""; CHANGE_WARN=()
+        _expected_pending_drop
         rc=0
         "${fx[@]}" || rc=$?
         _ui_sync
+        # Items ticked as Expected in its list count only for a fix that was
+        # applied.
+        if [[ $rc -eq 0 ]]; then _expected_pending_commit; else _expected_pending_drop; fi
         case "$rc" in
             0) F_STATE[i]="fixed" ;;
             1) F_STATE[i]="skipped" ;;
@@ -563,7 +567,7 @@ _recheck() {
         fi
         # What is Expected is not found again (the items a fix's list
         # ticked as Expected are what is left of its problem).
-        CHECK_STATUS=(); kept_apply > /dev/null 2>&1
+        CHECK_STATUS=(); _KEPT_MIGRATE=0; kept_apply > /dev/null 2>&1
         local i
         for i in "${!F_TITLE[@]}"; do
             [[ "${F_STATE[$i]}" == "expected" ]] && continue

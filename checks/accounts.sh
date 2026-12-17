@@ -138,6 +138,9 @@ pip package - can become root silently, without the password prompt that would
 otherwise warn you." \
 "Edit with: sudo visudo -f ${rel}   and remove NOPASSWD: from line ${no}" \
                         fix_sudo_line "$rel" "$no" "$line"
+                    # The rule is what is Expected (not its line number): a
+                    # new rule counts again.
+                    finding_keep_key "${rel}: ${rule}"
                     if [[ "$line" == *NOPASSWD:* ]]; then
                         finding_change "${rel}:${no}: ${line}" "${rel}:${no}: ${line//NOPASSWD:/PASSWD:}" \
                             "asks for the password|Scripts and tools that run sudo without a password will start asking for it."
@@ -165,6 +168,9 @@ otherwise warn you." \
 so system settings, software installs and more are approved silently." \
 "Review it and limit it to specific action.id values, or remove it: sudo rm ${f#"${AUDIT_ROOT:-}"}"
             finding_change "${f##*/} approves every admin action" "limited to specific action.id values (manual)"
+            # The file and what is in it: another rule, or this one changed,
+            # counts again.
+            finding_keep_key "${f#"${AUDIT_ROOT:-}"} ($(sha256sum < "$f" 2>/dev/null | cut -c1-16))"
         fi
     done
     return 0
