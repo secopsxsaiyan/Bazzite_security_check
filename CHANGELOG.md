@@ -8,6 +8,23 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- A "media server" use (`--use media`, and "Media server" in the wizard) for
+  a PC that serves films and music to other devices. It is pre-selected when
+  Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a system or user
+  service, when the Jellyfin or Emby Flatpak is installed, or when a Docker
+  or Podman container is made from their image (the image's own name, so
+  `jellyfin-web` does not count). With it, each server's own ports are
+  expected (only the server's process, not players such as Plexamp or
+  Kodi, and not other ports it opens), the firewall zone fix lists each
+  server found (firewalld's `jellyfin`, `plex` or `minidlna` service when
+  there is one, else the ports) and ticks it, and fixes that would close
+  their ports (1900/udp for DLNA included) start unticked. Without it, a
+  reachable media server is still reported, now named as one, with how to
+  mark it as expected. A container port published on a found server's
+  ports is named too. When a media server listens, a note says to keep it
+  updated, use passwords, leave remote access (Plex Remote Access, router
+  port forwarding, UPnP) off unless it is needed, and names a server that
+  runs as root.
 - `get.sh`: one command to run a check-up or install the app without git,
   which stock Bazzite does not include (`curl … | bash`, `… | bash -s --
   --install`; see "Use it" in the README). It downloads the latest release

@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # How the PC is used (detected, remembered, asked) and the setup wizard.
 
-USE_GAMING=1; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_PORTABLE=0
+USE_GAMING=1; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_MEDIA=0; USE_PORTABLE=0
 DEEP=0
 FIX_MODE="confirm"           # confirm | report
 REPORT_DIR=""
@@ -21,6 +21,85 @@ _sunshine_enabled() {
 _flatpak_installed() {
     flatpak info "$1" >/dev/null 2>&1 && return 0
     [[ -n "$DESKTOP_USER" ]] && _as_desktop_user flatpak info --user "$1" >/dev/null 2>&1
+}
+
+# _ctr_images — the image of every container, running or stopped: root's
+# Docker (when it runs) and Podman, and the desktop user's Podman. Each
+# Podman is asked only when it has been used (its storage exists, or its
+# socket or service is on): asking creates that storage.
+_ctr_images() {
+    {
+        _have docker && _unit_active docker.service && timeout 10 docker ps -a --format '{{.Image}}' 2>/dev/null
+        if _have podman; then
+            if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
+                timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+            fi
+            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+        fi
+    } | sort -u || true
+}
+
+# _user_podman_used — the desktop user has used Podman: their container
+# storage exists or their Podman socket is there.
+_user_podman_used() {
+    local uid="${DESKTOP_UID:-}"
+    [[ -n "$uid" ]] || uid=$(id -u "$DESKTOP_USER" 2>/dev/null) || uid=""
+    [[ -n "${DESKTOP_HOME:-}" && -d "${DESKTOP_HOME}/.local/share/containers/storage" ]] && return 0
+    [[ -n "$uid" && -S "/run/user/${uid}/podman/podman.sock" ]]
+}
+
+# _img_named IMAGE NAME... — the image's own name (without registry, owner,
+# tag or digest) is one of NAME: "lscr.io/linuxserver/jellyfin:latest" is
+# jellyfin, "ghcr.io/x/jellyfin-web" is not.
+_img_named() {
+    local i="${1,,}" n
+    shift
+    i="${i%%@*}"
+    [[ "${i##*/}" == *:* ]] && i="${i%:*}"
+    i="${i##*/}"
+    for n in "$@"; do [[ "$i" == "$n" ]] && return 0; done
+    return 1
+}
+
+# _media_servers — the media servers set up on this PC, one per line:
+# "KEY<TAB>why" (KEY jellyfin, plex, emby, navidrome or minidlna). Looked up
+# once per run: a system or user service (running or set to start), a
+# Flatpak, or a container made from the server's image.
+_MEDIA_FOUND=""; _MEDIA_LOOKED=0
+_media_servers() {
+    if [[ "$_MEDIA_LOOKED" -eq 0 ]]; then
+        local -A seen=()
+        local out="" e key unit name app img
+        for e in jellyfin:jellyfin:Jellyfin plex:plexmediaserver:Plex emby:emby-server:Emby \
+                 navidrome:navidrome:Navidrome minidlna:minidlna:MiniDLNA; do
+            IFS=: read -r key unit name <<< "$e"
+            if _unit_active "${unit}.service" || [[ "$(_unit_state "${unit}.service")" == enabled ]]; then
+                out+="${key}"$'\t'"${name} is set up as a service (${unit}.service)"$'\n'; seen["$key"]=1
+            elif [[ -n "$DESKTOP_USER" ]] && { _user_unit_active "$DESKTOP_USER" "${unit}.service" \
+                     || [[ "$(_user_unit_state "$DESKTOP_USER" "${unit}.service")" == enabled ]]; }; then
+                out+="${key}"$'\t'"${name} is set up as a service of ${DESKTOP_USER}"$'\n'; seen["$key"]=1
+            fi
+        done
+        for e in jellyfin:org.jellyfin.JellyfinServer:Jellyfin emby:media.emby.EmbyServer:Emby; do
+            IFS=: read -r key app name <<< "$e"
+            [[ -z "${seen["$key"]:-}" ]] && _flatpak_installed "$app" || continue
+            out+="${key}"$'\t'"${name} is installed (Flatpak)"$'\n'; seen["$key"]=1
+        done
+        while IFS= read -r img; do
+            [[ -n "$img" ]] || continue
+            key=""
+            if   _img_named "$img" jellyfin;          then key=jellyfin; name=Jellyfin
+            elif _img_named "$img" pms-docker plex;   then key=plex; name=Plex
+            elif _img_named "$img" embyserver emby;   then key=emby; name=Emby
+            elif _img_named "$img" navidrome;         then key=navidrome; name=Navidrome
+            elif _img_named "$img" minidlna;          then key=minidlna; name=MiniDLNA
+            fi
+            [[ -n "$key" && -z "${seen["$key"]:-}" ]] || continue
+            out+="${key}"$'\t'"${name} runs in a container (${img//$'\t'/ })"$'\n'; seen["$key"]=1
+        done < <(_ctr_images)
+        _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1
+    fi
+    printf '%s' "$_MEDIA_FOUND"
 }
 
 detect_usecases() {
@@ -54,6 +133,10 @@ detect_usecases() {
        && _user_unit_active "$DESKTOP_USER" syncthing.service; then
         DETECTED[sharing]="Syncthing is running"
     fi
+    # Looked up here, not in a subshell, so the answer is kept for the run.
+    _media_servers > /dev/null
+    s="${_MEDIA_FOUND%%$'\n'*}"
+    [[ -n "$s" ]] && DETECTED[media]="${s#*$'\t'}"
     if [[ "$IS_PORTABLE_HW" -eq 1 ]]; then
         DETECTED[portable]="this PC reports itself as a ${CHASSIS}"
     fi
@@ -63,6 +146,7 @@ detect_usecases() {
     [[ -n "${DETECTED[dev]:-}" ]] && USE_DEV=1
     [[ -n "${DETECTED[ssh]:-}" ]] && USE_SSH=1
     [[ -n "${DETECTED[sharing]:-}" ]] && USE_SHARING=1
+    [[ -n "${DETECTED[media]:-}" ]] && USE_MEDIA=1
     [[ -n "${DETECTED[portable]:-}" ]] && USE_PORTABLE=1
     return 0
 }
@@ -78,7 +162,7 @@ load_profile() {
     [[ -f "$f" && ! -L "$f" && "$(_owner "$f")" == "root" ]] || return 0
     while IFS='=' read -r key val; do
         case "$key" in
-            USE_GAMING|USE_STREAMING|USE_DEV|USE_SSH|USE_SHARING|USE_PORTABLE)
+            USE_GAMING|USE_STREAMING|USE_DEV|USE_SSH|USE_SHARING|USE_MEDIA|USE_PORTABLE)
                 [[ "$_SET_USE" -eq 0 && "$val" =~ ^[01]$ ]] && printf -v "$key" '%s' "$val" ;;
             DEEP)
                 [[ "$_SET_DEEP" -eq 0 && "$val" =~ ^[01]$ ]] && DEEP="$val" ;;
@@ -96,8 +180,8 @@ save_profile() {
     f=$(_profile_file)
     mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
     {
-        printf 'USE_GAMING=%s\nUSE_STREAMING=%s\nUSE_DEV=%s\nUSE_SSH=%s\nUSE_SHARING=%s\nUSE_PORTABLE=%s\n' \
-            "$USE_GAMING" "$USE_STREAMING" "$USE_DEV" "$USE_SSH" "$USE_SHARING" "$USE_PORTABLE"
+        printf 'USE_GAMING=%s\nUSE_STREAMING=%s\nUSE_DEV=%s\nUSE_SSH=%s\nUSE_SHARING=%s\nUSE_MEDIA=%s\nUSE_PORTABLE=%s\n' \
+            "$USE_GAMING" "$USE_STREAMING" "$USE_DEV" "$USE_SSH" "$USE_SHARING" "$USE_MEDIA" "$USE_PORTABLE"
         printf 'DEEP=%s\nFIX_MODE=%s\nREPORT_DIR=%s\n' "$DEEP" "$FIX_MODE" "$REPORT_DIR"
     } > "$f.tmp" && mv -f "$f.tmp" "$f"
 }
@@ -132,6 +216,7 @@ _usecase_summary() {
     [[ "$USE_DEV" -eq 1 ]] && u+=("development")
     [[ "$USE_SSH" -eq 1 ]] && u+=("remote SSH")
     [[ "$USE_SHARING" -eq 1 ]] && u+=("LAN file sharing")
+    [[ "$USE_MEDIA" -eq 1 ]] && u+=("media server")
     [[ "$USE_PORTABLE" -eq 1 ]] && u+=("leaves the house")
     [[ ${#u[@]} -gt 0 ]] || u=("general desktop")
     _join ", " "${u[@]}"
@@ -199,7 +284,7 @@ _overview_html() {
         no)  disk="<font color=\"${C_MEDIUM}\">⚠</font> not encrypted" ;;
         *)   disk="could not tell" ;;
     esac
-    for k in gaming streaming dev ssh sharing portable; do
+    for k in gaming streaming dev ssh sharing media portable; do
         [[ -n "${DETECTED[$k]:-}" ]] && det+="${det:+<br>}• $(_html "${DETECTED[$k]}")"
     done
     if [[ -n "$LAST_RUN_ID" ]]; then
@@ -247,13 +332,14 @@ _wiz_usecases() {
         dev       "Software development — containers, local dev servers$(_hint dev)"            "$(_onoff "$USE_DEV")" \
         ssh       "Logging in from other devices over SSH$(_hint ssh)"                           "$(_onoff "$USE_SSH")" \
         sharing   "Sharing files at home — Samba, Syncthing, KDE Connect$(_hint sharing)"       "$(_onoff "$USE_SHARING")" \
+        media     "Running a media server for other devices — Jellyfin, Plex, Emby, Navidrome, MiniDLNA$(_hint media)" "$(_onoff "$USE_MEDIA")" \
         portable  "A laptop or handheld that leaves the house$(_hint portable)"                 "$(_onoff "$USE_PORTABLE")") \
         || _wcancel
-    USE_GAMING=0; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_PORTABLE=0
+    USE_GAMING=0; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_MEDIA=0; USE_PORTABLE=0
     while IFS= read -r t; do
         case "$t" in
             gaming) USE_GAMING=1 ;; streaming) USE_STREAMING=1 ;; dev) USE_DEV=1 ;;
-            ssh) USE_SSH=1 ;; sharing) USE_SHARING=1 ;; portable) USE_PORTABLE=1 ;;
+            ssh) USE_SSH=1 ;; sharing) USE_SHARING=1 ;; media) USE_MEDIA=1 ;; portable) USE_PORTABLE=1 ;;
         esac
     done <<< "$sel"
 }
@@ -307,12 +393,13 @@ _wiz_review_html() {
 # detected, and the current answers.
 _wizard_input() {
     local k det=() use=()
-    for k in gaming streaming dev ssh sharing portable; do
+    for k in gaming streaming dev ssh sharing media portable; do
         [[ -n "${DETECTED[$k]:-}" ]] && det+=("$k" "${DETECTED[$k]}")
     done
     [[ "$USE_GAMING" -eq 1 ]] && use+=(gaming); [[ "$USE_STREAMING" -eq 1 ]] && use+=(streaming)
     [[ "$USE_DEV" -eq 1 ]] && use+=(dev); [[ "$USE_SSH" -eq 1 ]] && use+=(ssh)
-    [[ "$USE_SHARING" -eq 1 ]] && use+=(sharing); [[ "$USE_PORTABLE" -eq 1 ]] && use+=(portable)
+    [[ "$USE_SHARING" -eq 1 ]] && use+=(sharing); [[ "$USE_MEDIA" -eq 1 ]] && use+=(media)
+    [[ "$USE_PORTABLE" -eq 1 ]] && use+=(portable)
     local disk="${DISK_ENCRYPTED:-unknown}" last=""
     [[ -n "$LAST_RUN_ID" ]] && last="$(_run_date "$LAST_RUN_ID") · ${LAST_SCORE}/100 (grade ${LAST_GRADE})"
     python3 -I -c '
@@ -338,7 +425,7 @@ try:
     d = json.loads(sys.argv[1])
 except ValueError:
     sys.exit(1)
-known = {"gaming", "streaming", "dev", "ssh", "sharing", "portable"}
+known = {"gaming", "streaming", "dev", "ssh", "sharing", "media", "portable"}
 use, fix, deep, act, rd = d.get("use"), d.get("fix"), d.get("deep"), d.get("action"), d.get("report_dir")
 if not (isinstance(use, list) and all(u in known for u in use) and isinstance(fix, bool)
         and isinstance(deep, bool) and act in ("start", "settings")
@@ -369,10 +456,11 @@ _wizard_app() {
         while read -r key val; do
             case "$key" in
                 use)
-                    USE_GAMING=0; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_PORTABLE=0
+                    USE_GAMING=0; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_MEDIA=0; USE_PORTABLE=0
                     [[ ",$val," == *,gaming,* ]] && USE_GAMING=1; [[ ",$val," == *,streaming,* ]] && USE_STREAMING=1
                     [[ ",$val," == *,dev,* ]] && USE_DEV=1; [[ ",$val," == *,ssh,* ]] && USE_SSH=1
-                    [[ ",$val," == *,sharing,* ]] && USE_SHARING=1; [[ ",$val," == *,portable,* ]] && USE_PORTABLE=1 ;;
+                    [[ ",$val," == *,sharing,* ]] && USE_SHARING=1; [[ ",$val," == *,media,* ]] && USE_MEDIA=1
+                    [[ ",$val," == *,portable,* ]] && USE_PORTABLE=1 ;;
                 fix)    if [[ "$val" == 1 ]]; then FIX_MODE="confirm"; else FIX_MODE="report"; fi ;;
                 deep)   DEEP="$val" ;;
                 action) action="$val" ;;

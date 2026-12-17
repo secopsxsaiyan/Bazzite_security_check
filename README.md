@@ -27,7 +27,7 @@ It is a desktop-friendly counterpart to [ubuntu-sec-audit](https://github.com/se
 
 ## Features
 
-- **Adapts to the PC.** Gaming, game streaming, development, SSH, file sharing and portable (laptop) use each change what is checked and how strict it is, and the wizard pre-selects what it detects.
+- **Adapts to the PC.** Gaming, game streaming, development, SSH, file sharing, media server and portable (laptop) use each change what is checked and how strict it is, and the wizard pre-selects what it detects.
 - **Fixes you approve one by one.** Every fix shows the current setting, the result, side effects and the exact commands. Nothing changes without your OK, each fix is verified afterwards, and `--undo` reverts it.
 - **Native Plasma look.** One Kirigami window for the whole run: the wizard, dashboard, fixes and settings are pages of it, questions appear over the current page, and only the scan's progress bar is a small window of its own. It follows the system theme or a forced light/dark theme; plain kdialog or the terminal when PySide6 or Kirigami is not available (installing the app offers to add them).
 - **Knows what a fix touches.** Each fix names the Bazzite features it affects (Steam Remote Play, Sunshine, KDE Connect, SSH, containers, ...) and whether this PC uses them. A fix that would stop a feature you use starts unticked, and you can keep a setting on purpose so later checks stop counting it.
@@ -260,6 +260,7 @@ Fixes that touch a Bazzite feature say so, in the fix list, the "Apply this fix?
 | KDE Connect | firewall zone, firewall ports | KDE Connect is installed |
 | SSH logins to this PC | SSH server and its settings, firewall | an account has `authorized_keys`, or you chose SSH |
 | File sharing (Samba, Syncthing, LocalSend) | firewall zone, firewall ports | the service is running or LocalSend is installed, or you chose file sharing |
+| Media server (Jellyfin, Plex, Emby, ...) | firewall zone, open and unused firewall ports | Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a service, Jellyfin or Emby is installed as a Flatpak, or a container uses their image; or you chose media server |
 | Finding printers and devices (mDNS) | firewall zone, port 5353 | avahi-daemon is running |
 | Game servers you host | firewall ports, containers reachable from the network | cannot be told; you decide (choosing gaming does not count) |
 | Docker | docker group, Docker API | the docker command or socket exists, or you chose development |
