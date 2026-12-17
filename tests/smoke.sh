@@ -2197,10 +2197,11 @@ for line in open(sys.argv[1]):
         for t in T_UNIT=jellyfin.service T_UNIT=plexmediaserver.service T_UNIT=emby-server.service T_UNIT=navidrome.service \
                  T_UNIT=minidlna.service T_UUNIT=jellyfin.service T_FP=org.jellyfin.JellyfinServer T_FP=media.emby.EmbyServer \
                  T_IMG=docker.io/jellyfin/jellyfin:latest T_IMG=docker.io/plexinc/pms-docker:latest T_IMG=lscr.io/linuxserver/plex:latest \
-                 T_IMG=docker.io/emby/embyserver:latest T_IMG=docker.io/plexinc/plexamp:1 T_NONE=x; do
+                 T_IMG=docker.io/emby/embyserver:latest T_IMG=docker.io/plexinc/plexamp:1 T_IMG=ghcr.io/x/jellyfin-web:1 \
+                 T_IMG=localhost:5000/jellyfin T_NONE=x; do
             T_UNIT=""; T_UUNIT=""; T_FP=""; T_IMG=""; printf -v "${t%%=*}" '%s' "${t#*=}"
             _MEDIA_LOOKED=0; USE_MEDIA=0; detect_usecases
-            got+="${DETECTED[media]:--}|${USE_MEDIA};"
+            got+="${DETECTED["media"]:--}|${USE_MEDIA};"
         done
         want="Jellyfin is set up as a service (jellyfin.service)|1;Plex is set up as a service (plexmediaserver.service)|1;"
         want+="Emby is set up as a service (emby-server.service)|1;Navidrome is set up as a service (navidrome.service)|1;"
@@ -2208,7 +2209,13 @@ for line in open(sys.argv[1]):
         want+="Jellyfin is installed (Flatpak)|1;Emby is installed (Flatpak)|1;"
         want+="Jellyfin runs in a container (docker.io/jellyfin/jellyfin:latest)|1;Plex runs in a container (docker.io/plexinc/pms-docker:latest)|1;"
         want+="Plex runs in a container (lscr.io/linuxserver/plex:latest)|1;Emby runs in a container (docker.io/emby/embyserver:latest)|1;-|0;-|0;"
+        want+="Jellyfin runs in a container (localhost:5000/jellyfin)|1;-|0;"
         [[ "$got" == "$want" ]] && echo "media-detected-with-reason" || echo "media detection gave: $got"
+        # Only the image's own name counts: not jellyfin-web, jellyfin-vue or plexamp.
+        _img_named lscr.io/linuxserver/jellyfin:10.10 jellyfin && _img_named jellyfin jellyfin \
+            && _img_named "docker.io/jellyfin/jellyfin@sha256:ab" jellyfin && ! _img_named ghcr.io/jellyfin/jellyfin-vue:unstable jellyfin \
+            && ! _img_named docker.io/x/jellyfin-web jellyfin && ! _img_named docker.io/plexinc/plexamp plex pms-docker \
+            && echo "media-image-names-anchored"
         # Found once per run; every server found is listed for the firewall.
         T_UNIT=plexmediaserver.service; T_FP=org.jellyfin.JellyfinServer; T_IMG=""; _MEDIA_LOOKED=0; detect_usecases
         T_UNIT=""; T_FP=""
@@ -2243,7 +2250,7 @@ PODMAN
         printf 'USE_MEDIA=$(id)\n' >> "$MS/profile.conf"; load_profile
         [[ "$USE_MEDIA" == 1 ]] && echo "media-profile-checked"
         [[ "$(_wizard_answer '{"use":["media","sharing"],"fix":true,"deep":false,"action":"start","report_dir":"/r"}')" == "use media,sharing"* ]] \
-            && OS_PRETTY="Bazzite" CHASSIS=desktop DISK_ENCRYPTED=yes && DETECTED=([media]="Jellyfin is installed (Flatpak)") \
+            && OS_PRETTY="Bazzite" CHASSIS=desktop DISK_ENCRYPTED=yes && DETECTED=(["media"]="Jellyfin is installed (Flatpak)") \
             && python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["answers"]["use"]==["gaming","media"] and d["detected"]=={"media":"Jellyfin is installed (Flatpak)"}' "$(_wizard_input)" \
             && echo "media-wizard-answer-and-input"
     )
@@ -2254,19 +2261,53 @@ PODMAN
         FINDINGS_FILE=""; CURRENT_CHECK=check_listening_services; CHECK_NOTE=()
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4200\nudp\t0.0.0.0\t32414\tPlex?Media?Serv\t4300\n'; }
         _reachable() { return 0; }; _closable_entries() { return 1; }; _stale_port_entries() { :; }
+        _media_servers() { :; }
+        # Jellyfin (pid 4200) runs as root, Plex as the desktop user.
+        _proc_owner() { if [[ "$1" == 4200 ]]; then echo root; else echo "$U"; fi; }
         [[ "$(USE_MEDIA=1 _listener_known jellyfin 8096 tcp)" == "Jellyfin media server" && "$(USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp)" == "Plex media server" ]] \
             && ! USE_MEDIA=0 _listener_known jellyfin 8096 tcp > /dev/null && echo "media-listener-known-only-with-use"
+        # Only the server's own ports are expected (Jellyfin's DLNA plugin
+        # included), not every port its process opens.
+        [[ "$(USE_MEDIA=1 _listener_known jellyfin 1900 udp)" == "Jellyfin media server" ]] && ! USE_MEDIA=1 _listener_known jellyfin 9999 tcp > /dev/null \
+            && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 8096 tcp > /dev/null && echo "media-own-ports-only"
+        # Players and clients are not media servers: Plexamp, Plex HTPC, Kodi.
+        ! _media_proc Plexamp > /dev/null && ! _media_proc 'Plex?HTPC' > /dev/null && ! _media_proc 'Plex?Desktop' > /dev/null \
+            && ! USE_MEDIA=1 _listener_known Plexamp 32500 tcp > /dev/null && [[ "$(_media_proc 'Plex?DLNA?Serve')" == plex ]] \
+            && echo "media-plexamp-not-a-server"
+        ! _media_proc kodi > /dev/null && ! _media_proc kodi.bin > /dev/null && ! USE_MEDIA=1 _listener_known kodi.bin 8080 tcp > /dev/null \
+            && echo "media-kodi-not-a-server"
+        # mDNS answers stay mDNS whoever listens, with or without the media use.
+        [[ "$(USE_MEDIA=0 _listener_known jellyfin 5353 udp)" == "mDNS device discovery" && "$(USE_MEDIA=1 _listener_known jellyfin 5353 udp)" == "mDNS device discovery" ]] \
+            && echo "media-mdns-stays-mdns"
         mapfile -t P < <(_ports_affects "!" s 8096/tcp 32400/tcp 32412/udp 4533/tcp)
         [[ "${P[*]}" == "media!|s" ]] && echo "media-ports-to-feature"
+        [[ "$(_ports_affects "!" s 1900/udp)" == "media!|s" ]] && echo "media-ssdp-to-feature"
         USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
         check_listening_services
         [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200)  on 0.0.0.0 - Jellyfin media server"* \
            && "${F_DETAIL[0]}" == *'choose "Media server" in the setup'* && "${F_AFFECT[0]}" == "media~|"* \
-           && "${CHECK_NOTE[check_listening_services]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding"
+           && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding"
+        [[ "${CHECK_NOTE["check_listening_services"]}" == *" Jellyfin runs as root"* && "${CHECK_NOTE["check_listening_services"]}" != *"Plex runs as root"* ]] \
+            && echo "media-root-note-only-for-root"
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
+        _proc_owner() { echo "$U"; }
         check_listening_services
-        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE[check_listening_services]}" == *"Expected: 8096/tcp Jellyfin media server, 32414/udp Plex media server"* ]] \
-            && echo "media-on-expected"
+        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Jellyfin media server, 32414/udp Plex media server"* \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"runs as root"* ]] && echo "media-on-expected"
+        # A container's published port on the ports of a media server found
+        # here is named, with the note; other container ports are not.
+        _media_servers() { printf 'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin)\n'; }
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\tpasta\t5300\ntcp\t0.0.0.0\t5432\tpasta\t5300\n'; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=0
+        check_listening_services
+        [[ "${CHECK_NOTE["check_listening_services"]}" == *"8096/tcp Container port (see the containers check) - Jellyfin media server, 5432/tcp Container port (see the containers check)"$'\n'* \
+           && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin): keep it updated"* \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"runs as root"* ]] && echo "media-container-port-named"
+        _media_servers() { :; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+        check_listening_services
+        [[ "${CHECK_NOTE["check_listening_services"]}" != *"media server"* && "${CHECK_NOTE["check_listening_services"]}" != *"Media server"* ]] \
+            && echo "media-container-port-unnamed-without-server"
         # The firewall zone fix lists each server found, ticked with the media
         # use; firewalld's service when it has one, else the ports.
         _media_servers() { printf 'jellyfin\tx\nplex\ty\n'; }
@@ -2274,7 +2315,7 @@ PODMAN
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; echo "$1"; shift 3; done; }
         apply_change() { printf '%s\n' "$1" > "$W/media-fw.sh"; return 1; }
         rm -f "$W/media-items.txt"; _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
-        _FEATURE_SEEN=(); DETECTED=([media]="Jellyfin is installed (Flatpak)")
+        _FEATURE_SEEN=(); DETECTED=(["media"]="Jellyfin is installed (Flatpak)")
         fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
         grep -qx 'jellyfin=on' "$W/media-items.txt" && grep -qx 'plex=on' "$W/media-items.txt" \
             && grep -q -- '--add-service=jellyfin' "$W/media-fw.sh" && grep -q -- '--add-port=32400/tcp' "$W/media-fw.sh" \
@@ -2986,7 +3027,9 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          front-end-dnf-keep-checks-nothing \
          media-detected-with-reason media-found-once-all-listed media-user-container-found media-cli-use media-profile-round-trip \
          media-profile-checked media-wizard-answer-and-input media-listener-known-only-with-use media-ports-to-feature \
-         media-off-named-in-finding media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use; do
+         media-off-named-in-finding media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use \
+         media-image-names-anchored media-own-ports-only media-plexamp-not-a-server media-kodi-not-a-server media-mdns-stays-mdns \
+         media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server; do
     expect "$W/t6.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"

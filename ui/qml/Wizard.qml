@@ -47,7 +47,7 @@ Item {
         ["dev", qsTr("Software development"), qsTr("Containers and local dev servers"), "utilities-terminal"],
         ["ssh", qsTr("Remote login (SSH)"), qsTr("Logging in to this PC from other devices"), "network-connect"],
         ["sharing", qsTr("Sharing files at home"), qsTr("Samba, Syncthing, KDE Connect"), "folder-network"],
-        ["media", qsTr("Media server"), qsTr("Jellyfin, Plex or Emby serving films and music to other devices"), "applications-multimedia"],
+        ["media", qsTr("Media server"), qsTr("Jellyfin, Plex, Emby, Navidrome or MiniDLNA serving films and music to other devices"), "applications-multimedia"],
         ["portable", qsTr("Leaves the house"), qsTr("A laptop or handheld on other networks"), "computer-laptop"]
     ]
     readonly property string useSummary: uses.filter(function (u) { return page.useOn(u[0]) })

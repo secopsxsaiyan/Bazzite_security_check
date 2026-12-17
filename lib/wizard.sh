@@ -24,15 +24,32 @@ _flatpak_installed() {
 }
 
 # _ctr_images — the image of every container, running or stopped: root's
-# Docker (when it runs) and Podman, and the desktop user's Podman.
+# Docker (when it runs) and Podman, and the desktop user's Podman. Root's
+# Podman is asked only when it has been used (its storage exists, or its
+# socket or service is on): asking creates that storage.
 _ctr_images() {
     {
         _have docker && _unit_active docker.service && timeout 10 docker ps -a --format '{{.Image}}' 2>/dev/null
         if _have podman; then
-            timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+            if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
+                timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+            fi
             [[ -n "$DESKTOP_USER" ]] && _as_desktop_user timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
         fi
     } | sort -u || true
+}
+
+# _img_named IMAGE NAME... — the image's own name (without registry, owner,
+# tag or digest) is one of NAME: "lscr.io/linuxserver/jellyfin:latest" is
+# jellyfin, "ghcr.io/x/jellyfin-web" is not.
+_img_named() {
+    local i="${1,,}" n
+    shift
+    i="${i%%@*}"
+    [[ "${i##*/}" == *:* ]] && i="${i%:*}"
+    i="${i##*/}"
+    for n in "$@"; do [[ "$i" == "$n" ]] && return 0; done
+    return 1
 }
 
 # _media_servers — the media servers set up on this PC, one per line:
@@ -48,29 +65,28 @@ _media_servers() {
                  navidrome:navidrome:Navidrome minidlna:minidlna:MiniDLNA; do
             IFS=: read -r key unit name <<< "$e"
             if _unit_active "${unit}.service" || [[ "$(_unit_state "${unit}.service")" == enabled ]]; then
-                out+="${key}"$'\t'"${name} is set up as a service (${unit}.service)"$'\n'; seen[$key]=1
+                out+="${key}"$'\t'"${name} is set up as a service (${unit}.service)"$'\n'; seen["$key"]=1
             elif [[ -n "$DESKTOP_USER" ]] && { _user_unit_active "$DESKTOP_USER" "${unit}.service" \
                      || [[ "$(_user_unit_state "$DESKTOP_USER" "${unit}.service")" == enabled ]]; }; then
-                out+="${key}"$'\t'"${name} is set up as a service of ${DESKTOP_USER}"$'\n'; seen[$key]=1
+                out+="${key}"$'\t'"${name} is set up as a service of ${DESKTOP_USER}"$'\n'; seen["$key"]=1
             fi
         done
         for e in jellyfin:org.jellyfin.JellyfinServer:Jellyfin emby:media.emby.EmbyServer:Emby; do
             IFS=: read -r key app name <<< "$e"
-            [[ -z "${seen[$key]:-}" ]] && _flatpak_installed "$app" || continue
-            out+="${key}"$'\t'"${name} is installed (Flatpak)"$'\n'; seen[$key]=1
+            [[ -z "${seen["$key"]:-}" ]] && _flatpak_installed "$app" || continue
+            out+="${key}"$'\t'"${name} is installed (Flatpak)"$'\n'; seen["$key"]=1
         done
         while IFS= read -r img; do
             [[ -n "$img" ]] || continue
             key=""
-            case "${img,,}" in
-                *jellyfin*) key=jellyfin; name=Jellyfin ;;
-                *pms-docker*|plex|plex:*|*/plex|*/plex:*) key=plex; name=Plex ;;
-                *embyserver*|emby|emby:*|*/emby|*/emby:*) key=emby; name=Emby ;;
-                *navidrome*) key=navidrome; name=Navidrome ;;
-                *minidlna*) key=minidlna; name=MiniDLNA ;;
-            esac
-            [[ -n "$key" && -z "${seen[$key]:-}" ]] || continue
-            out+="${key}"$'\t'"${name} runs in a container (${img//$'\t'/ })"$'\n'; seen[$key]=1
+            if   _img_named "$img" jellyfin;          then key=jellyfin; name=Jellyfin
+            elif _img_named "$img" pms-docker plex;   then key=plex; name=Plex
+            elif _img_named "$img" embyserver emby;   then key=emby; name=Emby
+            elif _img_named "$img" navidrome;         then key=navidrome; name=Navidrome
+            elif _img_named "$img" minidlna;          then key=minidlna; name=MiniDLNA
+            fi
+            [[ -n "$key" && -z "${seen["$key"]:-}" ]] || continue
+            out+="${key}"$'\t'"${name} runs in a container (${img//$'\t'/ })"$'\n'; seen["$key"]=1
         done < <(_ctr_images)
         _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1
     fi
@@ -307,7 +323,7 @@ _wiz_usecases() {
         dev       "Software development — containers, local dev servers$(_hint dev)"            "$(_onoff "$USE_DEV")" \
         ssh       "Logging in from other devices over SSH$(_hint ssh)"                           "$(_onoff "$USE_SSH")" \
         sharing   "Sharing files at home — Samba, Syncthing, KDE Connect$(_hint sharing)"       "$(_onoff "$USE_SHARING")" \
-        media     "Running a media server for other devices — Jellyfin, Plex, Emby$(_hint media)" "$(_onoff "$USE_MEDIA")" \
+        media     "Running a media server for other devices — Jellyfin, Plex, Emby, Navidrome, MiniDLNA$(_hint media)" "$(_onoff "$USE_MEDIA")" \
         portable  "A laptop or handheld that leaves the house$(_hint portable)"                 "$(_onoff "$USE_PORTABLE")") \
         || _wcancel
     USE_GAMING=0; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_MEDIA=0; USE_PORTABLE=0

@@ -326,7 +326,7 @@ fix_firewall_zone() {
                     [emby]="Emby media server (8096, 8920, discovery 7359, DLNA)"
                     [navidrome]="Navidrome music server (4533)" [minidlna]="MiniDLNA media server (8200, DLNA)")
     while IFS=$'\t' read -r mkey mwhy; do
-        [[ -n "${mtext[$mkey]:-}" ]] && items+=("$mkey" "${mtext[$mkey]}" "$(_onoff "$USE_MEDIA")")
+        [[ -n "${mtext["$mkey"]:-}" ]] && items+=("$mkey" "${mtext["$mkey"]}" "$(_onoff "$USE_MEDIA")")
     done < <(_media_servers)
 
     # What the current zone(s) let in on purpose - their own services and
@@ -509,36 +509,80 @@ _listeners() {
         }' | sort -u -t$'\t' -k1,1 -k3,3n || true
 }
 
-# _media_listener PROCESS — the media server a listening process belongs to
-# (status 1 for none). ss shows at most 15 characters of a name, with "?"
-# for a space here ("Plex Media Serv" becomes "Plex?Media?Serv").
-_media_listener() {
+# _media_proc PROCESS — the media server (jellyfin, plex, emby, navidrome or
+# minidlna) whose own server process this is; status 1 for anything else,
+# players and clients included (Plexamp, Plex HTPC, Kodi). ss shows at most
+# 15 characters of a name, with "?" for a space here: "Plex Media Server"
+# is "Plex?Media?Serv", its DLNA server "Plex?DLNA?Serve".
+_media_proc() {
     case "$1" in
-        jellyfin)                                echo "Jellyfin" ;;
-        Plex*)                                   echo "Plex" ;;
-        EmbyServer|emby-server)                  echo "Emby" ;;
-        navidrome)                               echo "Navidrome" ;;
-        minidlnad|minidlna)                      echo "MiniDLNA" ;;
-        kodi|kodi.bin|kodi-x11|kodi-wayland|kodi-gbm) echo "Kodi" ;;
+        jellyfin)                               echo jellyfin ;;
+        Plex?Media?Serv*|Plex?DLNA?Serve*)      echo plex ;;
+        EmbyServer|emby-server)                 echo emby ;;
+        navidrome)                              echo navidrome ;;
+        minidlnad|minidlna)                     echo minidlna ;;
         *) return 1 ;;
     esac
 }
 
+# _media_name KEY — how a media server is called.
+_media_name() {
+    case "$1" in
+        jellyfin) echo Jellyfin ;; plex) echo Plex ;; emby) echo Emby ;;
+        navidrome) echo Navidrome ;; minidlna) echo MiniDLNA ;;
+    esac
+}
+
+# _media_ports KEY — the ports a media server serves other devices on: those
+# its firewall item opens, and for Jellyfin also DLNA (1900/udp, a plugin).
+_media_ports() {
+    _fw_item_ports "$1"
+    [[ "$1" == jellyfin ]] && echo "1900/udp"
+    return 0
+}
+
+# _ctr_forwarder PROCESS — the process forwards a container's published port.
+_ctr_forwarder() {
+    case "$1" in
+        docker-proxy|rootlessport|pasta|pasta.avx2|conmon|slirp4netns) return 0 ;;
+    esac
+    return 1
+}
+
+# _media_on_port PORT PROTO — the media server found on this PC (see
+# _media_servers) that serves on PORT/PROTO; status 1 for none.
+_media_on_port() {
+    local key why
+    while IFS=$'\t' read -r key why; do
+        [[ -n "$key" ]] || continue
+        _ports_cover "$(_media_ports "$key" | tr '\n' ' ')" "$1" "$2" && { echo "$key"; return 0; }
+    done < <(_media_servers)
+    return 1
+}
+
+# _proc_owner PID — the account a process runs as.
+_proc_owner() { stat -c %U "/proc/$1" 2>/dev/null; }
+
 # _listener_known PROCESS PORT [PROTO] — print a friendly name for expected
 # desktop services (status 1 for anything else).
 _listener_known() {
-    local p="$1" port="$2" proto="${3:-}" m
-    # A media server is there for other devices when this PC is one.
-    if m=$(_media_listener "$p"); then
-        [[ "${USE_MEDIA:-0}" -eq 1 ]] && { echo "${m} media server"; return 0; }
-        return 1
-    fi
+    local p="$1" port="$2" proto="${3:-}" k
     # Browsers, Electron apps (Discord, VS Code, Spotify) and Chromecast
     # support listen for mDNS answers; the mdns firewall service covers it.
     if [[ "$proto" == "udp" && "$port" == "5353" ]]; then
         echo "mDNS device discovery"
         return 0
     fi
+    # A media server is there for other devices when this PC is one: its
+    # own ports are expected, other ports it opens are not.
+    if k=$(_media_proc "$p"); then
+        if [[ "${USE_MEDIA:-0}" -eq 1 ]] && _ports_cover "$(_media_ports "$k" | tr '\n' ' ')" "$port" "$proto"; then
+            echo "$(_media_name "$k") media server"
+            return 0
+        fi
+        return 1
+    fi
+    _ctr_forwarder "$p" && { echo "Container port (see the containers check)"; return 0; }
     case "$p" in
         steam|steamwebhelper)          echo "Steam" ;;
         kdeconnectd|kdeconnect*)       echo "KDE Connect" ;;
@@ -550,7 +594,6 @@ _listener_known() {
         NetworkManager|dhclient|dhcpcd) echo "Network setup (DHCP)" ;;
         chronyd)                       echo "Time sync" ;;
         dnsmasq)                       echo "VM network DNS/DHCP" ;;
-        docker-proxy|rootlessport|pasta|pasta.avx2|conmon|slirp4netns) echo "Container port (see the containers check)" ;;
         tailscaled|zerotier-one)       echo "VPN" ;;
         localsend*|LocalSend*)         echo "LocalSend" ;;
         spotify)                       echo "Spotify device discovery" ;;
@@ -733,9 +776,11 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local proto addr port proc pid label entries m
+    local proto addr port proc pid label entries m k
     local -a exposed=() blocked=() known=() close=() manual=()
     local -A media=() media_root=()
+    # Looked up once here; _media_on_port reads it in subshells.
+    _media_servers > /dev/null
     local llmnr=0
     local -A seen=() close_seen=()
     while IFS=$'\t' read -r proto addr port proc pid; do
@@ -746,13 +791,18 @@ check_listening_services() {
             llmnr=1
             continue
         fi
-        if m=$(_media_listener "$proc"); then
-            media["$m"]=1
-            [[ -n "$pid" && "$(stat -c %U "/proc/${pid}" 2>/dev/null)" == root ]] && media_root["$m"]=1
-        else
-            m=""
+        # A media server's own process, or a container's published port on
+        # the ports of a media server found here (Jellyfin in Podman, ...).
+        m=""
+        if k=$(_media_proc "$proc"); then
+            m=$(_media_name "$k")
+            [[ -n "$pid" && "$(_proc_owner "$pid")" == root ]] && media_root["$m"]=1
+        elif _ctr_forwarder "$proc" && k=$(_media_on_port "$port" "$proto"); then
+            m=$(_media_name "$k")
         fi
+        [[ -n "$m" ]] && media["$m"]=1
         if label=$(_listener_known "$proc" "$port" "$proto"); then
+            [[ -n "$m" ]] && _ctr_forwarder "$proc" && label+=" - ${m} media server"
             known+=("${port}/${proto} ${label}")
             continue
         fi

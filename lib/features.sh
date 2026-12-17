@@ -305,9 +305,9 @@ _ports_affects() {
         elif (( n == 445 || n == 139 || n == 53317 || n == 22000 || n == 21027 )); then key=sharing
         elif (( n == 5353 ));                then key=discovery
         # Jellyfin and Emby (web, HTTPS, discovery), Plex (web, DLNA, GDM
-        # discovery), Navidrome, MiniDLNA.
+        # discovery), Navidrome, MiniDLNA, and DLNA discovery (SSDP, 1900).
         elif (( n == 8096 || n == 8920 || n == 7359 || n == 32400 || n == 32469 || (n >= 32410 && n <= 32414) \
-                || n == 4533 || n == 8200 )); then key=media
+                || n == 4533 || n == 8200 || n == 1900 )); then key=media
         elif (( n == 25565 || n == 19132 || n == 2456 || n == 2457 || n == 7777 || n == 27015 || n == 27016 )); then key=game_server
         fi
         [[ -n "$key" && -z "${seen[$key]:-}" ]] || continue
