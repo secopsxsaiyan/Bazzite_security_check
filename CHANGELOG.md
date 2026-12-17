@@ -6,8 +6,12 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-17
+
 ### Changed
 
+- CI uploads its SARIF results with `github/codeql-action/upload-sarif`
+  4.39.7 (pinned by commit).
 - The window's screen-reader text for rich dialogs (`plain()` in
   `ui/qml/util.mjs`) removes tags until none is left and decodes entities in
   one pass, so `&amp;lt;` stays `&lt;`. CodeQL now scans the QML helpers as
@@ -501,7 +505,8 @@ First release.
   a symlink in a user's folder. Changes to `sshd` and `sudoers` are
   validated and rolled back if they fail.
 
-[Unreleased]: https://github.com/secopsxsaiyan/Bazzite_security_check/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/secopsxsaiyan/Bazzite_security_check/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/secopsxsaiyan/Bazzite_security_check/releases/tag/v1.7.0
 [1.6.0]: https://github.com/secopsxsaiyan/Bazzite_security_check/releases/tag/v1.6.0
 [1.5.0]: https://github.com/secopsxsaiyan/Bazzite_security_check/releases/tag/v1.5.0
 [1.4.0]: https://github.com/secopsxsaiyan/Bazzite_security_check/releases/tag/v1.4.0
