@@ -213,10 +213,10 @@ them off, untick the setting and run the deep check again: it offers to take
 the block out and delete their files.
 
 Lists that need a sign-up and a key of your own are never added, because the
-key is personal. When two or more of them are missing from
+key is personal. When neither URLhaus nor SecuriteInfo is in
 `/etc/freshclam.conf`, the deep check lists them as information (it never
-lowers the score, and there is no fix), with the `DatabaseCustomURL` line
-for each; with one or none missing it only notes which are set up. It tells
+lowers the score, and there is no fix), with the `DatabaseCustomURL` lines
+to add; when one or both are there it only notes which are set up. It tells
 them apart by the address's host, and shows only the host, never the key:
 
 - [URLhaus](https://urlhaus.abuse.ch/api/) (abuse.ch): sites that spread
@@ -228,9 +228,11 @@ them apart by the address's host, and shows only the host, never the key:
   over a year old, and newer signatures and commercial use need a paid plan.
   Host `www.securiteinfo.com`
   (`…/get/signatures/YOUR-ID/securiteinfo.hdb`).
-- [MalwarePatrol](https://www.malwarepatrol.net/clamav-configuration-guide/):
-  malware sites, with a subscription's receipt number. It takes no new home
-  users since October 2024. Host `lists.malwarepatrol.net`.
+
+MalwarePatrol takes no new home users since October 2024, so it is never
+suggested; a MalwarePatrol line you have already (host
+`lists.malwarepatrol.net`) is only named in the note, without its receipt
+number.
 
 After you add a line: `sudo systemctl restart clamav-freshclam.service`.
 

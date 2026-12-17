@@ -1255,26 +1255,32 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # A block without its end line is left alone.
     { cat "$W/extra.orig"; printf '%s\nDatabaseCustomURL https://x.example/a.ndb\n' "$_CLAMAV_EXTRA_BEGIN"; } > "$CR/etc/freshclam.conf"; case_
     [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"have lost their end line"* ]] && echo "extra-sigs-damaged-block-left-alone"
-    # Lists that need the user's own key: never added. Two or three not there: an info finding without a fix.
+    # Lists that need the user's own key (URLhaus, SecuriteInfo): never added. Both not there: an info finding without a fix.
+    # MalwarePatrol takes no new home users: never suggested, only named (by host) when set up already.
     K="Extra virus signatures that need your own key"
     UHK="https://urlhaus-api.abuse.ch/v2/files/exports/UHSECRET42/urlhaus.ndb"
     SIK="https://www.securiteinfo.com/get/signatures/SISECRET42/securiteinfo.hdb"
-    keyed_case() { printf 'DatabaseMirror database.clamav.net\n#DatabaseCustomURL https://lists.malwarepatrol.net/cgi/getfile?receipt=MPSECRET42\n' > "$CR/etc/freshclam.conf"
+    MPK="https://lists.malwarepatrol.net/cgi/getfile?receipt=MPSECRET42&product=41&list=clamav_basic"
+    keyed_case() { printf 'DatabaseMirror database.clamav.net\n#DatabaseCustomURL https://www.securiteinfo.com/get/signatures/OLDSECRET42/x.hdb\n' > "$CR/etc/freshclam.conf"
                    for u in "$@"; do printf 'DatabaseCustomURL %s\n' "$u" >> "$CR/etc/freshclam.conf"; done
                    case_; check_deep_malware > "$W/keyed.out" 2>&1; }
     nosecret() { ! grep -q SECRET42 "$W/keyed.out" && [[ "${F_TITLE[*]}${F_DETAIL[*]}${F_MANUAL[*]}${F_FIX[*]}${F_NOW[*]}${F_AFTER[*]}${CHECK_NOTE[*]}${CHECK_SKIPPED[*]}" != *SECRET42* ]]; }
     defs 0; HAVE="clamscan freshclam"; FLATPAKS=""; SVC=enabled; SCAN_OUT="$(clam_sum 10)"; SCAN_RC=0; FCLOG=""
     keyed_case; i=$(fi_ "$K")
     [[ $i -ne 99 && "${F_TITLE[i]}" == "$K are not set up" && "${F_SEV[i]}" == info && -z "${F_FIX[i]}" \
-       && "${F_DETAIL[i]}" == *"- URLhaus (abuse.ch)"*"- SecuriteInfo"*"- MalwarePatrol"* && "${F_DETAIL[i]}" == *"never adds them, because the key is personal"* \
-       && "${F_MANUAL[i]}" == *"YOUR-AUTH-KEY"*"YOUR-ID"*"YOUR-RECEIPT"* && "${F_MANUAL[i]##*$'\n'}" == "sudo systemctl restart clamav-freshclam.service" \
-       && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "keyed-lists-none-is-a-finding"
-    keyed_case "$UHK"; i=$(fi_ "$K")
-    [[ $i -ne 99 && "${F_SEV[i]}" == info && -z "${F_FIX[i]}" && "${F_DETAIL[i]}" != *"- URLhaus"* \
-       && "${F_DETAIL[i]}" == *"- SecuriteInfo"*"- MalwarePatrol"* && "${F_MANUAL[i]}" != *urlhaus* && "${F_MANUAL[i]}" == *"YOUR-ID"*"YOUR-RECEIPT"* ]] && nosecret && echo "keyed-lists-one-is-a-finding"
-    keyed_case "$UHK" "$SIK" "https://user:pw@URLhaus.abuse.ch/x/UHSECRET42/b.ndb"
-    [[ "$(fi_ "$K")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures with your own key: URLhaus (urlhaus-api.abuse.ch), SecuriteInfo (www.securiteinfo.com); not set up: MalwarePatrol"* ]] \
-       && nosecret && echo "keyed-lists-two-is-a-note"
+       && "${F_DETAIL[i]}" == *"- URLhaus (abuse.ch)"*"- SecuriteInfo"* && "${F_DETAIL[i]}" == *"never adds them, because the key is personal"* \
+       && "${F_DETAIL[i]}${F_MANUAL[i]}" != *MalwarePatrol* && "${F_MANUAL[i]}" == *"YOUR-AUTH-KEY"*"YOUR-ID"* \
+       && "${F_MANUAL[i]##*$'\n'}" == "sudo systemctl restart clamav-freshclam.service" && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" \
+       && "${CHECK_NOTE[check_deep_malware]:-}" != *"with your own key"* ]] && nosecret && echo "keyed-lists-none-is-a-finding"
+    keyed_case "$UHK"
+    [[ "$(fi_ "$K")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures with your own key: URLhaus (urlhaus-api.abuse.ch); not set up: SecuriteInfo"* \
+       && "${CHECK_NOTE[check_deep_malware]:-}" != *MalwarePatrol* ]] && nosecret && echo "keyed-lists-one-is-a-note"
+    keyed_case "$SIK" "https://user:pw@URLhaus.abuse.ch/x/UHSECRET42/b.ndb" "$UHK" "$MPK"
+    [[ "$(fi_ "$K")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures with your own key: URLhaus (URLhaus.abuse.ch), SecuriteInfo (www.securiteinfo.com), MalwarePatrol (lists.malwarepatrol.net)"* \
+       && "${CHECK_NOTE[check_deep_malware]:-}" != *"not set up"* ]] && nosecret && echo "keyed-lists-both-is-a-note"
+    keyed_case "$MPK"; i=$(fi_ "$K")
+    [[ $i -ne 99 && "${F_DETAIL[i]}" == *"- URLhaus (abuse.ch)"*"- SecuriteInfo"* && "${F_DETAIL[i]}${F_MANUAL[i]}" != *MalwarePatrol* \
+       && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures with your own key: MalwarePatrol (lists.malwarepatrol.net)"* ]] && nosecret && echo "keyed-lists-malwarepatrol-is-only-named"
     [[ "$(_clamav_keyed_feed "https://u:p@Lists.MalwarePatrol.net:443/cgi/getfile?receipt=1")" == MalwarePatrol && -z "$(_clamav_keyed_feed "https://abuse.ch.example/urlhaus.abuse.ch/x.ndb")" \
        && -z "$(_clamav_keyed_feed "https://notsecuriteinfo.com/x.hdb")" ]] && echo "keyed-lists-told-by-host"
 ) > "$W/clam.out" 2>&1
@@ -1311,7 +1317,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
-         extra-sigs-damaged-block-left-alone keyed-lists-none-is-a-finding keyed-lists-one-is-a-finding keyed-lists-two-is-a-note keyed-lists-told-by-host helper-offered-without-clamav \
+         extra-sigs-damaged-block-left-alone keyed-lists-none-is-a-finding keyed-lists-one-is-a-note keyed-lists-both-is-a-note keyed-lists-malwarepatrol-is-only-named keyed-lists-told-by-host helper-offered-without-clamav \
          clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member \
          helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
     expect "$W/clam.out" "$t" "$t"

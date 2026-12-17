@@ -373,7 +373,7 @@ _CLAMUI_KEY_FPR="037273A518BE90BA6EA27B3CDEF2A3E473DE1E26"
 # third-party lists without a formal licence: Sanesecurity's are
 # donation-ware, InterServer publishes none. Lists that need an account
 # or a key (URLhaus, SecuriteInfo, MalwarePatrol) are never added: the
-# deep check only says which are not set up (_clamav_keyed_check). In
+# deep check only says which are set up or not (_clamav_keyed_check). In
 # freshclam.conf they are one block between these two lines, so that it
 # can be taken out again exactly.
 readonly _CLAMAV_EXTRA_BEGIN="# Added by Security Check (extra signatures): third-party lists, turned on in its Settings"
@@ -1350,8 +1350,11 @@ sudo systemctl try-restart clamav-freshclam.service" \
 
 # ---- extra signatures that need the user's own key (never added)
 
-# The lists, in the order the report names them.
-readonly -a _CLAMAV_KEYED_FEEDS=(URLhaus SecuriteInfo MalwarePatrol)
+# The lists the check counts, in the order the report names them. It
+# knows MalwarePatrol too, only to name it when it is set up already: it
+# takes no new home users (since October 2024), so it is never suggested.
+readonly -a _CLAMAV_KEYED_FEEDS=(URLhaus SecuriteInfo)
+readonly -a _CLAMAV_KEYED_KNOWN=(URLhaus SecuriteInfo MalwarePatrol)
 
 # _clamav_keyed_feed URL — the keyed list URL is from (by its host), or
 # nothing.
@@ -1366,12 +1369,12 @@ _clamav_keyed_feed() {
 }
 
 # _clamav_keyed_check — the lists that need a key of the user's own
-# against freshclam.conf. Two or more not there: an info finding that
-# tells how to add them by hand (no fix: the key is personal). Else a note.
-# A configured address is shown as its host only: its path or query holds
-# the key.
+# (URLhaus, SecuriteInfo) against freshclam.conf. Both not there: an info
+# finding that tells how to add them by hand (no fix: the key is
+# personal). The lists set up (MalwarePatrol too) are a note. A configured
+# address is shown as its host only: its path or query holds the key.
 _clamav_keyed_check() {
-    local u n h out="" absent="" lists="" steps
+    local u n h out="" absent="" counted=0
     local -A have=()
     [[ -f "$(_r /etc/freshclam.conf)" ]] || return 0
     while IFS= read -r u; do
@@ -1380,55 +1383,37 @@ _clamav_keyed_check() {
         h="${u#*://}"; h="${h%%[/?#]*}"; h="${h##*@}"
         have["$n"]="$h"
     done < <(_clamav_custom_urls)
-    for n in "${_CLAMAV_KEYED_FEEDS[@]}"; do
-        if [[ -n "${have[$n]:-}" ]]; then
-            out+="${out:+, }${n} (${have[$n]})"
-        else
-            absent+="${absent:+, }${n}"
-        fi
+    for n in "${_CLAMAV_KEYED_KNOWN[@]}"; do
+        [[ -n "${have[$n]:-}" ]] && out+="${out:+, }${n} (${have[$n]})"
     done
-    if (( ${#have[@]} >= ${#_CLAMAV_KEYED_FEEDS[@]} - 1 )); then
+    for n in "${_CLAMAV_KEYED_FEEDS[@]}"; do
+        if [[ -n "${have[$n]:-}" ]]; then counted=$(( counted + 1 )); else absent+="${absent:+, }${n}"; fi
+    done
+    if (( counted > 0 )); then
         check_note "Extra virus signatures with your own key: ${out}$([[ -n $absent ]] && echo "; not set up: ${absent}" || true)"
         return 0
     fi
-    steps="sudoedit /etc/freshclam.conf
-# At its end, add the lines you want, with your own key in place of the
-# capitals:"
-    if [[ -z "${have[URLhaus]:-}" ]]; then
-        lists+="
+    [[ -n "$out" ]] && check_note "Extra virus signatures with your own key: ${out}"
+    finding info "Extra virus signatures that need your own key are not set up" \
+"Two free extra virus signature lists need a sign-up and a key of your own.
+This tool never adds them, because the key is personal. Neither is in
+/etc/freshclam.conf yet:
 - URLhaus (abuse.ch): addresses of sites that spread malware, updated every
   minute. Needs a free abuse.ch account and its Auth-Key. Free under
-  abuse.ch's fair-use terms; commercial use may need a paid plan."
-        steps+="
-#   URLhaus: copy the address from https://urlhaus.abuse.ch/api/ (ClamAV signatures), like
-#   DatabaseCustomURL https://urlhaus-api.abuse.ch/v2/files/exports/YOUR-AUTH-KEY/urlhaus.ndb"
-    fi
-    if [[ -z "${have[SecuriteInfo]:-}" ]]; then
-        lists+="
+  abuse.ch's fair-use terms; commercial use may need a paid plan.
 - SecuriteInfo: more malware, phishing and spam signatures. Needs a free
   account (its ID). The free Basic plan has only malware over a year old;
-  newer signatures and commercial use need a paid plan."
-        steps+="
+  newer signatures and commercial use need a paid plan.
+Like all extra lists, they can give more false alarms than ClamAV's own." \
+"sudoedit /etc/freshclam.conf
+# At its end, add the lines you want, with your own key in place of the
+# capitals:
+#   URLhaus: copy the address from https://urlhaus.abuse.ch/api/ (ClamAV signatures), like
+#   DatabaseCustomURL https://urlhaus-api.abuse.ch/v2/files/exports/YOUR-AUTH-KEY/urlhaus.ndb
 #   SecuriteInfo: your account page lists the files of your plan, like
 #   DatabaseCustomURL https://www.securiteinfo.com/get/signatures/YOUR-ID/securiteinfo.hdb
-#   DatabaseCustomURL https://www.securiteinfo.com/get/signatures/YOUR-ID/securiteinfo.ign2"
-    fi
-    if [[ -z "${have[MalwarePatrol]:-}" ]]; then
-        lists+="
-- MalwarePatrol: addresses of malware sites. Needs a subscription (its
-  receipt number). It takes no new home users since October 2024, so this
-  is only for an existing subscription."
-        steps+="
-#   MalwarePatrol: the ClamAV download address of your subscription, like
-#   DatabaseCustomURL https://lists.malwarepatrol.net/cgi/getfile?receipt=YOUR-RECEIPT&product=YOUR-PRODUCT&list=clamav_basic"
-    fi
-    steps+=$'\n'"sudo systemctl restart clamav-freshclam.service"
-    finding info "Extra virus signatures that need your own key are not set up" \
-"Some extra virus signature lists need a sign-up and a key of your own.
-This tool never adds them, because the key is personal. Not in
-/etc/freshclam.conf yet:${lists}
-Like all extra lists, they can give more false alarms than ClamAV's own." \
-        "$steps"
+#   DatabaseCustomURL https://www.securiteinfo.com/get/signatures/YOUR-ID/securiteinfo.ign2
+sudo systemctl restart clamav-freshclam.service"
     return 0
 }
 
