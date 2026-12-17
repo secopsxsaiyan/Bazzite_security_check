@@ -1,6 +1,6 @@
 // Security Check - settings, a page of the main window. finished({action,
-// theme, update_check}) answers, with action "save" or "update"; the root
-// side validates it. The release check runs here, as
+// theme, update_check, remove_expected}) answers, with action "save" or
+// "update" and the Expected entries to remove; the root side validates it. The release check runs here, as
 // the desktop user; installing an update is done by the root side of the
 // tool, which verifies the release's signature and checksums first.
 import QtQuick
@@ -27,6 +27,11 @@ Item {
     property string latest: ""
     property string latestNotes: ""
     property string checkState: "idle"      // idle | checking | done | error
+    // The Expected entries (each removable), and those marked for removal.
+    readonly property var expected: input.expected || []
+    property var removing: ({})
+    readonly property var removeIds: expected.filter(function (e) { return removing[e.id] === true }).map(function (e) { return e.id })
+    function setRemoving(id, v) { var r = Object.assign({}, removing); r[id] = v; removing = r }
     readonly property bool updateAvailable: checkState === "done" && newer(latest, version)
     readonly property real maxTextWidth: Kirigami.Units.gridUnit * 48
 
@@ -58,7 +63,9 @@ Item {
         xhr.send()
     }
     function save(action) {
-        page.finished({ "action": action, "theme": theme, "update_check": updateCheck })
+        var a = { "action": action, "theme": theme, "update_check": updateCheck }
+        if (removeIds.length > 0) a["remove_expected"] = removeIds
+        page.finished(a)
     }
     function primary() { save("save") }
     function dismiss() { page.cancelled() }
@@ -234,6 +241,73 @@ Item {
                             FocusRing { target: updateBox }
                         }
                         Hint { text: qsTr("Updates are downloaded from GitHub and installed only after their signature and checksums are verified.") }
+                    }
+
+                    Kirigami.Separator { Layout.fillWidth: true; visible: expectedSection.visible }
+
+                    // ---- Expected problems -----------------------------
+                    Section {
+                        id: expectedSection
+                        visible: page.input.expected !== undefined
+                        title: qsTr("Expected problems")
+                        QQC2.Label {
+                            Layout.fillWidth: true; wrapMode: Text.Wrap
+                            text: page.expected.length === 0 ? qsTr("Nothing is marked Expected.")
+                                : qsTr("%1 problem(s) are marked Expected: they do not lower the score unless they get worse. Remove one to count it again.").arg(page.expected.length)
+                        }
+                        Repeater {
+                            model: page.expected
+                            delegate: Rectangle {
+                                id: entry
+                                required property var modelData
+                                readonly property bool gone: page.removing[modelData.id] === true
+                                Layout.fillWidth: true
+                                implicitHeight: entryBody.implicitHeight + Kirigami.Units.largeSpacing * 2
+                                radius: Kirigami.Units.cornerRadius
+                                Kirigami.Theme.colorSet: Kirigami.Theme.View
+                                Kirigami.Theme.inherit: false
+                                color: Kirigami.Theme.backgroundColor
+                                border.width: 1
+                                border.color: Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, Kirigami.Theme.frameContrast)
+                                opacity: gone ? Util.dimQuiet : 1
+                                RowLayout {
+                                    id: entryBody
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                    anchors.margins: Kirigami.Units.largeSpacing
+                                    spacing: Kirigami.Units.largeSpacing
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 0
+                                        QQC2.Label {
+                                            Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                                            font.weight: Font.DemiBold; text: entry.modelData.title || ""
+                                            font.strikeout: entry.gone
+                                        }
+                                        QQC2.Label {
+                                            Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                                            opacity: Util.dimLabel
+                                            text: [entry.modelData.check || "",
+                                                   entry.modelData.items ? qsTr("Expected: %1").arg(entry.modelData.items) : "",
+                                                   entry.modelData.since ? qsTr("since %1").arg(entry.modelData.since) : ""]
+                                                  .filter(function (s) { return s !== "" }).join(" · ")
+                                        }
+                                        QQC2.Label {
+                                            Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                                            opacity: Util.dimText
+                                            text: entry.gone ? qsTr("Removed when you save: it counts again.") : (entry.modelData.status || "")
+                                        }
+                                    }
+                                    QQC2.Button {
+                                        Layout.alignment: Qt.AlignTop
+                                        text: entry.gone ? qsTr("Keep") : qsTr("Remove")
+                                        icon.name: entry.gone ? "edit-undo" : "list-remove"
+                                        Accessible.name: Util.fill(entry.gone ? qsTr("Keep: %1") : qsTr("Remove: %1"), [entry.modelData.title || ""])
+                                        onClicked: page.setRemoving(entry.modelData.id, !entry.gone)
+                                    }
+                                }
+                            }
+                        }
+                        Hint { visible: page.expected.length > 0; text: qsTr("Removed when you save. Nothing on this PC changes; only what counts.") }
                     }
 
                     Kirigami.Separator { Layout.fillWidth: true }

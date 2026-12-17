@@ -794,7 +794,7 @@ expected_pick() {
     done
     _xp_out=()
     [[ ${#_xp_tags[@]} -gt 0 ]] || return 1
-    _xp_chosen=$(UI_CHOOSE_ALLOW_NONE=1 UI_CHOOSE_LOWONLY=0 UI_CHOOSE_OK="${UI_CHOOSE_OK:-Fix the others}" \
+    _xp_chosen=$(UI_CHOOSE_ALLOW_NONE=1 UI_CHOOSE_LOWONLY=0 UI_CHOOSE_KEEP=1 UI_CHOOSE_OK="${UI_CHOOSE_OK:-Fix the others}" \
         ui_checklist "$_xp_text" "${_xp_items[@]}") || return 1
     while IFS= read -r _xp_t; do [[ -n "$_xp_t" ]] && _xp_picked["$_xp_t"]=1; done <<< "$_xp_chosen"
     for _xp_t in "${_xp_tags[@]}"; do
@@ -806,7 +806,7 @@ expected_pick() {
 
 # _expected_pick_text WHAT — the line under an item list's own text.
 _expected_pick_text() {
-    printf 'Tick what is Expected: it stays as it is, now and in later check-ups, and is not counted. Everything not ticked %s. Pre-ticked: what this PC uses and what you marked Expected before.' "$1"
+    printf 'A ticked item is Expected: it stays as it is and no longer counts. Every other item %s.' "$1"
 }
 
 # manage_expected — the Expected list (the dashboard's "Expected…"): every

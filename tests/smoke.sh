@@ -1981,7 +1981,8 @@ PY
         j=$(_choose_input "<html><h3>Pick &lt;apps&gt;</h3><p>Some &amp; text</p></html>" a "$it" on b "$(ui_item B "" bogus "")" off)
         python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); i=d["items"]
 assert d["title"]=="Pick <apps>" and "Some & text" in d["intro"] and i[0]=={"tag":"a","label":"App <b>x</b>","detail":"removes: host","risk":"high","warn":"will break","on":True}
-assert i[1]["risk"]=="" and i[1]["on"] is False and d["allow_none"] is False' "$j" && echo "choose-input-json"
+assert i[1]["risk"]=="" and i[1]["on"] is False and d["allow_none"] is False and d["keeps"] is False
+assert json.loads(sys.argv[2])["keeps"] is True' "$j" "$(UI_CHOOSE_KEEP=1 _choose_input t a A on)" && echo "choose-input-json"
         # Earlier tests stubbed ui_checklist; take the real one.
         eval "$(sed -n '/^ui_checklist() {/,/^}/p' "$HERE/../lib/ui.sh")"
         _qml_ok() { return 0; }
@@ -2032,7 +2033,7 @@ assert d["review"] is True and [x["id"] for x in f]==["0","1"] and f[0]["check"]
         # feature medium, with a warning.
         python3 -I -c 'import json,sys; assert json.loads(sys.argv[1])["low_only"] is False and json.loads(sys.argv[2])["low_only"] is True' \
             "$(UI_CHOOSE_LOWONLY=0 _choose_input t a A on)" "$(_choose_input t a A on)" \
-            && grep -q 'UI_CHOOSE_LOWONLY=0 UI_CHOOSE_OK=' "$HERE/../lib/features.sh" \
+            && grep -q 'UI_CHOOSE_LOWONLY=0 UI_CHOOSE_KEEP=1 UI_CHOOSE_OK=' "$HERE/../lib/features.sh" \
             && grep -q 'expected_pick todo "Choose what other devices' "$HERE/../checks/network.sh" && echo "firewall-list-no-low-only"
         feature_status() { [[ "$1" == remote_play ]] && printf 'unknown\tSteam is installed' || printf 'out'; }
         F_AFFECT[0]="remote_play!|x"; F_WARN[0]=""

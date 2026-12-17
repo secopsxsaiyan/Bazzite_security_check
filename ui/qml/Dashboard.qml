@@ -274,12 +274,12 @@ Item {
                         ActionButton { visible: page.d.undo === true; text: qsTr("Undo changes…"); icon.name: "edit-undo"; onClicked: page.act("undo") }
                         ActionButton {
                             visible: page.d.keep === true
-                            text: (page.d.kept || 0) > 0 ? qsTr("Kept on purpose… (%1)").arg(page.d.kept) : qsTr("Kept on purpose…")
-                            icon.name: "starred-symbolic"
+                            text: (page.d.kept || 0) > 0 ? qsTr("Expected… (%1)").arg(page.d.kept) : qsTr("Expected…")
+                            icon.name: "checkmark"
                             onClicked: page.act("keep")
                             QQC2.ToolTip.visible: hovered
                             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                            QQC2.ToolTip.text: qsTr("Keep problems you accept because you use the feature they are there for (Steam Remote Play, Sunshine, SSH, …).")
+                            QQC2.ToolTip.text: qsTr("Mark problems as Expected (this is how you want this PC): they no longer lower the score, unless they get worse.")
                             Accessible.description: QQC2.ToolTip.text
                         }
                         ActionButton { text: qsTr("Settings"); icon.name: "configure"; onClicked: page.act("settings") }
