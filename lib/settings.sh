@@ -80,13 +80,13 @@ run_settings() {
         ui_yesno "Look for a new release of Security Check when it starts?" "Yes" "No" \
             "$([[ $UPDATE_CHECK -eq 1 ]] && echo y || echo n)" && check=1
         extra=0
-        ui_yesno "Extra virus signatures (third-party, free, opt-in)?
+        ui_yesno "Use extra virus signatures (third-party, free, opt-in)? Now: $([[ $CLAMAV_EXTRA_SIGS -eq 1 ]] && echo on || echo off).
 
 Adds free signature lists from Sanesecurity and InterServer to ClamAV's own
 (set up by the fixes of the deep check). They find more phishing, scams and
 known malware files, but have no formal licence (Sanesecurity's are
 donation-ware) and can give more false alarms. Turned off again, the deep
-check offers to take them out." "Turn on" "Leave off" \
+check offers to take them out." "Yes" "No" \
             "$([[ $CLAMAV_EXTRA_SIGS -eq 1 ]] && echo y || echo n)" && extra=1
         action=save
         ui_yesno "Check for an update now? (Security Check ${SCRIPT_VERSION})" "Check now" "Not now" "n" && action=update
