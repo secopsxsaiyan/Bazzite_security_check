@@ -24,6 +24,12 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- CI and the release workflow lint with ShellCheck 0.12.0, downloaded at a
+  pinned SHA-256, instead of Ubuntu's 0.9.0. The newer version found five
+  `grep -q` calls at the end of a pipe in the smoke test, which can fail at
+  random under `pipefail` (the cause of an occasional
+  `front-end-uninstall-status-wired` failure), and four unquoted associative
+  array keys. They are fixed.
 - The front end's helper script `ui/qml/util.js` is now the ECMAScript module
   `ui/qml/util.mjs`. Its `.pragma library` line is QML-only syntax, so
   CodeQL's JavaScript analysis failed on it and the file was never scanned.
