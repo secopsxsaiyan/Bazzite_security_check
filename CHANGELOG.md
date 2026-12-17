@@ -45,11 +45,17 @@ All notable changes to this project are listed here. The format follows
   `docs/expected.md`.
 - Unmarking a problem takes effect at once (before: from the next check-up).
 - A problem about several things (sudo rules, polkit rules, infected files,
-  suspicious autostart entries, SSH keys without a passphrase, removed base
-  packages, ...) is Expected only for the things it had when it was marked:
+  suspicious autostart entries and their content, SSH keys without a
+  passphrase, removed base packages, firewall zones, firmware updates, missing
+  anti-cheat settings, home folder modes, ...) is Expected only for the things
+  it had when it was marked:
   a new one counts again. Numbers in names stay part of a problem
   ('player1' is not 'player2'). Ports are Expected with the program on them,
-  containers with what they publish, SUID files as the file they were.
+  containers with what they publish, SUID files as the file they were. Ports
+  you kept on purpose with an earlier version stay Expected for the program
+  that uses them at the first check-up.
+- A firewall rule counts as blocking a port only in the plain form the port
+  fix adds; one with a source, a log, a limit or another priority does not.
 - Ticks in an item list are saved only when the fix is applied (or when
   everything is ticked).
 - Without the window, the dashboard's *Expected problems…* marks and unmarks

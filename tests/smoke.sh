@@ -2216,7 +2216,7 @@ for line in open(sys.argv[1]):
         }
         reset_findings
         CHECK_ORDER=(check_firewall check_ssh_server check_listening_services check_sudo)
-        CHECK_WEIGHT=([check_firewall]=10 [check_ssh_server]=10 [check_listening_services]=10 [check_sudo]=10)
+        CHECK_WEIGHT=(["check_firewall"]=10 ["check_ssh_server"]=10 ["check_listening_services"]=10 ["check_sudo"]=10)
         FINDINGS_FILE=""; CHECKS_RAN=1; FIX_MODE=confirm
         # The old file: a last line without a line break, a bad line.
         printf 'check_firewall\tThe firewall opens # port(s) that nothing uses\t2026-11-12\tSteam Remote Play\t\nbad line\ncheck_other\tSomething\t2026-11-01\t\t' > "$KS/kept"
@@ -2225,19 +2225,19 @@ for line in open(sys.argv[1]):
         [[ "$KEPT_FROM" == "$KS/kept" && ${#KEPT[@]} -eq 2 && $KEPT_BAD -eq 1 && "$KEPT_FILE_STATE" == ok ]] && echo "expected-reads-old-kept-file"
         CURRENT_CHECK=check_firewall
         finding low "The firewall opens 3 port(s) that nothing uses" "d" "m" true
-        CHECK_STATUS[check_firewall]=fail
+        CHECK_STATUS["check_firewall"]=fail
         CURRENT_CHECK=check_ssh_server
         # Not tied to any feature: any problem can be Expected.
         finding medium "SSH accepts passwords" "d" "m" true
-        CHECK_STATUS[check_ssh_server]=fail
+        CHECK_STATUS["check_ssh_server"]=fail
         CURRENT_CHECK=check_sudo
         finding high "sudo works without a password" "d" "m" true
-        CHECK_STATUS[check_sudo]=fail
-        CHECK_STATUS[check_listening_services]=pass
+        CHECK_STATUS["check_sudo"]=fail
+        CHECK_STATUS["check_listening_services"]=pass
         kept_apply
         # Expected keeps its severity and fix, stays in the results, and
         # does not count: firewall 0, SSH 5, sudo 10 of 40 lost = 63.
-        [[ "${F_STATE[0]}" == expected && "${F_SEV[0]}" == low && "${F_FIX[0]}" == true && "${CHECK_STATUS[check_firewall]}" == pass \
+        [[ "${F_STATE[0]}" == expected && "${F_SEV[0]}" == low && "${F_FIX[0]}" == true && "${CHECK_STATUS["check_firewall"]}" == pass \
            && "$(_score found)" == 63 && "$(_open_count low)" == 0 && "$(kept_count)" == 1 \
            && "$(_finding_state_label 0)" == "Expected since 2026-11-12 (for Steam Remote Play) - not counted" \
            && "$(_report_group 0)" == expected && -z "$(_fix_candidates | grep -x 0)" && "$(_pill_default 0)" == expected ]] && echo "expected-not-scored-still-listed"
@@ -2248,11 +2248,11 @@ for line in open(sys.argv[1]):
             && grep -qx $'check_other\tSomething\t2026-11-01\t\t' "$KS/expected" \
             && grep -qx $'check_firewall\tThe firewall opens # port(s) that nothing uses\t2026-11-12\tSteam Remote Play\t' "$KS/expected" \
             && grep -q $'^check_ssh_server\tSSH accepts passwords\t[0-9-]*\t\tmedium$' "$KS/expected" && ! grep -q 'bad line' "$KS/expected" \
-            && [[ "${F_STATE[1]}" == expected && "${CHECK_STATUS[check_ssh_server]}" == pass && "$(_score found)" == 75 ]] && echo "expected-any-problem-migrates-file"
+            && [[ "${F_STATE[1]}" == expected && "${CHECK_STATUS["check_ssh_server"]}" == pass && "$(_score found)" == 75 ]] && echo "expected-any-problem-migrates-file"
         # Un-mark: it counts at once; its earlier state comes back.
         F_EXP_PREV[1]=skipped
         expected_change drop 1
-        [[ "${F_STATE[1]}" == skipped && "${CHECK_STATUS[check_ssh_server]}" == fail && "$(_score found)" == 63 ]] \
+        [[ "${F_STATE[1]}" == skipped && "${CHECK_STATUS["check_ssh_server"]}" == fail && "$(_score found)" == 63 ]] \
             && ! grep -q 'SSH accepts' "$KS/expected" && grep -q '^check_other' "$KS/expected" && echo "expected-unmark-counts-at-once"
         # Gets worse: marked at MEDIUM, HIGH now: counts again, says why.
         printf 'check_sudo\tsudo works without a password\t2026-11-12\t\tmedium\n' > "$KS/expected"; kept_load
@@ -2264,9 +2264,9 @@ for line in open(sys.argv[1]):
         reset_findings
         printf 'check_listening_services\t# service(s) can be reached from your network [22/tcp,27036/tcp]\t2026-11-12\tSSH\tmedium\ncheck_listening_services\t# service(s) can be reached from your network [8080/tcp]\t2026-11-20\t\tmedium\n' > "$KS/expected"; kept_load
         CURRENT_CHECK=check_listening_services
-        finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp  sshd (pid 1)" "8080/tcp"
+        finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp" "8080/tcp"
         finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp" "4444/tcp"
-        CHECK_STATUS[check_listening_services]=fail
+        CHECK_STATUS["check_listening_services"]=fail
         kept_apply
         [[ "${F_STATE[0]}" == expected && "${F_EXP_DATE[0]}" == 2026-11-12 && "${F_EXP_ITEMS[0]}" == "22/tcp,27036/tcp,8080/tcp" ]] && echo "expected-items-add-up"
         [[ "${F_STATE[1]}" == open && "${F_EXP_NOTE[1]}" == *"new: 4444/tcp (Expected: 22/tcp, 27036/tcp, 8080/tcp)." ]] && echo "expected-new-item-counts-again"
@@ -2280,7 +2280,7 @@ for line in open(sys.argv[1]):
         CURRENT_CHECK=check_sudo; finding medium "sudo works without a password" d m true
         CURRENT_CHECK=check_ssh_server; finding medium "SSH accepts passwords" d m true
         CURRENT_CHECK=check_firewall; finding low "Wide zone" d m fixable_t
-        CHECK_STATUS=([check_sudo]=fail [check_ssh_server]=fail [check_firewall]=fail)
+        CHECK_STATUS=(["check_sudo"]=fail ["check_ssh_server"]=fail ["check_firewall"]=fail)
         kept_apply
         _AC_OFFERED=([0]=1 [1]=1 [2]=1)
         _apply_choices $'0\tnone' $'1\texpected' $'2\tfix' $'9\texpected'
@@ -2340,7 +2340,7 @@ for line in open(sys.argv[1]):
         [[ "$(_recheck check_t | tr '\n' ' ')" == $'status\tok ' ]] && echo "expected-recheck-skips-expected"
         # The report has an "Expected (not counted)" section.
         reset_findings; CURRENT_CHECK=check_sudo
-        finding medium "sudo <b>works</b> without a password" d m true; CHECK_STATUS[check_sudo]=fail
+        finding medium "sudo <b>works</b> without a password" d m true; CHECK_STATUS["check_sudo"]=fail
         printf 'check_sudo\tsudo <b>works</b> without a password\t2026-11-12\t\tmedium\n' > "$KS/expected"; kept_load; kept_apply
         # (write_reports is stubbed above: take the real one.)
         eval "$(sed -n '/^write_reports() {/,/^}/p' "$HERE/../lib/report.sh")"
@@ -2409,14 +2409,14 @@ for line in open(sys.argv[1]):
             CHECK_FAILED=(); CHECK_STATUS=()
         }
         CHECK_ORDER=(check_sudo check_accounts check_listening_services check_deep_suid)
-        CHECK_WEIGHT=([check_sudo]=10 [check_accounts]=10 [check_listening_services]=10 [check_deep_suid]=10)
+        CHECK_WEIGHT=(["check_sudo"]=10 ["check_accounts"]=10 ["check_listening_services"]=10 ["check_deep_suid"]=10)
         FINDINGS_FILE=""; CHECKS_RAN=1; FIX_MODE=confirm
         # 1. One finding per sudo rule, all with the same title: marking one
         # Expected does not hide a rule added later.
         SR="$W/exp2-sudo"; rm -rf "$SR"; mkdir -p "$SR/etc/sudoers.d"
         printf 'backup ALL=(root) NOPASSWD: ALL\n' > "$SR/etc/sudoers.d/backup"
         sudo_run() { reset_findings; AUDIT_ROOT="$SR"; CURRENT_CHECK=check_sudo; check_sudo; AUDIT_ROOT="$FX"; CURRENT_CHECK=""
-                     CHECK_STATUS[check_sudo]=fail; kept_load; kept_apply; }
+                     CHECK_STATUS["check_sudo"]=fail; kept_load; kept_apply; }
         sudo_run
         expected_change add 0
         printf 'evil ALL=(ALL) NOPASSWD: ALL\n' > "$SR/etc/sudoers.d/zz"
@@ -2428,18 +2428,18 @@ for line in open(sys.argv[1]):
         CURRENT_CHECK=check_accounts
         finding high "Account 'player1' has no password" d m; finding high "Account 'player2' has no password" d m
         finding medium "The system image is 40 days old" d m
-        CHECK_STATUS[check_accounts]=fail; kept_apply
+        CHECK_STATUS["check_accounts"]=fail; kept_apply
         expected_change add 0 2
         reset_findings; CURRENT_CHECK=check_accounts
         finding high "Account 'player2' has no password" d m; finding high "Account 'player1' has no password" d m
         finding medium "The system image is 41 days old" d m
-        CHECK_STATUS[check_accounts]=fail; kept_apply
+        CHECK_STATUS["check_accounts"]=fail; kept_apply
         [[ "${F_STATE[0]}" == open && "${F_STATE[1]}" == expected && "${F_STATE[2]}" == expected ]] && echo "expected-names-keep-their-digits"
         # Every problem about several things names them (checked in the code).
         n=0
         grep -q 'finding_keep_key "${rel}: ${rule}"' "$HERE/../checks/accounts.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${f#"${AUDIT_ROOT:-}"} ($(sha256sum' "$HERE/../checks/accounts.sh" && n=$((n + 1))
-        grep -q 'finding_keep_key "${bad\[@\]}"' "$HERE/../checks/deep.sh" && n=$((n + 1))
+        grep -q 'finding_keep_key "${badk\[@\]}"' "$HERE/../checks/deep.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${fkeys\[@\]}"' "$HERE/../checks/deep.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${ninfected} in the summary' "$HERE/../checks/deep.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${nopass\[@\]}"' "$HERE/../checks/desktop.sh" && n=$((n + 1))
@@ -2480,7 +2480,7 @@ for line in open(sys.argv[1]):
         mkdir -p "$KS/opt"; printf 'a\n' > "$KS/opt/helper"; chmod 4755 "$KS/opt/helper"
         k1=$(_suid_item "$KS/opt/helper")
         CURRENT_CHECK=check_deep_suid; finding medium "1 SUID/SGID program(s) outside the system image" d m true; finding_keep_key "$k1"
-        CHECK_STATUS[check_deep_suid]=fail; kept_apply
+        CHECK_STATUS["check_deep_suid"]=fail; kept_apply
         expected_change add 0
         rm -f "$KS/opt/helper"; printf 'other program\n' > "$KS/opt/helper"; chmod 4755 "$KS/opt/helper"
         k2=$(_suid_item "$KS/opt/helper")
@@ -2494,7 +2494,7 @@ for line in open(sys.argv[1]):
         reset_findings; : > "$KS/expected"; kept_load
         CURRENT_CHECK=check_listening_services
         finding medium "2 service(s) can be reached from your network" d m t5_fix; finding_keep_key "22/tcp" "8080/tcp"
-        CHECK_STATUS[check_listening_services]=fail; kept_apply
+        CHECK_STATUS["check_listening_services"]=fail; kept_apply
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == a || "${TICK_ALL:-0}" == 1 ]] && echo "$1"; shift 3; done; }
         t5_fix() { local -a todo=(); expected_pick todo "t" a 22/tcp A off b 8080/tcp B off || return 1; [[ ${#todo[@]} -gt 0 ]] || return 1; return "$T5_RC"; }
         verify_fixes() { :; }; _session_summary() { :; }; update_score_now() { :; }
@@ -2514,9 +2514,9 @@ for line in open(sys.argv[1]):
         reset_findings; : > "$KS/expected"; kept_load
         CURRENT_CHECK=check_listening_services
         finding medium "1 service(s) can be reached from your network" d m true; finding_keep_key "8080/tcp /usr/bin/node"
-        CHECK_STATUS[check_listening_services]=fail; kept_apply; expected_change add 0
+        CHECK_STATUS["check_listening_services"]=fail; kept_apply; expected_change add 0
         reset_findings; finding medium "1 service(s) can be reached from your network" d m true; finding_keep_key "8080/tcp /home/u/miner"
-        CHECK_STATUS[check_listening_services]=fail; kept_apply
+        CHECK_STATUS["check_listening_services"]=fail; kept_apply
         [[ "${F_STATE[0]}" == open ]] && echo "expected-port-other-program-counts-again"
 
         # 7. Entries of earlier versions: an entry without items covers the
@@ -2529,7 +2529,7 @@ for line in open(sys.argv[1]):
         finding medium "sudo works without a password" d m true; finding_keep_key "/etc/sudoers.d/a: a ALL=(ALL) NOPASSWD: ALL"
         finding medium "sudo works without a password" d m true; finding_keep_key "/etc/sudoers.d/b: b ALL=(ALL) NOPASSWD: ALL"
         CURRENT_CHECK=check_accounts; finding high "Account 'player1' has no password" d m
-        CHECK_STATUS=([check_sudo]=fail [check_accounts]=fail); kept_apply
+        CHECK_STATUS=(["check_sudo"]=fail ["check_accounts"]=fail); kept_apply
         [[ "${F_STATE[0]}" == expected && "${F_STATE[1]}" == expected && "${F_STATE[2]}" == expected ]] \
             && grep -qx $'check_sudo\tsudo works without a password \\[/etc/sudoers.d/a: a ALL=(ALL) NOPASSWD: ALL,/etc/sudoers.d/b: b ALL=(ALL) NOPASSWD: ALL\\]\t2026-11-01\t\tmedium' "$KS/expected" \
             && grep -qx $'check_accounts\tAccount \'player1\' has no password\t2026-10-01\t\thigh' "$KS/expected" && [[ "$(grep -c . "$KS/expected")" == 2 ]] \
@@ -2537,8 +2537,84 @@ for line in open(sys.argv[1]):
         reset_findings
         printf 'check_accounts\tAccount '"'"'player#'"'"' has no password\t2026-10-01\t\thigh\n' > "$KS/expected"; kept_load
         CURRENT_CHECK=check_accounts; finding high "Account 'player1' has no password" d m; finding high "Account 'player2' has no password" d m
-        CHECK_STATUS=([check_accounts]=fail); kept_apply
+        CHECK_STATUS=(["check_accounts"]=fail); kept_apply
         [[ "${F_STATE[0]}" == open && "${F_STATE[1]}" == open ]] && grep -q "player#" "$KS/expected" && echo "expected-old-key-ambiguous-not-moved"
+    )
+
+    # Expected, after the second review: item keys are whole; port items of
+    # an earlier version carry over; only a plain reject rule closes a port;
+    # more problems name their items; SUID pre-ticks only for the image's
+    # files; a port's key is the same in the problem and in its fix.
+    (
+        _feature_detect() { return 1; }
+        USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=()
+        KS="$W/exp3-state"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""
+        ui_msg() { :; }; ui_error() { :; }; log() { :; }; write_reports() { :; }
+        reset_findings() {
+            F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=()
+            F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
+            CHECK_FAILED=(); CHECK_STATUS=()
+        }
+        CHECK_ORDER=(check_sudo check_listening_services check_firewall)
+        CHECK_WEIGHT=(["check_sudo"]=10 ["check_listening_services"]=10 ["check_firewall"]=10)
+        FINDINGS_FILE=""; CHECKS_RAN=1; FIX_MODE=confirm
+        # A. A rule with two spaces is keyed whole: another rule of alice
+        # counts again.
+        SR="$W/exp3-sudo"; rm -rf "$SR"; mkdir -p "$SR/etc/sudoers.d"
+        printf 'alice  ALL=(ALL) NOPASSWD: ALL\n' > "$SR/etc/sudoers.d/alice"
+        sudo_run() { reset_findings; AUDIT_ROOT="$SR"; CURRENT_CHECK=check_sudo; check_sudo; AUDIT_ROOT="$FX"; CURRENT_CHECK=""
+                     CHECK_STATUS["check_sudo"]=fail; kept_load; kept_apply; }
+        sudo_run; expected_change add 0
+        printf 'alice  ALL=(ALL) NOPASSWD: ALL\nalice  ALL=(root) NOPASSWD: /bin/bash\n' > "$SR/etc/sudoers.d/alice"
+        sudo_run
+        [[ "${F_KEYX[0]}" == "/etc/sudoers.d/alice: alice  ALL=(ALL) NOPASSWD: ALL" && "${F_STATE[0]}" == expected && "${F_STATE[1]}" == open ]] \
+            && echo "expected-item-keys-whole"
+        # B. A port item of an earlier version (the port alone) becomes the
+        # port with its program, and is ticked in the fix's list.
+        reset_findings
+        printf 'check_listening_services\t# service(s) can be reached from your network [8080/tcp,9090/tcp]\t2026-11-01\t\tmedium\n' > "$KS/expected"; kept_load
+        CURRENT_CHECK=check_listening_services
+        finding medium "1 service(s) can be reached from your network" d m true; finding_keep_key "8080/tcp /usr/bin/node"
+        CHECK_STATUS=(["check_listening_services"]=fail); kept_apply
+        [[ "${F_STATE[0]}" == expected ]] && _expected_item_saved 0 "8080/tcp /usr/bin/node" \
+            && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[8080/tcp /usr/bin/node,9090/tcp\\]\t2026-11-01\t\tmedium' "$KS/expected" \
+            && echo "expected-port-items-carried-over"
+        # C. Only a plain reject (or drop) rule closes a port.
+        ( _fw_running() { return 0; }; _addr_iface() { echo eth0; }; _virtual_iface() { return 1; }; _fw_zone_of() { printf Z; }
+          _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
+          _FW_ZONE_ALL["Z"]=$'Z (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="10" port port="8080" protocol="tcp" reject\n\trule port port="8081" protocol="tcp" log prefix="x reject y" level="info" accept\n\trule port port="8082" protocol="tcp" reject limit value="1/m"\n\trule priority="-5" port port="8083" protocol="tcp" accept\n\trule port port="8083" protocol="tcp" reject\n\trule port port="8085" protocol="tcp" reject\n\trule priority="0" port port="8086" protocol="tcp" drop'
+          for p in 8080 8081 8082 8083 8084; do _reachable tcp 192.168.1.5 "$p" || exit 1; done
+          ! _reachable tcp 192.168.1.5 8085 && ! _reachable tcp 192.168.1.5 8086 ) && echo "reject-rule-plain-form-only"
+        # D. More problems name what they are about.
+        n=0
+        grep -q 'badk+=("system: ${f} ($(_content_hash < "$f"))")' "$HERE/../checks/deep.sh" && n=$((n + 1))
+        [[ "$(grep -c 'badk+=("${u}: ${f} ($(_user_cat "$u" "$f" | _content_hash))")' "$HERE/../checks/deep.sh")" == 3 ]] && n=$((n + 1))
+        grep -q 'finding_keep_key "${badk\[@\]}"' "$HERE/../checks/deep.sh" && n=$((n + 1))
+        grep -q 'finding_keep_key "${zkeys\[@\]}"' "$HERE/../checks/network.sh" && n=$((n + 1))
+        grep -q 'finding_keep_key "${fkeys\[@\]}"' "$HERE/../checks/system.sh" && n=$((n + 1))
+        grep -q 'finding_keep_key "${what\[@\]}"' "$HERE/../checks/boot.sh" && n=$((n + 1))
+        grep -q 'finding_keep_key "${h} mode ${m}"' "$HERE/../checks/accounts.sh" && n=$((n + 1))
+        [[ $n -eq 7 && "$(printf 'x' | _content_hash)" == 2d711642b726b044 ]] && echo "expected-more-problems-keyed"
+        # The zone fix's ticks are remembered apart from the problem's items.
+        reset_findings; : > "$KS/expected"; kept_load
+        CURRENT_CHECK=check_firewall
+        finding medium "The firewall lets in far more than this PC needs" d m true; finding_keep_key "zone 'FedoraWorkstation' opens 1025-65535/tcp"
+        CHECK_STATUS=(["check_firewall"]=fail); kept_apply; CURRENT_FINDING=0
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+        XP_LIST="what stays reachable" expected_pick todo "t" ssh ssh SSH off mdns mdns mDNS off
+        grep -q $'^check_firewall\tThe firewall lets in far more than this PC needs (what stays reachable) \\[mdns,ssh\\]\t' "$KS/expected" \
+            && XP_LIST="what stays reachable" expected_pick todo "t" ssh ssh SSH off \
+            && _kept_unapply && kept_apply && [[ "${F_STATE[0]}" == open && -z "${F_EXP_NOTE[0]}" ]] && echo "zone-list-ticks-apart"
+        # SUID: a file named like a system tool, outside /usr, starts unticked;
+        # the item has the file's ctime.
+        mkdir -p "$KS/bin"; printf 'x\n' > "$KS/bin/sudo"; chmod 4755 "$KS/bin/sudo"
+        : > "$KS/list"; CURRENT_FINDING=""
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$3" >> "$KS/list"; shift 3; done; return 1; }
+        fix_strip_suid "4755|$KS/bin/sudo" || true
+        [[ "$(cat "$KS/list")" == "4755|$KS/bin/sudo=off" && "$(_suid_item "$KS/bin/sudo")" == *" $(stat -c %Z "$KS/bin/sudo"))" ]] && echo "suid-pretick-only-in-image"
+        # E. A port's key has no "|", in the problem as in its fix.
+        ( AUDIT_ROOT="$KS/none"
+          k=$(_port_item 8080/tcp 99 'a|b'); [[ "$k" == "8080/tcp a/b" && "$k" == "${k//|//}" ]] ) && echo "port-key-same-in-fix"
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -2574,7 +2650,7 @@ for line in open(sys.argv[1]):
         check_listening_services
         rm -f "$W/iface-zone"
         for i in "${!F_TITLE[@]}"; do printf '%s|%s|%s\n' "${F_TITLE[$i]}" "${F_FIX[$i]}" "${F_AFTER[$i]}"; done > "$W/close.txt"
-        grep -F '1 service(s) can be reached from your network|fix_close_ports devzone\|3000/tcp\|node' "$W/close.txt" | grep -qF '|blocked by the firewall' \
+        grep -qF '|blocked by the firewall' < <(grep -F '1 service(s) can be reached from your network|fix_close_ports devzone\|3000/tcp\|node' "$W/close.txt") \
             && grep -qF 'The firewall opens 1 port(s) that nothing uses|fix_close_ports devzone\|8000/tcp\|' "$W/close.txt" \
             && ! grep -qF '47984/tcp' "$W/close.txt" && ! grep -qF '9000/tcp' "$W/close.txt" \
             && ! grep -qF '1720/udp' "$W/close.txt" && echo "exposed-port-fix-offered"
@@ -3118,7 +3194,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \

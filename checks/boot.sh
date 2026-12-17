@@ -769,6 +769,8 @@ check_anticheat_ready() {
 $(printf -- '- %s\n' "${what[@]}")
 ${why}" \
 "$manual" "${fixargs[@]}"
+    # What is missing: something else missing counts again.
+    finding_keep_key "${what[@]}"
 
     # F_WARN is only rendered by the dashboard/reports when an automatic fix is
     # offered (manual-only findings carry their warnings in F_DETAIL/F_MANUAL).

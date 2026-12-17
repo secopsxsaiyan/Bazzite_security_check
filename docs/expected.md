@@ -26,19 +26,19 @@ firewall range was checked.
 | --- | --- | --- | --- | --- |
 | Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. A port the zone opens on its own is removed; a port inside a range the zone opens (Fedora's 1025-65535) gets a reject rich rule. |
 | Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** |
-| Firewall | The firewall lets in far more than this PC needs | services and ports to keep reachable | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; ticks are now saved and ticked again the next time. The problem itself (a wide range in the zone) is not made Expected by its items. |
+| Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. |
 | Flatpak app permissions | N Flatpak app(s) are not really sandboxed | apps | `fix_flatpak_restrict` | **Converted.** Apps likely to break (medium and high risk) start ticked; low-risk apps are restricted. |
 | Layered packages | N package(s) layered on top of the system image | packages | `fix_layered_remove` | **Converted.** High-risk packages (drivers, running services, Security Check's own window) start ticked. |
 | Kernel arguments | CPU vulnerability protections are turned off | kernel arguments | `fix_kargs_delete` | **Converted** (the fix had no list before). |
 | Kernel hardening settings | N kernel protection(s) weaker than the default | sysctl keys | `fix_sysctl` | **Converted** (the fix had no list before). |
 | Docker and containers | N container(s) are reachable from your network | containers (and the Docker default) | `fix_containers_localhost` | **Converted.** Nothing starts ticked: Security Check cannot tell which container serves other devices. |
 | Keys and secrets | N private key or credential file(s) are readable by others | files | `fix_chmod_files` | **Converted** (the fix had no list before). |
-| SUID/SGID files (deep) | N SUID/SGID program(s) outside the system image | files | `fix_strip_suid` | **Converted.** System tools and sandbox, game or VPN helpers start ticked. |
+| SUID/SGID files (deep) | N SUID/SGID program(s) outside the system image | files, each with owner, mode, inode, size and ctime | `fix_strip_suid` | **Converted.** Only a root's file under /usr that looks like a system tool or helper starts ticked; a name alone never does. |
 | World-writable files (deep) | N file(s) anyone can change | files | `fix_remove_world_write` | **Converted** (the fix had no list before). |
 | Docker and containers | N rootless container(s) are reachable from your network | containers | none | No fix. Its items count for Expected: a new container counts again. |
 | World-writable files (deep) | N folder(s) anyone can write to | folders | none | No fix. Items count for Expected. |
 | Keys and secrets | N SSH private key(s) have no passphrase | key files | none | No fix (a passphrase is set by hand). Items count for Expected: a new key counts again. |
-| Autostart (deep) | Autostart entries run code from suspicious places | entries | none | No fix. Items count for Expected (each entry with its command). The "N entries to review" note does not count. |
+| Autostart (deep) | Autostart entries run code from suspicious places | each entry's file with a hash of its content (a cron line as it is) | none | No fix. Another entry, or one that changed, counts again. The "N entries to review" note does not count. |
 | SSH server | The SSH server is on, but you don't log in remotely | `sshd.service`, `sshd.socket` | `fix_disable_units` | **Not converted**: both units are one SSH server; turning off one of them alone keeps it on. |
 | Game streaming | Sunshine starts automatically, but you don't stream games | Sunshine's units | `fix_user_units_off` | **Not converted**: the units are one program. |
 | Flatpak updates | updates for the system and each account | installations | `fix_flatpak_update` | **Not converted**: an update is not something to keep; updating is all or nothing per installation. |
@@ -52,8 +52,11 @@ firewall range was checked.
 | Layered packages | N removed and M replaced base package(s) | packages | none | No fix. Items count for Expected. |
 | Docker and containers | The Docker API listens on the network (port N) | ports | none | No fix. Items count for Expected. |
 | System updates | The system is pinned to a fixed build / to Fedora N | the tag | `fix_rebase` / none | One tag; another tag counts again. |
+| Firmware updates | Firmware updates are available | each device with its version and the newest release | none | No fix. Another device or a newer release counts again. |
+| Anti-cheat readiness | Games using Easy Anti-Cheat ... may refuse to start | what is missing | `fix_anticheat_kargs` | Its fix sets everything at once; no list. Something else missing counts again. |
+| User accounts | X's home folder is open to other accounts | the folder with its mode | `fix_home_mode` | One folder per problem; a wider mode counts again. |
 
-Item keys say what makes an item worse: a port is keyed with the program that listens on it (the path of its executable), a container with what it publishes, a SUID file with its owner, mode, inode, size and change time. Numbers that are part of a name stay in a problem's key (`player1` is not `player2`); numbers that stand alone (counts, ages) do not.
+Item keys say what makes an item worse: a port is keyed with the program that listens on it (the path of its executable), a container with what it publishes, a SUID file with its owner, mode, inode, size and ctime. Items are whole: two spaces in a rule or file name are part of it. Numbers that are part of a name stay in a problem's key (`player1` is not `player2`); numbers that stand alone (counts, ages) do not.
 
 Ticks in an item list are saved when the fix is applied, or at once when every item is ticked (then there is nothing to apply). A fix skipped or cancelled on its "Apply" page saves none.
 
@@ -104,4 +107,4 @@ chain filter_IN_fwtestzone_allow {
 From a second container on the same network: 8080 was refused and 8081
 connected. After `--remove-rich-rule` (the undo), 8080 connected again.
 
-A port blocked like this is not reachable for Security Check either: a reject or drop rich rule of the zone that names the port and has no source, destination or family counts as closing it (`_fw_rich_rejects`), so the port is not reported again, not offered again, and the re-check after the fix finds it gone.
+A port blocked like this is not reachable for Security Check either: a rich rule of the zone in exactly that plain form (`rule port port="N" protocol="P" reject`, or `drop`, or with `priority="0"`) counts as closing it, unless a rule with a negative priority could let the port in first (`_fw_rich_rejects`). Anything more (a source, family, log, limit, another priority) does not count. Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.

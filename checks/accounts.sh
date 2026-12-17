@@ -327,6 +327,7 @@ services can look inside, and read any file in it that is not locked down on its
 own (SSH keys, browser profiles, .env files). Bazzite's default is 700." \
 "sudo chmod o-rwx ${h}" \
                 fix_home_mode "$u" "$h" "$m"
+            finding_keep_key "${h} mode ${m}"
             finding_change "${h}: mode ${m}" "${h}: mode $(printf '%o' $(( 8#$m & ~8#007 )))" \
                 "shared folders|If another account or a Samba share uses a folder inside it, that stops working."
         fi

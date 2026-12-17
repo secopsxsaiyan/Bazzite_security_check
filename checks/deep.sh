@@ -46,7 +46,7 @@ _odd_names_text() {
 # the same name (or the same file changed) is a new item and counts again.
 _suid_item() {
     local s
-    s=$(stat -c '%U %a %i %s %Y' -- "$1" 2>/dev/null) || s="?"
+    s=$(stat -c '%U %a %i %s %Z' -- "$1" 2>/dev/null) || s="?"
     printf '%s (%s)' "$1" "$s"
 }
 
@@ -78,17 +78,22 @@ extracted by hand or a tool you installed - or they can be a backdoor." \
 }
 
 # fix_strip_suid MODE|PATH... — take the SUID/SGID bit from the files not
-# ticked as Expected (system tools and helpers that need it start ticked,
-# as do files marked Expected before).
+# ticked as Expected. Files marked Expected before start ticked, and so does
+# a system tool or helper that needs the bit, but only a root's file under
+# /usr; a name alone (anyone can call a file "sudo") does not.
 fix_strip_suid() {
     local -a list=() pick=()
-    local e m p
+    local e m p pre
     for e in "$@"; do
         IFS='|' read -r m p <<< "$e"
+        # A name says nothing about who put the file there: only a root's
+        # file under /usr (the read-only image) starts ticked.
+        pre=off
+        [[ "$p" == /usr/* && "$(_owner "$p")" == root ]] && pre=on
         if [[ "${p##*/}" =~ ^(passwd|sudo|su|pkexec|mount|umount|newgrp|chsh|chfn|gpasswd|fusermount3?|unix_chkpwd|ping|polkit-agent-helper-1|newuidmap|newgidmap|ssh-keysign)$ ]]; then
-            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" on)
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" "$pre")
         elif [[ "$p" =~ [Ss]team|vpn|VPN|sandbox|chrome|chromium|electron|bwrap ]]; then
-            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" on)
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" "$pre")
         else
             list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" medium "A program that needs the bit stops working until you undo this.")" off)
         fi
@@ -222,9 +227,13 @@ _suspicious_exec() {
     return 1
 }
 
+# _content_hash — the start of a SHA-256 of stdin (its first MiB): part of
+# an Expected item, so a file that changes counts again.
+_content_hash() { head -c 1048576 | sha256sum | cut -c1-16; }
+
 check_deep_autostart() {
     local u h f exec_line entry
-    local -a all=() bad=()
+    local -a all=() bad=() badk=()
     for u in "${REGULAR_USERS[@]}"; do
         h=$(_home_of "$u")
         for f in "$h"/.config/autostart/*.desktop; do
@@ -234,25 +243,25 @@ check_deep_autostart() {
             exec_line=$(_user_cat "$u" "$f" | sed -n 's/^Exec[[:space:]]*=[[:space:]]*//p' | head -n1)
             entry="${u}: autostart ${f##*/} → ${exec_line}"
             all+=("$entry")
-            _suspicious_exec "$exec_line" && bad+=("$entry")
+            _suspicious_exec "$exec_line" && { bad+=("$entry"); badk+=("${u}: ${f} ($(_user_cat "$u" "$f" | _content_hash))"); }
         done
         for f in "$h"/.config/plasma-workspace/env/* "$h"/.config/plasma-workspace/shutdown/*; do
             [[ -f "$f" ]] || continue
             entry="${u}: Plasma login/logout script ${f#"$h"/}"
             all+=("$entry")
-            _suspicious_exec "$(_user_cat "$u" "$f")" && bad+=("$entry")
+            _suspicious_exec "$(_user_cat "$u" "$f")" && { bad+=("$entry"); badk+=("${u}: ${f} ($(_user_cat "$u" "$f" | _content_hash))"); }
         done
         for f in "$h"/.config/systemd/user/*.wants/*; do
             [[ -e "$f" || -L "$f" ]] || continue
             exec_line=$(_user_cat "$u" "$f" | grep '^ExecStart' | head -n1 || true)
             entry="${u}: user service ${f##*/}${exec_line:+ → ${exec_line#ExecStart=}}"
             all+=("$entry")
-            _suspicious_exec "$exec_line" && bad+=("$entry")
+            _suspicious_exec "$exec_line" && { bad+=("$entry"); badk+=("${u}: ${f} ($(_user_cat "$u" "$f" | _content_hash))"); }
         done
         if [[ -s "/var/spool/cron/${u}" ]]; then
             all+=("${u}: crontab ($(grep -cvE '^[[:space:]]*(#|$)' "/var/spool/cron/${u}" || true) job(s))")
             while IFS= read -r exec_line; do
-                _suspicious_exec "$exec_line" && bad+=("${u}: cron → ${exec_line}")
+                _suspicious_exec "$exec_line" && { bad+=("${u}: cron → ${exec_line}"); badk+=("${u}: cron → ${exec_line}"); }
             done < <(grep -vE '^[[:space:]]*(#|$)' "/var/spool/cron/${u}" 2>/dev/null || true)
         fi
     done
@@ -266,7 +275,8 @@ check_deep_autostart() {
             [[ "$f" == "/etc/systemd/system/${UNIT_NAME}".* ]] && continue
             entry="system: ${f}"
             all+=("$entry")
-            _suspicious_exec "$(grep -hsE '^(ExecStart|Exec)=' "$f" | head -n3 || true)" && bad+=("$entry")
+            _suspicious_exec "$(grep -hsE '^(ExecStart|Exec)=' "$f" | head -n3 || true)" \
+                && { bad+=("$entry"); badk+=("system: ${f} ($(_content_hash < "$f"))"); }
         done
     done
 
@@ -277,7 +287,9 @@ Malware commonly persists like this: running from /tmp or a hidden folder, or
 downloading a script and piping it into a shell." \
 "Look at each entry; if you don't recognise it, disable it (System Settings →
 Autostart, systemctl --user disable UNIT, crontab -e) and scan your files."
-        finding_keep_key "${bad[@]}"
+        # Each entry by its file and what is in it: another entry, or this
+        # one changed, counts again.
+        finding_keep_key "${badk[@]}"
     fi
     if [[ ${#all[@]} -gt 0 ]]; then
         finding info "${#all[@]} autostart/persistence entr(y/ies) to review" \

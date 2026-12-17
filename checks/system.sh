@@ -430,6 +430,11 @@ Firmware updates (UEFI/BIOS, SSD, docks, peripherals) often close security holes
 such as UEFI boot-kit or CPU microcode issues." \
 "Open Discover → Updates, or run: fwupdmgr refresh && fwupdmgr update"
         finding_change "updates available: $(paste -sd ',' <<< "$names" | sed 's/,/, /g')" "installed from Discover (manual)"
+        # Each device with its version and the newest release: another
+        # device or a newer release counts again.
+        local -a fkeys=()
+        mapfile -t fkeys < <(_pyjson '[str(x.get("Name", "?")) + " " + str(x.get("Version", "?")) + " to " + str((x.get("Releases") or [{}])[0].get("Version", "?")) for x in d.get("Devices", []) if x.get("Releases")]' <<< "$out" 2>/dev/null || true)
+        finding_keep_key "${fkeys[@]}"
     fi
     return 0
 }

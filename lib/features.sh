@@ -60,13 +60,13 @@ finding_affects() {
 }
 
 # finding_keep_key ITEM... — for the finding just added: the items it lists
-# (ports, apps, files, ...; what follows two spaces in one is left out). It
-# is then Expected while every item it reports is marked Expected, and a
-# new item makes it count again.
+# (ports, apps, files, ...), each whole, exactly as its fix's item list
+# names it. It is then Expected while every item it reports is marked
+# Expected, and a new item makes it count again.
 finding_keep_key() {
     local i=$(( ${#F_SEV[@]} - 1 )) a
     (( i >= 0 )) || return 0
-    F_KEYX[i]=$(for a in "$@"; do a="${a//$'\r'/}"; a="${a%%  *}"; [[ -n "$a" ]] && _item_key "$a" && echo; done | grep -v '^$' | sort -u | paste -sd, -)
+    F_KEYX[i]=$(for a in "$@"; do a="${a//$'\r'/}"; [[ -n "$a" ]] && _item_key "$a" && echo; done | grep -v '^$' | sort -u | paste -sd, -)
     return 0
 }
 
@@ -541,6 +541,9 @@ _KEPT_MIGRATE=1     # 0 in a re-check: never write the file there
 # _kept_migrate — carry entries of earlier versions over, once: an entry
 # without items for a problem that now lists items (the sudo rules, the
 # infected files, ...) becomes an entry of the items it has in this run;
+# an item that is now named with more ("8080/tcp" for a port that is now
+# "8080/tcp /usr/bin/node", with its program) becomes the items of this run
+# that start with it;
 # an entry under the old key, where every number was "#" ('player#'), moves
 # to the problem's key now ('player1') when exactly one problem of this
 # run has that old key. Saved at once; nothing else changes.
@@ -568,7 +571,38 @@ _kept_migrate() {
             from["$base"]="$old"
         fi
     done
-    [[ ${#from[@]} -gt 0 ]] || return 0
+    # Items of an earlier version, named with less than now.
+    local -A cur=() renamed=()
+    local p q n2 changed
+    local -a olds=() curs=()
+    for i in "${!F_TITLE[@]}"; do
+        [[ -n "${F_KEYX[$i]:-}" ]] && cur["$(_kept_base "$i")"]+=",${F_KEYX[$i]}"
+    done
+    for k in "${!KEPT[@]}"; do
+        [[ "$k" == *" ["*"]" ]] || continue
+        base="${k% \[*\]}"
+        [[ -n "${cur[$base]:-}" ]] || continue
+        IFS=, read -ra olds <<< "$(_entry_items "$k")"
+        IFS=, read -ra curs <<< "${cur[$base]#,}"
+        n2=""; changed=0
+        for p in "${olds[@]}"; do
+            [[ -n "$p" ]] || continue
+            if [[ "$p" != *" "* ]] && ! _csv_has "${cur[$base]#,}" "$p"; then
+                local hit=""
+                for q in "${curs[@]}"; do [[ "$q" == "$p "* ]] && hit+=",${q}"; done
+                if [[ -n "$hit" ]]; then n2+="$hit"; changed=1; continue; fi
+            fi
+            n2+=",${p}"
+        done
+        (( changed )) || continue
+        n2=$(tr ',' '\n' <<< "$n2" | grep -v '^$' | sort -u | paste -sd, -)
+        renamed["$k"]="${base} [${n2}]"
+    done
+    for k in "${!renamed[@]}"; do
+        KEPT["${renamed[$k]}"]="${KEPT[$k]}"; unset 'KEPT[$k]'
+        log "expected: items of an earlier version now read: ${renamed[$k]//$'\t'/ | }"
+    done
+    [[ ${#from[@]} -gt 0 || ${#renamed[@]} -gt 0 ]] || return 0
     local -a rows=()
     for base in "${!from[@]}"; do
         old="${from[$base]}"
@@ -779,7 +813,7 @@ _kept_changed() {
 _expected_item_saved() {
     [[ "$1" =~ ^[0-9]+$ && -n "${F_CHECK[$1]:-}" ]] || return 1
     local base k
-    base=$(_kept_base "$1")
+    base="$(_kept_base "$1")${_XP_LIST:+ (${_XP_LIST})}"
     for k in "${!KEPT[@]}"; do
         [[ "$k" == "$base ["*"]" ]] || continue
         _csv_has "$(_entry_items "$k")" "$(_item_key "$2")" && return 0
@@ -790,8 +824,13 @@ _expected_item_saved() {
 _XP_DIRTY=0      # item marks were saved in this fix session
 # Ticks of an item list wait here until the fix is applied (review_fixes):
 # a fix skipped or cancelled on its "Apply" page saves none of them.
-_XP_P_I=""; _XP_P_OFF=""
+_XP_P_I=""; _XP_P_OFF=""; _XP_P_LIST=""
 declare -ga _XP_P_KEYS=()
+# A fix whose list is not the problem's own items (the firewall zone's
+# "what stays reachable") sets XP_LIST for expected_pick: its ticks are
+# remembered under the problem's key with " (XP_LIST)" added, apart from
+# the items that make the problem Expected.
+_XP_LIST=""
 
 # expected_items_save I OFFERED TICKED... — after the item list of finding
 # I's fix: OFFERED (one item per line) were shown, TICKED are Expected.
@@ -806,7 +845,7 @@ expected_items_save() {
     [[ "$KEPT_FILE_STATE" != locked ]] || return 1
     local -a rows=() old=()
     local -A shown=() want=()
-    base=$(_kept_base "$i")
+    base="$(_kept_base "$i")${_XP_LIST:+ (${_XP_LIST})}"
     while IFS= read -r t; do [[ -n "$t" ]] && shown["$(_item_key "$t")"]=1; done <<< "$offered"
     for t in "$@"; do [[ -n "$t" ]] && want["$(_item_key "$t")"]=1; done
     for k in "${!KEPT[@]}"; do
@@ -851,6 +890,7 @@ expected_pick() {
     shift 2
     local -a _xp_items=() _xp_tags=() _xp_exp=()
     local -A _xp_key=() _xp_picked=()
+    _XP_LIST="${XP_LIST:-}"
     while [[ $# -ge 4 ]]; do
         _xp_on="$4"
         _expected_item_saved "${CURRENT_FINDING:-x}" "$2" && _xp_on=on
@@ -859,9 +899,9 @@ expected_pick() {
         shift 4
     done
     _xp_out=()
-    [[ ${#_xp_tags[@]} -gt 0 ]] || return 1
+    [[ ${#_xp_tags[@]} -gt 0 ]] || { _XP_LIST=""; return 1; }
     _xp_chosen=$(UI_CHOOSE_ALLOW_NONE=1 UI_CHOOSE_LOWONLY=0 UI_CHOOSE_KEEP=1 UI_CHOOSE_OK="${UI_CHOOSE_OK:-Fix the others}" \
-        ui_checklist "$_xp_text" "${_xp_items[@]}") || return 1
+        ui_checklist "$_xp_text" "${_xp_items[@]}") || { _XP_LIST=""; return 1; }
     while IFS= read -r _xp_t; do [[ -n "$_xp_t" ]] && _xp_picked["$_xp_t"]=1; done <<< "$_xp_chosen"
     for _xp_t in "${_xp_tags[@]}"; do
         if [[ -n "${_xp_picked[$_xp_t]:-}" ]]; then _xp_exp+=("${_xp_key[$_xp_t]}"); else _xp_out+=("$_xp_t"); fi
@@ -872,18 +912,21 @@ expected_pick() {
         expected_items_save "${CURRENT_FINDING:-x}" "$_xp_offered" "${_xp_exp[@]}" || true
     else
         # Saved once the fix is applied (_expected_pending_commit).
-        _XP_P_I="${CURRENT_FINDING:-x}"; _XP_P_OFF="$_xp_offered"; _XP_P_KEYS=("${_xp_exp[@]}")
+        _XP_P_I="${CURRENT_FINDING:-x}"; _XP_P_OFF="$_xp_offered"; _XP_P_KEYS=("${_xp_exp[@]}"); _XP_P_LIST="$_XP_LIST"
     fi
+    _XP_LIST=""
     return 0
 }
 
 # _expected_pending_commit / _expected_pending_drop — the ticks of the last
 # item list: saved (the fix was applied) or forgotten.
 _expected_pending_commit() {
+    _XP_LIST="$_XP_P_LIST"
     [[ -n "$_XP_P_I" ]] && expected_items_save "$_XP_P_I" "$_XP_P_OFF" "${_XP_P_KEYS[@]}"
+    _XP_LIST=""
     _expected_pending_drop
 }
-_expected_pending_drop() { _XP_P_I=""; _XP_P_OFF=""; _XP_P_KEYS=(); }
+_expected_pending_drop() { _XP_P_I=""; _XP_P_OFF=""; _XP_P_KEYS=(); _XP_P_LIST=""; }
 
 # _expected_pick_text WHAT — the line under an item list's own text.
 _expected_pick_text() {
@@ -972,6 +1015,9 @@ _expected_rows() {
                 else st="Found in this check-up."; fi
                 break
             done
+            if [[ -z "$st" && "$base" == *" (what stays reachable)" ]]; then
+                st="Remembered for a fix's list: what is ticked there the next time."
+            fi
             if [[ -z "$st" ]]; then
                 if ! _known_check "$c"; then st="This version of Security Check has no such check (an update renamed or removed it)."
                 elif [[ " ${CHECK_ORDER[*]} " != *" $c "* ]]; then st="Not checked in this check-up."
