@@ -29,9 +29,13 @@ firewall range was checked.
 - When a port is blocked with a reject rule in a zone that has accept rules
   of its own for that port limited to some sources (for example
   `rule family="ipv4" source address="10.0.0.5" port port="8080" protocol="tcp" accept`),
-  those sources keep access: each such rule is added again at priority -2 and
-  the reject at priority -1, so firewalld checks them in that order before
-  anything else of the zone. The item's row says "addresses your rules allow
+  those sources keep access: for each such rule, an accept for the same
+  source (and family) and this port alone is added at priority -2, and the
+  reject at priority -1, so firewalld checks them in that order before
+  anything else of the zone. Only rules that name the port (a port, a service
+  or a protocol that covers it) and a real source (an address or network, an
+  ipset, a MAC address) count: an accept for every port, or one limited only
+  to a family, a destination or "not ...", is not copied. The item's row says "addresses your rules allow
   (10.0.0.5) keep access". Undo removes exactly the rules that were added,
   now and permanently. After that, the port counts as open only to those
   addresses.

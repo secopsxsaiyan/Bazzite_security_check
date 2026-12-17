@@ -139,15 +139,20 @@ _feature_detect() {
                     [[ "$(_user_unit_state "$DESKTOP_USER" "$unit")" == enabled ]] && { echo "${unit} is set to start for ${DESKTOP_USER}"; return 0; }
                 done
             fi
-            # A process by that name counts only when it runs a root's
-            # program from the system (/usr) or a system Flatpak: any account
-            # can start a program it calls "xrdp". Otherwise it cannot be told.
-            local pid exe odd=""
+            # A process by that name counts only when it runs that very
+            # program, a root's file from the system (/usr) or a system
+            # Flatpak: any account can start a program it calls "xrdp" (a
+            # link named xrdp to python3 is such a process too). Otherwise it
+            # cannot be told. (pgrep sees the first 15 characters of a name.)
+            local pid exe odd="" want
+            local -A prog=([krdpserver]=krdpserver [xrdp]=xrdp [gnome-remote-de]=gnome-remote-desktop-daemon
+                           [rustdesk]=rustdesk [anydesk]=anydesk)
             for p in krdpserver xrdp gnome-remote-de rustdesk anydesk; do
+                want="${prog[$p]}"
                 for pid in $(pgrep -x "$p" 2>/dev/null); do
                     [[ "$pid" =~ ^[0-9]+$ ]] || continue
                     exe=$(readlink -- "$(_r "/proc/${pid}/exe")" 2>/dev/null || true); exe="${exe% (deleted)}"
-                    if [[ "$(stat -L -c %U -- "$(_r "/proc/${pid}/exe")" 2>/dev/null)" == root ]] \
+                    if [[ "${exe##*/}" == "$want" && "$(stat -L -c %U -- "$(_r "/proc/${pid}/exe")" 2>/dev/null)" == root ]] \
                        && [[ "$exe" == /usr/* || "$exe" == /var/lib/flatpak/* || "$exe" == /app/* ]]; then
                         echo "${p} is running"; return 0
                     fi
@@ -966,7 +971,11 @@ expected_pick() {
     if [[ ${#_xp_out[@]} -eq 0 ]]; then
         # Everything ticked: there is nothing to apply, so the main button
         # was the person's yes.
-        expected_items_save "${CURRENT_FINDING:-x}" "$_xp_offered" "${_xp_exp[@]}" || true
+        if ! expected_items_save "${CURRENT_FINDING:-x}" "$_xp_offered" "${_xp_exp[@]}"; then
+            _XP_LIST=""
+            ui_error "Could not save the Expected list in ${KEPT_FILE:-${STATE_DIR}/expected}. Nothing was changed."
+            return 1
+        fi
     else
         # Saved once the fix is applied (_expected_pending_commit).
         _XP_P_I="${CURRENT_FINDING:-x}"; _XP_P_OFF="$_xp_offered"; _XP_P_KEYS=("${_xp_exp[@]}"); _XP_P_LIST="$_XP_LIST"
@@ -979,7 +988,9 @@ expected_pick() {
 # item list: saved (the fix was applied) or forgotten.
 _expected_pending_commit() {
     _XP_LIST="$_XP_P_LIST"
-    [[ -n "$_XP_P_I" ]] && expected_items_save "$_XP_P_I" "$_XP_P_OFF" "${_XP_P_KEYS[@]}"
+    if [[ -n "$_XP_P_I" ]] && ! expected_items_save "$_XP_P_I" "$_XP_P_OFF" "${_XP_P_KEYS[@]}"; then
+        ui_error "The fix was applied, but the items ticked as Expected could not be saved in ${KEPT_FILE:-${STATE_DIR}/expected}: they count again at the next check-up."
+    fi
     _XP_LIST=""
     _expected_pending_drop
 }

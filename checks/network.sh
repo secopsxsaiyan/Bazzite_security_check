@@ -772,7 +772,7 @@ _fw_port_verdict() {
     mapfile -t rules < <(_fw_rich_rules "$z")
     for r in "${rules[@]}"; do
         [[ -n "$r" ]] || continue
-        pr=0; [[ "$r" =~ priority=\"(-?[0-9]+)\" ]] && pr="${BASH_REMATCH[1]}"
+        pr=$(_rule_priority "$r")
         bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
         act=""
         [[ " $bare " =~ \ (accept|reject|drop)(\ |$) ]] && act="${BASH_REMATCH[1]}"
@@ -1003,29 +1003,48 @@ _reject_rule() {
     printf 'rule %sport port="%s" protocol="%s" reject' "${2:+priority=\"$2\" }" "${1%/*}" "${1#*/}"
 }
 
+# _rule_priority RULE — a rich rule's priority (0 when it has none). Only
+# where firewalld writes it, right after "rule": a log prefix that says
+# priority="-5" is text.
+_rule_priority() {
+    if [[ "$1" =~ ^rule\ priority=\"(-?[0-9]+)\" ]]; then printf '%s' "${BASH_REMATCH[1]}"; else printf '0'; fi
+}
+
 # _fw_limited_accepts ZONE PORT PROTO — ZONE's accept rules for PORT/PROTO
-# that only some sources get (an address, ipset, MAC or one family) and that
-# firewalld checks after a plain reject rule (their priority is 0 or more):
-# "WHO<TAB>RULE" per line. A plain reject would cut those sources off too.
+# that only some sources get and that firewalld checks after a plain reject
+# rule (their priority is 0 or more), with what keeps those sources' access
+# when the port is blocked: "WHO<TAB>RULE" per line, RULE being the same
+# source and family for this port and protocol alone, at priority -2. Only
+# rules that name the port (a port, a service or a protocol that covers it)
+# and are limited to a real source - an address or network, an ipset or a
+# MAC address - count: a rule for every port would, copied, open every
+# port to it, and one limited only to a family, a destination or "not ..."
+# is not an allowance of some sources.
 _fw_limited_accepts() {
-    local r pr
+    local r pr fam src
     while IFS= read -r r; do
         [[ -n "$r" ]] || continue
-        pr=0; [[ "$r" =~ priority=\"(-?[0-9]+)\" ]] && pr="${BASH_REMATCH[1]}"
+        pr=$(_rule_priority "$r")
         (( pr >= 0 )) || continue
+        [[ "$r" =~ (port\ port=|service\ name=|protocol\ value=) ]] || continue
         _fw_rule_eval "$r" "$2" "$3" || continue
         [[ "$_FV_ACT" == accept && -n "$_FV_WHO" ]] || continue
-        printf '%s\t%s\n' "$_FV_WHO" "$r"
+        case "$_FV_WHO" in not:*|destination|IPv4|IPv6) continue ;; esac
+        [[ "$r" =~ source\ (address|ipset|mac)=\"([^\"]*)\" ]] || continue
+        src="${BASH_REMATCH[1]}=\"${BASH_REMATCH[2]}\""
+        fam=""; [[ "$r" =~ family=\"(ipv4|ipv6)\" ]] && fam="${BASH_REMATCH[1]}"
+        printf '%s\trule priority="-2" %ssource %s port port="%s" protocol="%s" accept\n' \
+            "$_FV_WHO" "${fam:+family=\"${fam}\" }" "$src" "$2" "$3"
     done < <(_fw_rich_rules "$1")
     return 0
 }
 
 # _rule_at_priority RULE PRIORITY — RULE with that priority.
 _rule_at_priority() {
-    local m before after
-    if [[ "$1" =~ priority=\"-?[0-9]+\" ]]; then
-        m="${BASH_REMATCH[0]}"; before="${1%%"$m"*}"; after="${1#*"$m"}"
-        printf '%spriority="%s"%s' "$before" "$2" "$after"
+    local m
+    if [[ "$1" =~ ^rule\ priority=\"-?[0-9]+\" ]]; then
+        m="${BASH_REMATCH[0]}"
+        printf 'rule priority="%s"%s' "$2" "${1#"$m"}"
     else
         printf 'rule priority="%s"%s' "$2" "${1#rule}"
     fi
@@ -1398,7 +1417,7 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
             local lr
             mapfile -t lim < <(_fw_limited_accepts "$z" "${e%/*}" "${e#*/}")
             for lr in "${lim[@]}"; do
-                [[ -n "$lr" ]] && adds+=("$(_rule_at_priority "${lr#*$'\t'}" -2)")
+                [[ -n "$lr" ]] && adds+=("${lr#*$'\t'}")
             done
             if [[ ${#adds[@]} -gt 0 ]]; then adds+=("$(_reject_rule "$e" -1)"); else adds=("$(_reject_rule "$e")"); fi
             local u_rt="" u_pm=""

@@ -174,8 +174,10 @@ _write_markdown() {
     fi
 
     printf '## Findings\n\n'
-    if [[ ${#F_SEV[@]} -eq 0 || ${#F_SEV[@]} -eq "$(kept_count)" ]]; then
+    if [[ ${#F_SEV[@]} -eq 0 ]]; then
         printf 'Nothing to report - well done.\n\n'
+    elif [[ ${#F_SEV[@]} -eq "$(kept_count)" ]]; then
+        printf 'Every finding is Expected and not counted (see below).\n\n'
     fi
     while IFS= read -r i; do
         [[ -n "$i" && "${F_STATE[$i]}" != "expected" ]] || continue
@@ -425,7 +427,9 @@ EOF
             "${F_SEV[$i]}" "$(_sev_label "${F_SEV[$i]}")" "$i" "$(_html "${F_TITLE[$i]}")" "$(_html "$(_report_todo "$i")")"
         (( n >= 10 )) && break
     done < <(_sorted_findings)
-    if (( n == 0 )); then printf '<div class="note">Nothing needs doing - well done.</div>\n'; else printf '</ol>\n'; fi
+    if (( n > 0 )); then printf '</ol>\n'
+    elif [[ "$(kept_count)" -gt 0 ]]; then printf '<div class="note">Nothing needs doing: what is left is Expected and not counted.</div>\n'
+    else printf '<div class="note">Nothing needs doing - well done.</div>\n'; fi
 
     # The findings, by how urgent they are.
     local group gid gtitle any

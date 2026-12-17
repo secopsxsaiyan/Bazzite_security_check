@@ -2215,6 +2215,8 @@ for line in open(sys.argv[1]):
         _feature_detect() { [[ "$1" == remote_play ]] && { echo "Steam is installed"; return 0; }; return 1; }
         USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=()
         KS="$W/exp-state"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""
+        # (No zone read by an earlier test: the zones here come from this block's stubs.)
+        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
         ui_msg() { :; }; ui_error() { echo "error: $1" >> "$KS/errors"; }; log() { :; }; write_reports() { :; }
         reset_findings() {
             F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=()
@@ -2355,7 +2357,8 @@ for line in open(sys.argv[1]):
         write_reports
         grep -q '^## Expected (not counted)$' "$REPORT_MD" && grep -qF -- '- [MEDIUM] sudo \<b>works\</b> without a password (sudo rules; Expected since 2026-11-12 - not counted)' "$REPORT_MD" \
             && grep -q '<h2 id="expected">Expected (not counted)</h2>' "$REPORT_HTML" && grep -q 'sudo &lt;b&gt;works' "$REPORT_HTML" \
-            && grep -q 'href="#expected"' "$REPORT_HTML" && echo "expected-report-section"
+            && grep -q 'href="#expected"' "$REPORT_HTML" && grep -qx 'Every finding is Expected and not counted (see below).' "$REPORT_MD" \
+            && ! grep -q 'Nothing to report' "$REPORT_MD" && grep -q 'what is left is Expected and not counted' "$REPORT_HTML" && echo "expected-report-section"
         write_reports() { :; }
         # The history comparison: an Expected problem is neither resolved
         # nor new.
@@ -2748,8 +2751,12 @@ for line in open(sys.argv[1]):
         # KDE's krdpserver running makes it "in use".
         USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=(); DESKTOP_USER=""
         # (The process runs a root's program from /usr.)
-        mkdir -p "$KS/fx/proc/4242" "$KS/fx/proc/4343" "$KS/fx/home"; ln -sfn /usr/bin/true "$KS/fx/proc/4242/exe"
+        # (A root's file named krdpserver under /usr, made for the test.)
+        mkdir -p /usr/local/libexec/bsc-smoke; : > /usr/local/libexec/bsc-smoke/krdpserver
+        mkdir -p "$KS/fx/proc/4242" "$KS/fx/proc/4343" "$KS/fx/proc/4444" "$KS/fx/home"
+        ln -sfn /usr/local/libexec/bsc-smoke/krdpserver "$KS/fx/proc/4242/exe"
         printf 'x\n' > "$KS/fx/home/xrdp"; ln -sfn "$KS/fx/home/xrdp" "$KS/fx/proc/4343/exe"
+        ln -sfn /usr/bin/true "$KS/fx/proc/4444/exe"
         pgrep() { [[ "$*" == "-x krdpserver" ]] && echo 4242; return 0; }
         [[ "$(_ports_affects "!" s 3389/tcp 7070/tcp 21116/tcp)" == "remote_desktop!|s" \
            && "$(AUDIT_ROOT="$KS/fx"; feature_status remote_desktop)" == in$'\t'"krdpserver is running" \
@@ -2761,6 +2768,12 @@ for line in open(sys.argv[1]):
         pgrep() { [[ "$*" == "-x xrdp" ]] && echo 4343; return 0; }
         [[ "$(AUDIT_ROOT="$KS/fx"; feature_status remote_desktop)" == unknown$'\t'"a program named xrdp is running, but not one installed with the system" ]] \
             && echo "remote-desktop-not-by-name-alone"
+        # A process named xrdp that runs another program of the system (a
+        # link named xrdp to /usr/bin/true): not remote desktop either.
+        _FEATURE_SEEN=()
+        pgrep() { [[ "$*" == "-x xrdp" ]] && echo 4444; return 0; }
+        [[ "$(AUDIT_ROOT="$KS/fx"; feature_status remote_desktop)" == unknown$'\t'* ]] && echo "remote-desktop-the-program-itself"
+        rm -rf /usr/local/libexec/bsc-smoke
     )
 
     # After a port fix: the re-check does not call Expected items "still";
@@ -2838,6 +2851,34 @@ for line in open(sys.argv[1]):
         _FW_ZONE_OPEN=()
         [[ "$(_fw_port_verdict LZ 9090 tcp)" == "only 10.0.0.5" ]] && ! _rejectable_in_zone LZ 9090 tcp && _narrow_sources 10.0.0.5 \
             && echo "block-keeps-limited-accepts-verdict"
+        # Only accepts for this port from a real source are kept, and the copy
+        # names this port alone: one for every port, or only for a family, is
+        # not copied; one for a service is copied for that service's port.
+        _FW_ZONE_ALL["LZ2"]=$'LZ2 (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule family="ipv4" source address="10.0.0.9" accept\n\trule family="ipv4" port port="8080" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.7" service name="websvc" accept'
+        _FW_SVC_PORTS["websvc"]="4000/tcp"
+        [[ -z "$(_fw_limited_accepts LZ2 3000 tcp)" && -z "$(_fw_limited_accepts LZ2 8080 tcp)" \
+           && "$(_fw_limited_accepts LZ2 4000 tcp)" == "10.0.0.7"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.7" port port="4000" protocol="tcp" accept' ]] \
+            && echo "limited-accepts-real-sources-this-port"
+        ui_checklist() { return 0; }
+        apply_change() { printf '%s\n' "$1" > "$W/exp6-fix2.txt"; }
+        firewall-cmd() { return 1; }
+        fix_close_ports "LZ2|3000/tcp|node (pid 4)|reject|3000/tcp /usr/bin/node" || true
+        unset -f firewall-cmd
+        r3=$(printf '%q' 'rule port port="3000" protocol="tcp" reject')
+        [[ "$(cat "$W/exp6-fix2.txt")" == "firewall-cmd --zone=LZ2 --add-rich-rule=${r3}"$'\n'"firewall-cmd --permanent --zone=LZ2 --add-rich-rule=${r3}" ]] \
+            && echo "portless-accept-not-copied"
+        # The priority is where firewalld writes it, right after "rule".
+        [[ "$(_rule_priority 'rule priority="-3" port port="1" protocol="tcp" accept')" == -3 \
+           && "$(_rule_priority 'rule family="ipv4" source address="1.2.3.4" log prefix="priority=-5" level="info" accept')" == 0 ]] && echo "rule-priority-from-its-place"
+        # Everything ticked but the Expected list cannot be saved: said, and
+        # not counted as done.
+        KS6="$W/exp6-state"; rm -rf "$KS6"; mkdir -p "$KS6"; STATE_DIR="$KS6"; KEPT_FILE=""
+        ln -s "$W/nowhere" "$KS6/expected"; kept_load
+        F_SEV=(medium); F_CHECK=(check_t6); F_TITLE=("t6"); F_STATE=(open); F_KEYX=("a"); CURRENT_FINDING=0
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+        ui_error() { printf '%s\n' "$1" >> "$W/exp6-err"; }
+        : > "$W/exp6-err"
+        ! expected_pick todo "t" a a A off && grep -q '^Could not save the Expected list' "$W/exp6-err" && echo "expected-ticks-save-failure-said"
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -3417,7 +3458,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-not-copied rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
