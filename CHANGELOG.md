@@ -98,10 +98,6 @@ All notable changes to this project are listed here. The format follows
 
 - CI uploads its SARIF results with `github/codeql-action/upload-sarif`
   4.39.7 (pinned by commit).
-- The window's screen-reader text for rich dialogs (`plain()` in
-  `ui/qml/util.mjs`) removes tags until none is left and decodes entities in
-  one pass, so `&amp;lt;` stays `&lt;`. CodeQL now scans the QML helpers as
-  JavaScript, and this was its finding.
 - CI and the release workflow lint with ShellCheck 0.12.0, downloaded at a
   pinned SHA-256, instead of Ubuntu's 0.9.0. The newer version found five
   `grep -q` calls at the end of a pipe in the smoke test, which can fail at
@@ -155,20 +151,10 @@ All notable changes to this project are listed here. The format follows
   everything is ticked).
 - Without the window, the dashboard's *Expected problems…* marks and unmarks
   whole problems; the report page is unchanged.
-
-### Fixed
-
-- An Expected (kept) problem was reported as "resolved" in every later
-  check-up.
-- A last line without a line break in the kept file was lost, a kept file that
-  was not root's was still read, and saving into a folder named `kept`
-  reported success.
-
 - The front end's helper script `ui/qml/util.js` is now the ECMAScript module
   `ui/qml/util.mjs`. Its `.pragma library` line is QML-only syntax, so
   CodeQL's JavaScript analysis failed on it and the file was never scanned.
   QML shares a module between its importers just as it shared the library.
-
 - Anti-cheat readiness (`check_anticheat_ready`) now checks and sets all four
   required Easy Anti-Cheat Linux v2 kernel arguments (`lockdown=integrity`,
   `iommu.passthrough=0`, `intel_iommu=on`, and
@@ -188,6 +174,18 @@ All notable changes to this project are listed here. The format follows
   owners are never told to enable Secure Boot); staged lockdown with Secure
   Boot off, unreadable `/proc/cmdline` or `rpm-ostree kargs`, and runtime
   mismatches withhold automatic fixes/reboots and avoid redundant no-op edits.
+
+### Fixed
+
+- An Expected (kept) problem was reported as "resolved" in every later
+  check-up.
+- A last line without a line break in the kept file was lost, a kept file that
+  was not root's was still read, and saving into a folder named `kept`
+  reported success.
+- The window's screen-reader text for rich dialogs (`plain()` in
+  `ui/qml/util.mjs`) removes tags until none is left and decodes entities in
+  one pass, so `&amp;lt;` stays `&lt;`. CodeQL now scans the QML helpers as
+  JavaScript, and this was its finding.
 
 ## [1.6.0] - 2026-11-21
 
