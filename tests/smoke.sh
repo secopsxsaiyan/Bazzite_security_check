@@ -4000,6 +4000,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          media-user-podman-not-asked-unused media-unusual-port-with-use; do
     expect "$W/t6.out" "$m" "$m"
 done
+grep -h ' diag: ' "$W/t6.out" | cut -c1-600 || true
 # --install and the other actions that change the PC only after a "yes"
 # say so and stop when nobody can answer (no terminal, no desktop).
 mkdir -p "$W/unatt-state"; chmod 700 "$W/unatt-state"
