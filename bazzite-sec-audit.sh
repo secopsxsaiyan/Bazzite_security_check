@@ -13,6 +13,9 @@
 # Start it as your normal user (it asks for administrator rights itself):
 #   ./bazzite-sec-audit.sh
 # =============================================================================
+# Unset variables are errors, and a pipeline fails when any part of it does
+# (also for the modules sourced below, and for a test that sources this file).
+set -uo pipefail
 readonly SCRIPT_VERSION="1.7.0"
 
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
@@ -354,7 +357,6 @@ _action_end() {
 }
 
 main() {
-    set -uo pipefail
     umask 077
     _load_check_table
     parse_args "$@"

@@ -131,7 +131,7 @@ _wide_ranges() {
 
 check_firewall() {
     if ! _have firewall-cmd; then
-        if _have nft && nft list ruleset 2>/dev/null | grep -qE 'hook input .*policy drop'; then
+        if _have nft && grep -qE 'hook input .*policy drop' < <(nft list ruleset 2>/dev/null); then
             check_note "firewalld is not installed, but an nftables input policy drops traffic"
             return 0
         fi
@@ -142,7 +142,7 @@ check_firewall() {
         return 0
     fi
     if ! _fw_running; then
-        if _have nft && nft list ruleset 2>/dev/null | grep -qE 'hook input .*policy drop'; then
+        if _have nft && grep -qE 'hook input .*policy drop' < <(nft list ruleset 2>/dev/null); then
             check_note "firewalld is stopped, but an nftables input policy drops traffic"
             return 0
         fi
@@ -295,7 +295,8 @@ _fw_zone_extras() {
 }
 
 # _fw_item_ports TAG — the ports a checklist item of fix_firewall_zone opens
-# (when firewalld has no predefined service for it).
+# (for an app, when firewalld has no predefined service for it; for a media
+# server, always).
 _fw_item_ports() {
     case "$1" in
         kdeconnect) echo "1714-1764/tcp 1714-1764/udp" ;;
@@ -303,9 +304,10 @@ _fw_item_ports() {
         # 47990 (the admin web page) stays closed: pairing is done on this PC.
         sunshine)   echo "47984/tcp 47989/tcp 48010/tcp 47998-48000/udp 48002/udp 48010/udp" ;;
         localsend)  echo "53317/tcp 53317/udp" ;;
-        # Media servers, for a firewalld without a service of that name
-        # (Jellyfin's comes with RPM Fusion's package). Jellyfin's DLNA
-        # (1900/udp) is a plugin since 10.9; Emby and MiniDLNA have it built in.
+        # Media servers: their own ports, not firewalld's services of that
+        # name (its plex service also opens 3005/tcp and 8324/tcp, for
+        # players this PC is not). Jellyfin's DLNA (1900/udp) is a plugin
+        # since 10.9; Plex, Emby and MiniDLNA have it built in.
         jellyfin)   echo "8096/tcp 8920/tcp 7359/udp" ;;
         emby)       echo "8096/tcp 8920/tcp 7359/udp 1900/udp" ;;
         plex)       echo "32400/tcp 32469/tcp 32410/udp 32412-32414/udp 1900/udp" ;;
@@ -315,7 +317,7 @@ _fw_item_ports() {
 }
 
 # _fw_has_service NAME — firewalld knows the predefined service NAME.
-_fw_has_service() { firewall-cmd --get-services 2>/dev/null | tr ' ' '\n' | grep -qx "$1"; }
+_fw_has_service() { grep -qx "$1" < <(firewall-cmd --get-services 2>/dev/null | tr ' ' '\n'); }
 
 # fix_firewall_zone OLD_DEFAULT "BAD_ZONES" IFACE... — build a zone from what
 # is installed (the user ticks what to keep) and move the connections to it.
@@ -345,13 +347,13 @@ fix_firewall_zone() {
     [[ $smb -eq 1 ]] && items+=(samba "Windows file sharing from this PC (Samba)" "$(_onoff "$USE_SHARING")")
     [[ $sync -eq 1 ]] && items+=(syncthing "Syncthing file sync (22000, 21027)" "$(_onoff "$USE_SHARING")")
     [[ $lsend -eq 1 ]] && items+=(localsend "LocalSend file transfers (53317)" on)
-    local mkey mwhy
-    local -A mtext=([jellyfin]="Jellyfin media server (8096, 8920, discovery 7359)"
-                    [plex]="Plex media server (32400, discovery 32410-32414, DLNA)"
-                    [emby]="Emby media server (8096, 8920, discovery 7359, DLNA)"
-                    [navidrome]="Navidrome music server (4533)" [minidlna]="MiniDLNA media server (8200, DLNA)")
+    # Media servers found here: their own ports, listed as they are opened
+    # (firewalld's services of the same name open other ports too).
+    local mkey mwhy mports
     while IFS=$'\t' read -r mkey mwhy; do
-        [[ -n "${mtext["$mkey"]:-}" ]] && items+=("$mkey" "${mtext["$mkey"]}" "$(_onoff "$USE_MEDIA")")
+        mports=$(_fw_item_ports "$mkey")
+        [[ -n "$mports" ]] || continue
+        items+=("$mkey" "$(_media_name "$mkey") media server (ports ${mports// /, })" "$(_onoff "$USE_MEDIA")")
     done < <(_media_servers)
 
     # What the current zone(s) let in on purpose - their own services and
@@ -392,7 +394,7 @@ fix_firewall_zone() {
         key="${port}/${proto}"
         [[ -n "${done_ports[$key]:-}" ]] && continue
         done_ports["$key"]=1
-        _listener_known "$proc" "$port" "$proto" >/dev/null && continue
+        _listener_known "$proc" "$port" "$proto" "$lpid" >/dev/null && continue
         for z in $zones_str; do
             open=$(_fw_zone_open "$z")
             if _ports_cover "$open" "$port" "$proto" && [[ "$(_fw_port_verdict "$z" "$port" "$proto")" == open ]]; then
@@ -454,8 +456,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
                 else for p in $(_fw_item_ports steam); do add+=("--add-port=${p}"); done; fi ;;
             sunshine|localsend) for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done ;;
             jellyfin|plex|emby|navidrome|minidlna)
-                if _fw_has_service "$t"; then add+=("--add-service=${t}")
-                else for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done; fi ;;
+                for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done ;;
             port:*) add+=("--add-port=${t#port:}") ;;
             svc:*) add+=("--add-service=${t#svc:}") ;;
             *) if _fw_has_service "$t"; then add+=("--add-service=${t}"); fi ;;
@@ -465,7 +466,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     done
 
     local script="" undo="" ifc uuid czone zone_exists=0
-    firewall-cmd --permanent --get-zones 2>/dev/null | tr ' ' '\n' | grep -qx "$AUDIT_ZONE" && zone_exists=1
+    grep -qx "$AUDIT_ZONE" < <(firewall-cmd --permanent --get-zones 2>/dev/null | tr ' ' '\n') && zone_exists=1
     [[ $zone_exists -eq 1 ]] && script+="firewall-cmd --permanent --delete-zone=${AUDIT_ZONE}"$'\n'
     script+="firewall-cmd --permanent --new-zone=${AUDIT_ZONE}"$'\n'
     script+="firewall-cmd --permanent --zone=${AUDIT_ZONE} --set-description='Home gaming/dev desktop: only what you chose in bazzite-sec-audit'"$'\n'
@@ -521,7 +522,9 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
 
 # ====================== LISTENING SERVICES ======================
 # _listeners — "proto<TAB>address<TAB>port<TAB>process<TAB>pid" for every
-# socket listening on a non-loopback address (DHCP client ports excluded).
+# socket listening on a non-loopback address (DHCP client ports excluded):
+# one line per protocol, port and program (two programs on one port are
+# two lines).
 _listeners() {
     _have ss || return 0
     ss -H -tulpn 2>/dev/null | awk '
@@ -540,7 +543,7 @@ _listeners() {
             }
             gsub(/[^A-Za-z0-9._@:+-]/, "?", proc)
             print proto "\t" host "\t" port "\t" proc "\t" pid
-        }' | sort -u -t$'\t' -k1,1 -k3,3n || true
+        }' | sort -u -t$'\t' -k1,1 -k3,3n -k4,4 || true
 }
 
 # _media_proc PROCESS — the media server (jellyfin, plex, emby, navidrome or
@@ -583,13 +586,73 @@ _ctr_forwarder() {
     return 1
 }
 
-# _media_on_port PORT PROTO — the media server found on this PC (see
-# _media_servers) that serves on PORT/PROTO; status 1 for none.
-_media_on_port() {
-    local key why
-    while IFS=$'\t' read -r key why; do
-        [[ -n "$key" ]] || continue
+# _media_found KEY — the media server KEY was found on this PC (see
+# _media_servers).
+_media_found() {
+    local key
+    while IFS=$'\t' read -r key _; do [[ "$key" == "$1" ]] && return 0; done < <(_media_servers)
+    return 1
+}
+
+# _media_found_ports — the ports of every media server found on this PC,
+# space-separated ("" when none was found).
+_media_found_ports() {
+    local key out=""
+    while IFS=$'\t' read -r key _; do
+        [[ -n "$key" ]] && out+=" $(_media_ports "$key" | tr '\n' ' ')"
+    done < <(_media_servers)
+    printf '%s' "${out# }"
+}
+
+# _ctr_media_for_port PORT PROTO — the media server found running in a
+# container on this PC (see _media_servers) whose ports include PORT/PROTO;
+# status 1 for none. Only for a container's forwarded port: a server found
+# as a service or a Flatpak is matched by its own process instead.
+_ctr_media_for_port() {
+    local key why how
+    while IFS=$'\t' read -r key why how; do
+        [[ -n "$key" && " $how " == *" ctr "* ]] || continue
         _ports_cover "$(_media_ports "$key" | tr '\n' ' ')" "$1" "$2" && { echo "$key"; return 0; }
+    done < <(_media_servers)
+    return 1
+}
+
+# _pid_in_media PID HOW... — the process belongs to a media server the way
+# it was found (see _media_servers): its control group is the server's
+# service ("unit:NAME"), its Flatpak app's ("flatpak:APP") or a container's
+# ("ctr"). A program's name alone says nothing: any program can be called
+# "jellyfin".
+_pid_in_media() {
+    local pid="$1" h c prev=""
+    shift
+    [[ "$pid" =~ ^[0-9]+$ && $# -gt 0 ]] || return 1
+    while IFS= read -r c; do
+        [[ -n "$c" ]] || continue
+        for h in "$@"; do
+            case "$h" in
+                unit:*) [[ "$c" == "${h#unit:}" ]] && return 0 ;;
+                flatpak:*) [[ "$c" =~ ^app-flatpak-(.+)-[0-9]+\.scope$ && "${BASH_REMATCH[1]}" == "${h#flatpak:}" ]] && return 0 ;;
+                ctr)
+                    [[ "$c" =~ ^(docker|libpod)-[0-9a-f]{12,}\.scope$ ]] && return 0
+                    [[ "$prev" == docker && "$c" =~ ^[0-9a-f]{12,}$ ]] && return 0 ;;
+            esac
+        done
+        prev="$c"
+    done < <(tr ':/' '\n\n' 2>/dev/null < "$(_r "/proc/${pid}/cgroup")" || true)
+    return 1
+}
+
+# _media_server_of PROCESS PID — the media server found on this PC (see
+# _media_servers) that this process is: its name is the server's
+# (_media_proc) and it runs in that server's service, Flatpak or container.
+# Status 1 for anything else.
+_media_server_of() {
+    local k key why how
+    k=$(_media_proc "$1") || return 1
+    while IFS=$'\t' read -r key why how; do
+        [[ "$key" == "$k" ]] || continue
+        # shellcheck disable=SC2086
+        _pid_in_media "$2" $how && { echo "$k"; return 0; }
     done < <(_media_servers)
     return 1
 }
@@ -597,10 +660,10 @@ _media_on_port() {
 # _proc_owner PID — the account a process runs as.
 _proc_owner() { stat -c %U "/proc/$1" 2>/dev/null; }
 
-# _listener_known PROCESS PORT [PROTO] — print a friendly name for expected
-# desktop services (status 1 for anything else).
+# _listener_known PROCESS PORT [PROTO [PID]] — print a friendly name for
+# expected desktop services (status 1 for anything else).
 _listener_known() {
-    local p="$1" port="$2" proto="${3:-}" k
+    local p="$1" port="$2" proto="${3:-}" pid="${4:-}" k
     # Browsers, Electron apps (Discord, VS Code, Spotify) and Chromecast
     # support listen for mDNS answers; the mdns firewall service covers it.
     if [[ "$proto" == "udp" && "$port" == "5353" ]]; then
@@ -608,9 +671,10 @@ _listener_known() {
         return 0
     fi
     # A media server is there for other devices when this PC is one: its
-    # own ports are expected, other ports it opens are not.
-    if k=$(_media_proc "$p"); then
-        if [[ "${USE_MEDIA:-0}" -eq 1 ]] && _ports_cover "$(_media_ports "$k" | tr '\n' ' ')" "$port" "$proto"; then
+    # own ports are expected, other ports it opens are not. Only a server
+    # found on this PC, run by its own service, Flatpak or container.
+    if _media_proc "$p" > /dev/null; then
+        if [[ "${USE_MEDIA:-0}" -eq 1 ]] && k=$(_media_server_of "$p" "$pid") && _ports_cover "$(_media_ports "$k" | tr '\n' ' ')" "$port" "$proto"; then
             echo "$(_media_name "$k") media server"
             return 0
         fi
@@ -748,23 +812,16 @@ _fw_port_entry() {
 }
 
 # _fw_rich_accepts ZONE PORT PROTO — an accept rich rule of ZONE lets
-# PORT/PROTO in (from some or all sources). A rule that names no port and
-# no service accepts every port; it counts as covering.
+# PORT/PROTO in (from some or all sources). A rule that names no port,
+# service or protocol accepts every port; it counts as covering.
 _fw_rich_accepts() {
-    local z="$1" port="$2" proto="$3" rule rp rproto svc
+    local z="$1" port="$2" proto="$3" rule bare
     while IFS= read -r rule; do
         # The action word, read outside quoted values (a log prefix may say
         # "accept").
-        [[ " $(sed -E 's/"[^"]*"/""/g' <<< "$rule") " =~ \ accept(\ |$) ]] || continue
-        if [[ "$rule" =~ port\ port=\"([0-9-]+)\"\ protocol=\"([a-z]+)\" ]]; then
-            rp="${BASH_REMATCH[1]}"; rproto="${BASH_REMATCH[2]}"
-            _ports_cover "${rp}/${rproto}" "$port" "$proto" && return 0
-        elif [[ "$rule" =~ service\ name=\"([A-Za-z0-9_.-]+)\" ]]; then
-            svc="${BASH_REMATCH[1]}"
-            _ports_cover "$(_fw_service_ports "$svc")" "$port" "$proto" && return 0
-        else
-            return 0
-        fi
+        bare=$(sed -E 's/"[^"]*"/""/g' <<< "$rule")
+        [[ " $bare " =~ \ accept(\ |$) ]] || continue
+        _fw_rule_hits "$rule" "$port" "$proto" "$bare" && return 0
     done < <(awk '
         { line = $0; sub(/^[ \t]+/, "", line) }
         /^\t/ { if (in_rich && line != "") print line; next }
@@ -797,18 +854,25 @@ _fw_zone_allows() {
     return 1
 }
 
-# _fw_rule_hits RULE PORT PROTO — the rich rule is about PORT/PROTO: it
-# names it (port, or a service that has it), its protocol, or no port,
-# service or protocol at all (then it is about every port).
+# _fw_rule_hits RULE PORT PROTO [BARE] — the rich rule is about PORT/PROTO:
+# it names it (port, or a service that has it), its protocol, or no port,
+# service or protocol at all (then it is about every port). The element is
+# read outside quoted values (BARE, the rule with them emptied: a log
+# prefix may name one), and "source-port" or "forward-port" is not "port".
 _fw_rule_hits() {
-    local r="$1" port="$2" proto="$3"
-    if [[ "$r" =~ port\ port=\"([0-9]+(-[0-9]+)?)\"\ protocol=\"([a-z]+)\" ]]; then
+    local r="$1" port="$2" proto="$3" bare="${4:-}"
+    [[ -n "$bare" ]] || bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
+    bare=" ${bare} "
+    if [[ "$bare" == *' port port="" protocol=""'* ]]; then
+        [[ " $r" =~ \ port\ port=\"([0-9]+(-[0-9]+)?)\"\ protocol=\"([a-z]+)\" ]] || return 1
         _ports_cover "${BASH_REMATCH[1]}/${BASH_REMATCH[3]}" "$port" "$proto"
-    elif [[ "$r" =~ service\ name=\"([A-Za-z0-9_.-]+)\" ]]; then
+    elif [[ "$bare" == *' service name=""'* ]]; then
+        [[ " $r" =~ \ service\ name=\"([A-Za-z0-9_.-]+)\" ]] || return 1
         _ports_cover "$(_fw_service_ports "${BASH_REMATCH[1]}")" "$port" "$proto"
-    elif [[ "$r" =~ protocol\ value=\"([a-z]+)\" ]]; then
+    elif [[ "$bare" == *' protocol value=""'* ]]; then
+        [[ " $r" =~ \ protocol\ value=\"([a-z]+)\" ]] || return 1
         [[ "${BASH_REMATCH[1]}" == "$proto" ]]
-    elif [[ "$r" =~ (icmp-block|icmp-type|masquerade|forward-port|source-port|tcp-mss-clamp) ]]; then
+    elif [[ "$bare" =~ \ (icmp-block|icmp-type|masquerade|forward-port|source-port|tcp-mss-clamp)[\ =] ]]; then
         return 1
     else
         return 0
@@ -826,11 +890,12 @@ _FV_ACT=""; _FV_WHO=""
 _fw_rule_eval() {
     local r="$1" bare
     _FV_ACT=""; _FV_WHO=""
-    _fw_rule_hits "$r" "$2" "$3" || return 1
     bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
+    _fw_rule_hits "$r" "$2" "$3" "$bare" || return 1
     [[ " $bare " =~ \ (accept|reject|drop)(\ |$) ]] || return 1
     _FV_ACT="${BASH_REMATCH[1]}"
-    if [[ "$r" =~ source\ (not\ )?(address|ipset|mac)=\"([^\"]*)\" ]]; then
+    # firewalld writes an inverted source as "source NOT address=...".
+    if [[ "$r" =~ source\ ([Nn][Oo][Tt]\ )?(address|ipset|mac)=\"([^\"]*)\" ]]; then
         case "${BASH_REMATCH[2]}" in address) _FV_WHO="${BASH_REMATCH[3]}" ;; *) _FV_WHO="${BASH_REMATCH[2]}:${BASH_REMATCH[3]}" ;; esac
         [[ -n "${BASH_REMATCH[1]}" ]] && _FV_WHO="not:${_FV_WHO}"
     elif [[ "$bare" == *" destination "* ]]; then _FV_WHO="destination"
@@ -1068,12 +1133,21 @@ _reject_zones() {
 
 # _rejectable_in_zone ZONE PORT PROTO — ZONE lets PORT/PROTO in through a
 # range of ports or a whole protocol (a reject rule can block it there).
-# Not when the zone does not let it in (blocked already, by an earlier fix).
+# Not when the zone does not let it in (blocked already, by an earlier fix),
+# nor when a rule with a negative priority accepts it from everyone:
+# firewalld checks that rule before the reject (at priority -1 or 0), so
+# the reject would change nothing.
 _rejectable_in_zone() {
-    local z="$1" port="$2" proto="$3" e p hit=0
+    local z="$1" port="$2" proto="$3" e p r hit=0
     [[ "$z" =~ ^[A-Za-z0-9_-]+$ && "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
     _fw_zone_load "$z"
     [[ "$(_fw_port_verdict "$z" "$port" "$proto")" == open ]] || return 1
+    while IFS= read -r r; do
+        [[ -n "$r" ]] || continue
+        (( $(_rule_priority "$r") < 0 )) || continue
+        _fw_rule_eval "$r" "$port" "$proto" || continue
+        [[ "$_FV_ACT" == accept && -z "$_FV_WHO" ]] && return 1
+    done < <(_fw_rich_rules "$z")
     for e in $(_fw_zone_field "$z" ports); do
         [[ "$e" =~ ^([0-9]+)-([0-9]+)/ ]] && (( BASH_REMATCH[2] > BASH_REMATCH[1] )) || continue
         _ports_cover "$e" "$port" "$proto" && { hit=1; break; }
@@ -1096,30 +1170,32 @@ _rule_priority() {
 }
 
 # _fw_limited_accepts ZONE PORT PROTO — ZONE's accept rules for PORT/PROTO
-# that only some sources get and that firewalld checks after a plain reject
-# rule (their priority is 0 or more), with what keeps those sources' access
-# when the port is blocked: "WHO<TAB>RULE" per line, RULE being the same
-# source and family for this port and protocol alone, at priority -2. Only
-# rules that name the port (a port, a service or a protocol that covers it)
-# and are limited to a real source - an address or network, an ipset or a
-# MAC address - count: a rule for every port would, copied, open every
-# port to it, and one limited only to a family, a destination or "not ..."
-# is not an allowance of some sources.
+# that only some sources get and that firewalld does not check before the
+# reject rule at priority -1 (their priority is -1 or more), with what keeps
+# those sources' access when the port is blocked: "WHO<TAB>RULE" per line,
+# RULE being the same source, family and destination for this port and
+# protocol alone, at priority -2. A rule for every port (no port, service
+# or protocol: "source address=... accept") counts too; its copy is for
+# this port alone. Only rules limited to a real source - an address or
+# network, an ipset or a MAC address - count: one limited only to a family,
+# a destination or "not ..." is not an allowance of some sources.
 _fw_limited_accepts() {
-    local r pr fam src
+    local r pr fam src dst
     while IFS= read -r r; do
         [[ -n "$r" ]] || continue
         pr=$(_rule_priority "$r")
-        (( pr >= 0 )) || continue
-        [[ "$r" =~ (port\ port=|service\ name=|protocol\ value=) ]] || continue
+        (( pr >= -1 )) || continue
         _fw_rule_eval "$r" "$2" "$3" || continue
         [[ "$_FV_ACT" == accept && -n "$_FV_WHO" ]] || continue
         case "$_FV_WHO" in not:*|destination|IPv4|IPv6) continue ;; esac
         [[ "$r" =~ source\ (address|ipset|mac)=\"([^\"]*)\" ]] || continue
         src="${BASH_REMATCH[1]}=\"${BASH_REMATCH[2]}\""
         fam=""; [[ "$r" =~ family=\"(ipv4|ipv6)\" ]] && fam="${BASH_REMATCH[1]}"
-        printf '%s\trule priority="-2" %ssource %s port port="%s" protocol="%s" accept\n' \
-            "$_FV_WHO" "${fam:+family=\"${fam}\" }" "$src" "$2" "$3"
+        dst=""
+        [[ "$r" =~ destination\ ([Nn][Oo][Tt]\ )?(address|ipset)=\"([^\"]*)\" ]] \
+            && dst="destination ${BASH_REMATCH[1]}${BASH_REMATCH[2]}=\"${BASH_REMATCH[3]}\" "
+        printf '%s\trule priority="-2" %ssource %s %sport port="%s" protocol="%s" accept\n' \
+            "$_FV_WHO" "${fam:+family=\"${fam}\" }" "$src" "$dst" "$2" "$3"
     done < <(_fw_rich_rules "$1")
     return 0
 }
@@ -1133,27 +1209,6 @@ _rule_at_priority() {
     else
         printf 'rule priority="%s"%s' "$2" "${1#rule}"
     fi
-}
-
-# _closable_entries PROTO ADDRESS PORT — the "zone|port/proto" entries that
-# let other devices reach this socket. Status 1 when removing them would
-# not block it (see _fw_open_besides; wide ranges are the firewall zone
-# finding's to fix).
-_closable_entries() {
-    local proto="$1" addr="$2" port="$3" z e
-    local -a out=() mine=()
-    _fw_running || return 1
-    while IFS= read -r z; do
-        [[ -n "$z" ]] || continue
-        _fw_zone_load "$z"
-        [[ "$(_fw_port_verdict "$z" "$port" "$proto")" == open ]] || continue
-        mine=()
-        e=$(_closable_in_zone "$z" "$port" "$proto") || return 1
-        mapfile -t mine <<< "$e"
-        out+=("${mine[@]}")
-    done < <(_listener_zones "$addr")
-    [[ ${#out[@]} -gt 0 ]] || return 1
-    printf '%s\n' "${out[@]}"
 }
 
 # _closable_in_zone ZONE PORT PROTO — the "zone|port/proto" entries of ZONE
@@ -1220,7 +1275,7 @@ check_listening_services() {
     local proto addr port proc pid label entries what pkey reach nlan=0 m k
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=()
     local -A media=() media_root=()
-    # Looked up once here; _media_on_port reads it in subshells.
+    # Looked up once here; _media_server_of reads it in subshells.
     _media_servers > /dev/null
     local llmnr=0
     local -A seen=() close_seen=()
@@ -1233,17 +1288,18 @@ check_listening_services() {
             llmnr=1
             continue
         fi
-        # A media server's own process, or a container's published port on
-        # the ports of a media server found here (Jellyfin in Podman, ...).
+        # A media server found here, by its own process (in its service,
+        # Flatpak or container), or a container's published port on the
+        # ports of a media server found in a container (Jellyfin in Podman).
         m=""
-        if k=$(_media_proc "$proc"); then
+        if k=$(_media_server_of "$proc" "$pid"); then
             m=$(_media_name "$k")
             [[ -n "$pid" && "$(_proc_owner "$pid")" == root ]] && media_root["$m"]=1
-        elif _ctr_forwarder "$proc" && k=$(_media_on_port "$port" "$proto"); then
+        elif _ctr_forwarder "$proc" && k=$(_ctr_media_for_port "$port" "$proto"); then
             m=$(_media_name "$k")
         fi
         [[ -n "$m" ]] && media["$m"]=1
-        if label=$(_listener_known "$proc" "$port" "$proto"); then
+        if label=$(_listener_known "$proc" "$port" "$proto" "$pid"); then
             [[ -n "$m" ]] && _ctr_forwarder "$proc" && label+=" - ${m} media server"
             known+=("${port}/${proto} ${label}")
             continue
@@ -1330,6 +1386,10 @@ check_listening_services() {
 
     [[ ${#known[@]} -gt 0 ]] && check_note "Expected: $(_join ', ' "${known[@]}")"
     [[ ${#limited[@]} -gt 0 ]] && check_note "Limited by your firewall rules: $(_join ', ' "${limited[@]}")"
+    # Saved answers from before the media use: it stays off until chosen.
+    if [[ "${USE_MEDIA:-0}" -eq 0 && "${MEDIA_UNASKED:-0}" -eq 1 && -n "$(_media_servers)" ]]; then
+        check_note "A media server is set up here ($(_media_servers | cut -f2 | paste -sd';' - | sed 's/;/; /g')). Your saved answers are from before the \"Media server\" use, so it is off: turn it on in the setup (or --use media) if this PC serves media to other devices."
+    fi
     if [[ ${#media[@]} -gt 0 ]]; then
         local mnames root_note=""
         mnames=$(printf '%s\n' "${!media[@]}" | sort | paste -sd, - | sed 's/,/, /g')
@@ -1385,7 +1445,7 @@ then firewall-cmd --reload (see also the firewall finding)." \
         mapfile -t aff < <(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${cports[@]}"
                            _ports_affects "~" "The fix does not close this port; only the manual steps would." "${manual[@]}")
         finding_affects "${aff[@]}"
-        # Kept on purpose covers these ports (a subset of kept ones): a new
+        # Expected covers these ports (a subset of the Expected ones): a new
         # port counts again.
         finding_keep_key "${ekeys[@]}"
     fi
@@ -1449,7 +1509,9 @@ _port_typical() {
         2456|2457) echo "usually a Valheim server" ;; 27015|27016) echo "usually a Steam game server" ;;
         8096|8920) echo "usually Jellyfin or Emby" ;; 7359) echo "usually Jellyfin or Emby discovery" ;;
         32400|32469) echo "usually Plex" ;; 32410|32411|32412|32413|32414) echo "usually Plex discovery" ;;
-        4533) echo "usually Navidrome" ;; 8200) echo "usually MiniDLNA" ;; 22) echo "SSH" ;;
+        4533) echo "usually Navidrome" ;; 22) echo "SSH" ;;
+        # Vault and Duplicati use 8200 too: MiniDLNA only when it is here.
+        8200) if _media_found minidlna; then echo "MiniDLNA (found on this PC)"; else echo "MiniDLNA's default port, also used by Vault and Duplicati"; fi ;;
     esac
 }
 

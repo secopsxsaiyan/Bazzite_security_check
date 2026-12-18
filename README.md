@@ -176,7 +176,13 @@ first and runs only when you confirm it, as every fix does:
    than `clamscan` (that loads all the definitions again for every scan). The
    fix turns on clamd's socket in `/etc/clamd.d/scan.conf` (only the first of
    its two `#LocalSocket` lines), adds `NotifyClamd` to `/etc/freshclam.conf`
-   so clamd loads new definitions at once, and starts `clamd@scan.service`.
+   so clamd loads new definitions at once, and turns on and starts
+   `clamd@scan.service`. clamd counts as set up only when the service is
+   turned on (`systemctl is-enabled`), so that it starts again after a
+   restart: one that only runs now is offered the fix to turn it on. Its
+   undo puts the `#` back in front of that one `LocalSocket` line only and
+   takes out only the `NotifyClamd` lines it added, so later changes to
+   those files (by ClamUI or by you) stay.
    It is offered only once the definitions are there: clamd does not start
    without them. clamd keeps the definitions in memory, about 1 GB. On Fedora the
    socket is in a folder only the group `virusgroup` may open; when your
@@ -200,7 +206,10 @@ first and runs only when you confirm it, as every fix does:
    (fingerprint `0372 73A5 18BE 90BA 6EA2 7B3C DEF2 A3E4 73DE 1E26`; the key
    comes with Security Check in `lib/keys/`) and the file matches the
    release's checksum. Anything else stops the fix and nothing is layered.
-   An expired or revoked signature or key is refused too. A helper older
+   An expired or revoked signature or key is refused too: before anything
+   is downloaded, the fix checks that the key file's fingerprint is the
+   pinned one and that the key has not expired or been revoked, and says
+   so plainly when it has (the check then does not offer the fix). A helper older
    than ClamUI is offered an update only when it was layered from a file,
    as this fix does; any other older helper (from a package repository, for
    example) is only named in the check's notes. A newer one is never
@@ -216,12 +225,25 @@ files) and [InterServer](https://sigs.interserver.net/) (known malware
 files). They are off unless you turn them on, because they are not ClamAV's
 and their terms are informal: Sanesecurity's lists are donation-ware without
 a formal licence, and InterServer publishes no licence. They also give more
-false alarms than ClamAV's own. When the setting is on, the deep check offers
-to add them to `/etc/freshclam.conf` as one marked block (`# Added by
-Security Check (extra signatures)` … `# End of the extra signatures added by
-Security Check`); sources you listed yourself are left as they are. To turn
-them off, untick the setting and run the deep check again: it offers to take
-the block out and delete their files.
+false alarms than ClamAV's own.
+
+They are not signature-verified. ClamAV's own definitions are signed and
+freshclam checks them; these lists are plain files, and freshclam does not
+check where they come from. Sanesecurity's come from its mirror
+`mirror.seichter.de`, InterServer's from `sigs.interserver.net`, and both
+servers are trusted as they are. That includes Sanesecurity's ignore list
+`sigwhitelist.ign2`, which can switch detections off: whoever controls the
+mirror could use it to hide a file from ClamAV.
+
+When the setting is on, the deep check offers to add them to
+`/etc/freshclam.conf` as one marked block (`# Added by Security Check (extra
+signatures)` … `# End of the extra signatures added by Security Check`);
+sources you listed yourself are left as they are. When the block is there
+but differs from what this version writes (changed by hand, or by an older
+version), the deep check says so and offers to write only the block again.
+To turn them off, untick the setting and run the deep check again: it offers
+to take the block out and delete their files, and a running clamd reloads
+so that it drops them too.
 
 Lists that need a sign-up and a key of your own are never added, because the
 key is personal. When neither URLhaus nor SecuriteInfo is in

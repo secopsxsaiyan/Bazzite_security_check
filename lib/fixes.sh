@@ -592,10 +592,10 @@ _recheck() {
             if [[ -n "${F_KEYX[$i]:-}" ]]; then
                 exp=$(_kept_expected_of "$i")
                 IFS=, read -ra its <<< "${F_KEYX[$i]}"
-                for p in "${its[@]}"; do _csv_has "$exp" "$p" || left+="${left:+, }${p}"; done
+                for p in "${its[@]}"; do _csv_has "$exp" "$p" || left+="${left:+, }$(_item_text "$p")"; done
             fi
             printf '%s\t%s%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_TITLE[$i]//$'\n'/ }" \
-                "$([[ -n $left ]] && printf ' (still: %s%s)' "$left" "$([[ -n $exp ]] && printf '; Expected: %s' "${exp//,/, }")")"
+                "$([[ -n $left ]] && printf ' (still: %s%s)' "$left" "$([[ -n $exp ]] && printf '; Expected: %s' "$(_items_text "$exp")")")"
         done
     )
 }

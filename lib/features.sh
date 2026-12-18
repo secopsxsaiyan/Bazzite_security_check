@@ -221,7 +221,7 @@ _affects_in_use() {
 
 # _affects_maybe_in_use I — finding I's fix stops a feature this PC uses or
 # may use (it cannot be told, as with Steam's Remote Play): such a problem
-# can be kept on purpose, though its fix is not unticked.
+# can be marked Expected, though its fix is not unticked.
 _affects_maybe_in_use() {
     local a st
     while IFS= read -r a; do
@@ -333,14 +333,34 @@ _ports_affects() {
         elif (( n == 5353 ));                then key=discovery
         elif (( n == 3389 || n == 7070 || (n >= 21115 && n <= 21119) )); then key=remote_desktop   # RDP, AnyDesk, RustDesk
         # Jellyfin and Emby (web, HTTPS, discovery), Plex (web, DLNA, GDM
-        # discovery), Navidrome, MiniDLNA, and DLNA discovery (SSDP, 1900).
+        # discovery), Navidrome, MiniDLNA, and DLNA discovery (SSDP, 1900):
+        # only the ports of a media server found on this PC (8200 is also
+        # Vault's and Duplicati's, 8096 any program's).
         elif (( n == 8096 || n == 8920 || n == 7359 || n == 32400 || n == 32469 || (n >= 32410 && n <= 32414) \
-                || n == 4533 || n == 8200 || n == 1900 )); then key=media
+                || n == 4533 || n == 8200 || n == 1900 )); then
+            [[ "$p" == */* ]] && declare -F _media_found_ports > /dev/null \
+                && _ports_cover "$(_media_found_ports)" "$n" "${p#*/}" && key=media
         elif (( n == 25565 || n == 19132 || n == 2456 || n == 2457 || n == 7777 || n == 27015 || n == 27016 )); then key=game_server
         fi
         [[ -n "$key" && -z "${seen[$key]:-}" ]] || continue
         seen["$key"]=1
         printf '%s%s|%s\n' "$key" "$m" "$s"
+    done
+}
+
+# _system_owned_file PATH — PATH is a file that only root can have put
+# there: it and every folder above it belong to root and cannot be written
+# by its group or others (a link anywhere on the way does not count). A
+# SUID file like that looks like part of the system and starts ticked.
+_system_owned_file() {
+    local p="$1" st
+    [[ "$p" == /* && "$p" != *//* && "$p" != */ && -f "$p" && ! -L "$p" ]] || return 1
+    while :; do
+        st=$(stat -c '%u %a %F' -- "$p" 2>/dev/null) || return 1
+        [[ "$st" =~ ^0\ ([0-7]+)\ (regular\ (empty\ )?file|directory)$ ]] || return 1
+        (( 8#${BASH_REMATCH[1]} & 8#022 )) && return 1
+        [[ "$p" == / ]] && return 0
+        p="${p%/*}"; p="${p:-/}"
     done
 }
 
@@ -398,12 +418,52 @@ _finding_key_legacy() {
     sed -E 's/[0-9]+/#/g' <<< "$t"
 }
 
-# _item_key TEXT — TEXT as one item of an entry: no tab, line break, comma
-# or bracket (they separate entries, fields and items).
+# _item_key TEXT — TEXT as one item of an entry: "%", the separators of
+# entries, fields and items (comma, brackets) and every control character
+# (tab, line break, 0x1f, ...) are written as %XX, so two items never get
+# the same key and the file stays one entry per line.
 _item_key() {
-    local t="${1//[$'\t\r\n']/ }"
+    local t="$1" out="" c i
+    if [[ "$t" != *[%,\[\][:cntrl:]]* ]]; then printf '%s' "$t"; return 0; fi
+    for (( i = 0; i < ${#t}; i++ )); do
+        c="${t:i:1}"
+        case "$c" in
+            %|,|\[|\]|[[:cntrl:]]) printf -v c '%%%02X' "'$c" ;;
+        esac
+        out+="$c"
+    done
+    printf '%s' "$out"
+}
+
+# _item_text KEY — the text of an item key (%XX decoded), to show it.
+_item_text() {
+    local k="$1"
+    [[ "$k" == *%[0-9A-F][0-9A-F]* ]] || { printf '%s' "$k"; return 0; }
+    k="${k//\\/\\\\}"
+    printf '%b' "${k//%/\\x}" | tr -d '\000-\010\016-\037\177' | tr '\t\r\n\013\014' '     '
+}
+
+# _item_key_old KEY — the key earlier versions wrote for the same text
+# (tab and line breaks as spaces, "," as ";", brackets as parentheses):
+# entries saved by them are carried over (_kept_migrate).
+_item_key_old() {
+    local t
+    [[ "$1" == *%* ]] || { printf '%s' "$1"; return 0; }
+    t=$(k="${1//\\/\\\\}"; printf '%b.' "${k//%/\\x}")
+    t="${t%.}"
+    t="${t//[$'\t\r\n']/ }"
     t="${t//,/;}"; t="${t//\[/(}"; t="${t//\]/)}"
     printf '%s' "$t"
+}
+
+# _items_text LIST — the items of a comma-separated list of item keys, as
+# text: "a, b".
+_items_text() {
+    local -a _it=()
+    local _p _o=""
+    IFS=, read -ra _it <<< "$1"
+    for _p in "${_it[@]}"; do [[ -n "$_p" ]] && _o+="${_o:+, }$(_item_text "$_p")"; done
+    printf '%s' "$_o"
 }
 
 # _kept_base I — finding I's entry key without items: CHECK<TAB>KEY.
@@ -598,8 +658,8 @@ _kept_changed_text() {
     if [[ -n "${F_KEYX[$1]:-}" ]]; then
         [[ "$items" == - ]] && items=""
         IFS=, read -ra cur <<< "${F_KEYX[$1]}"
-        for p in "${cur[@]}"; do _csv_has "$items" "$p" || new+=("$p"); done
-        [[ ${#new[@]} -gt 0 ]] && out+="${out:+ }new: $(_join ', ' "${new[@]}")$([[ -n $items ]] && printf ' (Expected: %s)' "${items//,/, }")."
+        for p in "${cur[@]}"; do _csv_has "$items" "$p" || new+=("$(_item_text "$p")"); done
+        [[ ${#new[@]} -gt 0 ]] && out+="${out:+ }new: $(_join ', ' "${new[@]}")$([[ -n $items ]] && printf ' (Expected: %s)' "$(_items_text "$items")")."
     fi
     [[ -n "$out" ]] || out="it no longer matches what was marked."
     [[ "$d" != - ]] && d=" on ${d}" || d=""
@@ -613,7 +673,8 @@ _KEPT_MIGRATE=1     # 0 in a re-check: never write the file there
 # infected files, ...) becomes an entry of the items it has in this run;
 # an item that is now named with more ("8080/tcp" for a port that is now
 # "8080/tcp /usr/bin/node", with its program) becomes the items of this run
-# that start with it;
+# that start with it; an item written the old way (";" for ",", "(" for
+# "[", spaces for tabs: _item_key_old) becomes this run's item it stands for;
 # an entry under the old key, where every number was "#" ('player#'), moves
 # to the problem's key now ('player1') when exactly one problem of this
 # run has that old key. Saved at once; nothing else changes.
@@ -657,9 +718,16 @@ _kept_migrate() {
         n2=""; changed=0
         for p in "${olds[@]}"; do
             [[ -n "$p" ]] || continue
-            if [[ "$p" != *" "* ]] && ! _csv_has "${cur[$base]#,}" "$p"; then
+            if ! _csv_has "${cur[$base]#,}" "$p"; then
                 local hit=""
-                for q in "${curs[@]}"; do [[ "${q:0:$(( ${#p} + 1 ))}" == "$p " ]] && hit+=",${q}"; done
+                # An item an earlier version wrote with ";" for "," (and so
+                # on): this run's item with the same text.
+                for q in "${curs[@]}"; do
+                    [[ "$q" == *%* && "$(_item_key_old "$q")" == "$p" ]] && hit+=",${q}"
+                done
+                if [[ -z "$hit" && "$p" != *" "* ]]; then
+                    for q in "${curs[@]}"; do [[ "${q:0:$(( ${#p} + 1 ))}" == "$p " ]] && hit+=",${q}"; done
+                fi
                 if [[ -n "$hit" ]]; then n2+="$hit"; changed=1; continue; fi
             fi
             n2+=",${p}"
@@ -882,11 +950,14 @@ _kept_changed() {
 # Expected earlier.
 _expected_item_saved() {
     [[ "$1" =~ ^[0-9]+$ && -n "${F_CHECK[$1]:-}" ]] || return 1
-    local base k
+    local base k ik
     base="$(_kept_base "$1")${_XP_LIST:+ (${_XP_LIST})}"
+    ik=$(_item_key "$2")
     for k in "${!KEPT[@]}"; do
         [[ "$k" == "$base ["*"]" ]] || continue
-        _csv_has "$(_entry_items "$k")" "$(_item_key "$2")" && return 0
+        _csv_has "$(_entry_items "$k")" "$ik" && return 0
+        # Saved by an earlier version, the old way.
+        [[ "$ik" == *%* ]] && _csv_has "$(_entry_items "$k")" "$(_item_key_old "$ik")" && return 0
     done
     return 1
 }
@@ -916,7 +987,13 @@ expected_items_save() {
     local -a rows=() old=()
     local -A shown=() want=()
     base="$(_kept_base "$i")${_XP_LIST:+ (${_XP_LIST})}"
-    while IFS= read -r t; do [[ -n "$t" ]] && shown["$(_item_key "$t")"]=1; done <<< "$offered"
+    # An item shown is also shown under the key an earlier version wrote
+    # for it: unticked now, that old entry goes too.
+    while IFS= read -r t; do
+        [[ -n "$t" ]] || continue
+        t=$(_item_key "$t"); shown["$t"]=1
+        [[ "$t" == *%* ]] && shown["$(_item_key_old "$t")"]=1
+    done <<< "$offered"
     for t in "$@"; do [[ -n "$t" ]] && want["$(_item_key "$t")"]=1; done
     for k in "${!KEPT[@]}"; do
         if [[ "$k" != "$base ["*"]" ]]; then rows+=("${k}"$'\t'"${KEPT[$k]}"); continue; fi
@@ -1049,12 +1126,18 @@ manage_expected() {
 declare -ga _XR_ORDER=()            # row ids, in display order
 declare -gA _XR_KEYS=() _XR_TITLE=() _XR_CHECK=() _XR_SINCE=() _XR_ITEMS=() _XR_STATUS=()
 
+_XR_SIG=""                          # what the rows were built from
 # _expected_rows — one row per problem the entries are about (entries of
 # one check and title together), also for entries no finding of this run
 # matches. Built in the calling shell: the answer is checked against it.
+# Built again only when the entries or the findings changed since.
 _expected_rows() {
-    _XR_ORDER=(); _XR_KEYS=(); _XR_TITLE=(); _XR_CHECK=(); _XR_SINCE=(); _XR_ITEMS=(); _XR_STATUS=()
     [[ -n "$KEPT_FILE" ]] || kept_load
+    local sig
+    sig="${KEPT_FILE}|${CHECKS_RAN}|${CHECK_ORDER[*]}"$'\x1e'"${!KEPT[*]}"$'\x1e'"${KEPT[*]}"$'\x1e'"${F_TITLE[*]}"$'\x1e'"${F_STATE[*]}"$'\x1e'"${F_EXP_NOTE[*]}"$'\x1e'"${F_VERIFY[*]}"
+    [[ -n "$_XR_SIG" && "$sig" == "$_XR_SIG" ]] && return 0
+    _XR_SIG="$sig"
+    _XR_ORDER=(); _XR_KEYS=(); _XR_TITLE=(); _XR_CHECK=(); _XR_SINCE=(); _XR_ITEMS=(); _XR_STATUS=()
     local k c base ed ef ev id n=0 i st items
     local -A group=() first=()
     local -a bases=()
@@ -1078,7 +1161,7 @@ _expected_rows() {
             [[ "$k" == *" ["*"]" ]] && items+="${items:+,}$(_entry_items "$k")"
         done <<< "${group[$base]}"
         [[ -n "$items" ]] && items=$(tr ',' '\n' <<< "$items" | grep -v '^$' | sort -u | paste -sd, -)
-        _XR_ITEMS["$id"]="${items//,/, }"
+        _XR_ITEMS["$id"]=$(_items_text "$items")
         st=""
         if (( CHECKS_RAN )); then
             for i in "${!F_CHECK[@]}"; do

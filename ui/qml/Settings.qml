@@ -325,7 +325,7 @@ Item {
                             onToggled: page.extraSigs = checked
                             FocusRing { target: extraBox }
                         }
-                        Hint { text: qsTr("Adds free lists from Sanesecurity and InterServer to ClamAV's own signatures. They find more phishing, scams and known malware files, but have no formal licence (Sanesecurity's are donation-ware) and can give more false alarms. The deep check's fixes set them up, and take them out again when this is off.") }
+                        Hint { text: qsTr("Adds free lists from Sanesecurity (through its mirror mirror.seichter.de) and InterServer (sigs.interserver.net) to ClamAV's own signatures. They find more phishing, scams and known malware files, but have no formal licence (Sanesecurity's are donation-ware) and can give more false alarms. They are not signature-verified: freshclam does not check where they come from, so those two servers are trusted as they are, including Sanesecurity's ignore list sigwhitelist.ign2, which can switch detections off. The deep check's fixes set them up, and take them out again when this is off.") }
                     }
 
                     Kirigami.Separator { Layout.fillWidth: true }

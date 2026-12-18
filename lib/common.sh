@@ -315,7 +315,7 @@ _user_ini_get() {
 
 # _is_admin_user USER — USER may administer this PC (wheel or sudo group).
 _is_admin_user() {
-    id -nG "$1" 2>/dev/null | tr ' ' '\n' | grep -qxE 'wheel|sudo'
+    grep -qxE 'wheel|sudo' < <(id -nG "$1" 2>/dev/null | tr ' ' '\n')
 }
 
 # _mode PATH — octal permission bits of PATH (empty when it does not exist).
@@ -569,7 +569,7 @@ _root_source_encrypted() {
         echo "unknown"
         return 0
     fi
-    if lsblk -s -n -o TYPE -- "$src" 2>/dev/null | grep -qx 'crypt'; then
+    if grep -qx 'crypt' < <(lsblk -s -n -o TYPE -- "$src" 2>/dev/null); then
         echo "yes"
     elif lsblk -s -n -o TYPE -- "$src" >/dev/null 2>&1; then
         echo "no"

@@ -48,7 +48,9 @@ KEYS
             --version=*) version="${1#--version=}"; shift ;;
             --download-only) download_only=1; shift ;;
             -h|--help)
-                sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}" 2>/dev/null \
+                # Piped into bash there is no file: BASH_SOURCE is empty
+                # (and set -u would stop at it), so the short form is said.
+                sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]:-}" 2>/dev/null \
                     || say "get.sh [--install | --download-only | --version X.Y.Z | tool options]"
                 exit 0 ;;
             *) tool_args+=("$1"); shift ;;

@@ -604,7 +604,7 @@ $(_expected_pick_text "is published on this PC only")" "${quads[@]}" || return 1
             # not already as good as root through the docker group): root
             # starts whatever they say now. Say so before it is applied.
             if [[ "$f1" != root ]] \
-               && ! { [[ "$engine" == docker ]] && id -nG "$f1" 2>/dev/null | tr ' ' '\n' | grep -qx docker; }; then
+               && ! { [[ "$engine" == docker ]] && grep -qx docker < <(id -nG "$f1" 2>/dev/null | tr ' ' '\n'); }; then
                 otherfiles+=("${f8} (files of ${f1} in ${f2})")
             fi
         else
@@ -729,7 +729,7 @@ VPN such as Tailscale (ujust enable-tailscale) is the safer way to do that." \
         finding_affects \
             "sunshine!|Streaming from outside your home stops unless you use a VPN such as Tailscale. Streaming at home is not affected."
     fi
-    if ! _user_cat "$u" "$state" | grep -q '"username"'; then
+    if ! grep -q '"username"' < <(_user_cat "$u" "$state"); then
         finding medium "Sunshine has no admin login yet" \
 "Sunshine is running, but no admin user is set. Whoever opens its admin page
 first creates the login and can then pair devices and run commands." \

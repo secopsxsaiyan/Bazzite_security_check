@@ -11,7 +11,9 @@ All notable changes to this project are listed here. The format follows
 ### Added
 
 - Fix, Expected or Ignore for every problem. In the window, *Review problems*
-  (the dashboard's main button, which counts them) and each check's page show three choices per problem. **Expected**
+  (the dashboard's main button, which counts them; also there when no problem
+  has an automatic fix) and each check's page show three choices per problem
+  (a greyed-out Fix says why when pointed at). **Expected**
   means "this is how I want it": the problem no longer lowers the score and is
   not offered as a fix, but it stays in the results, marked Expected. It counts
   again when it gets worse (more severe, or a new port or item), and then says
@@ -26,20 +28,31 @@ All notable changes to this project are listed here. The format follows
 - A port inside a range the firewall zone opens (Fedora's 1025-65535) can now
   be blocked: with a firewall rule for that port alone, now and after a
   restart. Undo removes the rule. Before, such a port had manual steps only.
+  Addresses your own accept rules let in keep access: each such rule (also
+  one for every port, or one at priority -1) is added again for that port
+  before the reject, and undo removes those too. When a rule with a negative
+  priority lets the port in from everyone, a reject would change nothing, so
+  the port has manual steps.
 - A "media server" use (`--use media`, and "Media server" in the wizard) for
   a PC that serves films and music to other devices. It is pre-selected when
   Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a system or user
   service, when the Jellyfin or Emby Flatpak is installed, or when a Docker
   or Podman container is made from their image (the image's own name, so
-  `jellyfin-web` does not count). With it, each server's own ports are
-  expected (only the server's process, not players such as Plexamp or
-  Kodi, and not other ports it opens), the firewall zone fix lists each
-  server found (firewalld's `jellyfin`, `plex` or `minidlna` service when
-  there is one, else the ports) and ticks it, and fixes that would close
-  their ports (1900/udp for DLNA included) start unticked. Without it, a
-  reachable media server is still reported, now named as one, with how to
-  mark it as expected. A container port published on a found server's
-  ports is named too. When a media server listens, a note says to keep it
+  `jellyfin-web` does not count; image names are cut to plain characters
+  and 120 of them before they are shown). With it, each server's own ports
+  are expected (only a server found here, run by its own service, Flatpak
+  or container: a program's name alone does not count; not players such as
+  Plexamp or Kodi, and not other ports it opens), the firewall zone fix
+  lists each server found with the ports it opens (its own ports, not
+  firewalld's `plex` or `jellyfin` services, which open others too) and
+  ticks it, and fixes that would close the ports of a server found here
+  (1900/udp for DLNA included) start unticked. Port 8200 is named MiniDLNA
+  only when MiniDLNA is found (Vault and Duplicati use it too). Without the
+  use, a reachable media server is still reported, now named as one, with
+  how to mark it as expected. A container port published on the ports of a
+  server found in a container is named too. Saved answers from an earlier
+  version do not turn the use on: the wizard offers it ticked, and the
+  check-up notes how to turn it on. When a media server listens, a note says to keep it
   updated, use passwords, leave remote access (Plex Remote Access, router
   port forwarding, UPnP) off unless it is needed, and names a server that
   runs as root.
@@ -52,15 +65,20 @@ All notable changes to this project are listed here. The format follows
   replaces only a copy it placed (a git clone there is moved aside), and
   refuses to run as root. The old copy is renamed aside on the same file
   system and deleted only once the new one is in place; if that fails, it
-  is put back.
+  is put back. `--help` works also when the script is piped into bash.
   `make lint` and the smoke test check that its key equals `release-signers`.
 - ClamUI setup in the deep check. With the ClamUI Flatpak installed, the
   ClamAV packages are layered with `clamd` in one rpm-ostree step; after the
   restart a fix sets up `clamd@scan.service` for ClamUI (turns on only the
   first of the two `#LocalSocket` lines in `/etc/clamd.d/scan.conf`, adds
-  `NotifyClamd` to `/etc/freshclam.conf`, starts clamd only once the virus
-  definitions are there; until then the finding has manual steps only), and
-  another adds the desktop user to `virusgroup` when clamd's socket cannot
+  `NotifyClamd` to `/etc/freshclam.conf`, turns on and starts clamd only
+  once the virus definitions are there; until then the finding has manual
+  steps only). clamd counts as set up only when `clamd@scan.service` is
+  enabled (`systemctl is-enabled`): one that only runs now is offered the
+  fix to turn it on. The fix's undo is line by line: it puts the `#` back
+  in front of that one `LocalSocket` line and takes out only the
+  `NotifyClamd` lines it added, so later changes to those files (by ClamUI
+  or by hand) stay. Another fix adds the desktop user to `virusgroup` when clamd's socket cannot
   be reached (an account in that group already that still cannot reach it
   is reported, without a fix; undo takes the account out of the group only
   when the fix added it). On-access scanning, and why SELinux's
@@ -74,7 +92,10 @@ All notable changes to this project are listed here. The format follows
   ClamUI's pinned signing key, with no expired or revoked signature or key
   (`037273A518BE90BA6EA27B3CDEF2A3E473DE1E26`, shipped in
   `lib/keys/clamui-signing-key.asc`) and the RPM matches the release's
-  SHA256SUMS. A helper older than ClamUI is offered an update only when it
+  SHA256SUMS. Before anything is downloaded, the shipped key file's
+  fingerprint must be the pinned one and the key must not have expired or
+  been revoked; the fix says so plainly when it has, and the check then does
+  not offer it. A helper older than ClamUI is offered an update only when it
   was layered from a file, as the fix does; any other is only named in a
   note (never a downgrade).
 - Settings → Virus scanning → "Extra virus signatures (third-party, free,
@@ -83,7 +104,15 @@ All notable changes to this project are listed here. The format follows
   lists to `/etc/freshclam.conf` as one marked block; when off again, to take
   that block out and delete its files. They are opt-in because they have no
   formal licence (Sanesecurity: donation-ware; InterServer: none published)
-  and give more false alarms. Lists that need a key are never added.
+  and give more false alarms. Sanesecurity's come from its mirror
+  `mirror.seichter.de`. The lists are not signature-verified: freshclam
+  does not check where they come from, so the mirror and
+  `sigs.interserver.net` are trusted as they are, including the ignore list
+  `sigwhitelist.ign2`, which can switch detections off; Settings, the README
+  and the fix say so. A block that differs from what this version writes
+  (edited by hand, or by an older version) is reported, and the fix writes
+  only the block again. When the lists are taken out, a running clamd
+  reloads so it drops them. Lists that need a key are never added.
 - The deep check notes signature lists that need your own key, told apart
   by host in `/etc/freshclam.conf`: with neither URLhaus nor SecuriteInfo
   there and "Extra virus signatures" on in Settings, an info finding with
@@ -124,12 +153,17 @@ All notable changes to this project are listed here. The format follows
   ('player1' is not 'player2'). Ports are Expected with the program on them,
   containers with what they publish, SUID files as the file they were. Ports
   you kept on purpose with an earlier version stay Expected for the program
-  that uses them at the first check-up.
+  that uses them at the first check-up. In the file, "%", commas, brackets
+  and control characters of an item are written as `%XX`, so two items
+  never share a key; items saved the earlier way carry over.
 - Firewall rules are read in the order firewalld applies them (rules with a
   negative priority first, then reject rules, then what the zone allows, then
   the rest): a port blocked by a reject rule is closed, one that a rule lets
   in only from some addresses says so, and a rule with a log, a limit or a
-  positive priority no longer counts as blocking.
+  positive priority no longer counts as blocking. An inverted source is
+  read as firewalld writes it (`source NOT address=...`), and a log prefix
+  or a `source-port` or `forward-port` rule no longer looks like a rule for
+  the port.
 - Zones bound to addresses ("sources", such as Fedora Server's for
   10.0.0.0/8) are taken into account: a port says who can reach it ("from
   10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer')", "only from
@@ -182,10 +216,14 @@ All notable changes to this project are listed here. The format follows
 - A last line without a line break in the kept file was lost, a kept file that
   was not root's was still read, and saving into a folder named `kept`
   reported success.
+- Two programs listening on the same port were reported as one.
+- The Markdown report escapes a finding's check and state line.
 - The window's screen-reader text for rich dialogs (`plain()` in
   `ui/qml/util.mjs`) removes tags until none is left and decodes entities in
   one pass, so `&amp;lt;` stays `&lt;`. CodeQL now scans the QML helpers as
   JavaScript, and this was its finding.
+- Checks that piped a command into `grep -q` could fail at random and report,
+  for example, "No firewall"; they now read the command's output whole.
 
 ## [1.6.0] - 2026-11-21
 

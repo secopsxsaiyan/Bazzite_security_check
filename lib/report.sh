@@ -183,7 +183,7 @@ _write_markdown() {
         [[ -n "$i" && "${F_STATE[$i]}" != "expected" ]] || continue
         sev=$(_sev_label "${F_SEV[$i]}")
         printf '### [%s] %s\n\n' "$sev" "$(_md "${F_TITLE[$i]}")"
-        printf '*%s* · %s\n\n' "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}" "$(_finding_state_label "$i")"
+        printf '*%s* · %s\n\n' "$(_md "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}")" "$(_md "$(_finding_state_label "$i")")"
         [[ -n "${F_NOW[$i]}" ]] && printf -- '- **Now:** %s\n' "$(_md "${F_NOW[$i]}")"
         [[ -n "${F_AFTER[$i]}" ]] && printf -- '- **%s:** %s\n' "$([[ -n ${F_FIX[$i]} ]] && echo "After the fix" || echo "Goal")" "$(_md "${F_AFTER[$i]}")"
         [[ -n "${F_NOW[$i]}${F_AFTER[$i]}" ]] && printf '\n'
@@ -215,7 +215,7 @@ _write_markdown() {
             [[ -n "$i" && "${F_STATE[$i]}" == "expected" ]] || continue
             printf -- '- [%s] %s (%s; %s%s)\n' "$(_sev_label "${F_SEV[$i]}")" "$(_md "${F_TITLE[$i]//$'\n'/ }")" \
                 "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}" "$(_md "$(_finding_state_label "$i")")" \
-                "$([[ -n ${F_EXP_ITEMS[$i]:-} ]] && printf '; Expected: %s' "$(_md "${F_EXP_ITEMS[$i]//,/, }")")"
+                "$([[ -n ${F_EXP_ITEMS[$i]:-} ]] && printf '; Expected: %s' "$(_md "$(_items_text "${F_EXP_ITEMS[$i]}")")")"
         done < <(_sorted_findings)
         printf '\n'
     fi

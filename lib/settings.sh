@@ -8,9 +8,10 @@ readonly APP_REPO="secopsxsaiyan/Bazzite_security_check"
 UI_THEME="system"      # system | light | dark
 UPDATE_CHECK=0         # 1: look for a new release when an interactive run starts
 # 1: the deep check offers to add free third-party signature lists to
-# freshclam.conf (Sanesecurity, InterServer: no formal licence, so only
-# when the user asks for them); 0 and they were added: it offers to take
-# them out. See _clamav_extra_check.
+# freshclam.conf (Sanesecurity through mirror.seichter.de, InterServer: no
+# formal licence and not signature-verified, so only when the user asks for
+# them); 0 and they were added: it offers to take them out. See
+# _clamav_extra_check.
 CLAMAV_EXTRA_SIGS=0
 
 _settings_file() { printf '%s/settings.conf' "$STATE_DIR"; }
@@ -109,11 +110,16 @@ run_settings() {
         extra=0
         ui_yesno "Use extra virus signatures (third-party, free, opt-in)? Now: $([[ $CLAMAV_EXTRA_SIGS -eq 1 ]] && echo on || echo off).
 
-Adds free signature lists from Sanesecurity and InterServer to ClamAV's own
+Adds free signature lists from Sanesecurity (through its mirror
+mirror.seichter.de) and InterServer (sigs.interserver.net) to ClamAV's own
 (set up by the fixes of the deep check). They find more phishing, scams and
 known malware files, but have no formal licence (Sanesecurity's are
-donation-ware) and can give more false alarms. Turned off again, the deep
-check offers to take them out." "Yes" "No" \
+donation-ware) and can give more false alarms.
+
+They are not signature-verified: freshclam does not check where they come
+from, so those two servers are trusted as they are. That includes
+Sanesecurity's ignore list sigwhitelist.ign2, which can switch detections
+off. Turned off again, the deep check offers to take them out." "Yes" "No" \
             "$([[ $CLAMAV_EXTRA_SIGS -eq 1 ]] && echo y || echo n)" && extra=1
         action=save
         ui_yesno "Check for an update now? (Security Check ${SCRIPT_VERSION})" "Check now" "Not now" "n" && action=update

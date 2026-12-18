@@ -587,8 +587,8 @@ echo "== 5. every fix builds valid shell commands"
     run fix_clamav_defs enabled-runtime
     run fix_clamav_custom_off "https://a.example/x.ndb" "http://b.example/p/key123/y.hdb"
     run fix_clamav_install clamav clamav-freshclam clamd
-    run fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav
-    run fix_clamd_setup 1 0 1 masked-runtime 1 /var/lib/clamav
+    run fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav /run/clamd.scan/clamd.sock
+    run fix_clamd_setup 1 0 1 masked-runtime 1 /var/lib/clamav /run/clamd.scan/clamd.sock
     run fix_clamd_setup 0 1 0 enabled 1 /var/lib/clamav
     run fix_clamd_group "$U" virusgroup 0
     run fix_clamui_helper 0.6.2 x86_64
@@ -1031,6 +1031,11 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
     [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64" && "${F_SEV[i]}" == info && "${F_WARN[i]}" == *"needs a reboot|"* \
        && "${F_MANUAL[i]}" == *"VALIDSIG"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "missing-helper-is-offered"
+    # A key that cannot check the helper: the finding stays, without a fix.
+    kf=$(declare -f _clamui_key_problem); _clamui_key_problem() { echo "ClamUI's signing key that comes with Security Check (X) has expired"; }; case_
+    i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
+    [[ $i -ne 99 && -z "${F_FIX[i]}" && "${F_DETAIL[i]}" == *"has expired, so the helper's signature cannot be"* ]] && echo "helper-not-offered-with-a-bad-key"
+    eval "$kf"
     # ... not while it waits for the restart, and not without ClamUI's version.
     RPMOSTREE_JSON='{"deployments":[{"staged":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-1.x86_64"]},{"booted":true}]}'; case_
     [[ "$(fi_ "ClamUI's helper")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"waiting for the restart: clamui-privileged-helper-0.6.2-1.x86_64"* ]] && echo "pending-helper-not-offered"
@@ -1056,7 +1061,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     printf '##\n#Example\n# Path to a local socket file the daemon will listen on.\n#LocalSocket /run/clamd.scan/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$CR/etc/clamd.d/scan.conf"
     case_
     i=$(fi_ "ClamUI cannot use clamd")
-    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav" && "${F_SEV[i]}" == info \
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav /run/clamd.scan/clamd.sock" && "${F_SEV[i]}" == info \
        && "${F_AFTER[i]}" == "LocalSocket /run/clamd.scan/clamd.sock; clamd@scan.service on and running; freshclam tells clamd about new definitions" \
        && "${F_WARN[i]}" == "uses memory|"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" && "$(scans)" -eq 1 ]] && echo "clamd-not-set-up-found"
     # ... while the definitions are missing: the finding, with manual steps only (no fix that would fail).
@@ -1075,6 +1080,15 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
        && "${CHECK_NOTE[check_deep_malware]:-}" == *"On-access scanning (clamav-clamonacc.service) is off"* ]] && echo "clamd-running-notify-offered"
     printf 'NotifyClamd /etc/clamd.d/scan.conf\n' >> "$CR/etc/freshclam.conf"; case_
     [[ "$(fi_ "freshclam does not tell clamd")" -eq 99 && "$(fi_ "ClamUI cannot")" -eq 99 && "$(fi_ "SELinux")" -eq 99 ]] && echo "clamd-all-set"
+    # Running, but not turned on (is-enabled): offered the fix that turns it on; scan.conf untouched.
+    CLAMD_SVC=disabled; case_
+    i=$(fi_ "clamd runs for ClamUI, but does not start with the system")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 0 0 1 disabled 1 /var/lib/clamav" && "$(fi_ "ClamUI cannot use clamd")" -eq 99 \
+       && "${F_MANUAL[i]}" == *"sudo systemctl enable clamd@scan.service"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-running-not-enabled-offered"
+    # ... also when it is on only until the restart.
+    CLAMD_SVC=enabled-runtime; case_
+    [[ "${F_FIX[$(fi_ "clamd runs for ClamUI, but does not start")]:-}" == "fix_clamd_setup 0 0 1 enabled-runtime 1 /var/lib/clamav" ]] && echo "clamd-runtime-only-not-set-up"
+    CLAMD_SVC=enabled
     [[ "${CHECK_NOTE[check_deep_malware]:-}" == *"antivirus_can_scan_system can stay off"* ]] && echo "antivirus-boolean-only-a-note"
     # The desktop user cannot open the socket: its folder belongs to clamd's group.
     # (The folder's group is given by a stub: no group is created on the test machine.)
@@ -1111,7 +1125,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     [[ -z "$s1" && -z "$s2" && "$s3" == "live /run/clamd.scan/clamd@1.sock" ]] && echo "clamd-socket-plain-paths-only"
     # Stopped with its socket on: offered again, without touching scan.conf.
     CLAMD_ACTIVE=0; case_
-    [[ "${F_FIX[$(fi_ "ClamUI cannot use clamd")]:-}" == "fix_clamd_setup 0 0 1 enabled 0 /var/lib/clamav" ]] && echo "clamd-stopped-only-started"
+    [[ "${F_FIX[$(fi_ "ClamUI cannot use clamd")]:-}" == "fix_clamd_setup 0 0 1 enabled 0 /var/lib/clamav /run/clamd.scan/clamd.sock" ]] && echo "clamd-stopped-only-started"
     CLAMD_ACTIVE=1; rm -f "$CR/run/clamd.scan/clamd.sock"
 
     # The clamd fix, run on copies: only the first "#LocalSocket" line is turned on, NotifyClamd is added once, undo puts all back.
@@ -1124,7 +1138,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     cp "$SC" "$SC.orig"; cp "$FC2" "$FC2.orig"
     mkdir -p "$STATE_DIR/backups/$RUN_ID/f0$(dirname "$SC")"
     cfix() { : > "$W/clam-fix.log"; PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$1" > "$W/clam-fix.out" 2>&1; }
-    fix_clamd_setup 1 1 1 disabled 0 "$DB2"
+    fix_clamd_setup 1 1 1 disabled 0 "$DB2" /run/clamd.scan/clamd.sock
     sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 1 && -z "$(cat "$W/clam-fix.log")" ]] && cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" && grep -q "Nothing was changed" "$W/clam-fix.out" && echo "clamd-fix-waits-for-definitions"
@@ -1138,6 +1152,17 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     cfix "$W/clam-fix.undo"
     cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" \
         && [[ "$(tr '\n' '|' < "$W/clam-fix.log")" == "systemctl disable clamd@scan.service|systemctl stop clamd@scan.service|systemctl try-restart clamav-freshclam.service|" ]] && echo "clamd-fix-undo"
+    # Undo is line by line: what ClamUI or the user changed after the fix stays.
+    cfix "$W/clam-fix.sh"
+    printf 'MaxThreads 4\n' >> "$SC"; sed -i 's/^User clamscan$/User clamscan2/' "$SC"; printf 'DatabaseMirror x.example\n' >> "$FC2"
+    cfix "$W/clam-fix.undo"
+    [[ "$(grep -c '^LocalSocket' "$SC")" -eq 0 && "$(grep -c '^#LocalSocket /run/clamd.scan/clamd.sock$' "$SC")" -eq 2 && "$(tail -n 1 "$SC")" == "MaxThreads 4" \
+       && "$(grep -c '^User clamscan2$' "$SC")" -eq 1 && "$(grep -c '^NotifyClamd' "$FC2")" -eq 0 && "$(tail -n 1 "$FC2")" == "DatabaseMirror x.example" ]] && echo "clamd-undo-line-level"
+    cp "$SC.orig" "$SC"; cp "$FC2.orig" "$FC2"
+    # Turning the socket on needs the socket's path (for the undo).
+    fix_clamd_setup 1 1 1 disabled 0 "$DB2"; [[ $? -eq 3 ]] && echo "clamd-fix-needs-the-socket"
+    fix_clamd_setup 1 1 1 disabled 0 "$DB2" /run/clamd.scan/clamd.sock
+    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     # Run twice: nothing is added the second time.
     cfix "$W/clam-fix.sh"; cp "$SC" "$SC.after"; cp "$FC2" "$FC2.after"; cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 0 && "$(grep -c '^LocalSocket' "$SC")" -eq 1 && "$(grep -c '^NotifyClamd' "$FC2")" -eq 1 ]] && cmp -s "$SC" "$SC.after" && cmp -s "$FC2" "$FC2.after" && echo "clamd-fix-twice-changes-nothing"
@@ -1184,6 +1209,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # Refused, nothing layered: a key that is not the pinned one ...
     _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not the expected one" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-wrong-key-refused"
+    [[ -z "$(grep '^curl' "$W/helper.log")" ]] && grep -q "is not the expected one" "$W/helper.out" && echo "helper-wrong-key-refused-before-download"
     # ... ClamUI's real key (shipped, with the pinned fingerprint) against a signature by another key ...
     _CLAMUI_KEY="$HERE/../lib/keys/clamui-signing-key.asc"; hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "signature of $HR is not good" "$W/helper.out" && echo "helper-other-signer-refused"
@@ -1213,6 +1239,11 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     rm -f "$REL/$HR.asc"; og --faked-system-time 20200201T000000! --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS)
     hrun; rc=$?; st=$(gpg --batch --homedir "$GH2" --status-fd 1 --verify "$REL/$HR.asc" "$REL/$HR" 2>/dev/null)
     [[ -n "$OFPR" && $rc -ne 0 && "$st" == *" VALIDSIG "* && "$st" == *" EXPKEYSIG "* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not good" "$W/helper.out" && echo "helper-expired-key-refused"
+    grep -q "has expired" "$W/helper.out" && [[ -z "$(grep '^curl' "$W/helper.log")" ]] && echo "helper-expired-key-said-before-download"
+    kp1=$(_clamui_key_problem); _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; kp2=$(_clamui_key_problem)
+    _CLAMUI_KEY="$HERE/../lib/keys/clamui-signing-key.asc"; kp3=$(_clamui_key_problem)
+    _CLAMUI_KEY="$W/old-key.asc"; _CLAMUI_KEY_FPR="$OFPR"
+    [[ "$kp1" == *"has expired"* && "$kp2" == *"is not the expected one"* && -z "$kp3" ]] && echo "helper-key-problem-told-at-check-time"
     rm -rf "$GH2"; mkdir -m 700 "$GH2"
     og --faked-system-time 20200101T000000! --quick-gen-key 'Old Signer <o@example.invalid>' ed25519 sign never
     OFPR=$(gpg --batch --homedir "$GH2" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
@@ -1258,6 +1289,21 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # Set up and on: a note; freshclam's check of extra sources still works with the block.
     cp "$XF" "$CR/etc/freshclam.conf"; case_
     [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures (third-party, turned on in Settings): 7 list(s)"* ]] && echo "extra-sigs-on-and-set-up"
+    # The block changed (by hand, or an older version): said; the fix writes only the block again.
+    { cat "$W/extra.orig"; printf '%s\n' "$_CLAMAV_EXTRA_BEGIN" "DatabaseCustomURL https://old.example/sanesecurity/x.ndb"
+      for u in "${add[@]:1}"; do printf 'DatabaseCustomURL %s\n' "$u"; done
+      printf '%s\nDatabaseMirror after.example\n' "$_CLAMAV_EXTRA_END"; } > "$CR/etc/freshclam.conf"; cp "$CR/etc/freshclam.conf" "$W/extra.drift"; case_
+    i=$(fi_ "The extra virus signatures in /etc/freshclam.conf differ")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_rewrite ${add[*]}" && "${F_DETAIL[i]}" == *"Missing from it:"*"${add[0]}"* \
+       && "${F_DETAIL[i]}" == *"https://old.example/sanesecurity/x.ndb"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "extra-sigs-drift-found"
+    XR="$W/extra-rw.conf"; cp "$W/extra.drift" "$XR"
+    fix_clamav_extra_rewrite "${add[@]}"
+    sed -i "s|/etc/freshclam.conf|$XR|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    cfix "$W/clam-fix.sh"; rc=$?
+    { cat "$W/extra.orig"; _clamav_extra_lines "${add[@]}"; echo "DatabaseMirror after.example"; } > "$W/extra.want"
+    [[ $rc -eq 0 ]] && cmp -s "$XR" "$W/extra.want" && [[ -z "$(ls "$W" | grep '^extra-rw\.conf\.')" ]] && echo "extra-sigs-drift-block-rewritten"
+    cfix "$W/clam-fix.undo"; cmp -s "$XR" "$W/extra.drift" && echo "extra-sigs-drift-undo"
+    cp "$XF" "$CR/etc/freshclam.conf"
     FCLOG="WARNING: downloadFile: Unexpected response (410) from https://sigs.interserver.net/interserver256.hdb"; case_
     [[ "${F_FIX[0]:-}" == "fix_clamav_custom_off https://sigs.interserver.net/interserver256.hdb" ]] && echo "custom-check-reads-the-block"
     FCLOG=""
@@ -1270,6 +1316,13 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     sed -i "s|/etc/freshclam.conf|$XF|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 0 && "$(ls "$XDB" | tr '\n' ' ')" == "main.cvd phish.ndb " ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-block-taken-out"
+    [[ "$(tr '\n' '|' < "$W/clam-fix.log")" == "systemctl try-restart clamav-freshclam.service|systemctl is-active --quiet clamd@scan.service|systemctl reload-or-restart clamd@scan.service|" ]] && echo "extra-sigs-off-reloads-clamd"
+    # clamd not running: no reload.
+    cp "$W/extra.on" "$XF"; cp "$W/clam-bin/systemctl" "$W/systemctl.keep"
+    printf '#!/bin/bash\necho "systemctl $*" >> "%s"\n[ "$1" != is-active ]\n' "$W/clam-fix.log" > "$W/clam-bin/systemctl"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(grep -c reload "$W/clam-fix.log")" -eq 0 ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-off-no-reload-when-clamd-stopped"
+    cp "$W/systemctl.keep" "$W/clam-bin/systemctl"
     cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 3 ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-taken-out-once"
     cfix "$W/clam-fix.undo"
@@ -1348,7 +1401,10 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
          extra-sigs-damaged-block-left-alone keyed-lists-setting-off-is-a-note keyed-lists-none-is-a-finding keyed-lists-one-is-a-note keyed-lists-both-is-a-note keyed-lists-malwarepatrol-is-only-named keyed-lists-told-by-host helper-offered-without-clamav \
          clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-socket-plain-paths-only \
-         helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
+         helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual \
+         clamd-running-not-enabled-offered clamd-runtime-only-not-set-up clamd-fix-needs-the-socket clamd-undo-line-level \
+         helper-not-offered-with-a-bad-key helper-wrong-key-refused-before-download helper-expired-key-said-before-download helper-key-problem-told-at-check-time \
+         extra-sigs-drift-found extra-sigs-drift-block-rewritten extra-sigs-drift-undo extra-sigs-off-reloads-clamd extra-sigs-off-no-reload-when-clamd-stopped; do
     expect "$W/clam.out" "$t" "$t"
 done
 
@@ -2291,6 +2347,10 @@ PY
         _CF_READY=0; _CSTATE=(); FIX_MODE=confirm
         python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["nfix"]==2 and d["nreview"]==3, d' "$(_dashboard_input 2)" \
             && [[ "$(_review_count)" == 3 ]] && echo "dashboard-button-counts-review"
+        # Problems without an automatic fix still open the review page
+        # (Expected and Ignore are offered for them).
+        python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["nfix"]==0 and d["nreview"]==3, d' "$(_dashboard_input 0)" \
+            && _dashboard_offered fix 0 && echo "dashboard-review-without-fixes"
     )
 
     # What a fix affects: each finding names the Bazzite features it
@@ -2621,7 +2681,7 @@ PODMAN
         _MEDIA_LOOKED=0
         out=$(_media_servers)
         cp "$W/podman.bak" "$STUB/podman"
-        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)' && -s "$W/podman-user.log" ]] \
+        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)\tctr' && -s "$W/podman-user.log" ]] \
             && echo "media-user-container-found" || echo "media containers gave: $out"
     )
     (
@@ -2648,16 +2708,35 @@ PODMAN
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         FINDINGS_FILE=""; CURRENT_CHECK=check_listening_services; CHECK_NOTE=()
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4200\nudp\t0.0.0.0\t32414\tPlex?Media?Serv\t4300\n'; }
-        _reachable() { return 0; }; _closable_entries() { return 1; }; _stale_port_entries() { :; }
-        _media_servers() { :; }
+        _reachable() { return 0; }; _stale_port_entries() { :; }
+        # Jellyfin and Plex are found here as services, and their processes
+        # (4200, 4300) run in them; 4400 is a program named jellyfin started
+        # by hand, 4500 the Jellyfin Flatpak, 4600 a Podman container.
+        MR="$W/media-root"; rm -rf "$MR"
+        mkdir -p "$MR/proc/4200" "$MR/proc/4300" "$MR/proc/4400" "$MR/proc/4500" "$MR/proc/4600"
+        echo "0::/system.slice/jellyfin.service" > "$MR/proc/4200/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/plexmediaserver.service" > "$MR/proc/4300/cgroup"
+        echo "0::/user.slice/user-1000.slice/session-2.scope" > "$MR/proc/4400/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.jellyfin.JellyfinServer-77.scope" > "$MR/proc/4500/cgroup"
+        echo "0::/machine.slice/libpod-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope/container" > "$MR/proc/4600/cgroup"
+        AUDIT_ROOT="$MR"
+        _media_servers() { printf 'jellyfin\tJellyfin is set up as a service (jellyfin.service)\tunit:jellyfin.service\nplex\tPlex is set up as a service of %s\tunit:plexmediaserver.service\n' "$U"; }
         # Jellyfin (pid 4200) runs as root, Plex as the desktop user.
         _proc_owner() { if [[ "$1" == 4200 ]]; then echo root; else echo "$U"; fi; }
-        [[ "$(USE_MEDIA=1 _listener_known jellyfin 8096 tcp)" == "Jellyfin media server" && "$(USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp)" == "Plex media server" ]] \
-            && ! USE_MEDIA=0 _listener_known jellyfin 8096 tcp > /dev/null && echo "media-listener-known-only-with-use"
+        [[ "$(USE_MEDIA=1 _listener_known jellyfin 8096 tcp 4200)" == "Jellyfin media server" && "$(USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp 4300)" == "Plex media server" ]] \
+            && ! USE_MEDIA=0 _listener_known jellyfin 8096 tcp 4200 > /dev/null && echo "media-listener-known-only-with-use"
         # Only the server's own ports are expected (Jellyfin's DLNA plugin
         # included), not every port its process opens.
-        [[ "$(USE_MEDIA=1 _listener_known jellyfin 1900 udp)" == "Jellyfin media server" ]] && ! USE_MEDIA=1 _listener_known jellyfin 9999 tcp > /dev/null \
-            && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 8096 tcp > /dev/null && echo "media-own-ports-only"
+        [[ "$(USE_MEDIA=1 _listener_known jellyfin 1900 udp 4200)" == "Jellyfin media server" ]] && ! USE_MEDIA=1 _listener_known jellyfin 9999 tcp 4200 > /dev/null \
+            && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 8096 tcp 4300 > /dev/null && echo "media-own-ports-only"
+        # A program's name is not enough: the process must run in the
+        # service, Flatpak or container the server was found as.
+        ! USE_MEDIA=1 _listener_known jellyfin 8096 tcp 4400 > /dev/null && ! USE_MEDIA=1 _listener_known jellyfin 8096 tcp > /dev/null \
+            && ! _media_server_of jellyfin 4400 > /dev/null && [[ "$(_media_server_of jellyfin 4200)" == jellyfin ]] \
+            && ! _media_server_of jellyfin 4300 > /dev/null \
+            && _pid_in_media 4500 flatpak:org.jellyfin.JellyfinServer && ! _pid_in_media 4500 flatpak:org.jellyfin.Jellyfin \
+            && _pid_in_media 4600 ctr && ! _pid_in_media 4600 unit:jellyfin.service && ! _pid_in_media 4400 ctr unit:jellyfin.service \
+            && ! _pid_in_media 4200 && ! _pid_in_media x unit:jellyfin.service && echo "media-by-found-server-not-name"
         # Players and clients are not media servers: Plexamp, Plex HTPC, Kodi.
         ! _media_proc Plexamp > /dev/null && ! _media_proc 'Plex?HTPC' > /dev/null && ! _media_proc 'Plex?Desktop' > /dev/null \
             && ! USE_MEDIA=1 _listener_known Plexamp 32500 tcp > /dev/null && [[ "$(_media_proc 'Plex?DLNA?Serve')" == plex ]] \
@@ -2670,6 +2749,14 @@ PODMAN
         mapfile -t P < <(_ports_affects "!" s 8096/tcp 32400/tcp 32412/udp 4533/tcp)
         [[ "${P[*]}" == "media!|s" ]] && echo "media-ports-to-feature"
         [[ "$(_ports_affects "!" s 1900/udp)" == "media!|s" ]] && echo "media-ssdp-to-feature"
+        # A port is the media server's only when a server that uses it is
+        # found here: 4533 (Navidrome) and 8200 (MiniDLNA, also Vault and
+        # Duplicati) are not, with Jellyfin and Plex found.
+        [[ -z "$(_ports_affects "!" s 4533/tcp)" && -z "$(_ports_affects "!" s 8200/tcp)" \
+           && "$(_port_typical 8200/tcp)" == "MiniDLNA's default port, also used by Vault and Duplicati" ]] \
+            && ( _media_servers() { printf 'minidlna\tx\tunit:minidlna.service\n'; }
+                 [[ "$(_ports_affects "!" s 8200/tcp)" == "media!|s" && "$(_port_typical 8200/tcp)" == "MiniDLNA (found on this PC)" \
+                    && -z "$(_ports_affects "!" s 8096/tcp)" ]] ) && echo "media-port-only-for-found-server"
         # With the media use, a server on a port that is not one of its own is
         # still reported, and not told to choose the media use again.
         _listeners() { printf 'tcp\t0.0.0.0\t9999\tjellyfin\t4200\n'; }
@@ -2687,7 +2774,7 @@ PODMAN
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
         check_listening_services
-        [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200)  on 0.0.0.0 - Jellyfin media server"* \
+        [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200, unit jellyfin.service)  on 0.0.0.0 - Jellyfin media server"* \
            && "${F_DETAIL[0]}" == *'choose "Media server" in the setup'* && "${F_AFFECT[0]}" == "media!|"* \
            && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding"
 
@@ -2706,9 +2793,23 @@ PODMAN
         check_listening_services
         [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Jellyfin media server, 32414/udp Plex media server"* \
            && "${CHECK_NOTE["check_listening_services"]}" != *"runs as root"* ]] && echo "media-on-expected"
+        # A program named jellyfin outside Jellyfin's service is an ordinary
+        # reachable service, with the media use or without.
+        ( _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4400\n'; }
+          F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1; _FEATURE_SEEN=()
+          check_listening_services
+          [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && "${F_DETAIL[0]}" != *"media server"* \
+             && "${CHECK_NOTE["check_listening_services"]:-}" != *"Media server ("* ]] ) && echo "media-name-alone-not-trusted"
+        # Saved answers from before the media use: off, and a note says how
+        # to turn it on.
+        ( USE_MEDIA=0; MEDIA_UNASKED=1; F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+          check_listening_services
+          [[ "${CHECK_NOTE["check_listening_services"]}" == *"A media server is set up here (Jellyfin is set up as a service (jellyfin.service); Plex is set up as a service of ${U}). Your saved answers are from before"*"--use media"* ]] ) \
+            && ( USE_MEDIA=1; MEDIA_UNASKED=1; CHECK_NOTE=(); check_listening_services
+                 [[ "${CHECK_NOTE["check_listening_services"]}" != *"saved answers are from before"* ]] ) && echo "media-unasked-note"
         # A container's published port on the ports of a media server found
         # here is named, with the note; other container ports are not.
-        _media_servers() { printf 'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin)\n'; }
+        _media_servers() { printf 'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin)\tctr\n'; }
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tpasta\t5300\ntcp\t0.0.0.0\t5432\tpasta\t5300\n'; }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=0
         check_listening_services
@@ -2720,18 +2821,30 @@ PODMAN
         check_listening_services
         [[ "${CHECK_NOTE["check_listening_services"]}" != *"media server"* && "${CHECK_NOTE["check_listening_services"]}" != *"Media server"* ]] \
             && echo "media-container-port-unnamed-without-server"
+        # Jellyfin found as a service only: a container's port is not its.
+        _media_servers() { printf 'jellyfin\tJellyfin is set up as a service (jellyfin.service)\tunit:jellyfin.service\n'; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+        check_listening_services
+        [[ "${CHECK_NOTE["check_listening_services"]}" != *"- Jellyfin media server"* ]] && ! _ctr_media_for_port 8096 tcp > /dev/null \
+            && echo "media-forwarded-port-only-for-container-server"
         # The firewall zone fix lists each server found, ticked with the media
         # use; firewalld's service when it has one, else the ports.
-        _media_servers() { printf 'jellyfin\tx\nplex\ty\n'; }
-        _fw_has_service() { [[ "$1" == jellyfin || "$1" == dhcpv6-client || "$1" == mdns ]]; }
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; echo "$1"; shift 3; done; }
+        # The firewall zone fix lists each server found, ticked with the media
+        # use, with the ports it opens: the server's own, never firewalld's
+        # service of that name (its plex service opens 3005 and 8324 too).
+        _media_servers() { printf 'jellyfin\tx\tflatpak:org.jellyfin.JellyfinServer\nplex\ty\tunit:plexmediaserver.service\n'; }
+        _fw_has_service() { [[ "$1" == jellyfin || "$1" == plex || "$1" == dhcpv6-client || "$1" == mdns ]]; }
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/media-labels.txt"; echo "$1"; shift 3; done; }
         apply_change() { printf '%s\n' "$1" > "$W/media-fw.sh"; return 1; }
-        rm -f "$W/media-items.txt"; _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
+        rm -f "$W/media-items.txt" "$W/media-labels.txt"; _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
         _FEATURE_SEEN=(); DETECTED=(["media"]="Jellyfin is installed (Flatpak)")
         fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
         grep -qx 'jellyfin=on' "$W/media-items.txt" && grep -qx 'plex=on' "$W/media-items.txt" \
-            && grep -q -- '--add-service=jellyfin' "$W/media-fw.sh" && grep -q -- '--add-port=32400/tcp' "$W/media-fw.sh" \
+            && grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && grep -q -- '--add-port=32400/tcp' "$W/media-fw.sh" \
             && grep -q -- '--add-port=32412-32414/udp' "$W/media-fw.sh" && echo "media-firewall-zone-items"
+        grep -qx 'plex|Plex media server (ports 32400/tcp, 32469/tcp, 32410/udp, 32412-32414/udp, 1900/udp)' "$W/media-labels.txt" \
+            && grep -qx 'jellyfin|Jellyfin media server (ports 8096/tcp, 8920/tcp, 7359/udp)' "$W/media-labels.txt" \
+            && ! grep -q -- '--add-service=plex\|--add-service=jellyfin' "$W/media-fw.sh" && echo "media-zone-opens-own-ports"
         rm -f "$W/media-items.txt"; USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; shift 3; done; }
         fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
@@ -2904,6 +3017,12 @@ PODMAN
            && "${_XR_TITLE[x1]}" == "sudo <b>works</b> without a password" && "${_XR_STATUS[x1]}" == "Expected: it does not lower the score in this check-up." ]] \
             && python3 -I -c 'import json,sys; r=json.loads(sys.argv[1]); assert [x["id"] for x in r]==["x0","x1"] and r[1]["since"]=="2026-11-12"' "$(_expected_rows_json)" \
             && echo "expected-settings-rows"
+        # Built once while nothing changes (Settings asks for the rows twice
+        # per window), again when the entries change.
+        _XR_STATUS[x0]=cached; _expected_rows
+        xk=$'check_other\tNew'
+        [[ "${_XR_STATUS[x0]}" == cached ]] && KEPT["$xk"]=$'2026-11-02\t\t' && _expected_rows && [[ ${#_XR_ORDER[@]} -eq 3 ]] \
+            && unset 'KEPT[$xk]' && _expected_rows && [[ ${#_XR_ORDER[@]} -eq 2 && "${_XR_STATUS[x0]}" != cached ]] && echo "expected-rows-built-once"
         expected_remove_rows x1 x99 'x0;rm'
         [[ "$(cat "$KS/expected")" == $'check_other\tSomething #\t2026-11-01\t\t' && "${F_STATE[0]}" == open ]] && echo "expected-settings-remove"
         [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false,"extra_sigs":true,"remove_expected":["x1","x0","x1"]}' | tr '\n' ' ')" == "dark 0 1 save x1 x0 " ]] \
@@ -2994,7 +3113,8 @@ PODMAN
           _listener_zones() { echo FedoraWorkstation; }
           _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
           _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (active)\n  target: default\n  services: ssh\n  ports: 1025-65535/tcp 8000/tcp\n  protocols: \n  rich rules: \n\trule port port="8080" protocol="tcp" reject\n\trule port port="8000" protocol="tcp" reject\n\trule family="ipv4" source address="10.0.0.0/8" port port="9000" protocol="tcp" reject'
-          ! _reachable tcp 192.168.1.5 8080 && ! _reject_zones tcp 192.168.1.5 8080 && ! _closable_entries tcp 192.168.1.5 8000 \
+          ! _reachable tcp 192.168.1.5 8080 && ! _reject_zones tcp 192.168.1.5 8080 \
+              && [[ "$(_fw_port_verdict FedoraWorkstation 8000 tcp)" == closed ]] && ! _rejectable_in_zone FedoraWorkstation 8000 tcp \
               && _reachable tcp 192.168.1.5 9000 && _reachable tcp 192.168.1.5 8081 && _reject_zones tcp 192.168.1.5 8081 >/dev/null ) \
             && echo "reject-rule-port-not-reachable"
 
@@ -3147,7 +3267,8 @@ PODMAN
         grep -q $'^check_firewall\tThe firewall lets in far more than this PC needs (what stays reachable) \\[mdns,ssh\\]\t' "$KS/expected" \
             && XP_LIST="what stays reachable" expected_pick todo "t" ssh ssh SSH off \
             && _kept_unapply && kept_apply && [[ "${F_STATE[0]}" == open && -z "${F_EXP_NOTE[0]}" ]] && echo "zone-list-ticks-apart"
-        # SUID: a file named like a system tool, outside /usr, starts unticked;
+        # SUID: a file named like a system tool, in a folder others can write to
+        # (here /tmp), starts unticked;
         # the item has the file's ctime.
         mkdir -p "$KS/bin"; printf 'x\n' > "$KS/bin/sudo"; chmod 4755 "$KS/bin/sudo"
         : > "$KS/list"; CURRENT_FINDING=""
@@ -3383,22 +3504,27 @@ PODMAN
         _FW_ZONE_OPEN=()
         [[ "$(_fw_port_verdict LZ 9090 tcp)" == "only 10.0.0.5" ]] && ! _rejectable_in_zone LZ 9090 tcp && _narrow_sources 10.0.0.5 \
             && echo "block-keeps-limited-accepts-verdict"
-        # Only accepts for this port from a real source are kept, and the copy
-        # names this port alone: one for every port, or only for a family, is
-        # not copied; one for a service is copied for that service's port.
+        # Only accepts from a real source are kept, and the copy names this
+        # port alone: one for every port (no port in it) is copied for this
+        # port; one only for a family is not; one for a service is copied
+        # for that service's port.
         _FW_ZONE_ALL["LZ2"]=$'LZ2 (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule family="ipv4" source address="10.0.0.9" accept\n\trule family="ipv4" port port="8080" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.7" service name="websvc" accept'
         _FW_SVC_PORTS["websvc"]="4000/tcp"
-        [[ -z "$(_fw_limited_accepts LZ2 3000 tcp)" && -z "$(_fw_limited_accepts LZ2 8080 tcp)" \
-           && "$(_fw_limited_accepts LZ2 4000 tcp)" == "10.0.0.7"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.7" port port="4000" protocol="tcp" accept' ]] \
+        a9='rule priority="-2" family="ipv4" source address="10.0.0.9" port port="3000" protocol="tcp" accept'
+        [[ "$(_fw_limited_accepts LZ2 3000 tcp)" == "10.0.0.9"$'\t'"$a9" \
+           && "$(_fw_limited_accepts LZ2 8080 tcp)" == "10.0.0.9"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.9" port port="8080" protocol="tcp" accept' \
+           && "$(_fw_limited_accepts LZ2 4000 tcp | sed -n 2p)" == "10.0.0.7"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.7" port port="4000" protocol="tcp" accept' ]] \
             && echo "limited-accepts-real-sources-this-port"
+        # Blocking 3000 keeps 10.0.0.9's access (its rule was for every
+        # port): a copy for 3000 before the reject; the undo removes both.
         ui_checklist() { return 0; }
-        apply_change() { printf '%s\n' "$1" > "$W/exp6-fix2.txt"; }
+        apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/exp6-fix2.txt"; }
         firewall-cmd() { return 1; }
         fix_close_ports "LZ2|3000/tcp|node (pid 4)|reject|3000/tcp /usr/bin/node" || true
         unset -f firewall-cmd
-        r3=$(printf '%q' 'rule port port="3000" protocol="tcp" reject')
-        [[ "$(cat "$W/exp6-fix2.txt")" == "firewall-cmd --zone=LZ2 --add-rich-rule=${r3}"$'\n'"firewall-cmd --permanent --zone=LZ2 --add-rich-rule=${r3}" ]] \
-            && echo "portless-accept-not-copied"
+        q9=$(printf '%q' "$a9"); r3=$(printf '%q' 'rule priority="-1" port port="3000" protocol="tcp" reject')
+        [[ "$(cat "$W/exp6-fix2.txt")" == "firewall-cmd --zone=LZ2 --add-rich-rule=${q9}"$'\n'"firewall-cmd --permanent --zone=LZ2 --add-rich-rule=${q9}"$'\n'"firewall-cmd --zone=LZ2 --add-rich-rule=${r3}"$'\n'"firewall-cmd --permanent --zone=LZ2 --add-rich-rule=${r3}"$'\n--\n'"firewall-cmd --zone=LZ2 --remove-rich-rule=${r3}"$'\n'"firewall-cmd --zone=LZ2 --remove-rich-rule=${q9}"$'\n'"firewall-cmd --permanent --zone=LZ2 --remove-rich-rule=${r3}"$'\n'"firewall-cmd --permanent --zone=LZ2 --remove-rich-rule=${q9}" ]] \
+            && echo "portless-accept-copied-for-this-port"
         # The priority is where firewalld writes it, right after "rule".
         [[ "$(_rule_priority 'rule priority="-3" port port="1" protocol="tcp" accept')" == -3 \
            && "$(_rule_priority 'rule family="ipv4" source address="1.2.3.4" log prefix="priority=-5" level="info" accept')" == 0 ]] && echo "rule-priority-from-its-place"
@@ -3411,6 +3537,113 @@ PODMAN
         ui_error() { printf '%s\n' "$1" >> "$W/exp6-err"; }
         : > "$W/exp6-err"
         ! expected_pick todo "t" a a A off && grep -q '^Could not save the Expected list' "$W/exp6-err" && echo "expected-ticks-save-failure-said"
+    )
+
+    # Firewall rules as firewalld writes them: an inverted source is
+    # "source NOT address"; a rule's element is read outside quoted values,
+    # and "source-port" or "forward-port" is not "port"; a rule with a
+    # negative priority that lets everyone in defeats a reject; accepts at
+    # priority -1 tie with the reject and are copied before it.
+    (
+        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
+        _FW_ZONE_ALL["NZ"]=$'NZ (active)\n  target: default\n  ports: \n  rich rules: \n\trule family="ipv4" source NOT address="10.0.0.0/8" port port="7000" protocol="tcp" accept'
+        [[ "$(_fw_port_verdict NZ 7000 tcp)" == "only not:10.0.0.0/8" && -z "$(_fw_limited_accepts NZ 7000 tcp)" ]] && ! _narrow_sources not:10.0.0.0/8 \
+            && echo "inverted-source-uppercase-not"
+        _FW_ZONE_ALL["SZ"]=$'SZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule family="ipv4" source address="10.0.0.3" source-port port="5000" protocol="tcp" accept'
+        _fw_rule_hits 'rule family="ipv4" source address="10.0.0.3" log prefix="masquerade" level="info" accept' 5000 tcp \
+           && ! _fw_rule_hits 'rule family="ipv4" source address="10.0.0.3" source-port port="5000" protocol="tcp" accept' 5000 tcp \
+           && ! _fw_rule_hits 'rule family="ipv4" forward-port port="5000" protocol="tcp" to-port="22"' 5000 tcp \
+           && _fw_rule_hits 'rule port port="5000" protocol="tcp" log prefix="service name=x" level="info" accept' 5000 tcp \
+           && ! _fw_rule_hits 'rule port port="5001" protocol="tcp" log prefix=" port port=5000" level="info" accept' 5000 tcp \
+           && [[ -z "$(_fw_limited_accepts SZ 5000 tcp)" ]] && echo "rule-element-outside-quotes"
+        _FW_ZONE_ALL["PZ"]=$'PZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" port port="6000" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="10.0.0.4" port port="6001" protocol="tcp" accept'
+        ! _rejectable_in_zone PZ 6000 tcp && _rejectable_in_zone PZ 6001 tcp && _rejectable_in_zone PZ 6002 tcp \
+            && echo "negative-priority-accept-not-rejectable"
+        _FW_ZONE_ALL["MZ"]=$'MZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-1" family="ipv4" source address="10.0.0.6" port port="6002" protocol="tcp" accept\n\trule priority="-2" family="ipv4" source address="10.0.0.2" port port="6002" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.8" destination address="192.168.1.2" port port="6002" protocol="tcp" accept'
+        mapfile -t L < <(_fw_limited_accepts MZ 6002 tcp)
+        [[ ${#L[@]} -eq 2 && "${L[0]}" == "10.0.0.6"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.6" port port="6002" protocol="tcp" accept' \
+           && "${L[1]}" == "10.0.0.8"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.8" destination address="192.168.1.2" port port="6002" protocol="tcp" accept' ]] \
+            && echo "priority-minus-one-accept-copied"
+    )
+
+    # Two programs on one port are two listeners; the same program on IPv4
+    # and IPv6 is one.
+    (
+        _have() { [[ "$1" == ss ]]; }
+        ss() {
+            printf '%s\n' 'tcp   LISTEN 0 511 0.0.0.0:8080 0.0.0.0:* users:(("node",pid=11,fd=20))' \
+                'tcp   LISTEN 0 511 [::]:8080 [::]:* users:(("node",pid=11,fd=21))' \
+                'tcp   LISTEN 0 5 0.0.0.0:8080 0.0.0.0:* users:(("python3",pid=12,fd=3))'
+        }
+        mapfile -t L < <(_listeners)
+        [[ ${#L[@]} -eq 2 && "${L[*]}" == *$'\tnode\t11'* && "${L[*]}" == *$'\tpython3\t12'* ]] && echo "listeners-two-programs-one-port"
+    )
+
+    # Container image names come from the user's own store: only plain
+    # characters, at most 120 of them, reach root's dialogs and reports.
+    (
+        cp "$STUB/docker" "$W/docker.bak"
+        stub docker << 'DOCKER'
+#!/bin/bash
+[[ "$1" == "ps" ]] && printf '%s\n' $'evil<b>x</b>\e[31m:latest' docker.io/jellyfin/jellyfin:latest "$(printf 'a%.0s' {1..200})"
+exit 0
+DOCKER
+        _have() { [[ "$1" == docker ]]; }; _unit_active() { [[ "$1" == docker.service ]]; }; DESKTOP_USER=""
+        out=$(_ctr_images)
+        cp "$W/docker.bak" "$STUB/docker"
+        mapfile -t L <<< "$out"
+        [[ ${#L[@]} -eq 3 && "$out" == *"evil_b_x_/b___31m:latest"* && "$out" == *"docker.io/jellyfin/jellyfin:latest"* && "$out" != *$'\e'* ]] \
+            && ! grep -q '.\{121\}' <<< "$out" && echo "container-image-names-cleaned"
+    )
+
+    # Saved answers from before the media use: a media server found does
+    # not turn it on by itself; the wizard offers it ticked.
+    (
+        MS="$W/media-state2"; rm -rf "$MS"; mkdir -p "$MS"; STATE_DIR="$MS"; _SET_USE=0; MEDIA_UNASKED=0
+        printf 'USE_GAMING=1\nUSE_STREAMING=0\nUSE_DEV=0\nUSE_SSH=0\nUSE_SHARING=0\nUSE_PORTABLE=0\nDEEP=0\nFIX_MODE=confirm\nREPORT_DIR=/r\n' > "$MS/profile.conf"
+        DETECTED=(["media"]="Jellyfin is installed (Flatpak)"); USE_MEDIA=1
+        load_profile
+        [[ "$USE_MEDIA" == 0 && "$MEDIA_UNASKED" == 1 && "$(_usecase_summary)" != *media* ]] && _media_preselect \
+            && OS_PRETTY="Bazzite" CHASSIS=desktop DISK_ENCRYPTED=yes \
+            && python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert "media" in d["answers"]["use"], d' "$(_wizard_input)" \
+            && save_profile && [[ "$MEDIA_UNASKED" == 0 ]] && grep -qx 'USE_MEDIA=0' "$MS/profile.conf" && ! _media_preselect \
+            && echo "media-use-not-turned-on-by-upgrade"
+    )
+
+    # Expected item keys: "%", commas, brackets and control characters are
+    # written as %XX, so different items never share a key and a 0x1f byte
+    # can be saved; items an earlier version wrote (";" for ",") carry over.
+    (
+        log() { :; }
+        k1=$(_item_key "a,b"); k2=$(_item_key "a;b"); k3=$(_item_key "x[1]"); k4=$(_item_key "x(1)"); k5=$(_item_key $'bad\x1fname\tx'); k6=$(_item_key "50%")
+        [[ "$k1" == "a%2Cb" && "$k1" != "$k2" && "$k3" == "x%5B1%5D" && "$k3" != "$k4" && "$k5" == "bad%1Fname%09x" && "$k6" == "50%25" \
+           && "$(_item_text "$k1")" == "a,b" && "$(_item_text "$k6")" == "50%" && "$(_item_key "8080/tcp /opt/my app")" == "8080/tcp /opt/my app" \
+           && "$(_item_key_old "$k1")" == "a;b" && "$(_item_key_old "$k3")" == "x(1)" && "$(_items_text "$k1,$k3")" == "a,b, x[1]" ]] \
+            && echo "item-keys-percent-encoded"
+        KS="$W/exp-keys"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""; kept_load
+        _kept_save "check_t7"$'\t'"P [${k5},${k1}]"$'\t2026-12-18\t\t' && kept_load
+        [[ ${#KEPT[@]} -eq 1 && $KEPT_BAD -eq 0 ]] && _csv_has "$(_entry_items "${!KEPT[*]}")" "$k5" && echo "item-key-control-chars-saved"
+        printf 'check_t8\tP [a;b,c]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
+        F_SEV=(medium); F_CHECK=(check_t8); F_TITLE=(P); F_STATE=(open); F_KEYX=("a%2Cb,c")
+        _KEPT_MIGRATE=1; _kept_migrate
+        [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qx $'check_t8\tP [a%2Cb,c]\t2026-12-01\t\t' "$KS/expected" \
+            && echo "item-key-old-entries-carried-over"
+    )
+
+    # A SUID file looks like the system's only when it and every folder
+    # above it are root's and not writable by group or others.
+    (
+        mkdir -p "$W/sx/bin"; : > "$W/sx/bin/tool"
+        stat() {
+            case "${*: -1}" in
+                "$W/sx/bin/tool") echo "${T_OWN:-0} 4755 regular file" ;;
+                "${T_BAD:-/nonexistent}") echo "0 1777 directory" ;;
+                *) echo "0 755 directory" ;;
+            esac
+        }
+        _system_owned_file "$W/sx/bin/tool" && ! T_OWN=1000 _system_owned_file "$W/sx/bin/tool" \
+            && ! T_BAD="$W/sx" _system_owned_file "$W/sx/bin/tool" && ! _system_owned_file "$W/sx/bin" \
+            && ! _system_owned_file relative/tool && echo "suid-system-file-looks"
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -3452,7 +3685,7 @@ PODMAN
             && ! grep -qF '1720/udp' "$W/close.txt" && echo "exposed-port-fix-offered"
         _fw_running() { return 0; }
         _listener_zones() { echo devzone; }
-        ! _closable_entries tcp 0.0.0.0 22 && echo "service-port-not-closable"
+        ! _closable_in_zone devzone 22 tcp && ! declare -F _closable_entries > /dev/null && echo "service-port-not-closable"
         ui_checklist() { return 0; }        # nothing Expected: every port is closed
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/close-fix.txt"; }
         fix_close_ports "devzone|3000/tcp|node"
@@ -3990,7 +4223,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-not-copied rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
@@ -4010,7 +4243,13 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          media-off-named-in-finding media-off-not-closable-left-alone media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use \
          media-image-names-anchored media-own-ports-only media-plexamp-not-a-server media-kodi-not-a-server media-mdns-stays-mdns \
          media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
-         media-user-podman-not-asked-unused media-unusual-port-with-use; do
+         media-user-podman-not-asked-unused media-unusual-port-with-use \
+         media-by-found-server-not-name media-port-only-for-found-server media-name-alone-not-trusted media-unasked-note \
+         media-forwarded-port-only-for-container-server media-zone-opens-own-ports media-use-not-turned-on-by-upgrade \
+         container-image-names-cleaned inverted-source-uppercase-not rule-element-outside-quotes \
+         negative-priority-accept-not-rejectable priority-minus-one-accept-copied listeners-two-programs-one-port \
+         item-keys-percent-encoded item-key-control-chars-saved item-key-old-entries-carried-over suid-system-file-looks \
+         dashboard-review-without-fixes expected-rows-built-once; do
     expect "$W/t6.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"
@@ -5166,6 +5405,12 @@ if sed -n "/<< 'KEYS'\$/,/^KEYS\$/p" "$GET" | sed '1d;$d' | cmp -s - "$HERE/../r
 else
     bad "get.sh's release key (between << 'KEYS' and KEYS) differs from release-signers"
 fi
+out=$(bash -s -- --help < "$GET" 2>&1) && [[ "$out" == "get.sh [--install"* && "$out" != *unbound* ]] \
+    && ok "get.sh --help works piped into bash (set -u, no BASH_SOURCE)" || bad "get.sh --help piped: $out"
+# Under pipefail "cmd | grep -q" fails at random (grep ends at the first
+# match, cmd then by SIGPIPE): the tool reads with "grep -q ... < <(cmd)".
+gq=$(grep -rnE '\|[[:space:]]*(e|f)?grep[^|;&]*[[:space:]]-(-quiet|-silent|[a-zA-Z0-9]*q)' "$HERE/../lib" "$HERE/../checks" "$TOOL")
+[[ -z "$gq" ]] && ok "no-grep-q-pipes" || bad "no-grep-q-pipes: $gq"
 if command -v ssh-keygen > /dev/null; then
     G="$W/get"; mkdir -p "$G/k" "$G/bin" "$G/pkg/bazzite-sec-audit-9.9.9/lib" "$G/pkg/bazzite-sec-audit-9.9.9/checks" "$G/pkg/bazzite-sec-audit-9.9.9/ui" "$G/rel/v9.9.9" "$G/home"
     ssh-keygen -q -t ed25519 -N '' -f "$G/k/key"; ssh-keygen -q -t ed25519 -N '' -f "$G/k/other"

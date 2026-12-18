@@ -24,21 +24,35 @@ firewall range was checked.
   chosen; left that way, Apply removes the mark, and the problem counts again.
 - Item keys are compared byte for byte: a "?", "*" or "[" in a file name or
   program path is a character, never a pattern. A program path keeps its
-  bytes (spaces too); only control characters, and the separators of the file
-  (comma, brackets), are replaced.
+  bytes (spaces too). In the file, "%", the separators (comma, brackets) and
+  control characters are written as `%XX` (`a,b` is `a%2Cb`), so two items
+  never share a key and each entry stays one line; they are shown decoded.
+  Items an earlier version wrote with ";" for ",", "(" and ")" for brackets
+  and spaces for tabs are carried over to the new form at the first
+  check-up that lists the same item.
 - When a port is blocked with a reject rule in a zone that has accept rules
   of its own for that port limited to some sources (for example
   `rule family="ipv4" source address="10.0.0.5" port port="8080" protocol="tcp" accept`),
   those sources keep access: for each such rule, an accept for the same
   source (and family) and this port alone is added at priority -2, and the
   reject at priority -1, so firewalld checks them in that order before
-  anything else of the zone. Only rules that name the port (a port, a service
-  or a protocol that covers it) and a real source (an address or network, an
-  ipset, a MAC address) count: an accept for every port, or one limited only
-  to a family, a destination or "not ...", is not copied. The item's row says "addresses your rules allow
+  anything else of the zone. Rules at priority -1 or more are copied (one at
+  -1 would tie with the reject). Only rules about the port (a port, a
+  service or a protocol that covers it, or no port at all: an accept of
+  every port for an address) with a real source (an address or network, an
+  ipset, a MAC address) count; the copy names this port alone, with the
+  rule's family and destination. One limited only to a family, a
+  destination or "not ..." (firewalld writes `source NOT address=...`) is
+  not copied. The item's row says "addresses your rules allow
   (10.0.0.5) keep access". Undo removes exactly the rules that were added,
   now and permanently. After that, the port counts as open only to those
   addresses.
+- A rule with a negative priority that accepts the port from everyone comes
+  before any reject the fix could add, so such a port is not blocked with a
+  rule: it gets manual steps.
+- A rule's element is read outside quoted values (a log prefix that says
+  `port port=` or `masquerade` is only text), and `source-port` or
+  `forward-port` is not the port a connection goes to.
 
 ## Inventory
 
@@ -53,7 +67,7 @@ firewall range was checked.
 | Kernel hardening settings | N kernel protection(s) weaker than the default | sysctl keys | `fix_sysctl` | **Converted** (the fix had no list before). |
 | Docker and containers | N container(s) are reachable from your network | containers (and the Docker default) | `fix_containers_localhost` | **Converted.** Nothing starts ticked: Security Check cannot tell which container serves other devices. |
 | Keys and secrets | N private key or credential file(s) are readable by others | files | `fix_chmod_files` | **Converted** (the fix had no list before). |
-| SUID/SGID files (deep) | N SUID/SGID program(s) outside the system image | files, each with owner, mode, inode, size and ctime | `fix_strip_suid` | **Converted.** Only a root's file under /usr that looks like a system tool or helper starts ticked; a name alone never does. |
+| SUID/SGID files (deep) | N SUID/SGID program(s) outside the system image | files, each with owner, mode, inode, size and ctime | `fix_strip_suid` | **Converted.** Only a root's file under /usr that looks like a system tool or helper starts ticked; a name alone never does. (The search covers /etc, /var and /opt, so in practice none starts ticked; `_system_owned_file` - root's file in root's folders that no group or other account can write - is there for the fix to use.) |
 | World-writable files (deep) | N file(s) anyone can change | files | `fix_remove_world_write` | **Converted** (the fix had no list before). |
 | Docker and containers | N rootless container(s) are reachable from your network | containers | none | No fix. Its items count for Expected: a new container counts again. |
 | World-writable files (deep) | N folder(s) anyone can write to | folders | none | No fix. Items count for Expected. |

@@ -26,7 +26,9 @@ Item {
     readonly property var open: d.open || ({})
     readonly property int openTotal: (open.high || 0) + (open.medium || 0) + (open.low || 0) + (open.info || 0)
     // Fixes are on offer only when the run may change the PC.
-    readonly property bool canFix: (d.nfix || 0) > 0 && d.report_only !== true
+    // The review page: problems with a fix, and those that only have
+    // Expected and Ignore.
+    readonly property bool canFix: ((d.nfix || 0) > 0 || (d.nreview || 0) > 0) && d.report_only !== true
     // The button opens the review page: it counts the problems listed there
     // (with a fix or not), when the root side says how many.
     readonly property bool reviewCount: d.nreview !== undefined
