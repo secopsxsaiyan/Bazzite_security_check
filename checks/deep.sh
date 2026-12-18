@@ -85,18 +85,17 @@ extracted by hand or a tool you installed - or they can be a backdoor." \
 # own choice, never a guess from the owner or the name.
 fix_strip_suid() {
     local -a list=() pick=()
-    local e m p pre
+    local e m p
     for e in "$@"; do
         IFS='|' read -r m p <<< "$e"
         # Neither the name nor the owner says who put the file there: every
         # file starts unticked (expected_pick ticks the ones marked before).
-        pre=off
         if [[ "${p##*/}" =~ ^(passwd|sudo|su|pkexec|mount|umount|newgrp|chsh|chfn|gpasswd|fusermount3?|unix_chkpwd|ping|polkit-agent-helper-1|newuidmap|newgidmap|ssh-keysign)$ ]]; then
-            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" "$pre")
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" off)
         elif [[ "$p" =~ [Ss]team|vpn|VPN|sandbox|chrome|chromium|electron|bwrap ]]; then
-            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" "$pre")
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" off)
         else
-            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" medium "A program that needs the bit stops working until you undo this.")" "$pre")
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" medium "A program that needs the bit stops working until you undo this.")" off)
         fi
     done
     UI_CHOOSE_TITLE="Which files keep the SUID/SGID bit?" UI_CHOOSE_OK="Remove it from the others" \

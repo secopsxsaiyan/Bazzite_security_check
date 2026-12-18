@@ -367,7 +367,8 @@ _ports_affects() {
 # $STATE_DIR/kept. That file is read while there is no "expected" file, and
 # the first save writes "expected" and removes it: old entries carry over.
 # Items an earlier version wrote the old way (_item_key_old) are matched
-# only until this version first saves the entries: that save also writes
+# until this version saves the entries with no item left that may be the
+# old way (one with ";", "(" or ")"): that save also writes
 # $STATE_DIR/expected-keys, and from then on every item is read as written
 # (a literal "a;b" is never "a,b").
 #
@@ -533,18 +534,24 @@ _kept_save() {
     [[ -n "$KEPT_FILE" && "$KEPT_FILE_STATE" != locked ]] || return 1
     [[ -L "$KEPT_FILE" ]] && return 1
     [[ -e "$KEPT_FILE" && ! -f "$KEPT_FILE" ]] && return 1
-    local line c k d f v tmp
+    local line c k d f v tmp oldk=0
     for line in "$@"; do
         [[ -n "$line" ]] || continue
         [[ "$line" != *$'\n'* && "${line//[^$'\t']/}" == $'\t\t\t\t' ]] || return 1
         IFS=$'\x1f' read -r c k d f v <<< "${line//$'\t'/$'\x1f'}"
         [[ "$c" =~ ^check_[a-z0-9_]+$ && -n "$k" && "$v" =~ ^(high|medium|low|)$ ]] || return 1
+        # ";", "(" and ")" are how earlier versions wrote ",", "[" and "]"
+        # (_item_key_old): an entry of a check that did not run may still
+        # have its items that way.
+        [[ "$(_entry_items "$k")" == *[\;\(\)]* ]] && oldk=1
     done
     tmp=$(umask 077; mktemp "${KEPT_FILE}.tmp.XXXXXX") || return 1
     { for line in "$@"; do [[ -z "$line" ]] || printf '%s\n' "$line"; done > "$tmp"; } || { rm -f -- "$tmp"; return 1; }
     mv -fT -- "$tmp" "$KEPT_FILE" || { rm -f -- "$tmp"; return 1; }
-    # Written by this version: its items are read as they are from now on.
-    [[ -e "${STATE_DIR}/expected-keys" || -L "${STATE_DIR}/expected-keys" ]] \
+    # Written by this version: its items are read as they are from now on,
+    # once no entry may still have items the old way (until then they are
+    # matched both ways, KEPT_OLD_KEYS).
+    (( oldk )) || [[ -e "${STATE_DIR}/expected-keys" || -L "${STATE_DIR}/expected-keys" ]] \
         || { : > "${STATE_DIR}/expected-keys"; } 2>/dev/null || log "expected: could not write ${STATE_DIR}/expected-keys"
     if [[ "$KEPT_FROM" != "$KEPT_FILE" && -f "$KEPT_FROM" && ! -L "$KEPT_FROM" ]]; then
         rm -f -- "$KEPT_FROM"
@@ -1134,7 +1141,9 @@ _expected_rows() {
     [[ -n "$KEPT_FILE" ]] || kept_load
     local sig
     sig="${KEPT_FILE}|${CHECKS_RAN}|${CHECK_ORDER[*]}"$'\x1e'"${!KEPT[*]}"$'\x1e'"${KEPT[*]}"$'\x1e'"${F_TITLE[*]}"$'\x1e'"${F_STATE[*]}"$'\x1e'"${F_EXP_NOTE[*]}"$'\x1e'"${F_VERIFY[*]}"
-    sig+=$'\x1e'"${F_CHECK[*]:-}"$'\x1e'"${F_KEYX[*]:-}"$'\x1e'"${!CHECK_TITLE[*]}"$'\x1e'"${CHECK_TITLE[*]}"
+    # With the indexes: the items of a finding moved to another index (a
+    # sparse list) are another row.
+    sig+=$'\x1e'"${!F_CHECK[*]}|${F_CHECK[*]:-}"$'\x1e'"${!F_KEYX[*]}|${F_KEYX[*]:-}"$'\x1e'"${!CHECK_TITLE[*]}"$'\x1e'"${CHECK_TITLE[*]}"
     [[ -n "$_XR_SIG" && "$sig" == "$_XR_SIG" ]] && return 0
     _XR_SIG="$sig"
     _XR_ORDER=(); _XR_KEYS=(); _XR_TITLE=(); _XR_CHECK=(); _XR_SINCE=(); _XR_ITEMS=(); _XR_STATUS=()

@@ -2656,6 +2656,12 @@ for line in open(sys.argv[1]):
         T_UNIT=""; T_FP=""
         [[ "$(_media_servers | cut -f1 | tr '\n' ' ')" == "plex jellyfin " && "$(feature_status media)" == in$'\t'"Plex is set up as a service (plexmediaserver.service)" ]] \
             && echo "media-found-once-all-listed"
+        # A system service and a user service are told apart.
+        T_UNIT=""; T_UUNIT=jellyfin.service; _MEDIA_LOOKED=0; h1=$(_media_servers | cut -f3)
+        T_UNIT=jellyfin.service; _MEDIA_LOOKED=0; h2=$(_media_servers | cut -f3)
+        T_UUNIT=""; _MEDIA_LOOKED=0; h3=$(_media_servers | cut -f3); T_UNIT=""
+        [[ "$h1" == "uunit:jellyfin.service" && "$h2" == "unit:jellyfin.service uunit:jellyfin.service" && "$h3" == "unit:jellyfin.service" ]] \
+            && echo "media-system-and-user-units-apart"
     )
     (
         # The container images come from root's Docker and Podman and from
@@ -2668,8 +2674,8 @@ for line in open(sys.argv[1]):
         cp "$STUB/podman" "$W/podman.bak"
         stub podman << PODMAN
 #!/bin/bash
-if [[ "\$*" == "ps -a --format {{.Image}}" && \$(id -u) -ne 0 ]]; then
-    echo called >> "$W/podman-user.log"; echo "ghcr.io/hotio/jellyfin:release"
+if [[ "\$*" == "ps -a --format {{.Image}} {{.ID}}" && \$(id -u) -ne 0 ]]; then
+    echo called >> "$W/podman-user.log"; echo "ghcr.io/hotio/jellyfin:release 0123456789ab"
 fi
 exit 0
 PODMAN
@@ -2681,7 +2687,7 @@ PODMAN
         _MEDIA_LOOKED=0
         out=$(_media_servers)
         cp "$W/podman.bak" "$STUB/podman"
-        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)\tctr' && -s "$W/podman-user.log" ]] \
+        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)\tctr cid:0123456789ab' && -s "$W/podman-user.log" ]] \
             && echo "media-user-container-found" || echo "media containers gave: $out"
     )
     (
@@ -2729,7 +2735,7 @@ PODMAN
         echo "0::/system.slice/other.service/jellyfin.service" > "$MR/proc/4950/cgroup"
         echo "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-0123456789abcdef0123456789abcdef.scope/container" > "$MR/proc/4960/cgroup"
         AUDIT_ROOT="$MR"; DESKTOP_UID=1000
-        _media_servers() { printf 'jellyfin\tJellyfin is set up as a service (jellyfin.service)\tunit:jellyfin.service\nplex\tPlex is set up as a service of %s\tunit:plexmediaserver.service\n' "$U"; }
+        _media_servers() { printf 'jellyfin\tJellyfin is set up as a service (jellyfin.service)\tunit:jellyfin.service\nplex\tPlex is set up as a service of %s\tuunit:plexmediaserver.service\n' "$U"; }
         # Jellyfin (pid 4200) runs as root, Plex as the desktop user.
         _proc_owner() { if [[ "$1" == 4200 ]]; then echo root; else echo "$U"; fi; }
         [[ "$(USE_MEDIA=1 _listener_known jellyfin 8096 tcp 4200)" == "Jellyfin media server" && "$(USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp 4300)" == "Plex media server" ]] \
@@ -2748,11 +2754,33 @@ PODMAN
             && ! _pid_in_media 4200 && ! _pid_in_media x unit:jellyfin.service && echo "media-by-found-server-not-name"
         # Another account's unit, Flatpak or rootless container is not the
         # server found here; the desktop user's rootless container is.
-        _pid_in_media 4300 unit:plexmediaserver.service && ! _pid_in_media 4700 unit:plexmediaserver.service \
+        _pid_in_media 4300 uunit:plexmediaserver.service && ! _pid_in_media 4700 uunit:plexmediaserver.service \
             && ! _pid_in_media 4800 flatpak:org.jellyfin.JellyfinServer && ! _pid_in_media 4900 ctr \
             && ! _pid_in_media 4950 unit:jellyfin.service && _pid_in_media 4960 ctr && ! _pid_in_media 4200 unit:plexmediaserver.service \
-            && ! DESKTOP_UID="" _pid_in_media 4300 unit:plexmediaserver.service && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp 4700 > /dev/null \
+            && ! DESKTOP_UID="" _pid_in_media 4300 uunit:plexmediaserver.service && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp 4700 > /dev/null \
             && echo "media-other-account-not-the-server"
+        # A system unit is only system.slice/NAME, a user unit only the
+        # desktop user's app.slice/NAME (or NAME right under user@UID.service):
+        # not a unit of that name deeper down, nor one kind for the other.
+        mkdir -p "$MR/proc/5100" "$MR/proc/5110"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.slice/jellyfin.service" > "$MR/proc/5100/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/jellyfin.service" > "$MR/proc/5110/cgroup"
+        _pid_in_media 4200 unit:jellyfin.service && ! _pid_in_media 4200 uunit:jellyfin.service \
+            && ! _pid_in_media 4300 unit:plexmediaserver.service && ! _pid_in_media 5100 unit:jellyfin.service \
+            && ! _pid_in_media 5100 uunit:jellyfin.service && _pid_in_media 5110 uunit:jellyfin.service \
+            && ! _pid_in_media 5110 unit:jellyfin.service && echo "media-unit-system-or-user-exact-place"
+        # Podman's --cgroups=split (Quadlet): UNIT.service/libpod-payload-ID,
+        # root's in system.slice and the desktop user's in app.slice; only a
+        # container found here (its ID) counts.
+        cq="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        mkdir -p "$MR/proc/5200" "$MR/proc/5210" "$MR/proc/5220"
+        echo "0::/system.slice/media.service/libpod-payload-${cq}" > "$MR/proc/5200/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/media.service/libpod-payload-${cq}/init" > "$MR/proc/5210/cgroup"
+        echo "0::/user.slice/user-1001.slice/user@1001.service/app.slice/media.service/libpod-payload-${cq}" > "$MR/proc/5220/cgroup"
+        _pid_in_media 5200 ctr cid:0123456789ab && _pid_in_media 5210 ctr cid:0123456789ab && _pid_in_media 5200 ctr cid:fedcba987654 cid:0123456789ab \
+            && ! _pid_in_media 5200 ctr && ! _pid_in_media 5200 ctr cid:fedcba987654 && ! _pid_in_media 5210 ctr cid:fedcba987654 \
+            && ! _pid_in_media 5220 ctr cid:0123456789ab && ! _pid_in_media 5200 cid:0123456789ab \
+            && echo "media-quadlet-container-by-id"
         # Players and clients are not media servers: Plexamp, Plex HTPC, Kodi.
         ! _media_proc Plexamp > /dev/null && ! _media_proc 'Plex?HTPC' > /dev/null && ! _media_proc 'Plex?Desktop' > /dev/null \
             && ! USE_MEDIA=1 _listener_known Plexamp 32500 tcp > /dev/null && [[ "$(_media_proc 'Plex?DLNA?Serve')" == plex ]] \
@@ -3045,6 +3073,11 @@ PODMAN
         [[ "${_XR_STATUS[x0]}" != cached ]] && _XR_STATUS[x0]=cached && F_KEYX[0]="${F_KEYX[0]%x}" && _expected_rows \
             && [[ "${_XR_STATUS[x0]}" != cached ]] && _XR_STATUS[x0]=cached && c0="${F_CHECK[0]}" && F_CHECK[0]=check_other_x && _expected_rows \
             && [[ "${_XR_STATUS[x0]}" != cached ]] && F_CHECK[0]="$c0" && _expected_rows && echo "expected-rows-key-has-items-and-check"
+        # Also when the same items move to another finding (index).
+        kx=("${F_KEYX[@]}")
+        F_KEYX=([0]="q"); _expected_rows; _XR_STATUS[x0]=cached; F_KEYX=([5]="q"); _expected_rows
+        [[ "${_XR_STATUS[x0]}" != cached ]] && echo "expected-rows-key-has-indexes"
+        F_KEYX=("${kx[@]}"); _expected_rows
         expected_remove_rows x1 x99 'x0;rm'
         [[ "$(cat "$KS/expected")" == $'check_other\tSomething #\t2026-11-01\t\t' && "${F_STATE[0]}" == open ]] && echo "expected-settings-remove"
         [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false,"extra_sigs":true,"remove_expected":["x1","x0","x1"]}' | tr '\n' ' ')" == "dark 0 1 save x1 x0 " ]] \
@@ -3296,11 +3329,11 @@ PODMAN
         : > "$KS/list"; CURRENT_FINDING=""
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$3" >> "$KS/list"; shift 3; done; return 1; }
         fix_strip_suid "4755|$KS/bin/sudo" || true
-        [[ "$(cat "$KS/list")" == "4755|$KS/bin/sudo=off" && "$(_suid_item "$KS/bin/sudo")" == *" $(stat -c %Z "$KS/bin/sudo"))" ]] && echo "suid-pretick-only-in-image"
+        [[ "$(cat "$KS/list")" == "4755|$KS/bin/sudo=off" && "$(_suid_item "$KS/bin/sudo")" == *" $(stat -c %Z "$KS/bin/sudo"))" ]] && echo "suid-starts-unticked"
         # and so does a root's file in root's own folders (0755, as /etc, /var
         # and /opt are): an attacker's backdoor there looks just the same.
         : > "$KS/list"
-        ( stat() { case "$*" in *%u*) echo "0 755 directory" ;; *) echo "root 4755 1 2 3" ;; esac; }
+        ( stat() { echo "root 4755 1 2 3"; }
           _owner() { echo root; }
           fix_strip_suid "4755|/opt/x/sudo" "4755|/etc/x/helper" || true )
         [[ "$(cat "$KS/list")" == $'4755|/opt/x/sudo=off\n4755|/etc/x/helper=off' ]] && echo "suid-root-file-starts-unticked"
@@ -3599,6 +3632,15 @@ PODMAN
         [[ ${#L[@]} -eq 2 && "${L[0]}" == "10.0.0.6"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.6" port port="6002" protocol="tcp" accept' \
            && "${L[1]}" == "10.0.0.8"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.8" destination address="192.168.1.2" port port="6002" protocol="tcp" accept' ]] \
             && echo "priority-minus-one-accept-copied"
+        # A /0 source address is every address of its family: at a negative
+        # priority it defeats a reject; at priority 0 it is not copied, and
+        # the port is open to that whole family, not "only 0.0.0.0/0".
+        _FW_ZONE_ALL["AZ"]=$'AZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" family="ipv4" source address="0.0.0.0/0" port port="6010" protocol="tcp" accept\n\trule priority="-5" family="ipv6" source address="::/0" port port="6011" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="0/0" port port="6012" protocol="tcp" accept'
+        _FW_ZONE_ALL["BZ"]=$'BZ (active)\n  target: default\n  ports: \n  rich rules: \n\trule family="ipv4" source address="0.0.0.0/0" port port="6013" protocol="tcp" accept\n\trule family="ipv6" source address="::0/0" port port="6014" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.0/8" port port="6015" protocol="tcp" accept'
+        ! _rejectable_in_zone AZ 6010 tcp && ! _rejectable_in_zone AZ 6011 tcp && ! _rejectable_in_zone AZ 6012 tcp && _rejectable_in_zone AZ 6016 tcp \
+            && [[ -z "$(_fw_limited_accepts BZ 6013 tcp)" && -z "$(_fw_limited_accepts BZ 6014 tcp)" && -n "$(_fw_limited_accepts BZ 6015 tcp)" ]] \
+            && [[ "$(_fw_port_verdict BZ 6013 tcp)" == "only IPv4" && "$(_fw_port_verdict BZ 6014 tcp)" == "only IPv6" ]] \
+            && ! _narrow_sources IPv4 && ! _narrow_sources IPv6 && echo "everyone-source-not-limited"
     )
 
     # Two programs on one port are two listeners; the same program on IPv4
@@ -3620,14 +3662,15 @@ PODMAN
         cp "$STUB/docker" "$W/docker.bak"
         stub docker << 'DOCKER'
 #!/bin/bash
-[[ "$1" == "ps" ]] && printf '%s\n' $'evil<b>x</b>\e[31m:latest' docker.io/jellyfin/jellyfin:latest "$(printf 'a%.0s' {1..200})"
+[[ "$1" == "ps" ]] && printf '%s\n' $'evil<b>x</b>\e[31m:latest' docker.io/jellyfin/jellyfin:latest "$(printf 'a%.0s' {1..200})" 'docker.io/x/navidrome:1 abcdef0123456789' 'x y 12345'
 exit 0
 DOCKER
         _have() { [[ "$1" == docker ]]; }; _unit_active() { [[ "$1" == docker.service ]]; }; DESKTOP_USER=""
         out=$(_ctr_images)
         cp "$W/docker.bak" "$STUB/docker"
         mapfile -t L <<< "$out"
-        [[ ${#L[@]} -eq 3 && "$out" == *"evil_b_x_/b___31m:latest"* && "$out" == *"docker.io/jellyfin/jellyfin:latest"* && "$out" != *$'\e'* ]] \
+        [[ ${#L[@]} -eq 5 && "$out" == *"evil_b_x_/b___31m:latest"* && "$out" == *"docker.io/jellyfin/jellyfin:latest"$'\n'* && "$out" != *$'\e'* ]] \
+            && [[ "$out" == *$'docker.io/x/navidrome:1\tabcdef0123456789'* && "$out" == *"x_y_12345"* ]] \
             && ! grep -q '.\{121\}' <<< "$out" && echo "container-image-names-cleaned"
     )
 
@@ -3677,6 +3720,16 @@ DOCKER
         (( ! KEPT_OLD_KEYS )) && ! _expected_item_saved 0 "a,b" && _expected_item_saved 0 "a;b" && _kept_migrate \
             && [[ -n "${KEPT[$'check_t9\tQ [a;b]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qxF $'check_t9\tQ [a;b]\t2026-12-01\t\t' "$KS/expected" \
             && echo "item-key-old-form-only-before-first-save"
+        # An entry of a check that did not run may still have items the old
+        # way: the save leaves expected-keys unwritten and old items are
+        # still matched; once none is left, it is written.
+        rm -f "$KS/expected-keys"
+        printf 'check_t8\tP [a;b,c]\t2026-12-01\t\t\ncheck_t10\tZ [x;y]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
+        F_SEV=(medium); F_CHECK=(check_t8); F_TITLE=(P); F_STATE=(open); F_KEYX=("a%2Cb,c"); _KEPT_MIGRATE=1
+        _kept_migrate; kept_load
+        [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && -n "${KEPT[$'check_t10\tZ [x;y]']+x}" && ! -e "$KS/expected-keys" ]] && (( KEPT_OLD_KEYS )) \
+            && _kept_save "check_t8"$'\t'"P [a%2Cb,c]"$'\t2026-12-01\t\t' && [[ -f "$KS/expected-keys" ]] && kept_load && (( ! KEPT_OLD_KEYS )) \
+            && echo "expected-keys-only-without-old-items"
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -4256,7 +4309,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
@@ -4278,11 +4331,11 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
          media-user-podman-not-asked-unused media-unusual-port-with-use \
          media-by-found-server-not-name media-port-only-for-found-server media-name-alone-not-trusted media-unasked-note \
-         media-forwarded-port-only-for-container-server media-zone-opens-own-ports media-other-account-not-the-server media-use-not-turned-on-by-upgrade \
+         media-forwarded-port-only-for-container-server media-zone-opens-own-ports media-other-account-not-the-server media-unit-system-or-user-exact-place media-quadlet-container-by-id media-system-and-user-units-apart media-use-not-turned-on-by-upgrade \
          container-image-names-cleaned inverted-source-uppercase-not rule-element-outside-quotes \
-         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied listeners-two-programs-one-port \
-         item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save suid-root-file-starts-unticked \
-         dashboard-review-without-fixes expected-rows-built-once expected-rows-key-has-items-and-check; do
+         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied everyone-source-not-limited listeners-two-programs-one-port \
+         item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items suid-root-file-starts-unticked \
+         dashboard-review-without-fixes expected-rows-built-once expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
     expect "$W/t6.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"
@@ -5566,6 +5619,20 @@ PY
         ok "get.sh refuses a \"..\" member, and a failed replace keeps the previous copy"
     else
         bad "get.sh replace checks: ${g9:-0}${g10:-0}${g11:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
+    fi
+    # "Latest" (unsigned, from GitHub) older than the copy in place is
+    # refused, saying how to force it; --version takes it; a newer copy is
+    # not needed for the same or a newer "latest".
+    printf 'readonly SCRIPT_VERSION="10.0.0"\n' >> "$D/bazzite-sec-audit.sh"; echo old > "$D/.got-by-get-sh"
+    ! rget --download-only && grep -q "older than the 10.0.0 in $D" "$G/out.txt" && grep -q -- "--version 9.9.9" "$G/out.txt" \
+        && [[ "$(cat "$D/.got-by-get-sh")" == old ]] && g12=1
+    rget --download-only --version 9.9.9 && [[ "$(cat "$D/.got-by-get-sh")" == 9.9.9 ]] && g13=1
+    printf 'readonly SCRIPT_VERSION="9.9.9"\n' >> "$D/bazzite-sec-audit.sh"
+    rget --download-only && [[ "$(cat "$D/.got-by-get-sh")" == 9.9.9 ]] && g14=1
+    if [[ ${g12:-0}${g13:-0}${g14:-0} == 111 ]]; then
+        ok "get.sh refuses a latest release older than the copy in place, unless asked for by --version"
+    else
+        bad "get.sh downgrade checks: ${g12:-0}${g13:-0}${g14:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
     fi
     # A home folder with a single quote in its name: placed, and the temporary folder is still cleaned up.
     QH="$G/it's home"; mkdir -p "$QH"; chown "$U" "$QH"

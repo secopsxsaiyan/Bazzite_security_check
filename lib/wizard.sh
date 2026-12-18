@@ -30,17 +30,24 @@ _flatpak_installed() {
 # socket or service is on): asking creates that storage. The names come
 # from the user's own store and end up in root's dialogs and reports: only
 # A-Z a-z 0-9 . _ / : @ - are kept (anything else becomes "_"), and at
-# most 120 characters.
+# most 120 characters. Each line is "IMAGE<TAB>ID", the container's ID
+# (12 to 64 hex digits) left out when the engine did not give one.
 _ctr_images() {
+    local f='{{.Image}} {{.ID}}'
     {
-        _have docker && _unit_active docker.service && timeout 10 docker ps -a --format '{{.Image}}' 2>/dev/null
+        _have docker && _unit_active docker.service && timeout 10 docker ps -a --format "$f" 2>/dev/null
         if _have podman; then
             if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
-                timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+                timeout 10 podman ps -a --format "$f" 2>/dev/null
             fi
-            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps -a --format "$f" 2>/dev/null
         fi
-    } | LC_ALL=C sed -e 's#[^A-Za-z0-9._/:@-]#_#g' -e 's/^\(.\{120\}\).*/\1/' | LC_ALL=C sort -u || true
+    } | LC_ALL=C awk '{
+            id = ""
+            if (NF > 1 && $NF ~ /^[0-9a-f]+$/ && length($NF) >= 12 && length($NF) <= 64) { id = $NF; sub(/[ \t]+[^ \t]+[ \t]*$/, "") }
+            gsub(/[^A-Za-z0-9._\/:@-]/, "_")
+            print substr($0, 1, 120) (id == "" ? "" : "\t" id)
+        }' | LC_ALL=C sort -u || true
 }
 
 # _user_podman_used — the desktop user has used Podman: their container
@@ -68,27 +75,30 @@ _img_named() {
 # _media_servers — the media servers set up on this PC, one per line:
 # "KEY<TAB>why<TAB>HOW" (KEY jellyfin, plex, emby, navidrome or minidlna;
 # HOW how it was found, space-separated: "unit:NAME.service" for a system
-# or user service, "flatpak:APP", "ctr" for a container made from the
-# server's image). Looked up once per run: a service (running or set to
+# service, "uunit:NAME.service" for one of the desktop user's,
+# "flatpak:APP", "ctr" for a container made from the server's image, with
+# "cid:ID" for each such container's ID). Looked up once per run: a service (running or set to
 # start), a Flatpak, or a container. "why" is the first way it was found.
 _MEDIA_FOUND=""; _MEDIA_LOOKED=0
 _media_servers() {
     if [[ "$_MEDIA_LOOKED" -eq 0 ]]; then
         local -A why=() how=()
         local -a order=()
-        local out="" e key unit name app img w
+        local out="" e key unit name app img cid w h
         for e in jellyfin:jellyfin:Jellyfin plex:plexmediaserver:Plex emby:emby-server:Emby \
                  navidrome:navidrome:Navidrome minidlna:minidlna:MiniDLNA; do
             IFS=: read -r key unit name <<< "$e"
-            w=""
+            w=""; h=""
             if _unit_active "${unit}.service" || [[ "$(_unit_state "${unit}.service")" == enabled ]]; then
-                w="${name} is set up as a service (${unit}.service)"
-            elif [[ -n "$DESKTOP_USER" ]] && { _user_unit_active "$DESKTOP_USER" "${unit}.service" \
+                w="${name} is set up as a service (${unit}.service)"; h="unit:${unit}.service"
+            fi
+            if [[ -n "$DESKTOP_USER" ]] && { _user_unit_active "$DESKTOP_USER" "${unit}.service" \
                      || [[ "$(_user_unit_state "$DESKTOP_USER" "${unit}.service")" == enabled ]]; }; then
-                w="${name} is set up as a service of ${DESKTOP_USER}"
+                [[ -n "$w" ]] || w="${name} is set up as a service of ${DESKTOP_USER}"
+                h+="${h:+ }uunit:${unit}.service"
             fi
             [[ -n "$w" ]] || continue
-            order+=("$key"); why["$key"]="$w"; how["$key"]="unit:${unit}.service"
+            order+=("$key"); why["$key"]="$w"; how["$key"]="$h"
         done
         for e in jellyfin:org.jellyfin.JellyfinServer:Jellyfin emby:media.emby.EmbyServer:Emby; do
             IFS=: read -r key app name <<< "$e"
@@ -96,7 +106,7 @@ _media_servers() {
             [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} is installed (Flatpak)"; }
             how["$key"]+="${how["$key"]:+ }flatpak:${app}"
         done
-        while IFS= read -r img; do
+        while IFS=$'\t' read -r img cid; do
             [[ -n "$img" ]] || continue
             key=""
             if   _img_named "$img" jellyfin;          then key=jellyfin; name=Jellyfin
@@ -108,6 +118,7 @@ _media_servers() {
             [[ -n "$key" ]] || continue
             [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} runs in a container (${img//[[:cntrl:]]/ })"; }
             [[ " ${how["$key"]:-} " == *" ctr "* ]] || how["$key"]+="${how["$key"]:+ }ctr"
+            [[ "$cid" =~ ^[0-9a-f]{12,64}$ ]] && how["$key"]+=" cid:${cid}"
         done < <(_ctr_images)
         for key in "${order[@]}"; do out+="${key}"$'\t'"${why[$key]}"$'\t'"${how[$key]}"$'\n'; done
         _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1

@@ -15,7 +15,8 @@
 #   (no options)      a check-up (the tool asks for administrator rights)
 #   --install         install it as an app (menu entry, command)
 #   --download-only   only put it in ~/bazzite-sec-audit
-#   --version X.Y.Z   that release instead of the latest
+#   --version X.Y.Z   that release instead of the latest (the latest is
+#                     never taken when it is older than the copy in place)
 #   other options     are passed to the tool (see its --help)
 #
 # Needs only what Bazzite has: bash, curl, ssh-keygen, sha256sum, python3.
@@ -40,6 +41,17 @@ KEYS
 
     say() { printf '%s\n' "$*"; }
     die() { printf 'get.sh: %s\n' "$*" >&2; exit 1; }
+    # _older A B — version A is lower than version B (numbers, by part).
+    _older() {
+        local -a va=() vb=()
+        local i
+        IFS=. read -ra va <<< "$1"; IFS=. read -ra vb <<< "$2"
+        for i in 0 1 2 3; do
+            (( 10#${va[i]:-0} < 10#${vb[i]:-0} )) && return 0
+            (( 10#${va[i]:-0} > 10#${vb[i]:-0} )) && return 1
+        done
+        return 1
+    }
 
     while (($#)); do
         case "$1" in
@@ -84,6 +96,16 @@ print(t[1:] if t.startswith("v") else t)' 2>/dev/null) || version=""
             version="${version##*/}"; version="${version#v}"
         fi
         [[ "$version" =~ $v_re ]] || die "could not find the latest release on GitHub. Check the network and try again."
+        # "Latest" is what GitHub says, unsigned: never take it to go back
+        # from the copy already in place (asked for by name, it is fine).
+        local have=""
+        if [[ -f "$dest/bazzite-sec-audit.sh" && ! -L "$dest/bazzite-sec-audit.sh" && ! -L "$dest" ]]; then
+            have=$(sed -nE 's/^(readonly[[:space:]]+)?SCRIPT_VERSION="?([0-9]+(\.[0-9]+){1,3})"?[[:space:]]*$/\2/p' \
+                       "$dest/bazzite-sec-audit.sh" 2>/dev/null | head -n1) || have=""
+        fi
+        if [[ "$have" =~ $v_re ]] && _older "$version" "$have"; then
+            die "GitHub names ${version} as the latest release, older than the ${have} in ${dest}. Nothing was changed. To install ${version} anyway: --version ${version}"
+        fi
     fi
     [[ "$version" =~ $v_re ]] || die "not a version: $version (for example 1.6.0)"
 

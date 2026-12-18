@@ -619,18 +619,22 @@ _ctr_media_for_port() {
 
 # _pid_in_media PID HOW... — the process belongs to a media server the way
 # it was found (see _media_servers): its control group is the server's
-# service ("unit:NAME": the system's, system.slice/NAME, or the desktop
-# user's, user@UID.service/.../NAME), its Flatpak app's ("flatpak:APP", in
-# the desktop user's user@UID.service) or a container's ("ctr": Docker or
-# root's Podman in system.slice or machine.slice, rootless Podman or Docker
-# in the desktop user's user@UID.service). A program's name alone says
+# service ("unit:NAME": the system's, system.slice/NAME; "uunit:NAME": the
+# desktop user's, user@UID.service/app.slice/NAME), its Flatpak app's
+# ("flatpak:APP", in the desktop user's user@UID.service) or a container's
+# ("ctr": Docker or root's Podman in system.slice or machine.slice, rootless
+# Podman or Docker in the desktop user's user@UID.service, or a Quadlet's
+# UNIT.service/libpod-payload-ID whose ID is one of the "cid:ID" given).
+# A program's name alone says
 # nothing: any program can be called "jellyfin"; nor does a unit or scope
 # of that name in another account's session.
 _pid_in_media() {
-    local pid="$1" h line path rest n user="" cre='(docker|libpod)-[0-9a-f]{12,}\.scope(/|$)'
+    local pid="$1" h line path rest n cx user="" cre='(docker|libpod)-[0-9a-f]{12,}\.scope(/|$)'
+    local pay='libpod-payload-([0-9a-f]{12,64})(/|$)' cids=" "
     shift
     [[ "$pid" =~ ^[0-9]+$ && $# -gt 0 ]] || return 1
     [[ "${DESKTOP_UID:-}" =~ ^[0-9]+$ ]] && user="/user.slice/user-${DESKTOP_UID}.slice/user@${DESKTOP_UID}.service/"
+    for h in "$@"; do [[ "$h" =~ ^cid:([0-9a-f]{12,64})$ ]] && cids+="${BASH_REMATCH[1]} "; done
     while IFS= read -r line; do
         # "ID:CONTROLLERS:PATH" (cgroup v2: "0::PATH").
         path="${line#*:}"; path="${path#*:}"
@@ -638,13 +642,18 @@ _pid_in_media() {
         for h in "$@"; do
             case "$h" in
                 unit:*)
+                    # The system's: system.slice/NAME.
                     n="${h#unit:}"
                     [[ -n "$n" && "$n" != */* ]] || continue
                     rest="${path#/system.slice/}"
-                    [[ "$rest" != "$path" && "${rest%%/*}" == "$n" ]] && return 0
-                    [[ -n "$user" && "$path" == "$user"* ]] || continue
-                    rest="/${path#"$user"}/"
-                    [[ "$rest" == *"/${n}/"* ]] && return 0 ;;
+                    [[ "$rest" != "$path" && "${rest%%/*}" == "$n" ]] && return 0 ;;
+                uunit:*)
+                    # The desktop user's: user@UID.service/app.slice/NAME,
+                    # or NAME right under user@UID.service.
+                    n="${h#uunit:}"
+                    [[ -n "$n" && "$n" != */* && -n "$user" && "$path" == "$user"* ]] || continue
+                    rest="${path#"$user"}/"
+                    [[ "$rest" == "${n}/"* || "$rest" == "app.slice/${n}/"* ]] && return 0 ;;
                 flatpak:*)
                     [[ -n "$user" && "$path" == "$user"* ]] || continue
                     rest="/${path#"$user"}/"
@@ -652,6 +661,18 @@ _pid_in_media() {
                 ctr)
                     [[ "$path" =~ ^/(system|machine)\.slice/(.*/)?${cre} ]] && return 0
                     [[ "$path" =~ ^/docker/[0-9a-f]{12,}(/|$) ]] && return 0
+                    # Podman's --cgroups=split (Quadlet): the container runs
+                    # in UNIT.service/libpod-payload-ID, root's in
+                    # system.slice, the desktop user's in app.slice; it
+                    # counts only when ID is that of a container found.
+                    rest=""
+                    if [[ "$path" =~ ^/system\.slice/[^/]+\.service/${pay} ]]; then rest="${BASH_REMATCH[1]}"
+                    elif [[ -n "$user" && "$path" == "$user"* && "${path#"$user"}" =~ ^app\.slice/[^/]+\.service/${pay} ]]; then rest="${BASH_REMATCH[1]}"
+                    fi
+                    if [[ -n "$rest" ]]; then
+                        for cx in $cids; do [[ "$rest" == "$cx"* ]] && return 0; done
+                        continue
+                    fi
                     [[ -n "$user" && "$path" == "$user"* ]] || continue
                     rest="/${path#"$user"}"
                     [[ "$rest" =~ /${cre} ]] && return 0 ;;
@@ -902,7 +923,8 @@ _fw_rule_hits() {
 # sets _FV_ACT (accept, reject or drop: the action word, read outside
 # quoted values, as a log prefix may say "reject") and _FV_WHO (the
 # sources it is limited to: "10.0.0.5", "not:10.0.0.0/8", "ipset:NAME",
-# "mac:...", "IPv4", "IPv6", "destination"; empty for everyone). Status 1
+# "mac:...", "IPv4", "IPv6" (a family alone, or a /0 source address),
+# "destination"; empty for everyone). Status 1
 # when it does not decide: about other ports, no action (only a log), or a
 # reject or drop with a limit (which may let some connections through).
 _FV_ACT=""; _FV_WHO=""
@@ -916,7 +938,12 @@ _fw_rule_eval() {
     # firewalld writes an inverted source as "source NOT address=...".
     if [[ "$r" =~ source\ ([Nn][Oo][Tt]\ )?(address|ipset|mac)=\"([^\"]*)\" ]]; then
         case "${BASH_REMATCH[2]}" in address) _FV_WHO="${BASH_REMATCH[3]}" ;; *) _FV_WHO="${BASH_REMATCH[2]}:${BASH_REMATCH[3]}" ;; esac
-        [[ -n "${BASH_REMATCH[1]}" ]] && _FV_WHO="not:${_FV_WHO}"
+        if [[ -n "${BASH_REMATCH[1]}" ]]; then _FV_WHO="not:${_FV_WHO}"
+        # A /0 network ("0.0.0.0/0", "0/0", "::/0") is every address of its
+        # family: not a limited source.
+        elif [[ "${BASH_REMATCH[2]}" == address && "$_FV_WHO" =~ /0+$ ]]; then
+            if [[ "$_FV_WHO" == *:* ]]; then _FV_WHO="IPv6"; else _FV_WHO="IPv4"; fi
+        fi
     elif [[ "$bare" == *" destination "* ]]; then _FV_WHO="destination"
     elif [[ "$r" =~ family=\"ipv([46])\" ]]; then _FV_WHO="IPv${BASH_REMATCH[1]}"
     fi

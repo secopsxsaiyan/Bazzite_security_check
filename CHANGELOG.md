@@ -32,7 +32,8 @@ All notable changes to this project are listed here. The format follows
   one for every port, or one at priority -1) is added again for that port
   before the reject, and undo removes those too. When a rule with a negative
   priority lets the port in from everyone, from one address family (IPv4 or
-  IPv6), from every address but some (`source NOT ...`) or for a destination
+  IPv6, also written as a `0.0.0.0/0` or `::/0` source, which is not copied
+  as a limited source either), from every address but some (`source NOT ...`) or for a destination
   only, a reject would change nothing for most devices, so the port has
   manual steps.
 - A "media server" use (`--use media`, and "Media server" in the wizard) for
@@ -43,8 +44,11 @@ All notable changes to this project are listed here. The format follows
   `jellyfin-web` does not count; image names are cut to plain characters
   and 120 of them before they are shown). With it, each server's own ports
   are expected (only a server found here, run by its own service, Flatpak
-  or container: a system service, or one, a Flatpak or a rootless container
-  of the desktop user, not of another account; a program's name alone does
+  or container: a system service only in `system.slice`, a user service only
+  in the desktop user's `app.slice`, a Flatpak or a rootless container
+  of the desktop user, not of another account, and a Podman Quadlet
+  (`--cgroups=split`) container only when its ID is that of a container
+  found; a program's name alone does
   not count; not players such as
   Plexamp or Kodi, and not other ports it opens), the firewall zone fix
   lists each server found with the ports it opens (its own ports, not
@@ -67,7 +71,8 @@ All notable changes to this project are listed here. The format follows
   copy of the release key and the archive's checksum, unpacks only the
   tool's own folder into `~/bazzite-sec-audit` (never a `..` or a link),
   replaces only a copy it placed (a git clone there is moved aside), and
-  refuses to run as root. The old copy is renamed aside on the same file
+  refuses to run as root. A "latest" release older than the copy already in
+  `~/bazzite-sec-audit` is refused (`--version X` installs it anyway). The old copy is renamed aside on the same file
   system and deleted only once the new one is in place; if that fails, it
   is put back. `--help` works also when the script is piped into bash.
   `make lint` and the smoke test check that its key equals `release-signers`.
@@ -163,11 +168,13 @@ All notable changes to this project are listed here. The format follows
   and control characters of an item are written as `%XX`, byte by byte and
   the same in every language setting (accented letters stay as they are), so
   two items never share a key; items saved the earlier way carry over until
-  the list is first saved again.
+  the list is saved with none of them left (an entry of a check that did not
+  run keeps its items the earlier way until that check runs).
 - Firewall rules are read in the order firewalld applies them (rules with a
   negative priority first, then reject rules, then what the zone allows, then
   the rest): a port blocked by a reject rule is closed, one that a rule lets
-  in only from some addresses says so, and a rule with a log, a limit or a
+  in only from some addresses says so (a `0.0.0.0/0` or `::/0` source is a
+  whole address family, not "some addresses"), and a rule with a log, a limit or a
   positive priority no longer counts as blocking. An inverted source is
   read as firewalld writes it (`source NOT address=...`), and a log prefix
   or a `source-port` or `forward-port` rule no longer looks like a rule for
