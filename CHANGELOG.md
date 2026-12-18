@@ -10,6 +10,22 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- Fix, Expected or Ignore for every problem. In the window, *Review problems*
+  (the dashboard's main button, which counts them) and each check's page show three choices per problem. **Expected**
+  means "this is how I want it": the problem no longer lowers the score and is
+  not offered as a fix, but it stays in the results, marked Expected. It counts
+  again when it gets worse (more severe, or a new port or item), and then says
+  what changed. **Ignore** leaves it for this check-up. One Apply saves the
+  Expected marks and then shows the chosen fixes. Any problem can be marked
+  Expected, not only one whose fix would stop a feature you use.
+- Settings lists every Expected problem, also ones this check-up did not find,
+  each with a Remove button.
+- Reports have an "Expected (not counted)" section.
+- An open port shows the program behind it: name, process ID, and its
+  service, Flatpak app or container when that can be told.
+- A port inside a range the firewall zone opens (Fedora's 1025-65535) can now
+  be blocked: with a firewall rule for that port alone, now and after a
+  restart. Undo removes the rule. Before, such a port had manual steps only.
 - A "media server" use (`--use media`, and "Media server" in the wizard) for
   a PC that serves films and music to other devices. It is pre-selected when
   Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a system or user
@@ -92,6 +108,62 @@ All notable changes to this project are listed here. The format follows
   random under `pipefail` (the cause of an occasional
   `front-end-uninstall-status-wired` failure), and four unquoted associative
   array keys. They are fixed.
+- "Kept on purpose" is now "Expected". The marks are stored in
+  `/var/lib/bazzite-sec-audit/expected`; the old `kept` file is read and
+  replaced by it the first time the marks are saved, so nothing is lost.
+- Fixes that work on a list of items (open and unused firewall ports, the
+  firewall zone, Flatpak permissions, layered packages, kernel arguments,
+  kernel settings, containers, readable key files, SUID files, world-writable
+  files) now ask what is Expected: a ticked item stays as it is and is
+  remembered, everything else is fixed. What this PC uses starts ticked. The
+  list of every such problem, and why a few lists stay as they were, is in
+  `docs/expected.md`.
+- Unmarking a problem takes effect at once (before: from the next check-up).
+- A problem about several things (sudo rules, polkit rules, infected files,
+  suspicious autostart entries and their content, SSH keys without a
+  passphrase, removed base packages, firewall zones, firmware updates, missing
+  anti-cheat settings, home folder modes, ...) is Expected only for the things
+  it had when it was marked:
+  a new one counts again. Numbers in names stay part of a problem
+  ('player1' is not 'player2'). Ports are Expected with the program on them,
+  containers with what they publish, SUID files as the file they were. Ports
+  you kept on purpose with an earlier version stay Expected for the program
+  that uses them at the first check-up.
+- Firewall rules are read in the order firewalld applies them (rules with a
+  negative priority first, then reject rules, then what the zone allows, then
+  the rest): a port blocked by a reject rule is closed, one that a rule lets
+  in only from some addresses says so, and a rule with a log, a limit or a
+  positive priority no longer counts as blocking.
+- Zones bound to addresses ("sources", such as Fedora Server's for
+  10.0.0.0/8) are taken into account: a port says who can reach it ("from
+  10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer')", "only from
+  10.10.69.141", "from addresses outside … only through a router"). A port
+  that no device on this PC's own network can reach freely is a low problem,
+  and so is a wide zone that only addresses behind a router get. The port
+  fix closes a port in each zone that lets everyone in, and the firewall
+  problem names the zone bound to addresses.
+- A port that the firewall lets in only from a few addresses you named
+  (an accept rule for one address or a small network) is a note, not a
+  problem.
+- The port fix's list has one row per port, closed in every zone that lets
+  it in. After the fix, ports left as Expected count as fixed, and the
+  summary says which ports were blocked and which are Expected.
+- Remote desktop (KDE's, GNOME's, xrdp, RustDesk, AnyDesk) is a feature:
+  while it runs or is set to start, its port starts ticked as Expected, and
+  blocking it is marked high risk.
+- Ticks in an item list are saved only when the fix is applied (or when
+  everything is ticked).
+- Without the window, the dashboard's *Expected problems…* marks and unmarks
+  whole problems; the report page is unchanged.
+
+### Fixed
+
+- An Expected (kept) problem was reported as "resolved" in every later
+  check-up.
+- A last line without a line break in the kept file was lost, a kept file that
+  was not root's was still read, and saving into a folder named `kept`
+  reported success.
+
 - The front end's helper script `ui/qml/util.js` is now the ECMAScript module
   `ui/qml/util.mjs`. Its `.pragma library` line is QML-only syntax, so
   CodeQL's JavaScript analysis failed on it and the file was never scanned.

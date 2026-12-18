@@ -193,11 +193,13 @@ _still_open() {
 }
 
 # _score found|now — the score from the findings (each check loses at most
-# its weight). "now" leaves out findings whose fix was verified.
+# its weight). Expected problems do not count. "now" leaves out findings
+# whose fix was verified.
 _score() {
     local mode="${1:-found}" id st w d i total=0 lost=0
     local -A pts=()
     for i in "${!F_SEV[@]}"; do
+        [[ "${F_STATE[$i]}" == "expected" ]] && continue
         [[ "$mode" == "now" ]] && _resolved "$i" && continue
         pts["${F_CHECK[$i]}"]=$(( ${pts[${F_CHECK[$i]}]:-0} + $(_sev_points "${F_SEV[$i]}") ))
     done
@@ -230,20 +232,21 @@ update_score_now() {
     SCORE_NOW=$(_score now); GRADE_NOW=$(_grade "$SCORE_NOW")
 }
 
-# _open_count SEV — findings of SEV that still need attention.
+# _open_count SEV — findings of SEV that still need attention (not
+# Expected ones).
 _open_count() {
     local i n=0
     for i in "${!F_SEV[@]}"; do
-        [[ "${F_SEV[$i]}" == "$1" ]] || continue
+        [[ "${F_SEV[$i]}" == "$1" && "${F_STATE[$i]}" != "expected" ]] || continue
         _still_open "$i" && n=$((n + 1))
     done
     echo "$n"
 }
 
-# _sev_count SEV — number of findings of SEV.
+# _sev_count SEV — number of findings of SEV (Expected ones apart).
 _sev_count() {
-    local s n=0
-    for s in "${F_SEV[@]}"; do [[ "$s" == "$1" ]] && n=$((n + 1)); done
+    local i n=0
+    for i in "${!F_SEV[@]}"; do [[ "${F_SEV[$i]}" == "$1" && "${F_STATE[$i]}" != "expected" ]] && n=$((n + 1)); done
     echo "$n"
 }
 
@@ -311,7 +314,9 @@ print("\n".join(out))' "${prev[@]}" 2>/dev/null || true)
         key=$(_delta_key "${F_CHECK[$i]}" "${F_TITLE[$i]//$'\t'/ }")
         cur["$key"]=1
         cid="${F_CHECK[$i]}"
-        # Only checks with an earlier result can have "new" findings.
+        # An Expected problem stays in "cur" (it is not resolved), but it is
+        # not news. Only checks with an earlier result can have "new" findings.
+        [[ "${F_STATE[$i]}" == "expected" ]] && continue
         if [[ -z "${old[$key]:-}" ]] && _ran_before "$cid" "${prev[@]}"; then
             DELTA_NEW+=("${F_TITLE[$i]}")
         fi

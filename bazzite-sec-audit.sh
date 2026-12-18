@@ -446,7 +446,7 @@ Many checks will not apply. Continue anyway?" "Continue" "Quit" "n"; then
 
     FINDINGS_FILE="$STATE_DIR/history/findings-${RUN_ID}.jsonl"
     : > "$FINDINGS_FILE"
-    run_all_checks
+    run_all_checks; CHECKS_RAN=1
     kept_load
     kept_apply
     compute_score

@@ -130,6 +130,7 @@ systemctl reboot" \
             "$([[ -n $img ]] && echo "may come back|These arguments come from the system image, so an update may add them again.")"
         finding_affects \
             "performance|Some games may run a few percent slower with the protections on. You can undo this if one does."
+        finding_keep_key "${found[@]}"
     fi
 
     local f v
@@ -149,10 +150,17 @@ that a protection is not available for this CPU." \
     return 0
 }
 
-# fix_kargs_delete ARG... — remove kernel arguments (applies after a reboot).
+# fix_kargs_delete ARG... — remove the kernel arguments not ticked as
+# Expected (applies after a reboot).
 fix_kargs_delete() {
     local del="" add="" a
-    for a in "$@"; do
+    local -a list=() pick=()
+    for a in "$@"; do list+=("$a" "$a" "$(ui_item "$a" "" medium "Some games may run a few percent slower without it.")" off); done
+    UI_CHOOSE_TITLE="Which kernel arguments do you keep?" UI_CHOOSE_OK="Remove the others" \
+        expected_pick pick "Which kernel arguments that turn CPU protections off do you keep?
+$(_expected_pick_text "is removed (after a reboot)")" "${list[@]}" || return 1
+    [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
+    for a in "${pick[@]}"; do
         del+=" --delete-if-present=$(_q "$a")"
         add+=" --append-if-missing=$(_q "$a")"
     done
@@ -761,6 +769,8 @@ check_anticheat_ready() {
 $(printf -- '- %s\n' "${what[@]}")
 ${why}" \
 "$manual" "${fixargs[@]}"
+    # What is missing: something else missing counts again.
+    finding_keep_key "${what[@]}"
 
     # F_WARN is only rendered by the dashboard/reports when an automatic fix is
     # offered (manual-only findings carry their warnings in F_DETAIL/F_MANUAL).
@@ -1077,13 +1087,24 @@ switched them off." \
 "Put the default values in ${_SYSCTL_DROPIN} and run: sudo sysctl --system" \
             fix_sysctl "${keys[@]}"
         finding_change "$(_join ', ' "${now[@]}")" "$(_join ', ' "${after[@]}")" \
-            "$([[ ${#srcs[@]} -gt 0 ]] && echo "overrides a file|This overrides what $(_join ', ' "${srcs[@]}") sets. If you changed that on purpose, skip this fix.")"
+            "$([[ ${#srcs[@]} -gt 0 ]] && echo "overrides a file|This overrides what $(_join ', ' "${srcs[@]}") sets. If you changed that on purpose, tick it as Expected in the fix.")"
+        finding_keep_key "${keys[@]}"
     fi
     return 0
 }
 
 fix_sysctl() {
     local key body="" existing=""
+    local -a list=() pick=()
+    for key in "$@"; do
+        [[ -n "${_SYSCTL_FIXVAL[$key]:-}" ]] || continue
+        list+=("$key" "$key" "$(ui_item "$key" "set to ${_SYSCTL_FIXVAL[$key]}" low "")" off)
+    done
+    UI_CHOOSE_TITLE="Which kernel settings do you keep as they are?" UI_CHOOSE_OK="Restore the others" \
+        expected_pick pick "Which kernel settings do you keep as they are?
+$(_expected_pick_text "gets its default value back")" "${list[@]}" || return 1
+    [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
+    set -- "${pick[@]}"
     existing=$(grep -vE "^[[:space:]]*($(_join '|' "${@//./[.]}"))[[:space:]]*=" "$(_r "$_SYSCTL_DROPIN")" 2>/dev/null || true)
     [[ -n "$existing" ]] || existing="# Written by bazzite-sec-audit: restores default kernel protections."
     body="$existing"

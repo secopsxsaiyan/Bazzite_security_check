@@ -30,6 +30,9 @@ Item {
     property var picked: items.map(function (i) { return i.on === true })
     readonly property int count: picked.filter(function (p) { return p }).length
     readonly property bool canContinue: count > 0 || d.allow_none === true
+    // A tick means Expected (it stays as it is): the main button counts the
+    // items that are not ticked, which the fix changes.
+    readonly property bool keeps: d.keeps === true
     // The list is one stop for Tab: it stops at this row, and the arrow
     // keys, Home and End move between the rows.
     property int currentRow: 0
@@ -74,7 +77,9 @@ Item {
             QQC2.Label {
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignRight; elide: Text.ElideLeft
-                text: qsTr("%1 of %2 selected").arg(page.count).arg(page.items.length); opacity: Util.dimLabel
+                text: page.keeps ? qsTr("%1 of %2 Expected").arg(page.count).arg(page.items.length)
+                                 : qsTr("%1 of %2 selected").arg(page.count).arg(page.items.length)
+                opacity: Util.dimLabel
             }
         }
 
@@ -221,7 +226,7 @@ Item {
             QQC2.Button { id: cancelButton; text: qsTr("Cancel"); icon.name: "dialog-cancel"; onClicked: page.dismiss() }
             PrimaryButton {
                 id: mainButton
-                text: Util.fill(qsTr("%1 (%2)"), [page.d.ok || qsTr("Continue"), page.count])
+                text: Util.fill(qsTr("%1 (%2)"), [page.d.ok || qsTr("Continue"), page.keeps ? page.items.length - page.count : page.count])
                 icon.name: "go-next"
                 enabled: page.canContinue
                 onClicked: page.primary()
