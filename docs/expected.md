@@ -1,0 +1,174 @@
+# Expected problems and item lists
+
+This page is for people who work on Security Check. It lists every problem
+that carries a list of items, says which of them use the "tick what is
+Expected, fix the rest" list, and records how blocking a port inside a
+firewall range was checked.
+
+## How it works
+
+- A problem marked **Expected** is saved in `/var/lib/bazzite-sec-audit/expected`
+  (root only). It does not lower the score and is not offered as a fix, but it
+  is still listed with its check. It counts again when it gets more severe, or
+  when it reports an item that was not marked.
+- A problem with a list of items stores the items that are Expected. It is
+  Expected while every item it reports is among them.
+- In the item list of a fix, a **tick means Expected**: that item stays as it
+  is, and is saved as Expected. Everything not ticked is fixed. Ticked at the
+  start: what this PC uses (feature detection, the risk of the change) and
+  what was marked Expected before.
+- The file used to be `/var/lib/bazzite-sec-audit/kept`. It is read while
+  there is no `expected` file, and replaced by it at the first save.
+- A problem marked Expected in an earlier check-up shows a single
+  "✓ Expected" pill. Pressing it opens Fix, Expected and Ignore with none
+  chosen; left that way, Apply removes the mark, and the problem counts again.
+- Item keys are compared byte for byte: a "?", "*" or "[" in a file name or
+  program path is a character, never a pattern. A program path keeps its
+  bytes (spaces too); only control characters, and the separators of the file
+  (comma, brackets), are replaced.
+- When a port is blocked with a reject rule in a zone that has accept rules
+  of its own for that port limited to some sources (for example
+  `rule family="ipv4" source address="10.0.0.5" port port="8080" protocol="tcp" accept`),
+  those sources keep access: for each such rule, an accept for the same
+  source (and family) and this port alone is added at priority -2, and the
+  reject at priority -1, so firewalld checks them in that order before
+  anything else of the zone. Only rules that name the port (a port, a service
+  or a protocol that covers it) and a real source (an address or network, an
+  ipset, a MAC address) count: an accept for every port, or one limited only
+  to a family, a destination or "not ...", is not copied. The item's row says "addresses your rules allow
+  (10.0.0.5) keep access". Undo removes exactly the rules that were added,
+  now and permanently. After that, the port counts as open only to those
+  addresses.
+
+## Inventory
+
+| Check | Problem | Items | Fix | Item list |
+| --- | --- | --- | --- | --- |
+| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. A port the zone opens on its own is removed; a port inside a range the zone opens (Fedora's 1025-65535) gets a reject rich rule. |
+| Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** |
+| Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. |
+| Flatpak app permissions | N Flatpak app(s) are not really sandboxed | apps | `fix_flatpak_restrict` | **Converted.** Apps likely to break (medium and high risk) start ticked; low-risk apps are restricted. |
+| Layered packages | N package(s) layered on top of the system image | packages | `fix_layered_remove` | **Converted.** High-risk packages (drivers, running services, Security Check's own window) start ticked. |
+| Kernel arguments | CPU vulnerability protections are turned off | kernel arguments | `fix_kargs_delete` | **Converted** (the fix had no list before). |
+| Kernel hardening settings | N kernel protection(s) weaker than the default | sysctl keys | `fix_sysctl` | **Converted** (the fix had no list before). |
+| Docker and containers | N container(s) are reachable from your network | containers (and the Docker default) | `fix_containers_localhost` | **Converted.** Nothing starts ticked: Security Check cannot tell which container serves other devices. |
+| Keys and secrets | N private key or credential file(s) are readable by others | files | `fix_chmod_files` | **Converted** (the fix had no list before). |
+| SUID/SGID files (deep) | N SUID/SGID program(s) outside the system image | files, each with owner, mode, inode, size and ctime | `fix_strip_suid` | **Converted.** Only a root's file under /usr that looks like a system tool or helper starts ticked; a name alone never does. |
+| World-writable files (deep) | N file(s) anyone can change | files | `fix_remove_world_write` | **Converted** (the fix had no list before). |
+| Docker and containers | N rootless container(s) are reachable from your network | containers | none | No fix. Its items count for Expected: a new container counts again. |
+| World-writable files (deep) | N folder(s) anyone can write to | folders | none | No fix. Items count for Expected. |
+| Keys and secrets | N SSH private key(s) have no passphrase | key files | none | No fix (a passphrase is set by hand). Items count for Expected: a new key counts again. |
+| Autostart (deep) | Autostart entries run code from suspicious places | each entry's file with a hash of its content (a cron line as it is) | none | No fix. Another entry, or one that changed, counts again. The "N entries to review" note does not count. |
+| SSH server | The SSH server is on, but you don't log in remotely | `sshd.service`, `sshd.socket` | `fix_disable_units` | **Not converted**: both units are one SSH server; turning off one of them alone keeps it on. |
+| Game streaming | Sunshine starts automatically, but you don't stream games | Sunshine's units | `fix_user_units_off` | **Not converted**: the units are one program. |
+| Flatpak updates | updates for the system and each account | installations | `fix_flatpak_update` | **Not converted**: an update is not something to keep; updating is all or nothing per installation. |
+| Malware scan (deep) | ClamAV packages to install | packages | `fix_clamav_install` | **Not converted**: the fix adds packages, it does not remove anything. |
+| Screen locking | settings of one account | lock settings | `fix_screen_lock` | **Not converted**: the settings form one lock policy. |
+| User accounts | one problem per account | - | per account | Nothing to convert: each account is its own problem, marked Expected on its own. |
+| sudo rules | sudo works without a password (one problem per rule, all with this title) | the file and the rule | `fix_sudo_line` | One rule per problem, no list. Its rule is its item: marking one rule Expected does not cover a rule added later. |
+| sudo rules | A polkit rule approves admin actions without asking (one per file) | the file and a hash of what is in it | none | No fix. Another file, or this one changed, counts again. |
+| Malware scan (deep) | ClamAV found N infected file(s) | each file with what ClamAV calls it (or, without a list, the count from its summary) | none | No fix. Another infected file counts again. |
+| Malware scan (deep) | freshclam cannot download N extra signature source(s) | sources | `fix_clamav_custom_off` | Turns off every failing source; no list (a failing source is not something to keep). Items count for Expected. |
+| Layered packages | N removed and M replaced base package(s) | packages | none | No fix. Items count for Expected. |
+| Docker and containers | The Docker API listens on the network (port N) | ports | none | No fix. Items count for Expected. |
+| System updates | The system is pinned to a fixed build / to Fedora N | the tag | `fix_rebase` / none | One tag; another tag counts again. |
+| Firmware updates | Firmware updates are available | each device with its version and the newest release | none | No fix. Another device or a newer release counts again. |
+| Anti-cheat readiness | Games using Easy Anti-Cheat ... may refuse to start | what is missing | `fix_anticheat_kargs` | Its fix sets everything at once; no list. Something else missing counts again. |
+| User accounts | X's home folder is open to other accounts | the folder with its mode | `fix_home_mode` | One folder per problem; a wider mode counts again. |
+
+Item keys say what makes an item worse: a port is keyed with the program that listens on it (the path of its executable), a container with what it publishes, a SUID file with its owner, mode, inode, size and ctime. Items are whole: two spaces in a rule or file name are part of it. Numbers that are part of a name stay in a problem's key (`player1` is not `player2`); numbers that stand alone (counts, ages) do not.
+
+Ticks in an item list are saved when the fix is applied, or at once when every item is ticked (then there is nothing to apply). A fix skipped or cancelled on its "Apply" page saves none.
+
+Entries of earlier versions carry over at the first check-up: an entry without items, for a problem that now lists items, becomes an entry of the items the problem has then; an entry whose key had every number as "#" moves to the name it belongs to, unless two problems of the check-up could be meant (then it stays, and can be removed in Settings).
+
+## A port inside a firewall range: the reject rich rule
+
+Fedora's desktop zone opens 1025-65535 for TCP and UDP. Removing a port
+there is not possible, so the fix adds, for each port that is not Expected:
+
+```
+firewall-cmd --zone=ZONE --add-rich-rule='rule port port="8080" protocol="tcp" reject'
+firewall-cmd --permanent --zone=ZONE --add-rich-rule='rule port port="8080" protocol="tcp" reject'
+```
+
+and its undo removes both with `--remove-rich-rule`. Without a family the
+rule applies to IPv4 and IPv6.
+
+**Why the rule wins over the range.** firewalld's nftables backend gives
+each zone the sub-chains `pre`, `log`, `deny`, `allow` and `post`, jumped to
+in that order (`firewall/core/nftables.py`, `for chain_suffix in ["pre",
+"log", "deny", "allow", "post"]`). A rich rule with a `reject` or `drop`
+action and priority 0 goes to `deny` (`_rich_rule_chain_suffix`); ports,
+protocols and services go to `allow` (`build_policy_ports_rules`,
+`build_policy_protocol_rules`).
+
+**Checked on 2026-12-17** with firewalld 2.3.2 (nftables backend) in a
+Fedora 43 container, with a zone that opens 1025-65535/tcp, the rule above
+for 8080, and programs listening on 8080 and 8081. The zone's chains:
+
+```
+chain filter_IN_fwtestzone {
+    jump filter_IN_fwtestzone_pre
+    jump filter_IN_fwtestzone_log
+    jump filter_IN_fwtestzone_deny
+    jump filter_IN_fwtestzone_allow
+    jump filter_IN_fwtestzone_post
+    meta l4proto { icmp, ipv6-icmp } accept
+}
+chain filter_IN_fwtestzone_deny {
+    tcp dport 8080 reject
+}
+chain filter_IN_fwtestzone_allow {
+    tcp dport 1025-65535 accept
+}
+```
+
+From a second container on the same network: 8080 was refused and 8081
+connected. After `--remove-rich-rule` (the undo), 8080 connected again.
+
+A port blocked like this is not reachable for Security Check either: `_fw_port_verdict` reads the zone's rules in firewalld's order (see "Who can reach a port" below), so the reject rule closes the port unless a rule checked before it lets the port in. A reject or drop with a limit does not count as closing it, and the action word is read outside quoted values (a log prefix that says "reject" or "accept" is only text). Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
+
+## Who can reach a port
+
+firewalld gives a connection from an address that a zone is bound to (its
+`sources`, e.g. FedoraServer with 10.0.0.0/8 and 192.168.0.0/16) that zone,
+before the zone of the interface it came in on. For each listening port
+Security Check asks every such zone, then the interface's zone, and reads
+each zone's rules in firewalld's order (`_fw_port_verdict`): rich rules with
+a negative priority, reject and drop rules, what the zone allows (ports,
+services, protocols, accept rules), rules with a positive priority, the
+target. A rule limited to some addresses (a source, ipset, MAC or one
+family) does not decide for everyone: an accept of that kind makes the port
+"only from" those addresses. The interface's zone counts for devices on its
+own network only when they can get it: over IPv6 (the program listens on
+IPv6 and the interface has an IPv6 address) or from an IPv4 network of the
+interface that no source zone covers; otherwise only addresses behind a
+router get it.
+
+On a PC with FedoraServer bound to 10.0.0.0/8 and 192.168.0.0/16, wlp3s0 in
+FedoraWorkstation (1025-65535 open) on 10.10.69.0/24 without IPv6, and in
+FedoraServer port 3389 open and 9120 accepted only from 10.10.69.141 then
+rejected, the problem reads:
+
+```
+- 3389/tcp  xrdp (pid …)  on 0.0.0.0: from 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer'); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router
+- 9120/tcp  hermes (pid …)  on 0.0.0.0: only from 10.10.69.141, with an accept rule (zone 'FedoraServer', for 10.0.0.0/8, 192.168.0.0/16); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router
+```
+
+The fix closes 3389 in FedoraServer (its own entry) and with a reject rule
+in FedoraWorkstation, and 9120 only with a reject rule in
+FedoraWorkstation; the accept rule for 10.10.69.141 stays.
+
+A port that every zone lets in only from a few addresses named in accept
+rules (single addresses, an IPv4 /24 or narrower, an IPv6 /64 or narrower,
+a MAC address or an ipset) is a choice, not a problem: it is listed as a
+note ("Limited by your firewall rules: 9120/tcp hermes only from
+10.10.69.141 …") and is not an item of the problem. A broad one (a /8, a
+whole address family) still counts.
+
+The fix's list has one row per port, closed in every zone listed for it,
+with one Expected key. After the fix the re-check counts what is left of
+Expected items as fixed and says so: "checked again: fixed (fixed: 8765/tcp
+/usr/bin/python3; Expected: 3389/tcp /usr/bin/krdpserver)".
+

@@ -166,6 +166,14 @@ home, ...)." \
     local -a bad_zones=() bad_ifaces=() desc=()
     def=$(_fw_default_zone)
     check_note "firewalld is running; default zone: ${def}"
+    # Zones bound to sources come first for devices with those addresses.
+    _fw_src_load
+    local srcs srcnote=""
+    srcs=$(_fw_all_sources)
+    for z in $(printf '%s\n' "${!_FW_SRC[@]}" | sort); do
+        check_note "zone ${z}: devices from ${_FW_SRC[$z]// /, } get it, before the zone of the connection"
+        srcnote+="${srcnote:+ }Devices from ${_FW_SRC[$z]// /, } get the zone '${z}' instead (it is bound to those addresses)$(prob=$(_fw_zone_problem "$z") && printf ', which %s' "$prob")."
+    done
     while IFS= read -r ifc; do
         [[ -n "$ifc" ]] || continue
         z=$(_fw_zone_of "$ifc")
@@ -205,9 +213,20 @@ home, ...)." \
         if [[ "${desc[*]}" == *"accepts all incoming"* ]]; then sev="high"; else sev=$(_ctx high medium); fi
         where="on: ${bad_ifaces[*]}"
         [[ $unused_default -eq 1 ]] && where+="; the default zone applies to networks you join later"
+        # Every device on those networks gets a zone bound to its address:
+        # this zone is left to addresses behind a router (and new networks).
+        if [[ -n "$srcs" ]]; then
+            local others=0
+            for ifc in "${bad_ifaces[@]}"; do [[ "$(_others_local "$ifc" 1 1 "$srcs")" == 1 ]] && others=1; done
+            if (( ! others )); then
+                sev=$(_ctx medium low)
+                where+="; no device on their own network gets it (every IPv4 network there is in ${srcs// /, }, and there is no IPv6 address), only addresses behind a router"
+            fi
+        fi
     fi
     finding "$sev" "The firewall lets in far more than this PC needs" \
-"$(_join '; ' "${desc[@]}") (${where}).
+"$(_join '; ' "${desc[@]}") (${where}).${srcnote:+
+${srcnote}}
 Fedora's desktop zone opens every port above 1024 for convenience. That means
 any dev server, database, game server or tool that listens on the network is
 reachable by every other device on the same network - including public Wi-Fi.
@@ -230,6 +249,12 @@ Or use the Firewall settings app (firewall-config)." \
         "media?|The fix lists the media servers set up here and keeps them reachable from other devices if you tick them there." \
         "discovery?|The fix lists mDNS (ticked); leave it ticked to keep finding printers and other devices." \
         "game_server?|Ports you opened yourself stay ticked in the fix's list; anything you untick can no longer be reached by other players."
+    # Each zone with what it opens and the connections that use it: another
+    # range, service or connection counts again.
+    local -a zkeys=("${desc[@]}")
+    for z in "${bad_zones[@]}"; do zkeys+=("zone '${z}' services: $(_fw_zone_field "$z" services)"); done
+    for ifc in "${bad_ifaces[@]}"; do zkeys+=("connection ${ifc}"); done
+    finding_keep_key "${zkeys[@]}"
     return 0
 }
 
@@ -297,7 +322,7 @@ _fw_has_service() { firewall-cmd --get-services 2>/dev/null | tr ' ' '\n' | grep
 fix_firewall_zone() {
     local old_def="$1" zones_str="$2"
     shift 2
-    local -a ifaces=("$@") items=() pick=()
+    local -a ifaces=("$@") items=()
     local -A short=([dhcpv6-client]="DHCPv6" [mdns]="mDNS" [kdeconnect]="KDE Connect" [steam]="Steam Remote Play"
                     [sunshine]="Sunshine streaming" [ssh]="SSH" [samba]="Samba" [syncthing]="Syncthing" [localsend]="LocalSend"
                     [jellyfin]="Jellyfin" [plex]="Plex" [emby]="Emby" [navidrome]="Navidrome" [minidlna]="MiniDLNA")
@@ -361,7 +386,8 @@ fix_firewall_zone() {
     done
 
     # Other services listening right now that the current zone lets in.
-    while IFS=$'\t' read -r proto port proc; do
+    local lpid
+    while IFS=$'\t' read -r proto port proc lpid; do
         [[ -n "$port" ]] || continue
         key="${port}/${proto}"
         [[ -n "${done_ports[$key]:-}" ]] && continue
@@ -369,13 +395,13 @@ fix_firewall_zone() {
         _listener_known "$proc" "$port" "$proto" >/dev/null && continue
         for z in $zones_str; do
             open=$(_fw_zone_open "$z")
-            if _ports_cover "$open" "$port" "$proto"; then
-                items+=("port:${key}" "Keep ${key} open for ${proc} (listening now - only if other devices must reach it)" off)
+            if _ports_cover "$open" "$port" "$proto" && [[ "$(_fw_port_verdict "$z" "$port" "$proto")" == open ]]; then
+                items+=("port:${key}" "Keep ${key} open for $(_proc_label "$proc" "$lpid") (listening now - only if other devices must reach it)" off)
                 short["port:${key}"]="${key} (${proc})"
                 break
             fi
         done
-    done < <(_listeners | awk -F'\t' '{print $1 "\t" $3 "\t" $4}')
+    done < <(_listeners | awk -F'\t' '{print $1 "\t" $3 "\t" $4 "\t" $5}')
 
     # Each item says what unticking it stops when this PC uses it.
     local fkey fst fwhy a2
@@ -394,19 +420,27 @@ fix_firewall_zone() {
             unknown) items[i + 1]=$(ui_item "${items[$((i + 1))]}" "" medium "Untick it only if you do not use ${FEATURE_NAME[$fkey]}${fwhy:+ (${fwhy})}.") ;;
         esac
     done
-    local chosen
-    chosen=$(UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_ALLOW_NONE=1 UI_CHOOSE_LOWONLY=0 UI_CHOOSE_NOTE=0 ui_checklist "Choose what other devices on your network may reach on this PC.
+    # A tick keeps the item reachable: it is Expected, and saved as such
+    # (ticked again the next time). Everything not ticked is blocked.
+    local -a quads=() todo=()
+    for (( i = 0; i < ${#items[@]}; i += 3 )); do
+        quads+=("${items[$i]}" "${items[$i]}" "${items[$((i + 1))]}" "${items[$((i + 2))]}")
+    done
+    # Remembered apart from the problem's own items (a list of its own).
+    UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_NOTE=0 UI_CHOOSE_OK="Continue" XP_LIST="what stays reachable" \
+        expected_pick todo "Choose what other devices on your network may reach on this PC.
 Everything not ticked is blocked for incoming connections (this PC can still
 connect out to anything, and games and browsing are not affected).
-Pre-selected from what is installed and how you said you use the PC." "${items[@]}") || return 1
-    mapfile -t pick <<< "$chosen"
+Pre-selected from what is installed, how you said you use the PC and what you
+ticked before. What you tick is remembered as Expected." "${quads[@]}" || return 1
 
     local -a add=() kept=() dropped=() missing=()
     local t n_add
-    local -A picked=()
-    # ui_checklist only returns tags it offered, and only the offered items
-    # below are looked up.
-    for t in "${pick[@]}"; do [[ -n "$t" ]] && picked["$t"]=1; done
+    local -A picked=() unpicked=()
+    for t in "${todo[@]}"; do [[ -n "$t" ]] && unpicked["$t"]=1; done
+    for (( i = 0; i < ${#items[@]}; i += 3 )); do
+        [[ -n "${unpicked[${items[$i]}]:-}" ]] || picked["${items[$i]}"]=1
+    done
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         t="${items[$i]}"
         if [[ -z "${picked[$t]:-}" ]]; then dropped+=("${short[$t]:-$t}"); continue; fi
@@ -612,24 +646,77 @@ _addr_iface() {
     ip -o addr show 2>/dev/null | awk -v a="$1" '{ split($4, x, "/"); if (x[1] == a) { print $2; exit } }' || true
 }
 
-# _reachable PROTO ADDRESS PORT — true when the firewall lets other devices
-# reach this socket on at least one real network interface.
-_reachable() {
-    local proto="$1" addr="$2" port="$3" ifc z
+# _listener_reach PROTO ADDRESS PORT — who the firewall lets reach this
+# socket, one line per way in:
+#   srcs<TAB>SOURCES                       (when zones are bound to sources)
+#   src<TAB>ZONE<TAB>VERDICT<TAB>SOURCES   devices from SOURCES, by ZONE
+#   if<TAB>ZONE<TAB>VERDICT<TAB>LOCAL<TAB>IFACE   everyone else on IFACE
+# VERDICT is "open" or "only SOURCE..." (see _fw_port_verdict); closed ways
+# are left out. LOCAL is 1 when devices on IFACE's own network get ZONE
+# (see _others_local), 0 when only routed or other ranges do.
+_listener_reach() {
+    local proto="$1" addr="${2%%%*}" port="$3" ifc z v v4=1 v6=1 srcs
+    local -a ifcs=()
+    local -A zseen=()
     _fw_running || return 0
-    ifc=$(_addr_iface "${addr%%%*}")
+    _fw_src_load
+    case "$addr" in
+        0.0.0.0) v6=0 ;;
+        ::|\*|"") ;;
+        ::ffff:*) v6=0 ;;
+        *:*) v4=0 ;;
+        *) v6=0 ;;
+    esac
+    ifc=$(_addr_iface "$addr")
     if [[ -n "$ifc" ]]; then
-        _virtual_iface "$ifc" && return 1
-        z=$(_fw_zone_of "$ifc")
-        _ports_cover "$(_fw_zone_open "$z")" "$port" "$proto"
-        return $?
+        _virtual_iface "$ifc" && return 0
+        ifcs=("$ifc")
+    else
+        mapfile -t ifcs < <(_lan_ifaces)
     fi
-    while IFS= read -r ifc; do
+    [[ -n "${ifcs[0]:-}" ]] || return 0
+    srcs=$(_fw_all_sources)
+    [[ -n "$srcs" ]] && printf 'srcs\t%s\n' "$srcs"
+    for z in $(printf '%s\n' "${!_FW_SRC[@]}" | sort); do
+        v=$(_fw_port_verdict "$z" "$port" "$proto")
+        [[ "$v" == closed ]] || printf 'src\t%s\t%s\t%s\n' "$z" "$v" "${_FW_SRC[$z]}"
+    done
+    for ifc in "${ifcs[@]}"; do
         [[ -n "$ifc" ]] || continue
         z=$(_fw_zone_of "$ifc")
-        _ports_cover "$(_fw_zone_open "$z")" "$port" "$proto" && return 0
-    done < <(_lan_ifaces)
-    return 1
+        [[ -n "$z" && -z "${zseen[$z]:-}" ]] || continue
+        zseen["$z"]=1
+        v=$(_fw_port_verdict "$z" "$port" "$proto")
+        [[ "$v" == closed ]] || printf 'if\t%s\t%s\t%s\t%s\n' "$z" "$v" "$(_others_local "$ifc" "$v4" "$v6" "$srcs")" "$ifc"
+    done
+    return 0
+}
+
+# _narrow_sources SOURCE... — every SOURCE is a single address or a small
+# network (an IPv4 /24 or narrower, an IPv6 /64 or narrower), a MAC address
+# or an ipset: the person allowed these on purpose. A whole address family,
+# a "not ..." or a destination is not narrow.
+_narrow_sources() {
+    local s n
+    [[ $# -gt 0 ]] || return 1
+    for s in "$@"; do
+        case "$s" in
+            mac:*|ipset:*) continue ;;
+            not:*|destination|IPv4|IPv6) return 1 ;;
+        esac
+        n=""; [[ "$s" == */* ]] && n="${s##*/}"
+        [[ -z "$n" || "$n" =~ ^[0-9]+$ ]] || return 1
+        if [[ "$s" == *:* ]]; then (( ${n:-128} >= 64 )) || return 1
+        else [[ "${s%/*}" =~ ^[0-9.]+$ ]] && (( ${n:-32} >= 24 )) || return 1; fi
+    done
+    return 0
+}
+
+# _reachable PROTO ADDRESS PORT — true when the firewall lets some other
+# device reach this socket (see _listener_reach), or does not run.
+_reachable() {
+    _fw_running || return 0
+    grep -q '^\(src\|if\)'$'\t' < <(_listener_reach "$@")
 }
 
 # _listener_zones ADDRESS — the firewall zones that filter traffic to a
@@ -666,7 +753,9 @@ _fw_port_entry() {
 _fw_rich_accepts() {
     local z="$1" port="$2" proto="$3" rule rp rproto svc
     while IFS= read -r rule; do
-        [[ "$rule" == *accept* ]] || continue
+        # The action word, read outside quoted values (a log prefix may say
+        # "accept").
+        [[ " $(sed -E 's/"[^"]*"/""/g' <<< "$rule") " =~ \ accept(\ |$) ]] || continue
         if [[ "$rule" =~ port\ port=\"([0-9-]+)\"\ protocol=\"([a-z]+)\" ]]; then
             rp="${BASH_REMATCH[1]}"; rproto="${BASH_REMATCH[2]}"
             _ports_cover "${rp}/${rproto}" "$port" "$proto" && return 0
@@ -683,6 +772,178 @@ _fw_rich_accepts() {
           if (in_rich) { v = line; sub(/^rich rules:[ \t]*/, "", v); if (v != "") print v } }' \
         <<< "${_FW_ZONE_ALL[$z]:-}" 2>/dev/null || true)
     return 1
+}
+
+# _fw_rich_rules ZONE — ZONE's rich rules, one per line.
+_fw_rich_rules() {
+    _fw_zone_load "$1"
+    awk '
+        { line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line) }
+        /^\t/ { if (in_rich && line != "") print line; next }
+        { in_rich = (index(line, "rich rules:") == 1)
+          if (in_rich) { v = line; sub(/^rich rules:[ \t]*/, "", v); if (v != "") print v } }' \
+        <<< "${_FW_ZONE_ALL[$1]:-}" 2>/dev/null || true
+}
+
+# _fw_zone_allows ZONE PORT PROTO — ZONE's own ports, services or whole
+# protocols let PORT/PROTO in (its target and rich rules aside).
+_fw_zone_allows() {
+    local z="$1" port="$2" proto="$3" svc p
+    _ports_cover "$(_fw_zone_field "$z" ports)" "$port" "$proto" && return 0
+    for svc in $(_fw_zone_field "$z" services); do
+        _ports_cover "$(_fw_service_ports "$svc")" "$port" "$proto" && return 0
+    done
+    for p in $(_fw_zone_field "$z" protocols); do [[ "$p" == "$proto" ]] && return 0; done
+    return 1
+}
+
+# _fw_rule_hits RULE PORT PROTO — the rich rule is about PORT/PROTO: it
+# names it (port, or a service that has it), its protocol, or no port,
+# service or protocol at all (then it is about every port).
+_fw_rule_hits() {
+    local r="$1" port="$2" proto="$3"
+    if [[ "$r" =~ port\ port=\"([0-9]+(-[0-9]+)?)\"\ protocol=\"([a-z]+)\" ]]; then
+        _ports_cover "${BASH_REMATCH[1]}/${BASH_REMATCH[3]}" "$port" "$proto"
+    elif [[ "$r" =~ service\ name=\"([A-Za-z0-9_.-]+)\" ]]; then
+        _ports_cover "$(_fw_service_ports "${BASH_REMATCH[1]}")" "$port" "$proto"
+    elif [[ "$r" =~ protocol\ value=\"([a-z]+)\" ]]; then
+        [[ "${BASH_REMATCH[1]}" == "$proto" ]]
+    elif [[ "$r" =~ (icmp-block|icmp-type|masquerade|forward-port|source-port|tcp-mss-clamp) ]]; then
+        return 1
+    else
+        return 0
+    fi
+}
+
+# _fw_rule_eval RULE PORT PROTO — a rich rule that decides about PORT/PROTO:
+# sets _FV_ACT (accept, reject or drop: the action word, read outside
+# quoted values, as a log prefix may say "reject") and _FV_WHO (the
+# sources it is limited to: "10.0.0.5", "not:10.0.0.0/8", "ipset:NAME",
+# "mac:...", "IPv4", "IPv6", "destination"; empty for everyone). Status 1
+# when it does not decide: about other ports, no action (only a log), or a
+# reject or drop with a limit (which may let some connections through).
+_FV_ACT=""; _FV_WHO=""
+_fw_rule_eval() {
+    local r="$1" bare
+    _FV_ACT=""; _FV_WHO=""
+    _fw_rule_hits "$r" "$2" "$3" || return 1
+    bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
+    [[ " $bare " =~ \ (accept|reject|drop)(\ |$) ]] || return 1
+    _FV_ACT="${BASH_REMATCH[1]}"
+    if [[ "$r" =~ source\ (not\ )?(address|ipset|mac)=\"([^\"]*)\" ]]; then
+        case "${BASH_REMATCH[2]}" in address) _FV_WHO="${BASH_REMATCH[3]}" ;; *) _FV_WHO="${BASH_REMATCH[2]}:${BASH_REMATCH[3]}" ;; esac
+        [[ -n "${BASH_REMATCH[1]}" ]] && _FV_WHO="not:${_FV_WHO}"
+    elif [[ "$bare" == *" destination "* ]]; then _FV_WHO="destination"
+    elif [[ "$r" =~ family=\"ipv([46])\" ]]; then _FV_WHO="IPv${BASH_REMATCH[1]}"
+    fi
+    _FV_WHO="${_FV_WHO//[^A-Za-z0-9.:\/_-]/}"
+    [[ -z "$_FV_WHO" && "$_FV_ACT" != accept && "$bare" == *" limit "* ]] && return 1
+    return 0
+}
+
+# _fw_port_verdict ZONE PORT PROTO — what ZONE does with a new connection
+# to PORT/PROTO, as firewalld's nftables backend orders it: rich rules with
+# a negative priority (lowest first), then reject and drop rules, then what
+# the zone allows (ports, services, protocols, accept rules), then rules
+# with a positive priority, then the zone's target. Prints "open",
+# "closed", or "only SOURCE..." when it is closed but rules accept it from
+# some sources first (a source address or ipset, or one address family).
+# The action word is read outside quoted values (a log prefix may say
+# "reject"); a reject or drop rule with a limit is not counted, as it may
+# let some connections through.
+_fw_port_verdict() {
+    local z="$1" port="$2" proto="$3" r pr bare act only="" target stage
+    local -a rules=() pre=() deny=() allow=() post=()
+    mapfile -t rules < <(_fw_rich_rules "$z")
+    for r in "${rules[@]}"; do
+        [[ -n "$r" ]] || continue
+        pr=$(_rule_priority "$r")
+        bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
+        act=""
+        [[ " $bare " =~ \ (accept|reject|drop)(\ |$) ]] && act="${BASH_REMATCH[1]}"
+        if (( pr < 0 )); then pre+=("${pr}"$'\t'"${r}")
+        elif (( pr > 0 )); then post+=("${pr}"$'\t'"${r}")
+        elif [[ "$act" == reject || "$act" == drop ]]; then deny+=("0"$'\t'"${r}")
+        else allow+=("0"$'\t'"${r}"); fi
+    done
+    for stage in pre deny allow post; do
+        local -n _st="$stage"
+        while IFS= read -r r; do
+            [[ -n "$r" ]] || continue
+            _fw_rule_eval "${r#*$'\t'}" "$port" "$proto" || continue
+            if [[ -n "$_FV_WHO" ]]; then
+                [[ "$_FV_ACT" == accept ]] && only+="${only:+ }${_FV_WHO}"
+                continue
+            fi
+            [[ "$_FV_ACT" == accept ]] && { echo open; return 0; }
+            [[ -n "$only" ]] && { printf 'only %s\n' "$only"; return 0; }
+            echo closed; return 0
+        done < <(printf '%s\n' "${_st[@]}" | sort -n -s -k1,1)
+        unset -n _st
+        if [[ "$stage" == allow ]] && _fw_zone_allows "$z" "$port" "$proto"; then echo open; return 0; fi
+    done
+    target=$(_fw_zone_field "$z" target)
+    [[ "$target" == ACCEPT ]] && { echo open; return 0; }
+    [[ -n "$only" ]] && { printf 'only %s\n' "$only"; return 0; }
+    echo closed
+}
+
+# _fw_lets_in ZONE PORT PROTO — ZONE lets every device it applies to reach
+# PORT/PROTO.
+_fw_lets_in() { _fw_zone_load "$1"; [[ "$(_fw_port_verdict "$1" "$2" "$3")" == open ]]; }
+
+# ---- zones bound to sources ----
+# firewalld gives a connection from an address a zone is bound to (its
+# "sources") that zone, before the zone of the interface it came in on.
+declare -gA _FW_SRC=()
+_FW_SRC_DONE=0
+# _fw_src_load — the active zones that have sources, into _FW_SRC (zone ->
+# sources). Call it directly, not in $(...).
+_fw_src_load() {
+    (( _FW_SRC_DONE )) && return 0
+    _FW_SRC_DONE=1; _FW_SRC=()
+    _fw_running || return 0
+    local z src
+    while IFS= read -r z; do
+        [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        _fw_zone_load "$z"
+        src=$(_fw_zone_field "$z" sources)
+        [[ -n "$src" ]] && _FW_SRC["$z"]="$src"
+    done < <(firewall-cmd --get-active-zones 2>/dev/null | awk '/^[^ \t]/ { print $1 }' || true)
+    return 0
+}
+
+# _fw_all_sources — every source of a source zone, space-separated.
+_fw_all_sources() {
+    local z out=""
+    for z in $(printf '%s\n' "${!_FW_SRC[@]}" | sort); do out+="${out:+ }${_FW_SRC[$z]}"; done
+    printf '%s' "$out"
+}
+
+# _others_local IFACE V4 V6 SOURCES — 1 when a device on IFACE's own
+# network can reach this PC from outside SOURCES (and so gets the
+# interface's zone): over IPv6 (V6 1 and IFACE has an IPv6 address), or
+# over IPv4 (V4 1 and one of IFACE's IPv4 networks is not inside SOURCES).
+# 0 when only routed or other ranges are left.
+_others_local() {
+    local ifc="$1" v4="$2" v6="$3" srcs="$4" fam a
+    local -a nets=()
+    while read -r fam a; do
+        [[ "$fam" == inet6 && "$v6" == 1 ]] && { echo 1; return 0; }
+        [[ "$fam" == inet ]] && nets+=("$a")
+    done < <(ip -o addr show 2>/dev/null | awk -v i="$ifc" '$2 == i && ($3 == "inet" || $3 == "inet6") && $4 !~ /^(127\.|::1)/ { print $3, $4 }' || true)
+    [[ "$v4" == 1 && ${#nets[@]} -gt 0 ]] || { echo 0; return 0; }
+    [[ -n "$srcs" ]] || { echo 1; return 0; }
+    python3 -I -c '
+import ipaddress, sys
+nets, srcs = sys.argv[1].split(), []
+for s in sys.argv[2].split():
+    try: srcs.append(ipaddress.ip_network(s, strict=False))
+    except ValueError: pass
+def inside(n):
+    n = ipaddress.ip_interface(n).network
+    return any(n.version == s.version and n.subnet_of(s) for s in srcs)
+print(0 if all(inside(n) for n in nets) else 1)' "${nets[*]}" "$srcs" 2>/dev/null || echo 1
 }
 
 # _fw_open_besides ZONE PORT PROTO [ENTRY...] — ZONE still lets PORT/PROTO
@@ -705,6 +966,175 @@ _fw_open_besides() {
     _fw_rich_accepts "$z" "$port" "$proto"
 }
 
+# _proc_what PID — what a process is, when that can be told: "Flatpak app
+# ID", "container NAME" or "unit NAME.service" ("" when nothing is known).
+# Read from /proc as root. Its cgroup says which unit, scope or container
+# it runs in; the name of a Flatpak app or of a unit an account starts
+# itself is chosen by that account, so it is shown as what the process
+# says ("says"), never as a fact. A Flatpak's .flatpak-info is read only
+# for a process in an app-flatpak scope, only when it is a plain file (not
+# a link, which would be followed in root's view of the files, nor a pipe
+# or device), and at most 4 KiB within 2 seconds. Only letters, digits and
+# ._@:- are kept, so nothing of it can be markup.
+_proc_what() {
+    local pid="$1" cg app="" id="" name="" uid="" u="" unit info
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    cg=$(timeout 2 head -c 4096 -- "$(_r "/proc/${pid}/cgroup")" 2>/dev/null || true)
+    if [[ "$cg" =~ app-flatpak-([A-Za-z0-9._-]+)-[0-9]+\.scope ]]; then
+        app="${BASH_REMATCH[1]}"
+        info=$(_r "/proc/${pid}/root/.flatpak-info")
+        if [[ -f "$info" && ! -L "$info" ]]; then
+            name=$(timeout 2 head -c 4096 -- "$info" 2>/dev/null | sed -n 's/^name=//p' | head -n1 || true)
+            name="${name//[^A-Za-z0-9._-]/}"
+            [[ -n "$name" ]] && app="$name"
+        fi
+        app="${app//[^A-Za-z0-9._-]/}"
+        [[ -n "$app" ]] && { printf 'says Flatpak app %s' "$app"; return 0; }
+    fi
+    name=""
+    if [[ "$cg" =~ (docker|libpod)-([0-9a-f]{12,64})\.scope ]]; then
+        id="${BASH_REMATCH[2]}"
+        if [[ "${BASH_REMATCH[1]}" == docker ]]; then
+            _have docker && name=$(timeout 5 docker inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
+        elif _have podman; then
+            [[ "$cg" =~ user@([0-9]+)\.service ]] && uid="${BASH_REMATCH[1]}"
+            if [[ -n "$uid" && "$uid" != 0 ]]; then
+                u=$(getent passwd "$uid" 2>/dev/null | cut -d: -f1 || true)
+                [[ -n "$u" ]] && name=$(_as_user "$u" timeout 5 podman inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
+            else
+                name=$(timeout 5 podman inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
+            fi
+        fi
+        name="${name#/}"; name="${name//[^A-Za-z0-9_.-]/}"
+        # An account's own (rootless) container: named by that account.
+        printf '%scontainer %s' "$([[ -n $uid && $uid != 0 ]] && echo 'says ')" "${name:-${id:0:12}}"
+        return 0
+    fi
+    unit=$(grep -oE '[A-Za-z0-9@:._-]+\.service' <<< "$cg" | grep -v '^user@[0-9]*\.service$' | tail -n1 || true)
+    if [[ -n "$unit" ]]; then
+        # A unit under user@UID.service is one the account named itself.
+        if [[ "$cg" == *user@*.service/* ]]; then printf 'says user unit %s' "$unit"; else printf 'unit %s' "$unit"; fi
+    fi
+    return 0
+}
+
+# _proc_label PROCESS PID — "PROCESS (pid PID, what it is)" for a port's
+# line; never a "|" (it separates the fix's fields).
+_proc_label() {
+    local what out
+    what=$(_proc_what "$2")
+    out="${1}${2:+ (pid ${2}${what:+, ${what}})}"
+    printf '%s' "${out//|//}"
+}
+
+# _proc_exe PID NAME — the program a process runs (the path of its
+# executable as the kernel has it), else NAME: part of a port's Expected
+# key, so another program on an Expected port counts again.
+_proc_exe() {
+    local exe=""
+    [[ "$1" =~ ^[0-9]+$ ]] && exe=$(readlink -- "$(_r "/proc/$1/exe")" 2>/dev/null || true)
+    exe="${exe% (deleted)}"
+    # The path as it is (spaces, "?" and all); only control characters go,
+    # and _item_key maps the entry separators (comma, brackets).
+    exe="${exe//[[:cntrl:]]/?}"
+    printf '%s' "${exe:-$2}"
+}
+
+# _port_item PORT/PROTO PID NAME — a reachable port as an item of its
+# finding: the port and the program listening on it.
+# (No "|": it separates the fields of the fix, which gets the same key.)
+_port_item() {
+    local k
+    k="$1 $(_proc_exe "$2" "$3")"
+    printf '%s' "${k//|//}"
+}
+
+# _reject_zones PROTO ADDRESS PORT — the zones that let other devices reach
+# this socket through a range of ports (such as Fedora's 1025-65535) or a
+# whole protocol, which removing a port entry cannot close: one per line.
+# Status 1 when there is none (or firewalld is not running). The fix blocks
+# the port there with a reject rich rule: firewalld checks a zone's reject
+# rules before the ports and services it allows.
+_reject_zones() {
+    local proto="$1" addr="$2" port="$3" z e p n=0 hit
+    _fw_running || return 1
+    [[ "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
+    while IFS= read -r z; do
+        _rejectable_in_zone "$z" "$port" "$proto" || continue
+        printf '%s\n' "$z"; n=$((n + 1))
+    done < <(_listener_zones "$addr")
+    (( n > 0 ))
+}
+
+# _rejectable_in_zone ZONE PORT PROTO — ZONE lets PORT/PROTO in through a
+# range of ports or a whole protocol (a reject rule can block it there).
+# Not when the zone does not let it in (blocked already, by an earlier fix).
+_rejectable_in_zone() {
+    local z="$1" port="$2" proto="$3" e p hit=0
+    [[ "$z" =~ ^[A-Za-z0-9_-]+$ && "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
+    _fw_zone_load "$z"
+    [[ "$(_fw_port_verdict "$z" "$port" "$proto")" == open ]] || return 1
+    for e in $(_fw_zone_field "$z" ports); do
+        [[ "$e" =~ ^([0-9]+)-([0-9]+)/ ]] && (( BASH_REMATCH[2] > BASH_REMATCH[1] )) || continue
+        _ports_cover "$e" "$port" "$proto" && { hit=1; break; }
+    done
+    for p in $(_fw_zone_field "$z" protocols); do [[ "$p" == "$proto" ]] && hit=1; done
+    (( hit ))
+}
+
+# _reject_rule PORT/PROTO [PRIORITY] — the rich rule that blocks PORT/PROTO
+# from other devices (IPv4 and IPv6), with PRIORITY when one is given.
+_reject_rule() {
+    printf 'rule %sport port="%s" protocol="%s" reject' "${2:+priority=\"$2\" }" "${1%/*}" "${1#*/}"
+}
+
+# _rule_priority RULE — a rich rule's priority (0 when it has none). Only
+# where firewalld writes it, right after "rule": a log prefix that says
+# priority="-5" is text.
+_rule_priority() {
+    if [[ "$1" =~ ^rule\ priority=\"(-?[0-9]+)\" ]]; then printf '%s' "${BASH_REMATCH[1]}"; else printf '0'; fi
+}
+
+# _fw_limited_accepts ZONE PORT PROTO — ZONE's accept rules for PORT/PROTO
+# that only some sources get and that firewalld checks after a plain reject
+# rule (their priority is 0 or more), with what keeps those sources' access
+# when the port is blocked: "WHO<TAB>RULE" per line, RULE being the same
+# source and family for this port and protocol alone, at priority -2. Only
+# rules that name the port (a port, a service or a protocol that covers it)
+# and are limited to a real source - an address or network, an ipset or a
+# MAC address - count: a rule for every port would, copied, open every
+# port to it, and one limited only to a family, a destination or "not ..."
+# is not an allowance of some sources.
+_fw_limited_accepts() {
+    local r pr fam src
+    while IFS= read -r r; do
+        [[ -n "$r" ]] || continue
+        pr=$(_rule_priority "$r")
+        (( pr >= 0 )) || continue
+        [[ "$r" =~ (port\ port=|service\ name=|protocol\ value=) ]] || continue
+        _fw_rule_eval "$r" "$2" "$3" || continue
+        [[ "$_FV_ACT" == accept && -n "$_FV_WHO" ]] || continue
+        case "$_FV_WHO" in not:*|destination|IPv4|IPv6) continue ;; esac
+        [[ "$r" =~ source\ (address|ipset|mac)=\"([^\"]*)\" ]] || continue
+        src="${BASH_REMATCH[1]}=\"${BASH_REMATCH[2]}\""
+        fam=""; [[ "$r" =~ family=\"(ipv4|ipv6)\" ]] && fam="${BASH_REMATCH[1]}"
+        printf '%s\trule priority="-2" %ssource %s port port="%s" protocol="%s" accept\n' \
+            "$_FV_WHO" "${fam:+family=\"${fam}\" }" "$src" "$2" "$3"
+    done < <(_fw_rich_rules "$1")
+    return 0
+}
+
+# _rule_at_priority RULE PRIORITY — RULE with that priority.
+_rule_at_priority() {
+    local m
+    if [[ "$1" =~ ^rule\ priority=\"-?[0-9]+\" ]]; then
+        m="${BASH_REMATCH[0]}"
+        printf 'rule priority="%s"%s' "$2" "${1#"$m"}"
+    else
+        printf 'rule priority="%s"%s' "$2" "${1#rule}"
+    fi
+}
+
 # _closable_entries PROTO ADDRESS PORT — the "zone|port/proto" entries that
 # let other devices reach this socket. Status 1 when removing them would
 # not block it (see _fw_open_besides; wide ranges are the firewall zone
@@ -716,19 +1146,30 @@ _closable_entries() {
     while IFS= read -r z; do
         [[ -n "$z" ]] || continue
         _fw_zone_load "$z"
-        _ports_cover "$(_fw_zone_open "$z")" "$port" "$proto" || _fw_rich_accepts "$z" "$port" "$proto" || continue
+        [[ "$(_fw_port_verdict "$z" "$port" "$proto")" == open ]] || continue
         mine=()
-        for e in $(_fw_zone_field "$z" ports); do
-            _ports_cover "$e" "$port" "$proto" || continue
-            _fw_port_entry "$e" || return 1
-            mine+=("$e")
-        done
-        [[ ${#mine[@]} -gt 0 ]] || return 1
-        _fw_open_besides "$z" "$port" "$proto" "${mine[@]}" && return 1
-        for e in "${mine[@]}"; do out+=("${z}|${e}"); done
+        e=$(_closable_in_zone "$z" "$port" "$proto") || return 1
+        mapfile -t mine <<< "$e"
+        out+=("${mine[@]}")
     done < <(_listener_zones "$addr")
     [[ ${#out[@]} -gt 0 ]] || return 1
     printf '%s\n' "${out[@]}"
+}
+
+# _closable_in_zone ZONE PORT PROTO — the "zone|port/proto" entries of ZONE
+# whose removal closes PORT/PROTO there (status 1 when that does not).
+_closable_in_zone() {
+    local z="$1" port="$2" proto="$3" e
+    local -a mine=()
+    _fw_zone_load "$z"
+    for e in $(_fw_zone_field "$z" ports); do
+        _ports_cover "$e" "$port" "$proto" || continue
+        _fw_port_entry "$e" || return 1
+        mine+=("$e")
+    done
+    [[ ${#mine[@]} -gt 0 ]] || return 1
+    _fw_open_besides "$z" "$port" "$proto" "${mine[@]}" && return 1
+    for e in "${mine[@]}"; do printf '%s|%s\n' "$z" "$e"; done
 }
 
 # _stale_port_entries — "zone|port/proto" entries the zones of real network
@@ -776,13 +1217,14 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local proto addr port proc pid label entries m k
-    local -a exposed=() blocked=() known=() close=() manual=()
+    local proto addr port proc pid label entries what pkey reach nlan=0 m k
+    local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=()
     local -A media=() media_root=()
     # Looked up once here; _media_on_port reads it in subshells.
     _media_servers > /dev/null
     local llmnr=0
     local -A seen=() close_seen=()
+    _fw_src_load
     while IFS=$'\t' read -r proto addr port proc pid; do
         [[ -n "$port" ]] || continue
         [[ -n "${seen[${proto}${port}${proc}]:-}" ]] && continue
@@ -806,26 +1248,88 @@ check_listening_services() {
             known+=("${port}/${proto} ${label}")
             continue
         fi
-        if _reachable "$proto" "$addr" "$port"; then
-            exposed+=("${port}/${proto}  ${proc}${pid:+ (pid ${pid})}  on ${addr}${m:+ - ${m} media server}")
-            # The fix can close the firewall when the zone opens this port
-            # by itself; otherwise the person changes the program (manual).
-            if entries=$(_closable_entries "$proto" "$addr" "$port"); then
-                local ent
-                while IFS= read -r ent; do
-                    [[ -n "$ent" && -z "${close_seen[$ent]:-}" ]] || continue
-                    close_seen["$ent"]=1
-                    close+=("${ent}|${proc}")
-                done <<< "$entries"
-            else
-                manual+=("${port}/${proto}")
+        reach=$(_listener_reach "$proto" "$addr" "$port")
+        if grep -q $'^\\(src\\|if\\)\t' <<< "$reach" || ! _fw_running; then
+            what=$(_proc_label "$proc" "$pid")
+            pkey=$(_port_item "${port}/${proto}" "$pid" "$proc")
+            # The fix's list names the media server too.
+            local wlab="${what}${m:+ - ${m} media server}"
+            # Who can reach it: devices from the sources of a zone bound to
+            # them, everyone else on the connection's zone. The fix closes
+            # it in each zone that lets everyone in: it removes the port
+            # where the zone opens it by itself, and blocks it with a rule
+            # where the zone opens it with others (a range like
+            # 1025-65535); otherwise the person changes the program
+            # (manual). An "only from" (the person's own accept rule for some
+            # addresses) is left as it is.
+            local kind z v x y ent srcs="" lan=0 man=0 other=0 narrow=0
+            local -a parts=() openz=() onlys=()
+            ! _fw_running && lan=1
+            while IFS=$'\t' read -r kind z v x y; do
+                case "$kind" in
+                    srcs) srcs="$z" ;;
+                    src)
+                        if [[ "$v" == open ]]; then
+                            parts+=("from ${x// /, } (zone '${z}')"); openz+=("$z"); lan=1; other=1
+                        else
+                            parts+=("only from ${v#only }, with an accept rule (zone '${z}', for ${x// /, })")
+                            # shellcheck disable=SC2086
+                            if _narrow_sources ${v#only }; then narrow=1; onlys+=("${v#only } (zone '${z}')"); else other=1; fi
+                        fi ;;
+                    if)
+                        if [[ "$v" != open ]]; then
+                            parts+=("only from ${v#only }, with an accept rule (zone '${z}')")
+                            # shellcheck disable=SC2086
+                            if _narrow_sources ${v#only }; then narrow=1; onlys+=("${v#only } (zone '${z}')"); else other=1; fi
+                            continue
+                        fi
+                        other=1
+                        if [[ -z "$srcs" ]]; then
+                            openz+=("$z"); lan=1
+                        elif [[ "$x" == 1 ]]; then
+                            parts+=("from other addresses (zone '${z}')"); openz+=("$z"); lan=1
+                        else
+                            parts+=("from addresses outside ${srcs// /, } (zone '${z}'): no device on ${y}'s own network has one, so only through a router")
+                            openz+=("$z")
+                        fi ;;
+                esac
+            done <<< "$reach"
+            _fw_running || other=1
+            # Let in only from a few addresses the person named in an accept
+            # rule: on purpose, not a problem.
+            if (( narrow && ! other )); then
+                limited+=("${port}/${proto} ${proc} only from $(_join '; ' "${onlys[@]}")")
+                continue
             fi
+            (( lan )) && nlan=$((nlan + 1))
+            local how=""
+            [[ ${#parts[@]} -gt 0 ]] && how=": $(_join '; ' "${parts[@]}")"
+            exposed+=("${port}/${proto}  ${what}  on ${addr}${m:+ - ${m} media server}${how}")
+            ekeys+=("$pkey")
+            for z in "${openz[@]}"; do
+                if entries=$(_closable_in_zone "$z" "$port" "$proto"); then
+                    while IFS= read -r ent; do
+                        [[ -n "$ent" && -z "${close_seen[$ent]:-}" ]] || continue
+                        close_seen["$ent"]=1
+                        close+=("${ent}|${wlab}|port|${pkey//|//}")
+                    done <<< "$entries"
+                elif _rejectable_in_zone "$z" "$port" "$proto"; then
+                    [[ -n "${close_seen[${z}|${port}/${proto}]:-}" ]] && continue
+                    close_seen["${z}|${port}/${proto}"]=1
+                    close+=("${z}|${port}/${proto}|${wlab}|reject|${pkey//|//}")
+                else
+                    man=1
+                fi
+            done
+            [[ ${#openz[@]} -eq 0 ]] && man=1
+            (( man )) && manual+=("${port}/${proto}")
         else
             blocked+=("${port}/${proto}  ${proc}")
         fi
     done < <(_listeners)
 
     [[ ${#known[@]} -gt 0 ]] && check_note "Expected: $(_join ', ' "${known[@]}")"
+    [[ ${#limited[@]} -gt 0 ]] && check_note "Limited by your firewall rules: $(_join ', ' "${limited[@]}")"
     if [[ ${#media[@]} -gt 0 ]]; then
         local mnames root_note=""
         mnames=$(printf '%s\n' "${!media[@]}" | sort | paste -sd, - | sed 's/,/, /g')
@@ -853,11 +1357,13 @@ choose \"Media server\" in the setup (or --use media) and it is listed as expect
             fixargs=(fix_close_ports "${close[@]}")
             warn="other devices lose access|Other devices on your network can no longer connect to the ports you close. Programs on this PC (and containers using host networking) still can."
         fi
-        finding "$(_ctx high medium)" "${#exposed[@]} service(s) can be reached from your network" \
+        # Only some addresses, or only routed ranges, can reach them: less
+        # severe than every device on the network.
+        finding "$([[ $nlan -gt 0 ]] && _ctx high medium || echo low)" "${#exposed[@]} service(s) can be reached from your network" \
 "These programs listen on the network and the firewall lets other devices reach them:
 $(printf -- '- %s\n' "${exposed[@]}")
 Dev servers, databases and debug ports often have no password because they
-expect to be used from this PC only.${mtext}" \
+expect to be used from this PC only.${mtext}$([[ $nlan -eq 0 ]] && printf '\nNo device on this PC'"'"'s own network can reach them freely: only the addresses named, or ranges behind a router.')" \
 "For each one: make it listen on 127.0.0.1 only (e.g. 'npm run dev -- --host 127.0.0.1',
 'python -m http.server --bind 127.0.0.1', 'docker run -p 127.0.0.1:5432:5432 ...',
 'ports: [\"127.0.0.1:5432:5432\"]' in a compose file), stop it if you don't need it,
@@ -865,9 +1371,9 @@ or close the port in the firewall: firewall-cmd --permanent --zone=ZONE --remove
 then firewall-cmd --reload (see also the firewall finding)." \
             "${fixargs[@]}"
         if [[ ${#close[@]} -gt 0 && ${#manual[@]} -eq 0 ]]; then
-            after="blocked by the firewall; programs on this PC still reach them"
+            after="blocked by the firewall, except the ports you tick as Expected; programs on this PC still reach them"
         elif [[ ${#close[@]} -gt 0 ]]; then
-            after="firewall closes the ports it opens by itself; $(_join ', ' "${manual[@]}"): listen on 127.0.0.1 only (manual)"
+            after="firewall blocks the ports it can, except those you tick as Expected; $(_join ', ' "${manual[@]}"): listen on 127.0.0.1 only (manual)"
         else
             after="listening on 127.0.0.1 only, or blocked by the firewall (manual)"
         fi
@@ -881,7 +1387,7 @@ then firewall-cmd --reload (see also the firewall finding)." \
         finding_affects "${aff[@]}"
         # Kept on purpose covers these ports (a subset of kept ones): a new
         # port counts again.
-        finding_keep_key "${eports[@]}"
+        finding_keep_key "${ekeys[@]}"
     fi
     if [[ ${#blocked[@]} -gt 0 ]]; then
         check_note "Listening but blocked by the firewall: $(_join ', ' "${blocked[@]}")"
@@ -893,7 +1399,7 @@ then firewall-cmd --reload (see also the firewall finding)." \
     local s
     while IFS= read -r s; do
         [[ -n "$s" ]] || continue
-        stale+=("${s}|nothing listening now")
+        stale+=("${s}|nothing listening now|port")
         stale_desc+=("${s#*|} (zone '${s%%|*}')")
     done < <(_stale_port_entries)
     if [[ ${#stale[@]} -gt 0 ]]; then
@@ -964,33 +1470,91 @@ _port_close_risk() {
     echo "low|A program you start on this port later is only reachable from this PC until you open it again.|on"
 }
 
-# fix_close_ports "ZONE|PORT/PROTO|WHAT"... — remove ports a firewall zone
-# opens by itself, now and permanently (the person unticks any to keep).
-# No reload: that would also drop other runtime-only changes.
+# fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW[|KEY]"... — block ports in the
+# firewall, now and permanently: HOW "port" removes a port the zone opens by
+# itself, "reject" adds a rich rule that blocks it where the zone opens it
+# with others (a range like 1025-65535). The person ticks the ports that are
+# Expected to stay open (those of a feature in use start ticked, as do
+# ports marked Expected before); every other port is blocked. No reload:
+# that would also drop other runtime-only changes.
 fix_close_ports() {
-    local -a items=() pick=()
-    local a z e what risk warn on
-    local -A by_tag=()
+    local -a items=() todo=() order=()
+    local a z e what how risk warn on t key zl
+    # One row per port: closing it applies to every zone listed for it.
+    local -A zones_of=() what_of=() key_of=()
     for a in "$@"; do
-        IFS='|' read -r z e what <<< "$a"
-        [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] && _fw_port_entry "$e" || continue
+        # KEY: what the port is Expected as (the port and its program).
+        IFS='|' read -r z e what how key <<< "$a"
+        [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        if [[ "$how" == reject ]]; then
+            [[ "$e" =~ ^[0-9]{1,5}/(tcp|udp)$ ]] || continue
+        else
+            _fw_port_entry "$e" || continue
+            how=port
+        fi
+        [[ -n "${zones_of[$e]+x}" ]] || order+=("$e")
+        [[ " ${zones_of[$e]:-} " == *" ${z}:${how} "* ]] || zones_of["$e"]+="${zones_of[$e]:+ }${z}:${how}"
+        [[ -n "${what_of[$e]:-}" ]] || what_of["$e"]="$what"
+        [[ -n "${key_of[$e]:-}" ]] || key_of["$e"]="${key:-$e}"
+    done
+    for e in "${order[@]}"; do
         IFS='|' read -r risk warn on <<< "$(_port_close_risk "$e")"
-        items+=("${z}|${e}" "$(ui_item "${e}" "zone '${z}' - ${what}$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")" "$risk" "$warn")" "$on")
-        by_tag["${z}|${e}"]="$z"
+        zl=""
+        local keepers=""
+        for t in ${zones_of[$e]}; do
+            zl+="${zl:+, }zone '${t%%:*}'$([[ ${t##*:} == reject ]] && printf ' (blocked with a firewall rule: it opens it in a range)')"
+            [[ "${t##*:}" == reject ]] && keepers+="${keepers:+ }$(_fw_limited_accepts "${t%%:*}" "${e%/*}" "${e#*/}" | cut -f1 | paste -sd' ' -)"
+        done
+        keepers=$(tr ' ' '\n' <<< "$keepers" | grep -v '^$' | sort -u | paste -sd, - | sed 's/,/, /g')
+        [[ -n "$keepers" ]] && zl+=" · addresses your rules allow (${keepers}) keep access"
+        items+=("$e" "${key_of[$e]}" \
+            "$(ui_item "${e}" "${what_of[$e]} · ${zl}$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")" "$risk" "$warn")" \
+            "$([[ $risk == high ]] && echo on || echo off)")
     done
     [[ ${#items[@]} -gt 0 ]] || return 1
-    local chosen t
-    chosen=$(ui_checklist "Choose the ports to close in the firewall.
-Other devices on your network can then no longer connect to them; programs
-on this PC still can. Untick a port another device really needs." "${items[@]}") || return 1
-    mapfile -t pick <<< "$chosen"
+    UI_CHOOSE_TITLE="Which ports should other devices still reach?" UI_CHOOSE_OK="Block the others" \
+        expected_pick todo "Choose the ports other devices on your network should still reach.
+Other devices can no longer connect to a blocked port; programs on this PC
+still can.
+$(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
+    # Everything ticked: nothing to block (the ticks are saved).
+    [[ ${#todo[@]} -gt 0 ]] || return 1
+    # Each port to block, once per zone it is closed in.
+    local -a pairs=()
+    for e in "${todo[@]}"; do
+        for t in ${zones_of[$e]:-}; do pairs+=("${t%%:*}|${e}|${t##*:}"); done
+    done
 
-    local script="" undo="" perm rt qz qe
+    local script="" undo="" perm rt qz qe rule qr
     local -a closed=()
-    for t in "${pick[@]}"; do
-        [[ -n "$t" && -n "${by_tag[$t]:-}" ]] || continue
-        z="${t%%|*}"; e="${t#*|}"
+    for t in "${pairs[@]}"; do
+        IFS='|' read -r z e how <<< "$t"
         qz=$(_q "$z"); qe=$(_q "$e")
+        if [[ "$how" == reject ]]; then
+            # Sources the person's own accept rules let in keep access: those
+            # rules are added again before the reject (a negative priority
+            # runs first), and the reject gets a negative priority too, so it
+            # comes after them. Nothing else of the zone changes.
+            local -a lim=() adds=()
+            local lr
+            mapfile -t lim < <(_fw_limited_accepts "$z" "${e%/*}" "${e#*/}")
+            for lr in "${lim[@]}"; do
+                [[ -n "$lr" ]] && adds+=("${lr#*$'\t'}")
+            done
+            if [[ ${#adds[@]} -gt 0 ]]; then adds+=("$(_reject_rule "$e" -1)"); else adds=("$(_reject_rule "$e")"); fi
+            local u_rt="" u_pm=""
+            for rule in "${adds[@]}"; do
+                qr=$(_q "$rule")
+                firewall-cmd --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
+                    || { script+="firewall-cmd --zone=${qz} --add-rich-rule=${qr}"$'\n'; u_rt="firewall-cmd --zone=${qz} --remove-rich-rule=${qr}"$'\n'"${u_rt}"; }
+                firewall-cmd --permanent --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
+                    || { script+="firewall-cmd --permanent --zone=${qz} --add-rich-rule=${qr}"$'\n'; u_pm="firewall-cmd --permanent --zone=${qz} --remove-rich-rule=${qr}"$'\n'"${u_pm}"; }
+            done
+            # The undo takes away exactly what was added, the reject first.
+            undo+="${u_rt}${u_pm}"
+            closed+=("${e} (zone '${z}', blocked by a rule$([[ ${#adds[@]} -gt 1 ]] && printf '; the addresses your rules allow keep access'))")
+            continue
+        fi
         perm=0; rt=0
         firewall-cmd --permanent --zone="$z" --query-port="$e" >/dev/null 2>&1 && perm=1
         firewall-cmd --zone="$z" --query-port="$e" >/dev/null 2>&1 && rt=1
@@ -1004,8 +1568,11 @@ on this PC still can. Untick a port another device really needs." "${items[@]}")
         fi
         [[ $rt -eq 1 || $perm -eq 1 ]] && closed+=("${e} (zone '${z}')")
     done
-    [[ ${#closed[@]} -gt 0 ]] || return 1
-    CHANGE_AFTER="closed: $(_join ', ' "${closed[@]}")"
+    [[ -n "$script" ]] || return 1
+    CHANGE_AFTER="blocked: $(_join ', ' "${closed[@]}")"
+    # What blocking these ports (not the Expected ones) stops.
+    CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${todo[@]}")
+    CHANGE_AFFECT_SET=1
     apply_change "${script%$'\n'}" "${undo%$'\n'}" \
         "Open a port again in the Firewall app (firewall-config), or undo this with --undo."
 }

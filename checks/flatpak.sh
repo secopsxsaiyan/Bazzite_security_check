@@ -247,7 +247,7 @@ check_flatpak_sandbox() {
         mark_na "Flatpak is not installed"
         return 0
     fi
-    local app inst flags u tdir tmp1 tmp2
+    local app inst flags u tdir tmp1 tmp2 e
     local -a lines=() items=()
     tdir=$(mktemp -d "${RUN_TMP:-${TMPDIR:-/tmp}}/flatpak.XXXXXX") || { mark_skip "could not create a temporary folder"; return 0; }
     tmp1="$tdir/perms"; tmp2="$tdir/overrides"
@@ -287,17 +287,29 @@ program. Restrict the ones that don't need it." \
 flatpak override --nofilesystem=host --filesystem=home --no-talk-name=org.freedesktop.Flatpak APP_ID
 (and --nosocket=session-bus / --no-talk-name=org.freedesktop.systemd1 where listed)" \
             fix_flatpak_restrict "${items[@]}"
-        finding_change "${#items[@]} app(s) can leave the sandbox" "the apps you pick keep your home folder but lose system folders and host commands" \
+        finding_change "${#items[@]} app(s) can leave the sandbox" "the apps not ticked as Expected keep your home folder but lose system folders and host commands" \
             "apps may break|An app that really needs the permission (an IDE terminal that must reach the host, a launcher that starts host programs) stops working until you undo the change or allow it again in Flatseal."
         finding_affects \
-            "flatpak_apps?|The apps you pick lose access to system folders and host commands. A launcher, emulator or IDE that needs them may stop working until you undo the change or allow it in Flatseal."
+            "flatpak_apps?|The apps you do not tick as Expected lose access to system folders and host commands. A launcher, emulator or IDE that needs them may stop working until you undo the change or allow it in Flatseal."
+        local -a akeys=()
+        for e in "${items[@]}"; do akeys+=("$(_flatpak_item_key "$e")"); done
+        finding_keep_key "${akeys[@]}"
     fi
     return 0
 }
 
-# fix_flatpak_restrict INST|APP|FLAGS... — restrict the apps the person
-# picks. Each app is graded by how likely the change breaks it; the list is
-# pre-selected with the low-risk ones, all of them, or none.
+# _flatpak_item_key INST|APP|FLAGS — the app as an item of the finding
+# (Expected items): its ID, with the account for a user's own app.
+_flatpak_item_key() {
+    local inst app flags
+    IFS='|' read -r inst app flags <<< "$1"
+    printf '%s%s' "$app" "$([[ $inst != system ]] && printf ' (%s)' "$inst")"
+}
+
+# fix_flatpak_restrict INST|APP|FLAGS... — restrict the apps that are not
+# ticked as Expected. Each app is graded by how likely the change breaks
+# it; apps that are likely to break start ticked (they keep their
+# permissions), as do apps marked Expected before.
 fix_flatpak_restrict() {
     local -a list=() pick=() order=()
     local e inst app flags risk why grade label preset w nlow=0
@@ -314,13 +326,13 @@ fix_flatpak_restrict() {
         for e in "$@"; do [[ "${risk_of[$e]:-}" == "$grade" ]] && order+=("$e"); done
     done
     [[ ${#order[@]} -gt 0 ]] || return 1
-    # The Kirigami chooser has Select all / none / low risk only itself.
+    # The Kirigami chooser has Select all / none itself.
     preset=low
     _qml_ok || preset=$(ui_radiolist "<html><p>${#order[@]} apps can be restricted. Each is graded by how likely the change breaks it:</p>
 <p><b>low</b> - keeps your home folder; files elsewhere open through the file chooser<br>
 <b>medium</b> - may lose folders or host commands it uses<br>
 <b>high</b> - its job needs the host; it will probably stop working</p>
-<p>Which apps should be selected to start with? You can change each one next.</p></html>" \
+<p>Which apps should be restricted to start with? You can change each one next: a ticked app is Expected and keeps its permissions.</p></html>" \
         low "Low-risk apps only (${nlow}) - recommended" on \
         all "All ${#order[@]} apps" off \
         none "None - I will pick them myself" off) || return 1
@@ -342,15 +354,18 @@ fix_flatpak_restrict() {
             *)      w="Its job needs the host (${why_of[$e]}): it will probably stop working after this." ;;
         esac
         label=$(ui_item "${app}$([[ $inst != system ]] && echo " (${inst})")" "${why_of[$e]} · removes: $(_flatpak_flag_short "$flags")" "$risk" "$w")
+        # A tick means Expected: the app keeps its permissions.
         case "$preset" in
-            all) list+=("$e" "$label" on) ;;
-            none) list+=("$e" "$label" off) ;;
-            *) list+=("$e" "$label" "$([[ $risk == low ]] && echo on || echo off)") ;;
+            all) list+=("$e" "$(_flatpak_item_key "$e")" "$label" off) ;;
+            none) list+=("$e" "$(_flatpak_item_key "$e")" "$label" on) ;;
+            *) list+=("$e" "$(_flatpak_item_key "$e")" "$label" "$([[ $risk == low ]] && echo off || echo on)") ;;
         esac
     done
-    mapfile -t pick < <(UI_CHOOSE_TITLE="Which apps should lose these permissions?" ui_checklist "<html><p>Which apps should lose these permissions?</p>
-<p><b>All files</b> becomes your home folder; <b>host commands</b> are removed.<br>
-Selected apps are restricted. Undo later, or change single apps in Flatseal.</p></html>" "${list[@]}") || return 1
+    UI_CHOOSE_TITLE="Which apps keep these permissions?" UI_CHOOSE_OK="Restrict the others" \
+        expected_pick pick "<html><p>Which apps keep these permissions?</p>
+<p>$(_html "$(_expected_pick_text "loses them")")</p>
+<p><b>All files</b> becomes your home folder; <b>host commands</b> are removed.
+Undo later, or change single apps in Flatseal.</p></html>" "${list[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
     local -a high=()
     for e in "${pick[@]}"; do

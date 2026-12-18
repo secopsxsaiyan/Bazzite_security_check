@@ -1098,7 +1098,8 @@ ui_choice3() {
     local html="$1" text="$2" yes="$3" no="$4" cancel="$5" how="${6:-}" kind="--yesnocancel" def="${7:-n}" primary=2 a rc
     [[ -z "$how" ]] || { kind="--warningyesnocancel"; primary=-1; }
     [[ "$def" == y ]] || primary=1
-    a=$(UI_DIALOG_PRIMARY="$primary" _ui_dialog "$([[ $how == warn ]] && echo warning || echo question)" "$html" "" "$cancel" "$no" "$yes")
+    # HTML (as kdialog gets it): the window shows it as rich text too.
+    a=$(UI_DIALOG_PRIMARY="$primary" _ui_dialog "$([[ $how == warn ]] && echo warning || echo question)" "<html>${html#<html>}" "" "$cancel" "$no" "$yes")
     case $? in
         0) case "$a" in 2) return 0 ;; 1) return 1 ;; *) return 2 ;; esac ;;
         1) return 2 ;;
@@ -1218,8 +1219,9 @@ _ui_item_line() {
 # (JSON): a title, the text as plain text and each item's parts. Callers
 # may set UI_CHOOSE_TITLE, UI_CHOOSE_OK (the button), UI_CHOOSE_ALLOW_NONE=1
 # (continue with nothing ticked), UI_CHOOSE_NOTE=0 (no "nothing changes
-# yet" line) and UI_CHOOSE_LOWONLY=0 (no "Low risk only": for lists where a
-# tick keeps something, like the firewall's) for the call.
+# yet" line), UI_CHOOSE_LOWONLY=0 (no "Low risk only": for lists where a
+# tick keeps something, like the firewall's) and UI_CHOOSE_KEEP=1 (a tick
+# means Expected: the button counts what is not ticked) for the call.
 _choose_input() {
     local text="$1" title="${UI_CHOOSE_TITLE:-}"
     shift
@@ -1233,21 +1235,22 @@ _choose_input() {
     python3 -I -c '
 import json, re, sys
 a = sys.argv[1:]
-title, intro, ok, none, note, low = a[:6]
+title, intro, ok, none, note, low, keep = a[:7]
 # The text as paragraphs that wrap in the window, without the title again.
 intro = intro.strip()
 if title.strip() and intro.startswith(title.strip()):
     intro = intro[len(title.strip()):].strip()
 intro = "\n\n".join(" ".join(p.split()) for p in re.split(r"\n\s*\n", intro) if p.strip())
 items = []
-for i in range(6, len(a) - 2, 3):
+for i in range(7, len(a) - 2, 3):
     p = (a[i + 1].split("\x1f") + ["", "", ""])[:4]
     items.append({"tag": a[i], "label": p[0], "detail": p[1],
                   "risk": p[2] if p[2] in ("low", "medium", "high") else "",
                   "warn": p[3], "on": a[i + 2] == "on"})
 print(json.dumps({"title": title.strip(), "intro": intro.strip(), "ok": ok or "Continue",
-                  "allow_none": none == "1", "note_nothing_yet": note != "0", "low_only": low != "0", "items": items}))' \
-        "$title" "$text" "${UI_CHOOSE_OK:-}" "${UI_CHOOSE_ALLOW_NONE:-0}" "${UI_CHOOSE_NOTE:-1}" "${UI_CHOOSE_LOWONLY:-1}" "$@"
+                  "allow_none": none == "1", "note_nothing_yet": note != "0", "low_only": low != "0",
+                  "keeps": keep == "1", "items": items}))' \
+        "$title" "$text" "${UI_CHOOSE_OK:-}" "${UI_CHOOSE_ALLOW_NONE:-0}" "${UI_CHOOSE_NOTE:-1}" "${UI_CHOOSE_LOWONLY:-1}" "${UI_CHOOSE_KEEP:-0}" "$@"
 }
 
 # _choose_answer JSON — the tags in the chooser's answer, one per line
