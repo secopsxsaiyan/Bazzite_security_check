@@ -27,7 +27,7 @@ It is a desktop-friendly counterpart to [ubuntu-sec-audit](https://github.com/se
 
 ## Features
 
-- **Adapts to the PC.** Gaming, game streaming, development, SSH, file sharing and portable (laptop) use each change what is checked and how strict it is, and the wizard pre-selects what it detects.
+- **Adapts to the PC.** Gaming, game streaming, development, SSH, file sharing, media server and portable (laptop) use each change what is checked and how strict it is, and the wizard pre-selects what it detects.
 - **Fixes you approve one by one.** Every fix shows the current setting, the result, side effects and the exact commands. Nothing changes without your OK, each fix is verified afterwards, and `--undo` reverts it.
 - **Native Plasma look.** One Kirigami window for the whole run: the wizard, dashboard, fixes and settings are pages of it, questions appear over the current page, and only the scan's progress bar is a small window of its own. It follows the system theme or a forced light/dark theme; plain kdialog or the terminal when PySide6 or Kirigami is not available (installing the app offers to add them).
 - **Knows what a fix touches.** Each fix names the Bazzite features it affects (Steam Remote Play, Sunshine, KDE Connect, SSH, containers, ...) and whether this PC uses them. A fix that would stop a feature you use starts unticked, and you can keep a setting on purpose so later checks stop counting it.
@@ -46,14 +46,57 @@ It is a desktop-friendly counterpart to [ubuntu-sec-audit](https://github.com/se
 
 - Bazzite (KDE or GNOME) or another Fedora Atomic desktop image. On other systems it says so and asks before checking anything.
 - Administrator rights (it asks through pkexec or sudo).
-- Optional: PySide6 (`python3-pyside6`) and Kirigami for the Plasma window. Bazzite's KDE images have Kirigami but not PySide6; `--install` offers to add it (on Bazzite it is layered with rpm-ostree and used after the next restart). ClamAV for the `--deep` malware scan: the system's `clamav` and `clamav-freshclam` (which ClamUI also needs), or ClamTk from Flathub. When the system's ClamAV or its virus definitions are missing, the deep check offers to set them up.
+- Optional: PySide6 (`python3-pyside6`) and Kirigami for the Plasma window. Bazzite's KDE images have Kirigami but not PySide6; `--install` offers to add it (on Bazzite it is layered with rpm-ostree and used after the next restart). ClamAV for the `--deep` malware scan: the system's `clamav` and `clamav-freshclam` (which ClamUI also needs), or ClamTk from Flathub. When the system's ClamAV or its virus definitions are missing, the deep check offers to set them up, and with ClamUI everything ClamUI uses (see [ClamAV and ClamUI](#clamav-and-clamui)).
 
-## Quick start
+## Use it
+
+Paste one of these into a terminal (Konsole), as yourself, not as root.
+
+Run a check-up once (nothing is installed):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash
+```
+
+Install it as an app, then start it from the application menu:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash -s -- --install
+```
+
+Both download the latest release into `~/bazzite-sec-audit` and start it
+there; it asks for your administrator password itself. `get.sh` itself comes
+straight from the `main` branch and is not signed: it is the small starter
+you can read below. The release it downloads is checked before it is even
+unpacked: the signature over its `SHA256SUMS` must be good for the project's
+release key (the same key the app's updater trusts, carried inside
+`get.sh`), and the archive must match its SHA-256 checksum there. If either
+is wrong, it stops without unpacking or changing anything. To read it first:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh -o get.sh
+less get.sh
+bash get.sh            # or: bash get.sh --install
+```
+
+Do you use ClamUI? Run the deep check once (`--deep`, for example
+`bash get.sh --deep` or `~/bazzite-sec-audit/bazzite-sec-audit.sh --deep`):
+it offers to set up ClamAV, clamd and ClamUI's helper (see
+[ClamAV and ClamUI](#clamav-and-clamui)). This needs the first release after
+1.6.0: `get.sh` downloads the latest release, and 1.6.0 does not have the
+ClamUI setup (or `get.sh`) yet.
+
+With git (for developers). Stock Bazzite does not include git; use a
+toolbox or distrobox, or layer it with `rpm-ostree install git`.
 
 ```bash
 git clone https://github.com/secopsxsaiyan/Bazzite_security_check.git ~/bazzite-sec-audit
 ~/bazzite-sec-audit/bazzite-sec-audit.sh
 ```
+
+`get.sh` replaces only a copy it placed itself. It moves a git clone in
+`~/bazzite-sec-audit` to `~/bazzite-sec-audit.git-clone`, and leaves any
+other folder of that name alone.
 
 ### Install it as an app
 
@@ -61,10 +104,11 @@ git clone https://github.com/secopsxsaiyan/Bazzite_security_check.git ~/bazzite-
 ~/bazzite-sec-audit/bazzite-sec-audit.sh --install
 ```
 
-Recommended once you have tried it. Run from the clone, the tool runs as
-administrator from a folder your account can change, so a program running as
-you could alter it first; the tool says so when it asks for administrator
-rights. The installed app does not have that weakness.
+(`get.sh --install` does the same.) Recommended once you have tried it. Run
+from `~/bazzite-sec-audit`, the tool runs as administrator from a folder your
+account can change, so a program running as you could alter it first; the
+tool says so when it asks for administrator rights. The installed app does
+not have that weakness.
 
 This adds **Security Check** to the application menu (System) and the
 `bazzite-sec-audit` command for every user on the PC. When you start it, KDE
@@ -94,7 +138,9 @@ The setup wizard, the dashboard, the fixes and Settings are pages of one
 Kirigami (Plasma) window when PySide6 and Kirigami are installed (see
 above); without them, or if that window fails, the same
 questions come as kdialog windows or on the terminal. Settings chooses the
-theme of Security Check's window (follow the system, light or dark).
+theme of Security Check's window (follow the system, light or dark), and
+whether ClamAV gets extra virus signatures (off unless you turn it on; see
+[ClamAV and ClamUI](#clamav-and-clamui)).
 
 For a background check once a week (report only, with a notification), add
 `--install-timer`.
@@ -115,6 +161,94 @@ For a background check once a week (report only, with a notification), add
 
 `bazzite-sec-audit.sh --list-checks` prints the ids for `--check` and `--skip`, and `--help` lists every option.
 
+### ClamAV and ClamUI
+
+[ClamUI](https://flathub.org/apps/io.github.linx_systems.ClamUI) is only a
+window: it scans with the system's ClamAV. When ClamUI is installed, the deep
+check (`--deep`) offers fixes for what it needs on the PC. Each one is shown
+first and runs only when you confirm it, as every fix does:
+
+1. **Packages.** `clamav`, `clamav-freshclam` and `clamd` (the ClamAV
+   daemon), layered in one rpm-ostree step. They are used after a restart.
+2. **Virus definitions.** After the restart: download them now and keep them
+   up to date (`clamav-freshclam.service`).
+3. **clamd.** ClamUI scans with clamd when it answers, which is much faster
+   than `clamscan` (that loads all the definitions again for every scan). The
+   fix turns on clamd's socket in `/etc/clamd.d/scan.conf` (only the first of
+   its two `#LocalSocket` lines), adds `NotifyClamd` to `/etc/freshclam.conf`
+   so clamd loads new definitions at once, and starts `clamd@scan.service`.
+   It is offered only once the definitions are there: clamd does not start
+   without them. clamd keeps the definitions in memory, about 1 GB. On Fedora the
+   socket is in a folder only the group `virusgroup` may open; when your
+   account cannot reach it, a fix adds it to that group (log in again
+   afterwards; its undo takes the account out only if the fix added it). If
+   your account is in that group already and still cannot reach it, the
+   check says so and offers no fix: the cause is the socket's or folder's
+   permissions. On-access scanning (`clamav-clamonacc.service`) is never
+   turned on for you: it needs your choice of folders and can slow games.
+   SELinux's `antivirus_can_scan_system` can stay off: ClamUI hands files
+   to clamd already open (`--fdpass` or `--stream`). A `clamdscan` by path
+   cannot scan files in home folders, since clamd runs as its own account.
+4. **ClamUI's helper.** ClamUI's Preferences → Database, Scanner and
+   On-Access save ClamAV's settings through a small helper that asks for your
+   password (`/usr/bin/clamui-apply-preferences`, package
+   `clamui-privileged-helper`). The fix downloads the helper of your ClamUI's
+   version (from the system's Flatpak installation) from
+   [ClamUI's releases](https://github.com/linx-systems/clamui/releases),
+   finding its file in the release's list of files,
+   and layers it only if its signature was made by ClamUI's signing key
+   (fingerprint `0372 73A5 18BE 90BA 6EA2 7B3C DEF2 A3E4 73DE 1E26`; the key
+   comes with Security Check in `lib/keys/`) and the file matches the
+   release's checksum. Anything else stops the fix and nothing is layered.
+   An expired or revoked signature or key is refused too. A helper older
+   than ClamUI is offered an update only when it was layered from a file,
+   as this fix does; any other older helper (from a package repository, for
+   example) is only named in the check's notes. A newer one is never
+   replaced.
+
+Every fix has an undo step (Undo on the dashboard, or `--undo`).
+
+**Extra virus signatures.** ClamAV's own signatures (from Cisco Talos,
+through freshclam) are always used. Settings → Virus scanning → "Extra virus
+signatures (third-party, free, opt-in)" adds free lists from
+[Sanesecurity](https://sanesecurity.com/) (phishing, scams, known malware
+files) and [InterServer](https://sigs.interserver.net/) (known malware
+files). They are off unless you turn them on, because they are not ClamAV's
+and their terms are informal: Sanesecurity's lists are donation-ware without
+a formal licence, and InterServer publishes no licence. They also give more
+false alarms than ClamAV's own. When the setting is on, the deep check offers
+to add them to `/etc/freshclam.conf` as one marked block (`# Added by
+Security Check (extra signatures)` … `# End of the extra signatures added by
+Security Check`); sources you listed yourself are left as they are. To turn
+them off, untick the setting and run the deep check again: it offers to take
+the block out and delete their files.
+
+Lists that need a sign-up and a key of your own are never added, because the
+key is personal. When neither URLhaus nor SecuriteInfo is in
+`/etc/freshclam.conf` and "Extra virus signatures" is on in Settings, the
+deep check lists them as information (it never lowers the score, and there
+is no fix), with the `DatabaseCustomURL` lines to add; with the setting off
+it only notes that they can be added (as below). When one or both are there
+it only notes which are set up. It tells
+them apart by the address's host, and shows only the host, never the key:
+
+- [URLhaus](https://urlhaus.abuse.ch/api/) (abuse.ch): sites that spread
+  malware. Free abuse.ch account and Auth-Key; free under abuse.ch's
+  [fair-use terms](https://abuse.ch/terms-of-use/), commercial use may need
+  a paid plan. Host `urlhaus-api.abuse.ch` (or the older `urlhaus.abuse.ch`).
+- [SecuriteInfo](https://www.securiteinfo.com/): malware, phishing and spam
+  signatures. Free account (its ID); the free Basic plan has only malware
+  over a year old, and newer signatures and commercial use need a paid plan.
+  Host `www.securiteinfo.com`
+  (`…/get/signatures/YOUR-ID/securiteinfo.hdb`).
+
+MalwarePatrol takes no new home users since October 2024, so it is never
+suggested; a MalwarePatrol line you have already (host
+`lists.malwarepatrol.net`) is only named in the note, without its receipt
+number.
+
+After you add a line: `sudo systemctl restart clamav-freshclam.service`.
+
 ## What a fix can affect
 
 Fixes that touch a Bazzite feature say so, in the fix list, the "Apply this fix?" page, each check's page and the report. For each one it says how the fix touches it (**stops it**, **changes it**, **you choose** in the fix, **helps it**, or **left as it is** when only the manual steps would change it) and whether this PC uses it, for example *"in use here: Steam is installed"*.
@@ -126,6 +260,7 @@ Fixes that touch a Bazzite feature say so, in the fix list, the "Apply this fix?
 | KDE Connect | firewall zone, firewall ports | KDE Connect is installed |
 | SSH logins to this PC | SSH server and its settings, firewall | an account has `authorized_keys`, or you chose SSH |
 | File sharing (Samba, Syncthing, LocalSend) | firewall zone, firewall ports | the service is running or LocalSend is installed, or you chose file sharing |
+| Media server (Jellyfin, Plex, Emby, ...) | firewall zone, open and unused firewall ports | Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a service, Jellyfin or Emby is installed as a Flatpak, or a container uses their image; or you chose media server |
 | Finding printers and devices (mDNS) | firewall zone, port 5353 | avahi-daemon is running |
 | Game servers you host | firewall ports, containers reachable from the network | cannot be told; you decide (choosing gaming does not count) |
 | Docker | docker group, Docker API | the docker command or socket exists, or you chose development |

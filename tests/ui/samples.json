@@ -904,6 +904,7 @@
   "version": "1.7.0",
   "repo": "example-org/security-check",
   "theme": "system",
-  "update_check": "1"
+  "update_check": "1",
+  "extra_sigs": "0"
  }
 }

@@ -85,7 +85,7 @@ What to check
                       and scan Downloads with ClamAV when available
   --standard          Standard depth (default)
   --use LIST          How the PC is used, comma-separated (skips the wizard):
-                      gaming, streaming, dev, ssh, sharing, portable - or "none"
+                      gaming, streaming, dev, ssh, sharing, media, portable - or "none"
   --check LIST        Run only these checks (see --list-checks)
   --skip LIST         Skip these checks
 
@@ -154,7 +154,7 @@ parse_args() {
                 local u
                 for u in ${1//,/ }; do
                     case "$u" in
-                        gaming|streaming|dev|ssh|sharing|portable|none) ;;
+                        gaming|streaming|dev|ssh|sharing|media|portable|none) ;;
                         *) echo "Unknown use for --use: $u" >&2; exit 1 ;;
                     esac
                 done
@@ -195,12 +195,12 @@ parse_args() {
 
 _apply_cli_use() {
     [[ "$_SET_USE" -eq 1 ]] || return 0
-    USE_GAMING=0; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_PORTABLE=0
+    USE_GAMING=0; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_MEDIA=0; USE_PORTABLE=0
     local u
     for u in ${CLI_USE//,/ }; do
         case "$u" in
             gaming) USE_GAMING=1 ;; streaming) USE_STREAMING=1 ;; dev) USE_DEV=1 ;;
-            ssh) USE_SSH=1 ;; sharing) USE_SHARING=1 ;; portable) USE_PORTABLE=1 ;;
+            ssh) USE_SSH=1 ;; sharing) USE_SHARING=1 ;; media) USE_MEDIA=1 ;; portable) USE_PORTABLE=1 ;;
         esac
     done
 }
