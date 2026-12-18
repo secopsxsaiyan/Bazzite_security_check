@@ -1301,7 +1301,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     sed -i "s|/etc/freshclam.conf|$XR|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     cfix "$W/clam-fix.sh"; rc=$?
     { cat "$W/extra.orig"; _clamav_extra_lines "${add[@]}"; echo "DatabaseMirror after.example"; } > "$W/extra.want"
-    [[ $rc -eq 0 ]] && cmp -s "$XR" "$W/extra.want" && [[ -z "$(ls "$W" | grep '^extra-rw\.conf\.')" ]] && echo "extra-sigs-drift-block-rewritten"
+    [[ $rc -eq 0 ]] && cmp -s "$XR" "$W/extra.want" && ! compgen -G "$W/extra-rw.conf.*" > /dev/null && echo "extra-sigs-drift-block-rewritten"
     cfix "$W/clam-fix.undo"; cmp -s "$XR" "$W/extra.drift" && echo "extra-sigs-drift-undo"
     cp "$XF" "$CR/etc/freshclam.conf"
     FCLOG="WARNING: downloadFile: Unexpected response (410) from https://sigs.interserver.net/interserver256.hdb"; case_
@@ -2719,7 +2719,16 @@ PODMAN
         echo "0::/user.slice/user-1000.slice/session-2.scope" > "$MR/proc/4400/cgroup"
         echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.jellyfin.JellyfinServer-77.scope" > "$MR/proc/4500/cgroup"
         echo "0::/machine.slice/libpod-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope/container" > "$MR/proc/4600/cgroup"
-        AUDIT_ROOT="$MR"
+        # 4700-4900: the same unit, Flatpak and rootless container in another
+        # account's session (uid 1001); 4950 a unit of that name below
+        # another system service.
+        mkdir -p "$MR/proc/4700" "$MR/proc/4800" "$MR/proc/4900" "$MR/proc/4950" "$MR/proc/4960"
+        echo "0::/user.slice/user-1001.slice/user@1001.service/app.slice/plexmediaserver.service" > "$MR/proc/4700/cgroup"
+        echo "0::/user.slice/user-1001.slice/user@1001.service/app.slice/app-flatpak-org.jellyfin.JellyfinServer-78.scope" > "$MR/proc/4800/cgroup"
+        echo "0::/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-0123456789abcdef0123456789abcdef.scope/container" > "$MR/proc/4900/cgroup"
+        echo "0::/system.slice/other.service/jellyfin.service" > "$MR/proc/4950/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-0123456789abcdef0123456789abcdef.scope/container" > "$MR/proc/4960/cgroup"
+        AUDIT_ROOT="$MR"; DESKTOP_UID=1000
         _media_servers() { printf 'jellyfin\tJellyfin is set up as a service (jellyfin.service)\tunit:jellyfin.service\nplex\tPlex is set up as a service of %s\tunit:plexmediaserver.service\n' "$U"; }
         # Jellyfin (pid 4200) runs as root, Plex as the desktop user.
         _proc_owner() { if [[ "$1" == 4200 ]]; then echo root; else echo "$U"; fi; }
@@ -2737,6 +2746,13 @@ PODMAN
             && _pid_in_media 4500 flatpak:org.jellyfin.JellyfinServer && ! _pid_in_media 4500 flatpak:org.jellyfin.Jellyfin \
             && _pid_in_media 4600 ctr && ! _pid_in_media 4600 unit:jellyfin.service && ! _pid_in_media 4400 ctr unit:jellyfin.service \
             && ! _pid_in_media 4200 && ! _pid_in_media x unit:jellyfin.service && echo "media-by-found-server-not-name"
+        # Another account's unit, Flatpak or rootless container is not the
+        # server found here; the desktop user's rootless container is.
+        _pid_in_media 4300 unit:plexmediaserver.service && ! _pid_in_media 4700 unit:plexmediaserver.service \
+            && ! _pid_in_media 4800 flatpak:org.jellyfin.JellyfinServer && ! _pid_in_media 4900 ctr \
+            && ! _pid_in_media 4950 unit:jellyfin.service && _pid_in_media 4960 ctr && ! _pid_in_media 4200 unit:plexmediaserver.service \
+            && ! DESKTOP_UID="" _pid_in_media 4300 unit:plexmediaserver.service && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp 4700 > /dev/null \
+            && echo "media-other-account-not-the-server"
         # Players and clients are not media servers: Plexamp, Plex HTPC, Kodi.
         ! _media_proc Plexamp > /dev/null && ! _media_proc 'Plex?HTPC' > /dev/null && ! _media_proc 'Plex?Desktop' > /dev/null \
             && ! USE_MEDIA=1 _listener_known Plexamp 32500 tcp > /dev/null && [[ "$(_media_proc 'Plex?DLNA?Serve')" == plex ]] \
@@ -2834,7 +2850,7 @@ PODMAN
         # service of that name (its plex service opens 3005 and 8324 too).
         _media_servers() { printf 'jellyfin\tx\tflatpak:org.jellyfin.JellyfinServer\nplex\ty\tunit:plexmediaserver.service\n'; }
         _fw_has_service() { [[ "$1" == jellyfin || "$1" == plex || "$1" == dhcpv6-client || "$1" == mdns ]]; }
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/media-labels.txt"; echo "$1"; shift 3; done; }
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 0)" >> "$W/media-labels.txt"; echo "$1"; shift 3; done; }
         apply_change() { printf '%s\n' "$1" > "$W/media-fw.sh"; return 1; }
         rm -f "$W/media-items.txt" "$W/media-labels.txt"; _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
         _FEATURE_SEEN=(); DETECTED=(["media"]="Jellyfin is installed (Flatpak)")
@@ -3023,6 +3039,12 @@ PODMAN
         xk=$'check_other\tNew'
         [[ "${_XR_STATUS[x0]}" == cached ]] && KEPT["$xk"]=$'2026-11-02\t\t' && _expected_rows && [[ ${#_XR_ORDER[@]} -eq 3 ]] \
             && unset 'KEPT[$xk]' && _expected_rows && [[ ${#_XR_ORDER[@]} -eq 2 && "${_XR_STATUS[x0]}" != cached ]] && echo "expected-rows-built-once"
+        # Built again when a finding's items or check change (the state
+        # line says "Remembered for its fix" only for a finding without items).
+        _XR_STATUS[x0]=cached; F_KEYX[0]="${F_KEYX[0]:-}x"; _expected_rows
+        [[ "${_XR_STATUS[x0]}" != cached ]] && _XR_STATUS[x0]=cached && F_KEYX[0]="${F_KEYX[0]%x}" && _expected_rows \
+            && [[ "${_XR_STATUS[x0]}" != cached ]] && _XR_STATUS[x0]=cached && c0="${F_CHECK[0]}" && F_CHECK[0]=check_other_x && _expected_rows \
+            && [[ "${_XR_STATUS[x0]}" != cached ]] && F_CHECK[0]="$c0" && _expected_rows && echo "expected-rows-key-has-items-and-check"
         expected_remove_rows x1 x99 'x0;rm'
         [[ "$(cat "$KS/expected")" == $'check_other\tSomething #\t2026-11-01\t\t' && "${F_STATE[0]}" == open ]] && echo "expected-settings-remove"
         [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false,"extra_sigs":true,"remove_expected":["x1","x0","x1"]}' | tr '\n' ' ')" == "dark 0 1 save x1 x0 " ]] \
@@ -3054,7 +3076,7 @@ PODMAN
              && "$(_proc_label node 42)" == "node (pid 42, unit jellyfin.service)" ]] ) && echo "port-process-named"
     )
 
-    # Expected, after the review: a problem about several things (sudo
+    # Expected: a problem about several things (sudo
     # rules, infected files, ...) is Expected only for the things it had; a
     # port blocked by a reject rule is closed; what a process says about
     # itself is read with care; ticks are saved only for an applied fix;
@@ -3203,10 +3225,10 @@ PODMAN
         [[ "${F_STATE[0]}" == open && "${F_STATE[1]}" == open ]] && grep -q "player#" "$KS/expected" && echo "expected-old-key-ambiguous-not-moved"
     )
 
-    # Expected, after the second review: item keys are whole; port items of
+    # Expected: item keys are whole; port items of
     # an earlier version carry over; only a plain reject rule closes a port;
-    # more problems name their items; SUID pre-ticks only for the image's
-    # files; a port's key is the same in the problem and in its fix.
+    # more problems name their items; no SUID file starts ticked; a port's
+    # key is the same in the problem and in its fix.
     (
         _feature_detect() { return 1; }
         USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=()
@@ -3275,6 +3297,13 @@ PODMAN
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$3" >> "$KS/list"; shift 3; done; return 1; }
         fix_strip_suid "4755|$KS/bin/sudo" || true
         [[ "$(cat "$KS/list")" == "4755|$KS/bin/sudo=off" && "$(_suid_item "$KS/bin/sudo")" == *" $(stat -c %Z "$KS/bin/sudo"))" ]] && echo "suid-pretick-only-in-image"
+        # and so does a root's file in root's own folders (0755, as /etc, /var
+        # and /opt are): an attacker's backdoor there looks just the same.
+        : > "$KS/list"
+        ( stat() { case "$*" in *%u*) echo "0 755 directory" ;; *) echo "root 4755 1 2 3" ;; esac; }
+          _owner() { echo root; }
+          fix_strip_suid "4755|/opt/x/sudo" "4755|/etc/x/helper" || true )
+        [[ "$(cat "$KS/list")" == $'4755|/opt/x/sudo=off\n4755|/etc/x/helper=off' ]] && echo "suid-root-file-starts-unticked"
         # E. A port's key has no "|", in the problem as in its fix.
         ( AUDIT_ROOT="$KS/none"
           k=$(_port_item 8080/tcp 99 'a|b'); [[ "$k" == "8080/tcp a/b" && "$k" == "${k//|//}" ]] ) && echo "port-key-same-in-fix"
@@ -3559,6 +3588,12 @@ PODMAN
         _FW_ZONE_ALL["PZ"]=$'PZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" port port="6000" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="10.0.0.4" port port="6001" protocol="tcp" accept'
         ! _rejectable_in_zone PZ 6000 tcp && _rejectable_in_zone PZ 6001 tcp && _rejectable_in_zone PZ 6002 tcp \
             && echo "negative-priority-accept-not-rejectable"
+        # Nor one from a family alone, from every address but some, or for a
+        # destination: those are not copied before the reject.
+        _FW_ZONE_ALL["QZ"]=$'QZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" family="ipv4" port port="6003" protocol="tcp" accept\n\trule priority="-5" family="ipv6" source NOT address="fd00::/8" port port="6004" protocol="tcp" accept\n\trule priority="-5" family="ipv4" destination address="192.168.1.2" port port="6005" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="10.0.0.0/8" destination address="192.168.1.2" port port="6006" protocol="tcp" accept'
+        ! _rejectable_in_zone QZ 6003 tcp && ! _rejectable_in_zone QZ 6004 tcp && ! _rejectable_in_zone QZ 6005 tcp \
+            && _rejectable_in_zone QZ 6006 tcp && _rejectable_in_zone QZ 6007 tcp \
+            && echo "negative-priority-family-or-not-accept-not-rejectable"
         _FW_ZONE_ALL["MZ"]=$'MZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-1" family="ipv4" source address="10.0.0.6" port port="6002" protocol="tcp" accept\n\trule priority="-2" family="ipv4" source address="10.0.0.2" port port="6002" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.8" destination address="192.168.1.2" port port="6002" protocol="tcp" accept'
         mapfile -t L < <(_fw_limited_accepts MZ 6002 tcp)
         [[ ${#L[@]} -eq 2 && "${L[0]}" == "10.0.0.6"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.6" port port="6002" protocol="tcp" accept' \
@@ -3620,30 +3655,28 @@ DOCKER
            && "$(_item_text "$k1")" == "a,b" && "$(_item_text "$k6")" == "50%" && "$(_item_key "8080/tcp /opt/my app")" == "8080/tcp /opt/my app" \
            && "$(_item_key_old "$k1")" == "a;b" && "$(_item_key_old "$k3")" == "x(1)" && "$(_items_text "$k1,$k3")" == "a,b, x[1]" ]] \
             && echo "item-keys-percent-encoded"
+        # Byte by byte, whatever the locale: a UTF-8 name keeps its letters
+        # (U+0085 is not a control character there) and comes back the same.
+        n=$'caf\xc3\xa9 \xc2\x85x,1'
+        ka=$(LC_ALL=C.UTF-8 _item_key "$n"); kb=$(LC_ALL=C _item_key "$n")
+        [[ "$ka" == "$kb" && "$ka" == $'caf\xc3\xa9 \xc2\x85x%2C1' && "$(LC_ALL=C.UTF-8 _item_text "$ka")" == "$n" && "$(LC_ALL=C _item_text "$kb")" == "$n" \
+           && "$(LC_ALL=C.UTF-8 _item_key $'caf\xc3\xa9')" == $'caf\xc3\xa9' ]] && echo "item-key-same-in-every-locale"
         KS="$W/exp-keys"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""; kept_load
         _kept_save "check_t7"$'\t'"P [${k5},${k1}]"$'\t2026-12-18\t\t' && kept_load
         [[ ${#KEPT[@]} -eq 1 && $KEPT_BAD -eq 0 ]] && _csv_has "$(_entry_items "${!KEPT[*]}")" "$k5" && echo "item-key-control-chars-saved"
-        printf 'check_t8\tP [a;b,c]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
+        # (A file an earlier version wrote: no expected-keys beside it.)
+        rm -f "$KS/expected-keys"; printf 'check_t8\tP [a;b,c]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
         F_SEV=(medium); F_CHECK=(check_t8); F_TITLE=(P); F_STATE=(open); F_KEYX=("a%2Cb,c")
-        _KEPT_MIGRATE=1; _kept_migrate
-        [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qx $'check_t8\tP [a%2Cb,c]\t2026-12-01\t\t' "$KS/expected" \
-            && echo "item-key-old-entries-carried-over"
-    )
-
-    # A SUID file looks like the system's only when it and every folder
-    # above it are root's and not writable by group or others.
-    (
-        mkdir -p "$W/sx/bin"; : > "$W/sx/bin/tool"
-        stat() {
-            case "${*: -1}" in
-                "$W/sx/bin/tool") echo "${T_OWN:-0} 4755 regular file" ;;
-                "${T_BAD:-/nonexistent}") echo "0 1777 directory" ;;
-                *) echo "0 755 directory" ;;
-            esac
-        }
-        _system_owned_file "$W/sx/bin/tool" && ! T_OWN=1000 _system_owned_file "$W/sx/bin/tool" \
-            && ! T_BAD="$W/sx" _system_owned_file "$W/sx/bin/tool" && ! _system_owned_file "$W/sx/bin" \
-            && ! _system_owned_file relative/tool && echo "suid-system-file-looks"
+        (( KEPT_OLD_KEYS )) && _expected_item_saved 0 "a,b" && _KEPT_MIGRATE=1 && _kept_migrate
+        [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qxF $'check_t8\tP [a%2Cb,c]\t2026-12-01\t\t' "$KS/expected" \
+            && [[ -f "$KS/expected-keys" ]] && echo "item-key-old-entries-carried-over"
+        # Once this version has saved the entries, an item is read as it is
+        # written: a literal "a;b" is not the item "a,b".
+        printf 'check_t9\tQ [a;b]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
+        F_SEV=(medium); F_CHECK=(check_t9); F_TITLE=(Q); F_STATE=(open); F_KEYX=("a%2Cb")
+        (( ! KEPT_OLD_KEYS )) && ! _expected_item_saved 0 "a,b" && _expected_item_saved 0 "a;b" && _kept_migrate \
+            && [[ -n "${KEPT[$'check_t9\tQ [a;b]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qxF $'check_t9\tQ [a;b]\t2026-12-01\t\t' "$KS/expected" \
+            && echo "item-key-old-form-only-before-first-save"
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -4245,11 +4278,11 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
          media-user-podman-not-asked-unused media-unusual-port-with-use \
          media-by-found-server-not-name media-port-only-for-found-server media-name-alone-not-trusted media-unasked-note \
-         media-forwarded-port-only-for-container-server media-zone-opens-own-ports media-use-not-turned-on-by-upgrade \
+         media-forwarded-port-only-for-container-server media-zone-opens-own-ports media-other-account-not-the-server media-use-not-turned-on-by-upgrade \
          container-image-names-cleaned inverted-source-uppercase-not rule-element-outside-quotes \
-         negative-priority-accept-not-rejectable priority-minus-one-accept-copied listeners-two-programs-one-port \
-         item-keys-percent-encoded item-key-control-chars-saved item-key-old-entries-carried-over suid-system-file-looks \
-         dashboard-review-without-fixes expected-rows-built-once; do
+         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied listeners-two-programs-one-port \
+         item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save suid-root-file-starts-unticked \
+         dashboard-review-without-fixes expected-rows-built-once expected-rows-key-has-items-and-check; do
     expect "$W/t6.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"
@@ -5409,7 +5442,23 @@ out=$(bash -s -- --help < "$GET" 2>&1) && [[ "$out" == "get.sh [--install"* && "
     && ok "get.sh --help works piped into bash (set -u, no BASH_SOURCE)" || bad "get.sh --help piped: $out"
 # Under pipefail "cmd | grep -q" fails at random (grep ends at the first
 # match, cmd then by SIGPIPE): the tool reads with "grep -q ... < <(cmd)".
-gq=$(grep -rnE '\|[[:space:]]*(e|f)?grep[^|;&]*[[:space:]]-(-quiet|-silent|[a-zA-Z0-9]*q)' "$HERE/../lib" "$HERE/../checks" "$TOOL")
+# Lines continued with "\" or after a "|" are joined first, so a pipe that
+# goes on in the next line is seen too ("||" is no pipe).
+_gq_scan() {
+    local f
+    for f in "$@"; do
+        awk -v F="$f" '{ l = l $0 }
+            /\\[[:space:]]*$/ { sub(/\\[[:space:]]*$/, "", l); next }
+            /(^|[^|])\|[[:space:]]*$/ { next }
+            { print F ":" NR ": " l; l = "" }' "$f"
+    done | grep -E '(^|[^|])\|[[:space:]]*(e|f)?grep[^|;&]*[[:space:]]-(-quiet|-silent|[a-zA-Z0-9]*q)'
+}
+printf 'a | grep -q x\nb |\\\n    grep -q y\nc |\n  grep -qx z\nd ||\n  grep -q w\ne || grep -q v\nf | \\\n  sort | \\\n  grep -c u\n' > "$W/gq-sample.sh"
+gq=$(_gq_scan "$W/gq-sample.sh")
+[[ "$(wc -l <<< "$gq")" == 3 && "$gq" == *" a | grep -q x"* && "$gq" == *"b |    grep -q y"* && "$gq" == *"c |  grep -qx z"* ]] \
+    && ok "no-grep-q-pipes-sees-continued-lines" || bad "no-grep-q-pipes-sees-continued-lines: $gq"
+mapfile -t GQF < <(find "$HERE/../lib" "$HERE/../checks" "$HERE/../ui" -type f -name '*.sh'; printf '%s\n' "$TOOL" "$HERE/../get.sh")
+gq=$(_gq_scan "${GQF[@]}")
 [[ -z "$gq" ]] && ok "no-grep-q-pipes" || bad "no-grep-q-pipes: $gq"
 if command -v ssh-keygen > /dev/null; then
     G="$W/get"; mkdir -p "$G/k" "$G/bin" "$G/pkg/bazzite-sec-audit-9.9.9/lib" "$G/pkg/bazzite-sec-audit-9.9.9/checks" "$G/pkg/bazzite-sec-audit-9.9.9/ui" "$G/rel/v9.9.9" "$G/home"

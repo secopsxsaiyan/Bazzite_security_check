@@ -348,22 +348,6 @@ _ports_affects() {
     done
 }
 
-# _system_owned_file PATH — PATH is a file that only root can have put
-# there: it and every folder above it belong to root and cannot be written
-# by its group or others (a link anywhere on the way does not count). A
-# SUID file like that looks like part of the system and starts ticked.
-_system_owned_file() {
-    local p="$1" st
-    [[ "$p" == /* && "$p" != *//* && "$p" != */ && -f "$p" && ! -L "$p" ]] || return 1
-    while :; do
-        st=$(stat -c '%u %a %F' -- "$p" 2>/dev/null) || return 1
-        [[ "$st" =~ ^0\ ([0-7]+)\ (regular\ (empty\ )?file|directory)$ ]] || return 1
-        (( 8#${BASH_REMATCH[1]} & 8#022 )) && return 1
-        [[ "$p" == / ]] && return 0
-        p="${p%/*}"; p="${p:-/}"
-    done
-}
-
 # ====================== EXPECTED ======================
 # A problem can be marked Expected ("this is how I want it"): from then on it
 # does not lower the score and is not offered as a fix, but it is still shown
@@ -382,12 +366,17 @@ _system_owned_file() {
 # Before this file the same entries were called "kept on purpose" and lived in
 # $STATE_DIR/kept. That file is read while there is no "expected" file, and
 # the first save writes "expected" and removes it: old entries carry over.
+# Items an earlier version wrote the old way (_item_key_old) are matched
+# only until this version first saves the entries: that save also writes
+# $STATE_DIR/expected-keys, and from then on every item is read as written
+# (a literal "a;b" is never "a,b").
 #
 # The item list of a fix (the ports to close, the apps to restrict, ...)
 # means the same: what is ticked is Expected and stays as it is, everything
 # else is fixed. The ticks are saved as Expected items (expected_pick).
 
 KEPT_FROM=""                    # the file the entries were read from
+KEPT_OLD_KEYS=0                 # 1: entries not yet saved by this version (items may be the old way)
 KEPT_FILE_STATE=missing         # missing | ok | locked (not used, never written)
 KEPT_FILE_WHY=""                # locked: why
 KEPT_BAD=0                      # lines that could not be read
@@ -421,8 +410,11 @@ _finding_key_legacy() {
 # _item_key TEXT — TEXT as one item of an entry: "%", the separators of
 # entries, fields and items (comma, brackets) and every control character
 # (tab, line break, 0x1f, ...) are written as %XX, so two items never get
-# the same key and the file stays one entry per line.
+# the same key and the file stays one entry per line. Byte by byte, the
+# same in every locale: a byte of a UTF-8 character ("é", U+0085) is no
+# control character and stays as it is.
 _item_key() {
+    local -x LC_ALL=C
     local t="$1" out="" c i
     if [[ "$t" != *[%,\[\][:cntrl:]]* ]]; then printf '%s' "$t"; return 0; fi
     for (( i = 0; i < ${#t}; i++ )); do
@@ -437,6 +429,7 @@ _item_key() {
 
 # _item_text KEY — the text of an item key (%XX decoded), to show it.
 _item_text() {
+    local -x LC_ALL=C
     local k="$1"
     [[ "$k" == *%[0-9A-F][0-9A-F]* ]] || { printf '%s' "$k"; return 0; }
     k="${k//\\/\\\\}"
@@ -499,7 +492,7 @@ _csv_has() {
 # is a link, not a regular file, not root's or unreadable is not used, and
 # never written ("locked").
 kept_load() {
-    KEPT=(); KEPT_BAD=0; KEPT_FILE_STATE=missing; KEPT_FILE_WHY=""
+    KEPT=(); KEPT_BAD=0; KEPT_FILE_STATE=missing; KEPT_FILE_WHY=""; KEPT_OLD_KEYS=0
     KEPT_FILE="${STATE_DIR}/expected"; KEPT_FROM="$KEPT_FILE"
     if [[ ! -e "$KEPT_FILE" && ! -L "$KEPT_FILE" ]] && [[ -e "${STATE_DIR}/kept" || -L "${STATE_DIR}/kept" ]]; then
         KEPT_FROM="${STATE_DIR}/kept"
@@ -516,6 +509,7 @@ kept_load() {
         return 0
     fi
     KEPT_FILE_STATE=ok
+    [[ "$KEPT_FROM" == "$KEPT_FILE" && -f "${STATE_DIR}/expected-keys" && ! -L "${STATE_DIR}/expected-keys" ]] || KEPT_OLD_KEYS=1
     local c k d f v line
     # Fields may be empty; tab is whitespace to "read", which would merge
     # them, so split on a non-whitespace separator. A last line without a
@@ -549,6 +543,9 @@ _kept_save() {
     tmp=$(umask 077; mktemp "${KEPT_FILE}.tmp.XXXXXX") || return 1
     { for line in "$@"; do [[ -z "$line" ]] || printf '%s\n' "$line"; done > "$tmp"; } || { rm -f -- "$tmp"; return 1; }
     mv -fT -- "$tmp" "$KEPT_FILE" || { rm -f -- "$tmp"; return 1; }
+    # Written by this version: its items are read as they are from now on.
+    [[ -e "${STATE_DIR}/expected-keys" || -L "${STATE_DIR}/expected-keys" ]] \
+        || { : > "${STATE_DIR}/expected-keys"; } 2>/dev/null || log "expected: could not write ${STATE_DIR}/expected-keys"
     if [[ "$KEPT_FROM" != "$KEPT_FILE" && -f "$KEPT_FROM" && ! -L "$KEPT_FROM" ]]; then
         rm -f -- "$KEPT_FROM"
         log "expected: the entries of ${KEPT_FROM} are now in ${KEPT_FILE}"
@@ -722,7 +719,7 @@ _kept_migrate() {
                 local hit=""
                 # An item an earlier version wrote with ";" for "," (and so
                 # on): this run's item with the same text.
-                for q in "${curs[@]}"; do
+                (( KEPT_OLD_KEYS )) && for q in "${curs[@]}"; do
                     [[ "$q" == *%* && "$(_item_key_old "$q")" == "$p" ]] && hit+=",${q}"
                 done
                 if [[ -z "$hit" && "$p" != *" "* ]]; then
@@ -956,8 +953,9 @@ _expected_item_saved() {
     for k in "${!KEPT[@]}"; do
         [[ "$k" == "$base ["*"]" ]] || continue
         _csv_has "$(_entry_items "$k")" "$ik" && return 0
-        # Saved by an earlier version, the old way.
-        [[ "$ik" == *%* ]] && _csv_has "$(_entry_items "$k")" "$(_item_key_old "$ik")" && return 0
+        # Saved by an earlier version, the old way (until this version
+        # first saves the entries).
+        (( KEPT_OLD_KEYS )) && [[ "$ik" == *%* ]] && _csv_has "$(_entry_items "$k")" "$(_item_key_old "$ik")" && return 0
     done
     return 1
 }
@@ -992,7 +990,7 @@ expected_items_save() {
     while IFS= read -r t; do
         [[ -n "$t" ]] || continue
         t=$(_item_key "$t"); shown["$t"]=1
-        [[ "$t" == *%* ]] && shown["$(_item_key_old "$t")"]=1
+        (( KEPT_OLD_KEYS )) && [[ "$t" == *%* ]] && shown["$(_item_key_old "$t")"]=1
     done <<< "$offered"
     for t in "$@"; do [[ -n "$t" ]] && want["$(_item_key "$t")"]=1; done
     for k in "${!KEPT[@]}"; do
@@ -1130,11 +1128,13 @@ _XR_SIG=""                          # what the rows were built from
 # _expected_rows — one row per problem the entries are about (entries of
 # one check and title together), also for entries no finding of this run
 # matches. Built in the calling shell: the answer is checked against it.
-# Built again only when the entries or the findings changed since.
+# Built again only when anything a row is made from changed since: the
+# entries, the findings (check, title, items, state, note) or the checks.
 _expected_rows() {
     [[ -n "$KEPT_FILE" ]] || kept_load
     local sig
     sig="${KEPT_FILE}|${CHECKS_RAN}|${CHECK_ORDER[*]}"$'\x1e'"${!KEPT[*]}"$'\x1e'"${KEPT[*]}"$'\x1e'"${F_TITLE[*]}"$'\x1e'"${F_STATE[*]}"$'\x1e'"${F_EXP_NOTE[*]}"$'\x1e'"${F_VERIFY[*]}"
+    sig+=$'\x1e'"${F_CHECK[*]:-}"$'\x1e'"${F_KEYX[*]:-}"$'\x1e'"${!CHECK_TITLE[*]}"$'\x1e'"${CHECK_TITLE[*]}"
     [[ -n "$_XR_SIG" && "$sig" == "$_XR_SIG" ]] && return 0
     _XR_SIG="$sig"
     _XR_ORDER=(); _XR_KEYS=(); _XR_TITLE=(); _XR_CHECK=(); _XR_SINCE=(); _XR_ITEMS=(); _XR_STATUS=()

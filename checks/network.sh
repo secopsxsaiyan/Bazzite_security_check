@@ -619,26 +619,45 @@ _ctr_media_for_port() {
 
 # _pid_in_media PID HOW... — the process belongs to a media server the way
 # it was found (see _media_servers): its control group is the server's
-# service ("unit:NAME"), its Flatpak app's ("flatpak:APP") or a container's
-# ("ctr"). A program's name alone says nothing: any program can be called
-# "jellyfin".
+# service ("unit:NAME": the system's, system.slice/NAME, or the desktop
+# user's, user@UID.service/.../NAME), its Flatpak app's ("flatpak:APP", in
+# the desktop user's user@UID.service) or a container's ("ctr": Docker or
+# root's Podman in system.slice or machine.slice, rootless Podman or Docker
+# in the desktop user's user@UID.service). A program's name alone says
+# nothing: any program can be called "jellyfin"; nor does a unit or scope
+# of that name in another account's session.
 _pid_in_media() {
-    local pid="$1" h c prev=""
+    local pid="$1" h line path rest n user="" cre='(docker|libpod)-[0-9a-f]{12,}\.scope(/|$)'
     shift
     [[ "$pid" =~ ^[0-9]+$ && $# -gt 0 ]] || return 1
-    while IFS= read -r c; do
-        [[ -n "$c" ]] || continue
+    [[ "${DESKTOP_UID:-}" =~ ^[0-9]+$ ]] && user="/user.slice/user-${DESKTOP_UID}.slice/user@${DESKTOP_UID}.service/"
+    while IFS= read -r line; do
+        # "ID:CONTROLLERS:PATH" (cgroup v2: "0::PATH").
+        path="${line#*:}"; path="${path#*:}"
+        [[ "$path" == /* ]] || continue
         for h in "$@"; do
             case "$h" in
-                unit:*) [[ "$c" == "${h#unit:}" ]] && return 0 ;;
-                flatpak:*) [[ "$c" =~ ^app-flatpak-(.+)-[0-9]+\.scope$ && "${BASH_REMATCH[1]}" == "${h#flatpak:}" ]] && return 0 ;;
+                unit:*)
+                    n="${h#unit:}"
+                    [[ -n "$n" && "$n" != */* ]] || continue
+                    rest="${path#/system.slice/}"
+                    [[ "$rest" != "$path" && "${rest%%/*}" == "$n" ]] && return 0
+                    [[ -n "$user" && "$path" == "$user"* ]] || continue
+                    rest="/${path#"$user"}/"
+                    [[ "$rest" == *"/${n}/"* ]] && return 0 ;;
+                flatpak:*)
+                    [[ -n "$user" && "$path" == "$user"* ]] || continue
+                    rest="/${path#"$user"}/"
+                    [[ "$rest" =~ /app-flatpak-([^/]+)-[0-9]+\.scope/ && "${BASH_REMATCH[1]}" == "${h#flatpak:}" ]] && return 0 ;;
                 ctr)
-                    [[ "$c" =~ ^(docker|libpod)-[0-9a-f]{12,}\.scope$ ]] && return 0
-                    [[ "$prev" == docker && "$c" =~ ^[0-9a-f]{12,}$ ]] && return 0 ;;
+                    [[ "$path" =~ ^/(system|machine)\.slice/(.*/)?${cre} ]] && return 0
+                    [[ "$path" =~ ^/docker/[0-9a-f]{12,}(/|$) ]] && return 0
+                    [[ -n "$user" && "$path" == "$user"* ]] || continue
+                    rest="/${path#"$user"}"
+                    [[ "$rest" =~ /${cre} ]] && return 0 ;;
             esac
         done
-        prev="$c"
-    done < <(tr ':/' '\n\n' 2>/dev/null < "$(_r "/proc/${pid}/cgroup")" || true)
+    done < <(timeout 2 head -c 65536 -- "$(_r "/proc/${pid}/cgroup")" 2>/dev/null || true)
     return 1
 }
 
@@ -1134,9 +1153,13 @@ _reject_zones() {
 # _rejectable_in_zone ZONE PORT PROTO — ZONE lets PORT/PROTO in through a
 # range of ports or a whole protocol (a reject rule can block it there).
 # Not when the zone does not let it in (blocked already, by an earlier fix),
-# nor when a rule with a negative priority accepts it from everyone:
-# firewalld checks that rule before the reject (at priority -1 or 0), so
-# the reject would change nothing.
+# nor when a rule with a negative priority accepts it from everyone, from
+# one address family, from every address but some ("source NOT ...") or for
+# a destination only: firewalld checks that rule before the reject (at
+# priority -1 or 0), so the reject would change nothing for most devices.
+# Only an accept from a real source (an address or network, an ipset or a
+# MAC address) is harmless: it keeps those sources' access, or is copied
+# before the reject (_fw_limited_accepts).
 _rejectable_in_zone() {
     local z="$1" port="$2" proto="$3" e p r hit=0
     [[ "$z" =~ ^[A-Za-z0-9_-]+$ && "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
@@ -1146,7 +1169,8 @@ _rejectable_in_zone() {
         [[ -n "$r" ]] || continue
         (( $(_rule_priority "$r") < 0 )) || continue
         _fw_rule_eval "$r" "$port" "$proto" || continue
-        [[ "$_FV_ACT" == accept && -z "$_FV_WHO" ]] && return 1
+        [[ "$_FV_ACT" == accept ]] || continue
+        case "$_FV_WHO" in ""|IPv4|IPv6|not:*|destination) return 1 ;; esac
     done < <(_fw_rich_rules "$z")
     for e in $(_fw_zone_field "$z" ports); do
         [[ "$e" =~ ^([0-9]+)-([0-9]+)/ ]] && (( BASH_REMATCH[2] > BASH_REMATCH[1] )) || continue

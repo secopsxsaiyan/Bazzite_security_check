@@ -31,8 +31,10 @@ All notable changes to this project are listed here. The format follows
   Addresses your own accept rules let in keep access: each such rule (also
   one for every port, or one at priority -1) is added again for that port
   before the reject, and undo removes those too. When a rule with a negative
-  priority lets the port in from everyone, a reject would change nothing, so
-  the port has manual steps.
+  priority lets the port in from everyone, from one address family (IPv4 or
+  IPv6), from every address but some (`source NOT ...`) or for a destination
+  only, a reject would change nothing for most devices, so the port has
+  manual steps.
 - A "media server" use (`--use media`, and "Media server" in the wizard) for
   a PC that serves films and music to other devices. It is pre-selected when
   Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a system or user
@@ -41,7 +43,9 @@ All notable changes to this project are listed here. The format follows
   `jellyfin-web` does not count; image names are cut to plain characters
   and 120 of them before they are shown). With it, each server's own ports
   are expected (only a server found here, run by its own service, Flatpak
-  or container: a program's name alone does not count; not players such as
+  or container: a system service, or one, a Flatpak or a rootless container
+  of the desktop user, not of another account; a program's name alone does
+  not count; not players such as
   Plexamp or Kodi, and not other ports it opens), the firewall zone fix
   lists each server found with the ports it opens (its own ports, not
   firewalld's `plex` or `jellyfin` services, which open others too) and
@@ -140,8 +144,10 @@ All notable changes to this project are listed here. The format follows
   firewall zone, Flatpak permissions, layered packages, kernel arguments,
   kernel settings, containers, readable key files, SUID files, world-writable
   files) now ask what is Expected: a ticked item stays as it is and is
-  remembered, everything else is fixed. What this PC uses starts ticked. The
-  list of every such problem, and why a few lists stay as they were, is in
+  remembered, everything else is fixed. What this PC uses starts ticked, but
+  a SUID file never does: outside the system image a backdoor that root's
+  account planted looks the same as a real helper, so only you mark one
+  Expected. The list of every such problem, and why a few lists stay as they were, is in
   `docs/expected.md`.
 - Unmarking a problem takes effect at once (before: from the next check-up).
 - A problem about several things (sudo rules, polkit rules, infected files,
@@ -154,8 +160,10 @@ All notable changes to this project are listed here. The format follows
   containers with what they publish, SUID files as the file they were. Ports
   you kept on purpose with an earlier version stay Expected for the program
   that uses them at the first check-up. In the file, "%", commas, brackets
-  and control characters of an item are written as `%XX`, so two items
-  never share a key; items saved the earlier way carry over.
+  and control characters of an item are written as `%XX`, byte by byte and
+  the same in every language setting (accented letters stay as they are), so
+  two items never share a key; items saved the earlier way carry over until
+  the list is first saved again.
 - Firewall rules are read in the order firewalld applies them (rules with a
   negative priority first, then reject rules, then what the zone allows, then
   the rest): a port blocked by a reject rule is closed, one that a rule lets

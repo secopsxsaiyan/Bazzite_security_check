@@ -78,18 +78,19 @@ extracted by hand or a tool you installed - or they can be a backdoor." \
 }
 
 # fix_strip_suid MODE|PATH... — take the SUID/SGID bit from the files not
-# ticked as Expected. Files marked Expected before start ticked, and so does
-# a system tool or helper that needs the bit, but only a root's file under
-# /usr; a name alone (anyone can call a file "sudo") does not.
+# ticked as Expected. Only files marked Expected before start ticked: the
+# search covers /etc, /var and /opt, outside the system image, where a SUID
+# file is suspicious whoever owns it (root's folders there are 0755, so an
+# attacker's backdoor looks the same as a helper). Expected is the user's
+# own choice, never a guess from the owner or the name.
 fix_strip_suid() {
     local -a list=() pick=()
     local e m p pre
     for e in "$@"; do
         IFS='|' read -r m p <<< "$e"
-        # A name says nothing about who put the file there: only a file that
-        # root owns, in folders only root can write to, starts ticked.
+        # Neither the name nor the owner says who put the file there: every
+        # file starts unticked (expected_pick ticks the ones marked before).
         pre=off
-        _system_owned_file "$p" && pre=on
         if [[ "${p##*/}" =~ ^(passwd|sudo|su|pkexec|mount|umount|newgrp|chsh|chfn|gpasswd|fusermount3?|unix_chkpwd|ping|polkit-agent-helper-1|newuidmap|newgidmap|ssh-keysign)$ ]]; then
             list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" "$pre")
         elif [[ "$p" =~ [Ss]team|vpn|VPN|sandbox|chrome|chromium|electron|bwrap ]]; then
@@ -1533,19 +1534,19 @@ _clamav_extra_check() {
                 return 0
             fi
             local -A want=() got=()
-            local gone="" extra=""
+            local lost="" extra=""
             for u in "${add[@]}"; do want["$u"]=1; done
             for u in "${inb[@]}"; do got["$u"]=1; [[ -n "${want[$u]:-}" ]] || extra+=$'\n'"  ${u}"; done
-            for u in "${add[@]}"; do [[ -n "${got[$u]:-}" ]] || gone+=$'\n'"  ${u}"; done
+            for u in "${add[@]}"; do [[ -n "${got[$u]:-}" ]] || lost+=$'\n'"  ${u}"; done
             manual="sudoedit /etc/freshclam.conf"$'\n'"# Between \"${_CLAMAV_EXTRA_BEGIN}\""$'\n'"# and \"${_CLAMAV_EXTRA_END}\", keep only these lines:"
             for u in "${add[@]}"; do manual+=$'\n'"#   DatabaseCustomURL ${u}"; done
             manual+=$'\n'"sudo systemctl try-restart clamav-freshclam.service"
             finding info "The extra virus signatures in /etc/freshclam.conf differ from Security Check's list" \
 "The block of extra signatures that Security Check added to
 /etc/freshclam.conf is not what this version writes there: it was changed
-by hand, or written by an older version.$([[ -n $gone ]] && echo "
-Missing from it:${gone}" || true)$([[ -n $extra ]] && echo "
-In it, but not in Security Check's list:${extra}" || true)$([[ -z $gone && -z $extra ]] && echo "
+by hand, or written by an older version.$([[ -n $lost ]] && echo "
+Missing from it:${lost}" || true)$([[ -n $extra ]] && echo "
+In it, but not in Security Check's list:${extra}" || true)$([[ -z $lost && -z $extra ]] && echo "
 Its sources are the same; other lines in it differ." || true)
 The fix writes only that block again, with this version's lists; the rest
 of the file stays as it is. Lines of your own belong outside the block." \

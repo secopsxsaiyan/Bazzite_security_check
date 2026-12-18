@@ -668,8 +668,10 @@ def sc_pages():
         ("dashboard: Enter goes on to the fixes", "dashboard", S["dashboard"], [Return], 0, lambda a: a == {"action": "fix"}),
         # Esc on a check comes back here: a second Esc must not end the run.
         ("dashboard: Esc does nothing, the close button cancels", "dashboard", S["dashboard"], [Escape, Escape], "close", None),
-        ("dashboard, nothing to fix: Enter finishes", "dashboard", dict(S["dashboard"], nfix=0), [Return], 0,
+        ("dashboard, nothing to fix: Enter finishes", "dashboard", dict(S["dashboard"], nfix=0, nreview=0), [Return], 0,
          lambda a: a == {"action": "finish"}),
+        ("dashboard, problems without a fix: Enter opens the review", "dashboard", dict(S["dashboard"], nfix=0, nreview=2), [Return], 0,
+         lambda a: a == {"action": "fix"}),
         ("check: Enter applies the choices as they come", "check", S["check"], [Return], 0,
          lambda a: a == {"action": "apply", "choices": {"12": "ignore", "13": "fix", "14": "expected"}}),
         ("check, review: Enter applies the choices as they come", "check", S["check-review"], [Return], 0,
