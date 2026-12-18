@@ -2678,14 +2678,27 @@ PODMAN
         [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"not one of its usual ones"* \
            && "${F_DETAIL[0]}" != *"--use media"* ]] && echo "media-unusual-port-with-use"
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4200\nudp\t0.0.0.0\t32414\tPlex?Media?Serv\t4300\n'; }
+        # A firewall of its own, whatever earlier blocks left in the zone
+        # cache: one zone on eth0 opening both ports to the LAN, which a
+        # rule can block.
+        _fw_running() { return 0; }
+        _listener_reach() { printf 'if\tFedoraWorkstation\topen\t1\teth0\n'; }
+        _closable_in_zone() { return 1; }; _rejectable_in_zone() { return 0; }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
         check_listening_services
         [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200)  on 0.0.0.0 - Jellyfin media server"* \
            && "${F_DETAIL[0]}" == *'choose "Media server" in the setup'* && "${F_AFFECT[0]}" == "media!|"* \
-           && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding" \
-           || { printf 'media-off diag: title=%s\n' "${F_TITLE[0]:-}"; printf 'media-off diag: affect=%s\n' "${F_AFFECT[0]:-}"
-                printf 'media-off diag: detail=%s\n' "${F_DETAIL[0]:-}" | head -8; printf 'media-off diag: note=%s\n' "${CHECK_NOTE["check_listening_services"]:-}" | head -4; } >&2
+           && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding"
+
+        # Without a rule that could block them, the fix leaves the ports as
+        # they are, so the media server is only named ("~").
+        (
+            _rejectable_in_zone() { return 1; }
+            F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); _FEATURE_SEEN=()
+            check_listening_services
+            [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_AFFECT[0]}" == "media~|"* ]] && echo "media-off-not-closable-left-alone"
+        )
         [[ "${CHECK_NOTE["check_listening_services"]}" == *" Jellyfin runs as root"* && "${CHECK_NOTE["check_listening_services"]}" != *"Plex runs as root"* ]] \
             && echo "media-root-note-only-for-root"
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
@@ -3994,13 +4007,12 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          front-end-dnf-keep-checks-nothing \
          media-detected-with-reason media-found-once-all-listed media-user-container-found media-cli-use media-profile-round-trip \
          media-profile-checked media-wizard-answer-and-input media-listener-known-only-with-use media-ports-to-feature \
-         media-off-named-in-finding media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use \
+         media-off-named-in-finding media-off-not-closable-left-alone media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use \
          media-image-names-anchored media-own-ports-only media-plexamp-not-a-server media-kodi-not-a-server media-mdns-stays-mdns \
          media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
          media-user-podman-not-asked-unused media-unusual-port-with-use; do
     expect "$W/t6.out" "$m" "$m"
 done
-grep -h ' diag: ' "$W/t6.out" | cut -c1-600 || true
 # --install and the other actions that change the PC only after a "yes"
 # say so and stop when nobody can answer (no terminal, no desktop).
 mkdir -p "$W/unatt-state"; chmod 700 "$W/unatt-state"
