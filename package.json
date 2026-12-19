@@ -2,6 +2,9 @@
   "name": "bazzite-security-check-tests",
   "private": true,
   "description": "Test tooling only; nothing here is shipped.",
+  "engines": {
+    "node": ">=22.12"
+  },
   "scripts": {
     "fuzz": "node tests/fuzz/util.fuzz.js"
   },

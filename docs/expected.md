@@ -44,11 +44,13 @@ firewall range was checked.
   anything else of the zone. Rules at priority -1 or more are copied (one at
   -1 would tie with the reject). Only rules about the port (a port, a
   service or a protocol that covers it, or no port at all: an accept of
-  every port for an address) with a real source (an address or network, an
-  ipset, a MAC address) count; the copy names this port alone, with the
-  rule's family and destination. One limited only to a family, a
-  destination or "not ..." (firewalld writes `source NOT address=...`) is
-  not copied. A limit on the accept (`accept limit value="1/m"`, with its
+  every port for an address) with a real source (a single address, a MAC
+  address, or an ipset that holds only single devices) count; the copy
+  names this port alone, with the rule's family and destination. One
+  limited only to a family, a destination, "not ..." (firewalld writes
+  `source NOT address=...`), a network (even a home /24) or an ipset that
+  holds networks is not copied: that network's access ends when the port
+  is blocked. A limit on the accept (`accept limit value="1/m"`, with its
   burst) is kept on the copy, so those sources keep access at the rate
   that rule sets. That limit now really applies: before, the range let
   them in anyway once the limit was reached; after, the reject refuses
@@ -62,7 +64,8 @@ firewall range was checked.
   The item's row says "addresses your rules allow (10.0.0.5) keep access"
   (", at the rate your rules set" when a copied rule has a limit). Undo
   removes exactly the rules that were added, now and permanently. After
-  that, the port counts as open only to those addresses.
+  that, the port counts as open only to those single devices (a network an
+  accept rule named no longer gets in).
 - A rule with a negative priority that accepts the port from everyone comes
   before any reject the fix could add, so such a port is not blocked with a
   rule: it gets manual steps.
@@ -76,7 +79,7 @@ firewall range was checked.
 | --- | --- | --- | --- | --- |
 | Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. A port the zone opens on its own is removed; a port inside a range the zone opens (Fedora's 1025-65535) gets a reject rich rule. A port whose zone's saved settings cannot be read is left as it is, with manual steps. |
 | Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** |
-| Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. |
+| Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. The old zone's reject and drop rules are copied to the new zone, except one for a port, service or protocol that covers a ticked item (a port-22 reject with SSH ticked): it is left out, and a warning names it. A zone with a rule that shuts every address out of every port (no source, or a whole family) is left to manual steps; one that shuts out a remote network is copied. |
 | Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem. Another address or a wider zone counts again. |
 | Flatpak app permissions | N Flatpak app(s) are not really sandboxed | apps | `fix_flatpak_restrict` | **Converted.** Apps likely to break (medium and high risk) start ticked; low-risk apps are restricted. |
 | Layered packages | N package(s) layered on top of the system image | packages | `fix_layered_remove` | **Converted.** High-risk packages (drivers, running services, Security Check's own window) start ticked. |
@@ -158,7 +161,7 @@ chain filter_IN_fwtestzone_allow {
 From a second container on the same network: 8080 was refused and 8081
 connected. After `--remove-rich-rule` (the undo), 8080 connected again.
 
-A port blocked like this is not reachable for Security Check either: `_fw_port_verdict` reads the zone's rules in firewalld's order (see "Who can reach a port" below), so the reject rule closes the port unless a rule checked before it lets the port in. For the same reason a wide range (1025-65535) that a reject or drop rule for everyone (no source, one address family, or a network) shuts at priority 0 or below does not make the zone wide, and a rich accept of a wide range only does when no rule before it shuts its first port. A reject or drop with a limit does not count as closing it, and the action word is read outside quoted values (a log prefix that says "reject" or "accept" is only text). Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
+A port blocked like this is not reachable for Security Check either: `_fw_port_verdict` reads the zone's rules in firewalld's order (see "Who can reach a port" below), so the reject rule closes the port unless a rule checked before it lets the port in. For the same reason a wide range (1025-65535) that reject or drop rules shut for every address at priority 0 or below does not make the zone wide: one rule with no source, no destination and no family, or one rule for each address family (`family="ipv4"` and `family="ipv6"` alone, or a source of `0.0.0.0/0` and `::/0`). A rule for a single family leaves the other one in, and a rule that names any other source (a single address, or a network such as a /24) only shuts out those addresses, so the zone stays wide; and a rich accept of a wide range only does when no rule before it shuts its first port. A reject or drop with a limit does not count as closing it, and the action word is read outside quoted values (a log prefix that says "reject" or "accept" is only text). Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
 
 ## Who can reach a port
 
@@ -171,7 +174,9 @@ a negative priority, reject and drop rules, what the zone allows (ports,
 services, protocols, accept rules), rules with a positive priority, the
 target. A rule limited to some addresses (a source, ipset, MAC or one
 family) does not decide for everyone: an accept of that kind makes the port
-"only from" those addresses. The interface's zone counts for devices on its
+"only from" those addresses. A reject or drop of that kind is passed over,
+except that one for each whole family (IPv4 and IPv6) together close the
+port as a rule with no source does. The interface's zone counts for devices on its
 own network only when they can get it: over IPv6 (the program listens on
 IPv6 and the interface has an IPv6 address) or from an IPv4 network of the
 interface that no source zone covers; otherwise only addresses behind a

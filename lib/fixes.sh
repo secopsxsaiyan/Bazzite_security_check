@@ -77,6 +77,9 @@ _root_only_above() {
     done
 }
 _root_chmod() {
+    # The folder rule (_root_only_above) is what keeps a normal account
+    # from swapping the file for a link between the -L test and chmod:
+    # only root can change a folder above it.
     _root_only_above "$2" || return 1
     [ ! -L "$2" ] || { echo "not changed: $2 (it is a link now)" >&2; return 1; }
     chmod "$1" -- "$2"

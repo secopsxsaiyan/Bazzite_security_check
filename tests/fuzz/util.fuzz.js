@@ -41,6 +41,9 @@ async function main() {
 
     // A "<" or ">" in the result can only come from an entity (&lt; is the
     // text "<", by design), so without "&" none is left: no tag survives.
+    // This checks plain()'s last strip of stray "<" and ">" (after the tag
+    // loop) as much as the loop itself: "<<b>" leaves a "<" only the strip
+    // takes away.
     await check("plain leaves no < or > without entities", fc.property(noAmp, (s) => {
         return !/[<>]/.test(util.plain(s))
     }))
@@ -56,6 +59,42 @@ async function main() {
     await check("plain(esc(x)) is x", fc.property(anyText, (s) => {
         const e = util.esc(s)
         return !/[<>]/.test(e) && util.plain(e) === s.replace(/\s+/g, " ").trim()
+    }))
+
+    // Undoes esc(): its three entities back to their characters, in one pass.
+    const unesc = (x) => x.replace(/&(amp|lt|gt);/g, (m, n) => ({ amp: "&", lt: "<", gt: ">" })[n])
+    // An "&" in esc() output only starts one of its own three entities.
+    const strayAmp = /&(?!(amp|lt|gt);)/
+
+    // tip(): the text escaped as esc() does it, in one <span>, each line
+    // break a <br>; no other tag and no raw "<", ">" or "&" of the text.
+    await check("tip is esc with <br> for line breaks", fc.property(anyText, (s) => {
+        const r = util.tip(s)
+        if (!r.startsWith("<span>") || !r.endsWith("</span>")) return false
+        const inner = r.slice(6, -7)
+        return !/[<>]/.test(inner.replace(/<br>/g, "")) && !strayAmp.test(inner)
+            && inner.split("<br>").join("\n") === util.esc(s)
+    }))
+
+    // mnemonic(): at most one letter underlined (<u>...</u>, one character
+    // of the label); no other tag and no raw "<", ">" or "&" of the label.
+    // Read back, it is the label with "&&" as "&", the "&" in front of a
+    // letter dropped, and an "&" at the very end kept.
+    const marked = fc.oneof(anyText, fc.array(fc.constantFrom("&", "&&", "a", "<", ">", " ", "b&", ";"), { maxLength: 20 }).map((a) => a.join("")))
+    await check("mnemonic underlines one letter and escapes the rest", fc.property(marked, (s) => {
+        const r = util.mnemonic(s)
+        const opens = r.split("<u>").length - 1, closes = r.split("</u>").length - 1
+        if (opens > 1 || opens !== closes) return false
+        // Underlined exactly when some "&" marks a character other than "&".
+        const hasMark = [...s.matchAll(/&([\s\S])|&$/g)].some((m) => m[1] !== undefined && m[1] !== "&")
+        if (opens !== (hasMark ? 1 : 0)) return false
+        if (opens === 1) {
+            const u = unesc(r.slice(r.indexOf("<u>") + 3, r.indexOf("</u>")))
+            if (u.length !== 1 || u === "&") return false
+        }
+        const text = r.replace(/<\/?u>/g, "")
+        const want = s.replace(/&([\s\S])|&$/g, (m, c) => (c === undefined ? "&" : c))
+        return !/[<>]/.test(text) && !strayAmp.test(text) && unesc(text) === want
     }))
 
     // fill(): never throws, for any template and values.

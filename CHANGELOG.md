@@ -52,17 +52,27 @@ All notable changes to this project are listed here. The format follows
   /24 too) on every port, on a whole protocol, on a wide range of ports
   (1025-65535), or for a service that opens such a range is reported as a
   wide zone too, when that rule really lets them in (no earlier reject or
-  drop rule shuts the port). A wide range that a reject or drop rule for
-  everyone (no source, one address family, or a network) shuts at priority
-  0 or below is not counted: firewalld checks those rules first.
+  drop rule shuts the port). A wide range that reject or drop rules shut
+  for every address at priority 0 or below is not counted: firewalld checks
+  those rules first. Every address means one rule with no source, no
+  destination and no family, or one rule for each family (IPv4 and IPv6,
+  alone or as `0.0.0.0/0` and `::/0`); a rule for one family, or one that
+  names any other source (a single address, a /24 or a wider network),
+  leaves the zone wide.
 - The firewall zone fix copies the old zone's reject and drop rules to the
   new zone, so addresses you blocked stay blocked (undo takes them away with
   the rest; rules from several zones are listed with the zone each came
   from). A zone with such a rule that cannot be copied safely (a log prefix
-  with a space, for example, or a rule that shuts everyone out of every
-  port, which would block what you tick too) is left as it is, with manual
-  steps, and named in the problem and in the fix. When every zone is left
-  that way, the fix changes nothing and says why.
+  with a space, for example, or a rule that shuts every address out of
+  every port - no source, or a whole family - which would block what you
+  tick too) is left as it is, with manual steps, and named in the problem
+  and in the fix. A rule that shuts out a remote network is copied like any
+  other. A rule for a port, service or protocol that covers something you
+  tick, for everyone or a whole address family (a port-22 reject with SSH
+  ticked), is not copied, since it would block what you chose to keep
+  reachable; a warning names it. One that names its sources is copied: it
+  still shuts out only those. When every
+  zone is left that way, the fix changes nothing and says why.
 - What a fix leaves to do by hand is kept with its problem in the report
   also when the fix failed or was skipped.
 - In the window, a problem's title and other text from the PC is spoken
@@ -187,7 +197,7 @@ All notable changes to this project are listed here. The format follows
 ### Changed
 
 - A property-based fuzz test (fast-check) of the window's text helpers runs in
-  CI.
+  CI (Node 22.12 or newer).
 - CI uploads its SARIF results with `github/codeql-action/upload-sarif`
   4.39.7 (pinned by commit).
 - CI and the release workflow lint with ShellCheck 0.12.0, downloaded at a
@@ -337,7 +347,8 @@ All notable changes to this project are listed here. The format follows
   open.
 - The port fix removed a port that is open now even when the firewall's
   saved settings could not be read; the next reload might open it again.
-  Now it leaves that port as it is, with manual steps, and says why.
+  Now it leaves that port as it is, with manual steps, and says why. The
+  same goes for a port it would block with a reject rule.
 - The port fix could report a port as blocked while an entry it left to
   manual steps still opened it; entries left are now checked against the
   others again. It also leaves a port to manual steps when the saved
