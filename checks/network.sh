@@ -1318,15 +1318,21 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
 # one line per protocol, port and program (two programs on one port are
 # two lines; a program on several addresses, one of them its own, has the
 # address "*").
+# _listeners lo — the same, and the sockets on loopback addresses too, as
+# lines of their own with a sixth field "lo" (lib/fwreach.py is asked about
+# them: with route_localnet on, other devices can reach 127.0.0.0/8).
 _listeners() {
     _have ss || return 0
-    ss -H -tulpn 2>/dev/null | awk '
+    local lo=0
+    [[ "${1:-}" == lo ]] && lo=1
+    ss -H -tulpn 2>/dev/null | awk -v lo="$lo" '
         {
             proto = substr($1, 1, 3); addr = $5
             port = addr; sub(/^.*:/, "", port)
             host = addr; sub(/:[^:]*$/, "", host); gsub(/[\[\]]/, "", host)
             if (port !~ /^[0-9]+$/) next
-            if (host ~ /%lo$/ || host ~ /^127\./ || host == "::1" || host ~ /^::ffff:127\./) next
+            isl = ""
+            if (host ~ /%lo$/ || host ~ /^127\./ || host == "::1" || host ~ /^::ffff:127\./) { if (!lo) next; isl = "lo" }
             if (proto == "udp" && (port == 68 || port == 546)) next
             proc = "?"; pid = ""
             if (match($0, /users:\(\("[^"]*",pid=[0-9]+/)) {
@@ -1335,16 +1341,22 @@ _listeners() {
                 pid = s; sub(/.*pid=/, "", pid)
             }
             gsub(/[^A-Za-z0-9._@:+-]/, "?", proc)
-            print proto "\t" host "\t" port "\t" proc "\t" pid
-        }' | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 | awk -F'\t' -v OFS='\t' '
-        # One line per protocol, port and program. A program on more than
-        # one address, one of them its own (not 0.0.0.0, :: or *), has the
-        # address "*": a rule for one local address (_fw_dest_is) must not
-        # make the port look closed while it listens on another one too.
-        function flush() { if (k != "") { if (multi && own) line[2] = "*"; print line[1], line[2], line[3], line[4], line[5] } }
+            print proto "\t" host "\t" port "\t" proc "\t" pid "\t" isl
+        }' | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 -k6,6 | awk -F'\t' -v OFS='\t' '
+        # One line per protocol, port and program (a loopback socket: per
+        # address too, never "*"). A program on more than one address, one
+        # of them its own (not 0.0.0.0, :: or *), has the address "*": a
+        # rule for one local address (_fw_dest_is) must not make the port
+        # look closed while it listens on another one too.
+        function flush() {
+            if (k == "") return
+            if (multi && own) line[2] = "*"
+            if (line[6] == "lo") print line[1], line[2], line[3], line[4], line[5], "lo"
+            else print line[1], line[2], line[3], line[4], line[5]
+        }
         {
-            key = $1 "\t" $3 "\t" $4
-            if (key != k) { flush(); k = key; split($0, line, "\t"); multi = 0; own = 0 }
+            key = $1 "\t" $3 "\t" $4 "\t" $6 ($6 == "lo" ? "\t" $2 : "")
+            if (key != k) { flush(); k = key; delete line; split($0, line, "\t"); multi = 0; own = 0 }
             else if ($2 != line[2]) multi = 1
             if ($2 != "0.0.0.0" && $2 != "::" && $2 != "*") own = 1
         }
@@ -1839,12 +1851,276 @@ _fw_ipset_few_read() {
     return 0
 }
 
-# _reachable PROTO ADDRESS PORT — true when the firewall lets some other
-# device reach this socket (see _listener_reach; a zone that could not be
-# read counts), or does not run.
+# ====================== REACHABILITY (lib/fwreach.py) ======================
+# Which listening sockets other devices can reach is what lib/fwreach.py
+# finds in the live nftables ruleset (firewall redesign plan, section 1).
+# It is run once per run, by root, for every socket (_fwr_load); its TSV
+# records are kept here:
+#   _FWR_LST[ID]   the socket: proto, address, port, process, pid and "lo"
+#                  for a loopback one, or "x" for a port nothing listens on
+#                  (the port fix asks about those too), tab-separated
+#   _FWR_ID[KEY]   the first ID of "proto|address|port"
+#   _FWR_V[ID]     open, limited (single devices only), closed or unknown
+#   _FWR_W[ID]     its ways in (W records without "W" and the ID), one a line
+#   _FWR_K[ID]     the accept of each single device that keeps access when
+#                  the port is blocked (K records), one a line
+#   _FWR_DRIFT     what differs between the running firewall and the saved
+#                  settings (D records); _FWR_NOTES the helper's notes
+#   _FWR_KEY       the sockets (and ports) it was asked about
+#   _FWR_FWD       firewalld: running, stopped or unread (the bsc-block fix
+#                  needs it running)
+#   _FWR_ENGINE    "nft" when the ruleset was read; anything else (the
+#                  helper failed, timed out, printed nothing) makes every
+#                  socket "unknown": "may be reachable", never "closed",
+#                  and no fix (_FWR_WHY says why)
+# Older bash firewall model functions above and below are no longer used
+# for listening sockets; the zone findings still use them until they move
+# to the helper too (plan phases 6 and 7).
+declare -ga _FWR_LST=() _FWR_DRIFT=() _FWR_NOTES=()
+declare -gA _FWR_ID=() _FWR_V=() _FWR_W=() _FWR_K=() _FWR_ONE=()
+_FWR_DONE=0
+_FWR_KEY=""
+_FWR_ENGINE=""
+_FWR_FWD=""
+_FWR_WHY=""
+_FWR_SPEC=""
+_FWR_LAN=""
+
+# _fwr_run SPEC IFACES — the helper's TSV report for these sockets ("ID:proto:
+# address:port,...") and LAN interfaces (comma-separated). Nothing when it
+# fails: the callers treat that as "could not be read".
+_fwr_run() {
+    timeout 60 python3 -I "${SCRIPT_DIR}/lib/fwreach.py" report --listeners "$1" --lan "$2" 2>> "${RUN_LOG:-/dev/null}" || true
+}
+
+# _fwr_gate create|use — the helper's plan-time check that the bsc-block fix
+# may go ahead (plan 2.1): "ok<TAB>MODE", or "refused<TAB>WHY"; "N<TAB>note"
+# lines before it.
+_fwr_gate() {
+    timeout 60 python3 -I "${SCRIPT_DIR}/lib/fwreach.py" gate "$1" 2>> "${RUN_LOG:-/dev/null}" || true
+}
+
+# _fwr_spec_ok PROTO ADDRESS PORT — the socket can be passed to the helper
+# (its --listeners form); one that cannot stays "unknown".
+_fwr_spec_ok() {
+    [[ "$1" =~ ^(tcp|udp)$ && "$2" =~ ^[0-9A-Fa-f.:*]+(%[A-Za-z0-9_.@-]{1,15})?$ && "$3" =~ ^[0-9]{1,5}$ ]] \
+        && (( 10#$3 >= 1 && 10#$3 <= 65535 ))
+}
+
+# _fwr_lan — the LAN interfaces for the helper, comma-separated (_lan_ifaces;
+# a name the helper would not take is left out).
+_fwr_lan() {
+    local ifc out=""
+    while IFS= read -r ifc; do
+        [[ "$ifc" =~ ^[A-Za-z0-9_.@:+-]{1,15}$ ]] && out+="${out:+,}${ifc}"
+    done < <(_lan_ifaces)
+    printf '%s' "$out"
+}
+
+# _fwr_reset — forget what the helper said (after a change to the firewall,
+# and in a check run again after a fix).
+_fwr_reset() {
+    _FWR_DONE=0; _FWR_LST=(); _FWR_ID=(); _FWR_V=(); _FWR_W=(); _FWR_K=(); _FWR_ONE=()
+    _FWR_DRIFT=(); _FWR_NOTES=(); _FWR_ENGINE=""; _FWR_WHY=""; _FWR_SPEC=""; _FWR_LAN=""; _FWR_KEY=""; _FWR_FWD=""
+}
+
+# _fwr_load [PORT/PROTO...] — ask the helper once per run about every
+# listening socket (loopback ones too) and keep its answer (see above);
+# again only when the sockets are not the same any more (or after
+# _fwr_reset). Each PORT/PROTO given that nothing listens on is asked about
+# as a socket on every address ("x"). Call it directly, not in $(...), so
+# the answer is kept.
+_fwr_load() {
+    local line proto addr port proc pid lo n=0 pp spec="" sid lst
+    local -a rec=()
+    local -A have=() inspec=()
+    lst=$(_listeners lo)
+    [[ "$_FWR_DONE" == 1 && "$_FWR_KEY" == "${lst}"$'\n'"$*" ]] && return 0
+    _fwr_reset
+    _FWR_DONE=1
+    _FWR_KEY="${lst}"$'\n'"$*"
+    while IFS= read -r line; do
+        IFS=$'\x1f' read -r proto addr port proc pid lo <<< "${line//$'\t'/$'\x1f'}"
+        [[ -n "$port" ]] || continue
+        n=$((n + 1))
+        _FWR_LST[n]="$line"
+        [[ -n "${_FWR_ID["${proto}|${addr}|${port}"]:-}" ]] || _FWR_ID["${proto}|${addr}|${port}"]=$n
+        have["${port}/${proto}"]=1
+    done <<< "$lst"
+    for pp in "$@"; do
+        [[ "$pp" =~ ^[0-9]{1,5}/(tcp|udp)$ && -z "${have[$pp]:-}" ]] || continue
+        have["$pp"]=1
+        n=$((n + 1))
+        _FWR_LST[n]="${pp#*/}"$'\t*\t'"${pp%/*}"$'\t?\t\tx'
+    done
+    for ((sid = 1; sid <= n; sid++)); do
+        IFS=$'\x1f' read -r proto addr port _ <<< "${_FWR_LST[sid]//$'\t'/$'\x1f'}"
+        # At most 512 sockets (the helper's limit); the others stay unknown.
+        (( ${#inspec[@]} < 512 )) && _fwr_spec_ok "$proto" "$addr" "$port" || continue
+        inspec["$sid"]=1
+        spec+="${spec:+,}${sid}:${proto}:${addr}:${port}"
+    done
+    _FWR_SPEC="$spec"
+    _FWR_LAN=$(_fwr_lan)
+    [[ -n "$spec" ]] || return 0
+    while IFS= read -r line; do
+        IFS=$'\x1f' read -r -a rec <<< "${line//$'\t'/$'\x1f'}"
+        case "${rec[0]:-}" in
+            S)
+                case "${rec[1]:-}" in
+                    engine) _FWR_ENGINE="${rec[2]:-}"; _FWR_WHY="${rec[3]:-}" ;;
+                    firewalld) _FWR_FWD="${rec[2]:-}" ;;
+                esac ;;
+            L)
+                [[ -n "${inspec[${rec[1]:-x}]:-}" ]] || continue
+                case "${rec[2]:-}" in open|limited|closed|unknown) _FWR_V["${rec[1]}"]="${rec[2]}" ;; *) _FWR_V["${rec[1]}"]=unknown ;; esac ;;
+            W) [[ -n "${inspec[${rec[1]:-x}]:-}" ]] && _FWR_W["${rec[1]}"]+="${line#W$'\t'"${rec[1]}"$'\t'}"$'\n' ;;
+            K) [[ -n "${inspec[${rec[1]:-x}]:-}" ]] && _FWR_K["${rec[1]}"]+="${rec[2]:-}"$'\n' ;;
+            D) _FWR_DRIFT+=("${rec[1]:-}") ;;
+            N) _FWR_NOTES+=("${rec[1]:-}") ;;
+        esac
+    done < <(_fwr_run "$spec" "$_FWR_LAN")
+    return 0
+}
+
+# _fwr_ways ID — the W records of socket ID, their fields split by \x1f
+# (so an empty field is kept), one a line.
+_fwr_ways() {
+    local w="${_FWR_W[$1]:-}"
+    printf '%s' "${w//$'\t'/$'\x1f'}"
+}
+
+# _fwr_sock ID — socket ID's fields (see _FWR_LST), split by \x1f.
+_fwr_sock() {
+    local w="${_FWR_LST[$1]:-}"
+    printf '%s' "${w//$'\t'/$'\x1f'}"
+}
+
+# _fwr_verdict ID — what the helper said about socket ID: open, limited,
+# closed or unknown (when the ruleset could not be read, or nothing was said).
+_fwr_verdict() {
+    if [[ "$_FWR_ENGINE" == nft ]]; then printf '%s' "${_FWR_V[$1]:-unknown}"; else printf 'unknown'; fi
+}
+
+# _fwr_owner KIND NAME — who let a way in, as the findings say it: "zone
+# 'public'", "policy 'allow-x'", "the target of zone 'trusted'", "table ip
+# foo"; empty when no rule did.
+_fwr_owner() {
+    case "$1" in
+        zone)   printf 'zone %s' "$(_zone_shown "$2")" ;;
+        policy) printf 'policy %s' "$(_zone_shown "$2")" ;;
+        target) printf 'the target of zone %s' "$(_zone_shown "$2")" ;;
+        table)  [[ "$2" == - ]] || printf 'table %s' "$2" ;;
+        *)      printf '%s' "$2" ;;
+    esac
+}
+
+# _fwr_how ID — who can reach socket ID and through what, for its line in
+# the finding: "from any address (zone 'FedoraWorkstation', port range
+# 1025-65535/tcp); through forwarded port 8080/tcp (zone public): remove the
+# forward-port by hand". Ways the helper could not be sure of say "maybe".
+_fwr_how() {
+    local id="$1" kind name ifc fam src wh part own mby
+    local -a parts=()
+    local -A seenp=()
+    if [[ "$_FWR_ENGINE" != nft ]]; then
+        printf 'may be reachable (the firewall rules could not be read)'
+        return 0
+    fi
+    while IFS=$'\x1f' read -r kind name ifc fam src wh; do
+        [[ -n "$kind" ]] || continue
+        # A way the helper is not sure of ("... (maybe)").
+        mby=""
+        if [[ "$wh" == *"(maybe)" ]]; then
+            wh="${wh%"(maybe)"}"; wh="${wh% }"; mby="maybe "
+        fi
+        case "$kind" in
+            dnat)    part="through ${wh} (${name}): remove the forward-port by hand" ;;
+            unknown) part="maybe through a rule that cannot be evaluated (${name})" ;;
+            *)
+                own=$(_fwr_owner "$kind" "$name")
+                case "$src" in
+                    any) part="from any address" ;;
+                    any\ except\ *) part="from any address except ${src#any except }" ;;
+                    *) part="from ${src}" ;;
+                esac
+                if [[ -z "$own" && "$wh" == "no rule"* ]]; then
+                    part+=": no firewall rule stops it"
+                elif [[ -n "${own}${wh}" ]]; then
+                    part+=" (${own}${own:+${wh:+, }}${wh})"
+                fi ;;
+        esac
+        part="${mby}${part}"
+        [[ -z "${seenp[$part]:-}" ]] || continue
+        seenp["$part"]=1
+        parts+=("$part")
+    done <<< "$(_fwr_ways "$id")"
+    # Not sure, and no way above says why: said once.
+    if [[ "$(_fwr_verdict "$id")" == unknown && " ${parts[*]} " != *" maybe "* ]]; then
+        parts=("may be reachable: some firewall rules cannot be evaluated" "${parts[@]}")
+    fi
+    _join '; ' "${parts[@]}"
+}
+
+# _fwr_blockable ID — socket ID is open and the bsc-block fix can close it:
+# the helper read the ruleset and is sure of every way in (none "maybe",
+# none it could not evaluate), and at least one way is not a forwarded port
+# (firewalld lets those in before any policy: removed by hand).
+_fwr_blockable() {
+    local kind wh direct=0
+    [[ "$(_fwr_verdict "$1")" == open ]] || return 1
+    while IFS=$'\x1f' read -r kind _ _ _ _ wh; do
+        [[ -n "$kind" ]] || continue
+        [[ "$kind" == unknown || "$wh" == *"(maybe)" ]] && return 1
+        [[ "$kind" == dnat ]] || direct=1
+    done <<< "$(_fwr_ways "$1")"
+    (( direct ))
+}
+
+# _fwr_dnat ID — "PORT/PROTO<FROM" for each forwarded port that reaches
+# socket ID (the helper's W records of kind dnat), one a line.
+_fwr_dnat() {
+    local kind wh proto port
+    IFS=$'\x1f' read -r proto _ port _ <<< "$(_fwr_sock "$1")"
+    while IFS=$'\x1f' read -r kind _ _ _ _ wh; do
+        [[ "$kind" == dnat && "$wh" =~ ^forwarded\ port\ ([0-9]{1,5})/(tcp|udp)$ ]] || continue
+        printf '%s/%s<%s\n' "$port" "$proto" "${BASH_REMATCH[1]}"
+    done <<< "$(_fwr_ways "$1")"
+}
+
+# _fwr_one PROTO ADDRESS PORT — ask the helper about one socket that the
+# run's answer does not have; kept in _FWR_ONE. Call it directly.
+_fwr_one() {
+    local k="${1}|${2}|${3}" line v="" eng=""
+    local -a rec=()
+    _FWR_ONE["$k"]=unknown
+    _fwr_spec_ok "$1" "$2" "$3" || return 0
+    while IFS= read -r line; do
+        IFS=$'\x1f' read -r -a rec <<< "${line//$'\t'/$'\x1f'}"
+        case "${rec[0]:-}" in
+            S) [[ "${rec[1]:-}" == engine ]] && eng="${rec[2]:-}" ;;
+            L) [[ "${rec[1]:-}" == 1 ]] && v="${rec[2]:-}" ;;
+        esac
+    done < <(_fwr_run "1:${1}:${2}:${3}" "$(_fwr_lan)")
+    [[ "$eng" == nft && "$v" =~ ^(open|limited|closed)$ ]] && _FWR_ONE["$k"]="$v"
+    return 0
+}
+
+# _reachable PROTO ADDRESS PORT — true when some other device may reach this
+# socket: the helper says open, limited or unknown (never "not reachable"
+# when it cannot tell). A socket not in the run's answer is asked about on
+# its own. Call it directly, not in $(...), so the answers are kept.
 _reachable() {
-    _fw_running || return 0
-    grep -q '^\(src\|unread\|if\)'$'\t' < <(_listener_reach "$@")
+    local k="${1}|${2}|${3}" id v
+    _fwr_load
+    id="${_FWR_ID[$k]:-}"
+    if [[ -n "$id" ]]; then
+        v=$(_fwr_verdict "$id")
+    else
+        [[ -n "${_FWR_ONE[$k]+x}" ]] || _fwr_one "$1" "$2" "$3"
+        v="${_FWR_ONE[$k]}"
+    fi
+    [[ "$v" != closed ]]
 }
 
 # _listener_zones ADDRESS — the firewall zones that filter traffic to a
@@ -2935,26 +3211,22 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local proto addr port proc pid label entries what pkey reach nlan=0 m k
-    local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=()
-    local -A media=() media_root=() oddz=()
+    local id proto addr port proc pid lo label what pkey m k v pp wlab how
+    local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=()
+    local -A media=() media_root=() cids=() cwhat=() ckey=()
     # Looked up once here; _media_server_of reads it in subshells.
     _media_servers > /dev/null
     local llmnr=0
-    local -A seen=() close_seen=() port_addrs=()
-    local lst
-    _fw_src_load
-    lst=$(_listeners)
-    # Every address each port is listened on (all its programs): the fix
-    # sees it closed by a rule for one local address only when it is
-    # closed on each of them (_fw_port_verdict_at).
-    while IFS=$'\t' read -r proto addr port proc pid; do
-        [[ -n "$port" ]] || continue
-        addr="${addr%%%*}"
-        [[ " ${port_addrs["${port}/${proto}"]:-} " == *" ${addr} "* ]] || port_addrs["${port}/${proto}"]+="${port_addrs["${port}/${proto}"]:+ }${addr}"
-    done <<< "$lst"
-    while IFS=$'\t' read -r proto addr port proc pid; do
-        [[ -n "$port" ]] || continue
+    local -A seen=()
+    # What lib/fwreach.py says about every listening socket (once per run).
+    _fwr_load
+    for id in "${!_FWR_LST[@]}"; do
+        IFS=$'\x1f' read -r proto addr port proc pid lo <<< "$(_fwr_sock "$id")"
+        [[ -n "$port" && "$lo" != x ]] || continue
+        v=$(_fwr_verdict "$id")
+        # A loopback socket is this PC's own; it counts only when other
+        # devices certainly reach it (route_localnet on).
+        [[ "$lo" == lo && "$v" != open && "$v" != limited ]] && continue
         [[ -n "${seen[${proto}${port}${proc}]:-}" ]] && continue
         seen["${proto}${port}${proc}"]=1
         if [[ "$proc" == "systemd-resolve" && "$port" == "5355" ]]; then
@@ -2976,97 +3248,42 @@ check_listening_services() {
             known+=("${port}/${proto} ${label}")
             continue
         fi
-        reach=$(_listener_reach "$proto" "$addr" "$port")
-        if grep -q $'^\\(src\\|unread\\|if\\)\t' <<< "$reach" || ! _fw_running; then
-            what=$(_proc_label "$proc" "$pid")
-            pkey=$(_port_item "${port}/${proto}" "$pid" "$proc")
-            # The fix's list names the media server too.
-            local wlab="${what}${m:+ - ${m} media server}"
-            # Who can reach it: devices from the sources of a zone bound to
-            # them, everyone else on the connection's zone. The fix closes
-            # it in each zone that lets everyone in: it removes the port
-            # where the zone opens it by itself, and blocks it with a rule
-            # where the zone opens it with others (a range like
-            # 1025-65535); otherwise the person changes the program
-            # (manual). An "only from" (the person's own accept rule for some
-            # addresses) is left as it is.
-            local kind z v x y ent srcs="" lan=0 man=0 other=0 narrow=0
-            local -a parts=() openz=() onlys=()
-            ! _fw_running && lan=1
-            while IFS=$'\t' read -r kind z v x y; do
-                case "$kind" in
-                    srcs) srcs="$z" ;;
-                    unread)
-                        # Its addresses and rules are not known: maybe
-                        # reachable through it, and closed there by hand.
-                        parts+=("maybe from the addresses bound to zone $(_zone_shown "$z"), which could not be read")
-                        lan=1; other=1; man=1 ;;
-                    src)
-                        if [[ "$v" == open ]]; then
-                            parts+=("from ${x// /, } (zone $(_zone_shown "$z"))"); openz+=("$z"); lan=1; other=1
-                        else
-                            parts+=("only from ${v#only }, with an accept rule (zone $(_zone_shown "$z"), for ${x// /, })")
-                            # shellcheck disable=SC2086
-                            if _narrow_sources ${v#only }; then narrow=1; onlys+=("${v#only } (zone $(_zone_shown "$z"))"); else other=1; fi
-                        fi ;;
-                    if)
-                        if [[ "$v" != open ]]; then
-                            parts+=("only from ${v#only }, with an accept rule (zone $(_zone_shown "$z"))")
-                            # shellcheck disable=SC2086
-                            if _narrow_sources ${v#only }; then narrow=1; onlys+=("${v#only } (zone $(_zone_shown "$z"))"); else other=1; fi
-                            continue
-                        fi
-                        other=1
-                        if [[ -z "$srcs" ]]; then
-                            openz+=("$z"); lan=1
-                        elif [[ "$x" == 1 ]]; then
-                            parts+=("from other addresses (zone $(_zone_shown "$z"))"); openz+=("$z"); lan=1
-                        else
-                            parts+=("from addresses outside ${srcs// /, } (zone $(_zone_shown "$z")): no device on ${y}'s own network has one, so only through a router")
-                            openz+=("$z")
-                        fi ;;
-                esac
-            done <<< "$reach"
-            _fw_running || other=1
-            # Let in only from a few addresses the person named in an accept
-            # rule: on purpose, not a problem.
-            if (( narrow && ! other )); then
-                limited+=("${port}/${proto} ${proc} only from $(_join '; ' "${onlys[@]}")")
-                continue
+        case "$v" in
+            closed)
+                blocked+=("${port}/${proto}  ${proc}")
+                continue ;;
+            limited)
+                # Let in only from single devices the person allowed on
+                # purpose: not a problem.
+                limited+=("${port}/${proto} ${proc} only $(_fwr_how "$id")")
+                continue ;;
+        esac
+        # Open, or not known for sure (may be reachable).
+        what=$(_proc_label "$proc" "$pid")
+        pkey=$(_port_item "${port}/${proto}" "$pid" "$proc")
+        # The fix's list names the media server too.
+        wlab="${what}${m:+ - ${m} media server}"
+        how=$(_fwr_how "$id")
+        [[ "$lo" == lo ]] && how="127.0.0.0/8 is routed to it from the network (route_localnet is on)${how:+; ${how}}"
+        exposed+=("${port}/${proto}  ${what}  on ${addr}${m:+ - ${m} media server}${how:+: ${how}}")
+        ekeys+=("$pkey")
+        pp="${port}/${proto}"
+        # The fix blocks the port with the bsc-block policy when the helper
+        # is sure of every way in; a forwarded port, or a way it cannot
+        # evaluate, is left to manual steps.
+        if [[ "$_FWR_FWD" == running ]] && _fwr_blockable "$id"; then
+            if [[ -z "${cids[$pp]+x}" ]]; then
+                corder+=("$pp"); cwhat["$pp"]="${wlab//|//}"; ckey["$pp"]="${pkey//|//}"
             fi
-            (( lan )) && nlan=$((nlan + 1))
-            local how=""
-            [[ ${#parts[@]} -gt 0 ]] && how=": $(_join '; ' "${parts[@]}")"
-            exposed+=("${port}/${proto}  ${what}  on ${addr}${m:+ - ${m} media server}${how}")
-            ekeys+=("$pkey")
-            for z in "${openz[@]}"; do
-                # A zone name the fix does not pass to firewall-cmd (it
-                # skips it): not offered, the port is closed there by hand.
-                if [[ ! "$z" =~ ^[A-Za-z0-9_-]+$ ]]; then
-                    man=1; oddz["$(_zone_shown "$z")"]=1
-                    continue
-                fi
-                if entries=$(_closable_in_zone "$z" "$port" "$proto"); then
-                    while IFS= read -r ent; do
-                        [[ -n "$ent" && -z "${close_seen[$ent]:-}" ]] || continue
-                        close_seen["$ent"]=1
-                        close+=("${ent}|${wlab}|port|${pkey//|//}|${port_addrs["${port}/${proto}"]:-}")
-                    done <<< "$entries"
-                elif _rejectable_in_zone "$z" "$port" "$proto" "${port_addrs["${port}/${proto}"]:-}"; then
-                    [[ -n "${close_seen[${z}|${port}/${proto}]:-}" ]] && continue
-                    close_seen["${z}|${port}/${proto}"]=1
-                    close+=("${z}|${port}/${proto}|${wlab}|reject|${pkey//|//}|${port_addrs["${port}/${proto}"]:-}")
-                else
-                    man=1
-                fi
-            done
-            [[ ${#openz[@]} -eq 0 ]] && man=1
-            (( man )) && manual+=("${port}/${proto}")
-        else
-            blocked+=("${port}/${proto}  ${proc}")
+            cids["$pp"]+="${cids[$pp]:+,}${id}"
         fi
-    done <<< "$lst"
-
+        if [[ "$_FWR_FWD" != running ]] || ! _fwr_blockable "$id" || [[ -n "$(_fwr_dnat "$id")" ]]; then
+            [[ " ${manual[*]} " == *" ${pp} "* ]] || manual+=("$pp")
+        fi
+    done
+    for pp in "${corder[@]}"; do
+        close+=("${pp}|${cwhat[$pp]}|${ckey[$pp]}|${cids[$pp]}")
+    done
     [[ ${#known[@]} -gt 0 ]] && check_note "Expected: $(_join ', ' "${known[@]}")"
     [[ ${#limited[@]} -gt 0 ]] && check_note "Limited by your firewall rules: $(_join ', ' "${limited[@]}")"
     # Saved answers from before the media use: it stays off until chosen.
@@ -3096,27 +3313,34 @@ choose \"Media server\" in the setup (or --use media) and it is listed as expect
             fi
         fi
         for e in "${exposed[@]}"; do eports+=("${e%%  *}"); done
-        if [[ ${#oddz[@]} -gt 0 ]]; then
+        # The helper could not read the firewall, or saw settings that
+        # change at the next restart: said with the problem.
+        if [[ "$_FWR_ENGINE" != nft ]]; then
             mtext+="
-The fix leaves zone(s) $(printf '%s\n' "${!oddz[@]}" | sort | paste -sd, - | sed 's/,/, /g') alone: the name has
-characters it does not pass to firewall-cmd. Close the port there by hand (manual steps)."
+The firewall rules could not be read${_FWR_WHY:+ (${_FWR_WHY})}: these ports may be
+reachable, and the fix does not block them."
+        fi
+        if [[ ${#_FWR_DRIFT[@]} -gt 0 ]]; then
+            mtext+="
+The saved firewall settings differ from what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")); after a restart, what is reachable may differ."
         fi
         if [[ ${#close[@]} -gt 0 ]]; then
             fixargs=(fix_close_ports "${close[@]}")
             warn="other devices lose access|Other devices on your network can no longer connect to the ports you close. Programs on this PC (and containers using host networking) still can."
         fi
-        # Only some addresses, or only routed ranges, can reach them: less
-        # severe than every device on the network.
-        finding "$([[ $nlan -gt 0 ]] && _ctx high medium || echo low)" "${#exposed[@]} service(s) can be reached from your network" \
+        # More than single devices (a network counts as everyone on it), or
+        # may be: every device on the network, as far as anyone can tell.
+        finding "$(_ctx high medium)" "${#exposed[@]} service(s) can be reached from your network" \
 "These programs listen on the network and the firewall lets other devices reach them:
 $(printf -- '- %s\n' "${exposed[@]}")
 Dev servers, databases and debug ports often have no password because they
-expect to be used from this PC only.${mtext}$([[ $nlan -eq 0 ]] && printf '\nNo device on this PC'"'"'s own network can reach them freely: only the addresses named, or ranges behind a router.')" \
+expect to be used from this PC only.${mtext}" \
 "For each one: make it listen on 127.0.0.1 only (e.g. 'npm run dev -- --host 127.0.0.1',
 'python -m http.server --bind 127.0.0.1', 'docker run -p 127.0.0.1:5432:5432 ...',
 'ports: [\"127.0.0.1:5432:5432\"]' in a compose file), stop it if you don't need it,
-or close the port in the firewall: firewall-cmd --permanent --zone=ZONE --remove-port=PORT/tcp
-then firewall-cmd --reload (see also the firewall finding)." \
+or block the port in the firewall: the fix adds a reject rule for it to the
+firewall policy bsc-block (see 'firewall-cmd --info-policy=bsc-block').
+A forwarded port: remove its forward-port from the zone (Firewall app)." \
             "${fixargs[@]}"
         if [[ ${#close[@]} -gt 0 && ${#manual[@]} -eq 0 ]]; then
             after="blocked by the firewall, except the ports you tick as Expected; programs on this PC still reach them"
@@ -3126,8 +3350,9 @@ then firewall-cmd --reload (see also the firewall finding)." \
             after="listening on 127.0.0.1 only, or blocked by the firewall (manual)"
         fi
         finding_change "reachable: $(_join ', ' "${eports[@]}")" "$after" "$warn"
-        local -a aff=() cports=() c
-        for c in "${close[@]}"; do c="${c#*|}"; cports+=("${c%%|*}"); done
+        local -a aff=() cports=()
+        local c
+        for c in "${close[@]}"; do cports+=("${c%%|*}"); done
         # Closed ports first: finding_affects keeps the first entry per
         # feature, so "stops it" wins over a port left to manual steps.
         mapfile -t aff < <(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${cports[@]}"
@@ -3258,8 +3483,7 @@ _port_close_risk() {
 # checks afterwards that each port is closed and nothing else changed
 # (verify); otherwise the script takes back what it added.
 # The functions here only write the scripts (text); nothing here runs
-# firewall-cmd. They are not offered yet: fix_close_ports below still
-# blocks ports the 1.6 way.
+# firewall-cmd; fix_close_ports below offers them.
 
 readonly _BSC_POLICY="bsc-block"
 # The strict form of a rule bsc-block may hold (lib/fwreach.py BSC_RULE_RE),
@@ -3455,7 +3679,240 @@ _bsc_undo_script() {
         'fi'
 }
 
-# fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW[|KEY[|ADDRESSES]]"... — block ports in the
+# fix_close_ports "PORT/PROTO|WHAT|KEY|IDS"... — block ports for other devices
+# with this tool's firewall policy bsc-block (plan section 2): one reject
+# rule per port, now and in the saved settings, with a copy before it of
+# the accept of each single device that already had access (it keeps that
+# access). WHAT names the program, KEY is what the port is Expected as (the
+# port and its program), IDS the sockets the check saw (for the record:
+# every port is checked again here, as the firewall is now). The person
+# ticks the ports that are Expected to stay open (those of a feature in use
+# start ticked, as do ports marked Expected before); every other port is
+# blocked. The script checks again that it may go ahead, and afterwards
+# that each port is closed and nothing else changed; otherwise it takes
+# back what it added (_bsc_block_script). The firewall is reloaded only
+# the first time, when the policy is made.
+# Lines of 1.6 ("ZONE|PORT/PROTO|WHAT|HOW|KEY|ADDRESSES") are still taken:
+# ZONE and HOW are ignored. A port entry nothing listens on (the unused
+# ports finding, WHAT "nothing listening now") is still removed from its
+# zone the 1.6 way (_fix_close_entries) until that finding moves to the
+# helper too (plan phase 6).
+fix_close_ports() {
+    local a f1 f2 f3 f5 e what key rc
+    local -a order=() stale=()
+    local -A what_of=() key_of=()
+    for a in "$@"; do
+        IFS='|' read -r f1 f2 f3 _ f5 _ <<< "$a"
+        if [[ "$f1" =~ ^[0-9]{1,5}/(tcp|udp)$ ]]; then
+            e="$f1"; what="$f2"; key="$f3"
+        elif [[ "$f3" == "nothing listening now" ]]; then
+            stale+=("$a")
+            continue
+        else
+            # A 1.6 line (never one with an odd zone name: 1.6 did not write
+            # those).
+            [[ "$f1" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+            e="$f2"; what="$f3"; key="$f5"
+            # A 1.6 line for a range entry: the port the program listens on
+            # (its KEY starts with it).
+            [[ "$e" =~ ^[0-9]{1,5}/(tcp|udp)$ ]] || e="${key%% *}"
+        fi
+        [[ "$e" =~ ^0*([0-9]{1,5})/(tcp|udp)$ ]] || continue
+        e="$((10#${BASH_REMATCH[1]}))/${BASH_REMATCH[2]}"
+        (( ${e%/*} >= 1 && ${e%/*} <= 65535 )) || continue
+        [[ -n "${what_of[$e]+x}" ]] || order+=("$e")
+        [[ -n "${what_of[$e]:-}" ]] || what_of["$e"]="${what//|//}"
+        [[ -n "${key_of[$e]:-}" ]] || key_of["$e"]="${key:-$e}"
+    done
+    if [[ ${#order[@]} -eq 0 ]]; then
+        [[ ${#stale[@]} -gt 0 ]] || return 1
+        _fix_close_entries "${stale[@]}"
+        return
+    fi
+    # The firewall as it is now, not as the check saw it (asked again by
+    # the next check too); a row per port.
+    local id proto port rule risk warn t row kaddr klim
+    local -a items=() todo=()
+    local -A ids_of=() keep_of=() kept_addrs=()
+    _fwr_reset
+    _fwr_load "${order[@]}"
+    # Every socket on each port (loopback ones and "x" for no socket too).
+    for id in "${!_FWR_LST[@]}"; do
+        IFS=$'\x1f' read -r proto _ port _ <<< "$(_fwr_sock "$id")"
+        [[ "$port" =~ ^[0-9]+$ ]] || continue
+        e="$((10#$port))/${proto}"
+        ids_of["$e"]+="${ids_of[$e]:+ }${id}"
+    done
+    # The devices that keep access to each port (K records, checked again
+    # before the script is written).
+    for e in "${order[@]}"; do
+        kaddr=""; klim=0
+        for id in ${ids_of[$e]:-}; do
+            while IFS= read -r rule; do
+                [[ -n "$rule" ]] || continue
+                [[ $'\n'"${keep_of[$e]:-}" == *$'\n'"${rule}"$'\n'* ]] && continue
+                keep_of["$e"]+="${rule}"$'\n'
+                [[ "$rule" =~ source\ (address|mac|ipset)=\"([^\"]*)\" ]] && kaddr+="${kaddr:+, }${BASH_REMATCH[2]}"
+                [[ "$rule" == *" limit value="* ]] && klim=1
+            done <<< "${_FWR_K[$id]:-}"
+        done
+        [[ -n "$kaddr" ]] && kept_addrs["$e"]="devices your rules allow (${kaddr}) keep access$( (( klim )) && printf ', at the rate your rules set')"
+        IFS='|' read -r risk warn <<< "$(_port_close_risk "$e")"
+        row="${what_of[$e]}${kept_addrs[$e]:+ · ${kept_addrs[$e]}}$(t=$(_port_typical "$e"); [[ -n $t ]] && printf ' · %s' "$t")"
+        items+=("$e" "${key_of[$e]}" "$(ui_item "$e" "$row" "$risk" "$warn")" "$([[ $risk == high ]] && echo on || echo off)")
+    done
+    rc=1
+    # Everything ticked: nothing to block (the ticks are saved).
+    if UI_CHOOSE_TITLE="Which ports should other devices still reach?" UI_CHOOSE_OK="Block the others" \
+        expected_pick todo "Choose the ports other devices on your network should still reach.
+Other devices can no longer connect to a blocked port; programs on this PC
+still can.
+$(_expected_pick_text "is blocked in the firewall")" "${items[@]}" && [[ ${#todo[@]} -gt 0 ]]; then
+        _fcp_block todo ids_of keep_of kept_addrs
+        rc=$?
+    fi
+    _fwr_reset
+    return "$rc"
+}
+
+# _fcp_block TODO IDS_OF KEEP_OF KEPT_ADDRS — block the ports in the array
+# TODO for fix_close_ports, by what the helper says now (the _FWR_ caches):
+# IDS_OF maps each port to its sockets, KEEP_OF to the accept copies of the
+# devices that keep access (one a line), KEPT_ADDRS to how its row says so.
+_fcp_block() {
+    local -n _fb_todo="$1" _fb_ids="$2" _fb_keep="$3" _fb_kept="$4"
+    local e id proto port lo v rule mode="" gate_out why line
+    local -a rules=() blockp=() closed=() lmanual=() already=() single=()
+    # Each port to block, decided by what the helper says now: open and sure
+    # of every way in is blocked; closed (or only single devices) is said;
+    # anything else is left to manual steps, with the reason.
+    local nopen nlim nunsure nfwd nnote
+    for e in "${_fb_todo[@]}"; do
+        nopen=0; nlim=0; nunsure=0; nfwd=0; nnote=""
+        for id in ${_fb_ids[$e]:-}; do
+            v=$(_fwr_verdict "$id")
+            [[ -n "$(_fwr_dnat "$id")" ]] && nfwd=1
+            case "$v" in
+                closed) ;;
+                limited) nlim=1 ;;
+                open)
+                    # Open only through a forwarded port, or a way the
+                    # helper is not sure of: not blocked by the fix.
+                    if _fwr_blockable "$id"; then nopen=1; else nunsure=1; fi ;;
+                *) nunsure=1 ;;
+            esac
+            # A device the helper could not copy would lose its access.
+            for line in "${_FWR_NOTES[@]}"; do
+                [[ "$line" == "listener ${id}: "* ]] && nnote="${line#"listener ${id}: "}"
+            done
+        done
+        if [[ "$_FWR_ENGINE" != nft ]]; then
+            lmanual+=("${e} (the firewall rules could not be read${_FWR_WHY:+: ${_FWR_WHY}})")
+        elif (( nunsure && nfwd && ! nopen )); then
+            lmanual+=("${e} (reached through a forwarded port: remove the forward-port by hand)")
+        elif (( nunsure )); then
+            lmanual+=("${e} (it may be reachable in a way the check cannot be sure of)")
+        elif [[ -n "$nnote" ]]; then
+            lmanual+=("${e} (${nnote})")
+        elif (( nopen )) && [[ "$_FWR_FWD" != running ]]; then
+            lmanual+=("${e} (firewalld $([[ "$_FWR_FWD" == stopped ]] && echo "is not running" || echo "could not be read"): the block is a firewalld policy)")
+        elif (( nopen )); then
+            blockp+=("$e")
+            (( nfwd )) && lmanual+=("${e} (also reached through a forwarded port: remove the forward-port by hand)")
+        elif (( nlim )); then
+            single+=("$e")
+        else
+            already+=("$e")
+        fi
+    done
+    # The rules: the copies for the kept devices, then each port's reject
+    # (after them, at priority -1, when the port has copies). A rule that
+    # is not of the strict form leaves its port to manual steps.
+    local -a ok_ports=()
+    local -a dnat_all=()
+    for e in "${blockp[@]}"; do
+        local -a kr=()
+        local kbad=0
+        while IFS= read -r rule; do
+            [[ -n "$rule" ]] || continue
+            _bsc_rule_ok "$rule" || { kbad=1; break; }
+            kr+=("$rule")
+        done <<< "${_fb_keep[$e]:-}"
+        if (( kbad )); then
+            lmanual+=("${e} (a device's access could not be copied before the block)")
+            continue
+        fi
+        rules+=("${kr[@]}" "$(_bsc_reject_rule "$e" "$([[ ${#kr[@]} -gt 0 ]] && echo keep)")")
+        ok_ports+=("$e")
+        for id in ${_fb_ids[$e]:-}; do
+            while IFS= read -r line; do
+                [[ -n "$line" && " ${dnat_all[*]} " != *" ${line} "* ]] && dnat_all+=("$line")
+            done < <(_fwr_dnat "$id")
+        done
+    done
+    # May the change go ahead (plan 2.1)? Asked now, and again in the script.
+    if [[ ${#ok_ports[@]} -gt 0 ]]; then
+        if firewall-cmd --permanent --info-policy="${_BSC_POLICY}" > /dev/null 2>&1; then mode=use; else mode=create; fi
+        gate_out=$(_fwr_gate "$mode")
+        why=$(sed -n 's/^refused\t//p' <<< "$gate_out" | head -n1)
+        if ! grep -q $'^ok\t' <<< "$gate_out"; then
+            for e in "${ok_ports[@]}"; do lmanual+=("${e} (${why:-the firewall could not be checked})"); done
+            ok_ports=(); rules=()
+        else
+            while IFS= read -r line; do
+                [[ "$line" == N$'\t'* ]] && CHANGE_WARN+=("policy order|${line#N$'\t'}")
+            done <<< "$gate_out"
+        fi
+    fi
+    local script="" undo="" lnote="" spec="" it
+    # The sockets the script checks: every one listening (nothing else may
+    # change), and the ports blocked that nothing listens on.
+    for it in ${_FWR_SPEC//,/ }; do
+        id="${it%%:*}"
+        IFS=$'\x1f' read -r proto _ port _ _ lo <<< "$(_fwr_sock "$id")"
+        [[ "$lo" != x || " ${ok_ports[*]} " == *" $((10#$port))/${proto} "* ]] && spec+="${spec:+,}${it}"
+    done
+    if [[ ${#ok_ports[@]} -gt 0 ]]; then
+        if ! script=$(_bsc_block_script "$spec" "$_FWR_LAN" "$(_join ',' "${ok_ports[@]}")" "$(_join ',' "${dnat_all[@]}")" "${rules[@]}") \
+           || ! undo=$(_bsc_undo_script "${rules[@]}"); then
+            for e in "${ok_ports[@]}"; do lmanual+=("${e} (the block could not be written safely)"); done
+            ok_ports=(); script=""; undo=""
+        fi
+    fi
+    for e in "${ok_ports[@]}"; do closed+=("${e}${_fb_kept[$e]:+ (${_fb_kept[$e]})}"); done
+    # What the fix did not change, and why: said after it, and kept with
+    # the problem (the report says it too). Written first by the root
+    # script, so it is there even when a later step fails.
+    [[ ${#lmanual[@]} -gt 0 ]] && lnote="Not blocked, left to manual steps: $(_join '; ' "${lmanual[@]}"). Some ports could not be blocked safely; the reason is given for each. Block them by hand (see the problem's steps)."
+    [[ ${#already[@]} -gt 0 ]] && lnote+="${lnote:+ }Already closed: $(_join ', ' "${already[@]}")."
+    [[ ${#single[@]} -gt 0 ]] && lnote+="${lnote:+ }Already let in only from single devices your rules allow: $(_join ', ' "${single[@]}")."
+    if [[ -n "$lnote" ]]; then
+        if [[ -z "$script" ]]; then
+            print_status "WARN" "$lnote"
+            [[ -n "${CURRENT_FINDING:-}" ]] && F_FIXNOTE[CURRENT_FINDING]="$lnote"
+            [[ "$UI_MODE" == kde ]] && ui_msg "Nothing was changed. ${lnote}"
+            return 1
+        fi
+        CHANGE_WARN+=("$([[ ${#lmanual[@]} -gt 0 ]] && echo "left to manual steps" || echo "already closed")|${lnote}")
+        script="printf '%s\n' $(_q "$lnote") > \"\$_fix_note\""$'\n'"${script}"
+    fi
+    [[ -n "$script" ]] || return 1
+    local nkept=0
+    for e in "${ok_ports[@]}"; do [[ -n "${_fb_kept[$e]:-}" ]] && nkept=1; done
+    (( nkept )) \
+        && CHANGE_WARN+=("devices keep access|The devices your firewall rules already let in keep access to these ports: the block copies their allow rule before it, at the highest priority (it then comes before your other policies for that device and port).")
+    [[ "$mode" == create ]] \
+        && CHANGE_WARN+=("firewall reload|The first time, the firewall is reloaded once to add this tool's policy bsc-block; interfaces and addresses bound to a zone for this session only are bound again.")
+    CHANGE_AFTER="blocked: $(_join ', ' "${closed[@]}")"
+    # What blocking these ports (not the Expected ones) stops.
+    CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${ok_ports[@]}")
+    CHANGE_AFFECT_SET=1
+    apply_change "$script" "$undo" \
+        "Undo this with --undo, or remove a port's rule from the policy bsc-block in the Firewall app (firewall-config)."
+}
+
+# _fix_close_entries "ZONE|PORT/PROTO|WHAT|HOW[|KEY[|ADDRESSES]]"... — the 1.6
+# way, kept for the unused port entries until plan phase 6: block ports in the
 # firewall, now and permanently: HOW "port" removes a port the zone opens by
 # itself, "reject" adds a rich rule that blocks it where the zone opens it
 # with others (a range like 1025-65535). The person ticks the ports that are
@@ -3467,7 +3924,7 @@ _bsc_undo_script() {
 # (_fw_port_verdict_at). Without them (a fix line saved by an earlier
 # version), such a rule is not counted: the port is blocked as if it were
 # open, which only adds a rule that changes nothing.
-fix_close_ports() {
+_fix_close_entries() {
     local -a items=() todo=() order=()
     local a z e what how risk warn t key zl ads
     # One row per port: closing it applies to every zone listed for it.
