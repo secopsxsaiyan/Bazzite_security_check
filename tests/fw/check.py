@@ -1,0 +1,285 @@
+#!/usr/bin/python3 -I
+"""Firewall harness: case-file metadata, observation checks and the summary.
+
+    check.py list   CASEDIR MODE            case files for MODE (all | v1)
+    check.py case   CASEFILE WORKDIR OUTDIR check one case's observations,
+                                            write OUTDIR/fixtures/<ID>/
+                                            {case.json,observed.json} and
+                                            append a row to OUTDIR/results.tsv
+    check.py summary OUTDIR                 OUTDIR/summary.md; exit 1 if any
+                                            case FAILed or ERRORed
+
+Case-file keywords (one per line; "#" starts a comment line):
+
+  ID <id>              must equal the file name without ".case"
+  DESC <text>          one line
+  NOTE <text>          evidence or caveats (any number)
+  V1                   also run in the older-firewalld (v1) leg
+  STRICT               reject vs drop, and the reject kind, are hard checks
+  DOC <why>            doc-only / observation-only: run and record, never fail
+  DEFAULTZONE <zone>   DefaultZone in firewalld.conf (default FedoraWorkstation)
+  CONF <Key>=<Value>   any other firewalld.conf key
+  ZONE <iface> <zone>  bind an interface (runtime and permanent)
+  SETUP <shell>        run in the harness namespace (bash -c)
+  CSETUP <shell>       run in the client namespace
+  PROBE ... -> EXPECT  see probe.py; consecutive PROBE lines run together
+  HOLD <src> tcp <port>  open a TCP flow and keep it (C1)
+  HELD -> EXPECT       send again on the held flow
+  LISTEN <id>:<proto>:<addr>:<port>   metadata for the evaluator (phase 2)
+  VERDICT <id> <verdict>              metadata (phase 2)
+  LABEL <id> <text>                   metadata (phase 3)
+
+EXPECT is ACCEPT, REJECT, REJECT:<kind>, DROP, NOTACCEPT, MIXED (count>1:
+at least one ACCEPT and one not), or "?" (record only). Accept vs
+not-accept is always a hard check; reject vs drop only with STRICT.
+"""
+
+import json
+import os
+import sys
+
+META = {"ID", "DESC", "NOTE", "V1", "STRICT", "DOC", "DEFAULTZONE", "CONF", "LISTEN",
+        "VERDICT", "LABEL"}
+ACTIONS = {"ZONE", "SETUP", "CSETUP", "HOLD"}
+KEYWORDS = META | ACTIONS | {"PROBE", "HELD"}
+
+
+def parse_case(path):
+    c = {"id": None, "desc": "", "notes": [], "v1": False, "strict": False, "doc": None,
+         "defaultzone": "FedoraWorkstation", "conf": [], "steps_meta": [], "listen": [],
+         "verdict": [], "label": [], "lines": [], "errors": []}
+    step, pending = 0, False
+    with open(path, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            kw, _, rest = line.strip().partition(" ")
+            rest = rest.strip()
+            if kw not in KEYWORDS:
+                c["errors"].append("line %d: unknown keyword %r" % (n, kw))
+                continue
+            c["lines"].append(line.strip())
+            if kw == "ID":
+                c["id"] = rest
+            elif kw == "DESC":
+                c["desc"] = rest
+            elif kw == "NOTE":
+                c["notes"].append(rest)
+            elif kw == "V1":
+                c["v1"] = True
+            elif kw == "STRICT":
+                c["strict"] = True
+            elif kw == "DOC":
+                c["doc"] = rest or "doc only"
+            elif kw == "DEFAULTZONE":
+                c["defaultzone"] = rest
+            elif kw == "CONF":
+                c["conf"].append(rest)
+            elif kw == "LISTEN":
+                c["listen"].append(rest)
+            elif kw in ("VERDICT", "LABEL"):
+                c[kw.lower()].append({"step": max(step, 1), "text": rest})
+            elif kw == "PROBE":
+                if not pending:
+                    step += 1
+                    pending = True
+            elif kw == "HELD":
+                step += 1
+                pending = False
+            else:
+                pending = False
+    if c["id"] is None:
+        c["errors"].append("no ID line")
+    elif c["id"] + ".case" != os.path.basename(path):
+        c["errors"].append("ID %s does not match the file name" % c["id"])
+    c["steps"] = step
+    return c
+
+
+def expectation(line):
+    if "->" not in line:
+        return None
+    return line.split("->", 1)[1].strip()
+
+
+def judge(exp, results, strict):
+    """(hard problems, soft notes) for one probe line."""
+    hard, soft = [], []
+    classes = [r.get("class", "ERROR") for r in results]
+    details = [r.get("detail", "") for r in results]
+    if not results:
+        return ["no result"], soft
+    for cls, det in zip(classes, details):
+        if cls == "ERROR":
+            hard.append("probe error: %s" % det)
+    if hard:
+        return hard, soft
+    if exp == "?":
+        return hard, soft
+    if exp == "MIXED":
+        if "ACCEPT" not in classes or all(c == "ACCEPT" for c in classes):
+            hard.append("expected MIXED, got %s" % ",".join(classes))
+        return hard, soft
+    base, _, kind = exp.partition(":")
+    if base not in ("ACCEPT", "REJECT", "DROP", "NOTACCEPT"):
+        return ["bad expectation %r" % exp], soft
+    for cls, det in zip(classes, details):
+        if base == "ACCEPT":
+            if cls != "ACCEPT":
+                hard.append("expected ACCEPT, got %s(%s)" % (cls, det))
+            continue
+        if cls == "ACCEPT":
+            hard.append("expected %s, got ACCEPT" % exp)
+            continue
+        if base == "NOTACCEPT":
+            continue
+        if cls != base or (kind and det.split(" ")[0] != kind):
+            msg = "expected %s, got %s(%s)" % (exp, cls, det)
+            (hard if strict else soft).append(msg)
+    return hard, soft
+
+
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        return {"error": "%s: %s" % (type(e).__name__, e)}
+
+
+def load_versions(outdir):
+    """OUTDIR/versions.txt (KEY=VALUE lines, written by ci-run.sh)."""
+    v = {}
+    try:
+        with open(os.path.join(outdir, "versions.txt"), encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                k, sep, val = ln.rstrip("\n").partition("=")
+                if sep:
+                    v[k] = val
+    except OSError:
+        pass
+    return v
+
+
+def cmd_case(casefile, work, outdir):
+    c = parse_case(casefile)
+    cid = c["id"] or os.path.basename(casefile)[:-5]
+    fx = os.path.join(outdir, "fixtures", cid)
+    os.makedirs(fx, exist_ok=True)
+    hard, soft, steps = list(c["errors"]), [], []
+    env_err = None
+    if os.path.exists(os.path.join(work, "error")):
+        with open(os.path.join(work, "error"), encoding="utf-8", errors="replace") as f:
+            env_err = f.read().strip()
+        hard.append("harness: " + env_err)
+    for k in range(1, c["steps"] + 1):
+        sd = os.path.join(work, "step%d" % k)
+        try:
+            with open(os.path.join(sd, "lines"), encoding="utf-8") as f:
+                lines = [ln.strip() for ln in f if ln.strip()]
+        except OSError:
+            if env_err is None:
+                hard.append("step %d did not run" % k)
+            break
+        if lines and lines[0].startswith("HELD"):
+            obs = {"probes": [{"line": lines[0], "results": [load_json(os.path.join(sd, "held.json"))]}]}
+        else:
+            obs = load_json(os.path.join(sd, "obs.json"))
+        probes = obs.get("probes") if isinstance(obs, dict) else None
+        if not isinstance(probes, list) or len(probes) != len(lines):
+            hard.append("step %d: no observations (%s)" % (k, obs.get("error", "count mismatch")
+                                                            if isinstance(obs, dict) else "bad"))
+            steps.append({"step": k, "lines": lines, "observed": obs})
+            continue
+        for p in probes:
+            exp = expectation(p.get("line", ""))
+            h, s = judge(exp or "?", p.get("results") or [], c["strict"])
+            p["expect"] = exp
+            p["hard"], p["soft"] = h, s
+            hard += ["%s: %s" % (p.get("line", "?").split("->")[0].strip(), x) for x in h]
+            soft += ["%s: %s" % (p.get("line", "?").split("->")[0].strip(), x) for x in s]
+        steps.append({"step": k, "probes": probes})
+    if c["doc"] is not None:
+        status = "DOC"
+        soft = hard + soft
+        hard = []
+    elif env_err is not None:
+        status = "ERROR"
+    else:
+        status = "FAIL" if hard else "PASS"
+    versions = load_versions(outdir)
+    case_doc = {k: c[k] for k in ("id", "desc", "notes", "v1", "strict", "doc", "defaultzone",
+                                   "conf", "listen", "verdict", "label", "lines", "steps")}
+    case_doc["versions"] = versions
+    with open(os.path.join(fx, "case.json"), "w", encoding="utf-8") as f:
+        json.dump(case_doc, f, indent=1, sort_keys=True)
+    with open(os.path.join(fx, "observed.json"), "w", encoding="utf-8") as f:
+        json.dump({"id": cid, "status": status, "hard": hard, "soft": soft, "steps": steps},
+                  f, indent=1, sort_keys=True)
+    row = [cid, status, str(len(hard)), str(len(soft)),
+           " | ".join(hard + soft).replace("\t", " ").replace("\n", " ")[:600]]
+    with open(os.path.join(outdir, "results.tsv"), "a", encoding="utf-8") as f:
+        f.write("\t".join(row) + "\n")
+    print("%-6s %s%s" % (status, cid, (" - " + row[4]) if row[4] else ""))
+    return 0
+
+
+def cmd_list(casedir, mode):
+    for name in sorted(os.listdir(casedir)):
+        if not name.endswith(".case"):
+            continue
+        path = os.path.join(casedir, name)
+        if mode == "all" or (mode == "v1" and parse_case(path)["v1"]):
+            print(path)
+    return 0
+
+
+def md(s):
+    return s.replace("|", "\\|").replace("<", "&lt;")
+
+
+def cmd_summary(outdir):
+    rows = []
+    try:
+        with open(os.path.join(outdir, "results.tsv"), encoding="utf-8") as f:
+            rows = [ln.rstrip("\n").split("\t") for ln in f if ln.strip()]
+    except OSError:
+        pass
+    versions = load_versions(outdir)
+    counts = {}
+    for r in rows:
+        counts[r[1]] = counts.get(r[1], 0) + 1
+    out = ["## Firewall harness (%s)" % md(str(versions.get("leg", "?"))), ""]
+    for k in sorted(versions):
+        out.append("- %s: `%s`" % (md(k), md(str(versions[k]))))
+    out += ["", "Cases: %d; %s" % (len(rows), ", ".join("%s %d" % kv for kv in sorted(counts.items()))),
+            "", "| Case | Status | Hard | Soft | Details |", "|---|---|---|---|---|"]
+    for r in rows:
+        r += [""] * (5 - len(r))
+        out.append("| %s | %s | %s | %s | %s |" % tuple(md(x) for x in r[:5]))
+    with open(os.path.join(outdir, "summary.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    bad = [r[0] for r in rows if r[1] in ("FAIL", "ERROR")]
+    if not rows:
+        print("no cases ran")
+        return 1
+    if bad:
+        print("failed: " + " ".join(bad))
+        return 1
+    return 0
+
+
+def main(argv):
+    if len(argv) == 4 and argv[1] == "list":
+        return cmd_list(argv[2], argv[3])
+    if len(argv) == 5 and argv[1] == "case":
+        return cmd_case(argv[2], argv[3], argv[4])
+    if len(argv) == 3 and argv[1] == "summary":
+        return cmd_summary(argv[2])
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

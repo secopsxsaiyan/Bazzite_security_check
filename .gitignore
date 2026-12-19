@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 shellcheck.sarif
 node_modules/
+fw-out/

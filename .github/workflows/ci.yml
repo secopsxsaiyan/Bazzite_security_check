@@ -133,3 +133,69 @@ jobs:
         run: npm ci --ignore-scripts
       - name: npm run fuzz
         run: npm run fuzz
+
+  fw-harness:
+    name: Firewall harness (${{ matrix.leg }})
+    # tests/fw/: a private firewalld in a throwaway privileged container,
+    # real packets over a veth pair, one case per tests/fw/cases/*.case
+    # (plan section 3). It changes no tool code; later phases check the
+    # evaluator against what it observes. "docker run --privileged" from the
+    # runner rather than a job "container:", so the runner can load kernel
+    # modules first and the harness gets the namespaces it needs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: f45
+            # registry.fedoraproject.org/fedora:45, by digest (firewalld
+            # 2.5.x, what Bazzite runs). Refreshed by hand, like the ui
+            # job's image:
+            # skopeo inspect --format '{{.Digest}}' docker://registry.fedoraproject.org/fedora:45
+            image: registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3
+            cases: all
+          - leg: f43
+            # The ui job's Fedora 43 image: an older firewalld 2.x, for the
+            # cases marked V1.
+            image: registry.fedoraproject.org/fedora@sha256:086bb30fc7dd0f84b266b9c93d14298f06e30d04421dcd6813629ea00542fa8a
+            cases: v1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The container shares the runner's kernel and cannot load modules.
+      # A module that is missing or built in is not an error here; the
+      # harness's own preflight fails the leg if the kernel cannot do what
+      # the cases need.
+      - name: Kernel modules (nftables, conntrack, nat, veth)
+        run: |
+          for m in nf_tables nf_conntrack nf_nat nft_ct nft_chain_nat nft_nat nft_redir nft_masq \
+                   nft_reject nft_reject_inet nft_reject_ipv4 nft_reject_ipv6 nft_fib nft_fib_inet \
+                   nft_fib_ipv4 nft_fib_ipv6 nft_limit nft_log nft_compat xt_time xt_tcpudp \
+                   xt_conntrack veth; do
+            sudo modprobe "$m" || echo "::notice::modprobe $m failed (built in or missing)"
+          done
+      - name: Harness
+        env:
+          FW_IMAGE: ${{ matrix.image }}
+          FW_CASES: ${{ matrix.cases }}
+          FW_LEG: ${{ matrix.leg }}
+        run: |
+          rc=0
+          make test-fw-harness FW_IMAGE="$FW_IMAGE" FW_CASES="$FW_CASES" FW_LEG="$FW_LEG" \
+            FW_OUT="$RUNNER_TEMP/fw-out" || rc=$?
+          if [ -f "$RUNNER_TEMP/fw-out/summary.md" ]; then
+            cat "$RUNNER_TEMP/fw-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+      - name: Fixtures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fw-fixtures-${{ matrix.leg }}
+          path: ${{ runner.temp }}/fw-out/fixtures
+          retention-days: 14
+          if-no-files-found: error

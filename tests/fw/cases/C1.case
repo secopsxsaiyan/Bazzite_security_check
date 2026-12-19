@@ -1,0 +1,7 @@
+ID C1
+DESC an established flow keeps working after its port is blocked
+DOC the evaluator models new connections only
+HOLD 198.18.0.2 tcp 2222
+SETUP firewall-cmd --add-rich-rule='rule port port="2222" protocol="tcp" reject'
+HELD -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> REJECT

@@ -1,0 +1,12 @@
+ID Z4
+DESC ICMP with target default, then DROP: echo is dropped, neighbour discovery still works
+DOC no TCP/UDP verdict; documents ICMP and allow-host-ipv6
+NOTE step 2: the allow-host-ipv6 policy (priority -15000) accepts neighbour solicitations before the zone
+ZONE vh public
+PROBE 198.18.0.2 icmp - -> ACCEPT
+PROBE fd00:b5c::2 icmp - -> ACCEPT
+PROBE fd00:b5c::2 nd - -> ACCEPT
+SETUP firewall-cmd --permanent --zone=public --set-target=DROP && firewall-cmd --reload
+PROBE 198.18.0.2 icmp - -> DROP
+PROBE fd00:b5c::2 icmp - -> DROP
+PROBE fd00:b5c::3 nd - -> ACCEPT

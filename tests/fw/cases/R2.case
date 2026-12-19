@@ -1,0 +1,11 @@
+ID R2
+DESC priority -1 accept before a priority-0 reject
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-rich-rule='rule priority="-1" port port="2222" protocol="tcp" accept' && firewall-cmd --zone=public --add-rich-rule='rule port port="2222" protocol="tcp" reject'
+LISTEN 1:tcp:*:2222
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::3 tcp 2222 -> ACCEPT
+VERDICT 1 open
+LABEL 1 zone public rich rule

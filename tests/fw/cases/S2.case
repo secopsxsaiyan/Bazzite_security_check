@@ -1,0 +1,9 @@
+ID S2
+DESC .2 bound to a new empty zone srcz; public opens ssh: the source zone rejects, no fall-through
+ZONE vh public
+SETUP firewall-cmd --permanent --new-zone=srcz && firewall-cmd --reload
+SETUP firewall-cmd --zone=srcz --add-source=198.18.0.2/32
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 22 -> REJECT
+PROBE 198.18.0.3 tcp 22 -> ACCEPT
+VERDICT 1 open

@@ -1,0 +1,8 @@
+ID R11
+DESC port 2222 open plus a rate-limited reject: a limited deny is not a block
+NOTE firewalld passes burst 0, so the kernel default packet burst (5) applies; 12 probes leave room for it
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-port=2222/tcp && firewall-cmd --zone=public --add-rich-rule='rule port port="2222" protocol="tcp" reject limit value="2/m"'
+LISTEN 1:tcp:*:2222
+PROBE 198.18.0.2 tcp 2222 count=12 -> MIXED
+VERDICT 1 open

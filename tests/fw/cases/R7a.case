@@ -1,0 +1,10 @@
+ID R7a
+DESC family=ipv6 source NOT fd00:b5c::3 reject on 22
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-rich-rule='rule family="ipv6" source NOT address="fd00:b5c::3" port port="22" protocol="tcp" reject'
+LISTEN 1:tcp:*:22
+PROBE fd00:b5c::2 tcp 22 -> REJECT
+PROBE fd00:b5c::3 tcp 22 -> ACCEPT
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+PROBE 198.18.0.3 tcp 22 -> ACCEPT
+VERDICT 1 open

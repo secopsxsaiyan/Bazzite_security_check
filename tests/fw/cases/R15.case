@@ -1,0 +1,17 @@
+ID R15
+DESC rich protocol value=tcp accept: every TCP port, no UDP
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-rich-rule='rule protocol value="tcp" accept'
+LISTEN 1:tcp:*:2222
+LISTEN 2:udp:*:40000
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::3 tcp 2222 -> ACCEPT
+PROBE 198.18.0.2 udp 40000 -> REJECT
+PROBE 198.18.0.3 udp 40000 -> REJECT
+PROBE fd00:b5c::2 udp 40000 -> REJECT
+PROBE fd00:b5c::3 udp 40000 -> REJECT
+VERDICT 1 open
+VERDICT 2 closed
+LABEL 1 zone public rich rule protocol tcp

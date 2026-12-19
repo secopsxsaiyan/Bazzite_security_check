@@ -1,0 +1,17 @@
+ID G1a
+DESC Z1 with LogDenied=all: identical
+CONF LogDenied=all
+ZONE vh public
+LISTEN 1:tcp:*:22
+LISTEN 2:tcp:*:2222
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+PROBE 198.18.0.3 tcp 22 -> ACCEPT
+PROBE fd00:b5c::2 tcp 22 -> ACCEPT
+PROBE fd00:b5c::3 tcp 22 -> ACCEPT
+PROBE 198.18.0.2 tcp 2222 -> REJECT:admin-prohib
+PROBE 198.18.0.3 tcp 2222 -> REJECT:admin-prohib
+PROBE fd00:b5c::2 tcp 2222 -> REJECT:admin-prohib
+PROBE fd00:b5c::3 tcp 2222 -> REJECT:admin-prohib
+VERDICT 1 open
+VERDICT 2 closed
+LABEL 1 zone public service ssh

@@ -1,11 +1,11 @@
-.PHONY: lint test test-ui shellcheck.sarif
+.PHONY: lint test test-ui test-fw-harness shellcheck.sarif
 
-SHELLCHECK_ARGS := -x -S warning -e SC2034 bazzite-sec-audit.sh get.sh lib/*.sh checks/*.sh tests/smoke.sh tests/ui-e2e.sh tests/ui/readme-samples.sh
+SHELLCHECK_ARGS := -x -S warning -e SC2034 bazzite-sec-audit.sh get.sh lib/*.sh checks/*.sh tests/smoke.sh tests/ui-e2e.sh tests/ui/readme-samples.sh tests/fw/*.sh
 
 # ShellCheck every script (modules are followed from the entry script).
 lint:
 	shellcheck $(SHELLCHECK_ARGS)
-	python3 -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" ui/app.py tests/ui-offscreen.py tests/ui/e2e-front.py
+	python3 -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" ui/app.py tests/ui-offscreen.py tests/ui/e2e-front.py $(wildcard tests/fw/*.py)
 	@# get.sh carries its own copy of the release key: it must be release-signers.
 	sed -n "/<< 'KEYS'\$$/,/^KEYS\$$/p" get.sh | sed '1d;$$d' | cmp - release-signers \
 	  || { echo "get.sh: the key between << 'KEYS' and KEYS must equal release-signers"; exit 1; }
@@ -35,3 +35,23 @@ test:
 test-ui:
 	python3 -I tests/ui-offscreen.py $(UI_TEST_ARGS)
 	bash tests/ui-e2e.sh
+
+# Firewall harness (tests/fw/, plan section 3): a private firewalld in a
+# throwaway privileged Fedora container, real packets over a veth pair, one
+# case per tests/fw/cases/*.case. CI ONLY (job fw-harness): it needs
+# docker --privileged and loads kernel modules, so it refuses to start
+# unless CI=true. Never run it on a real PC.
+#   FW_IMAGE  the image, by digest (the workflow passes each leg's image)
+#   FW_CASES  all, or v1 (the cases marked V1)
+#   FW_LEG    the leg's name in the summary
+#   FW_OUT    where results, summary.md and fixtures/ go
+FW_IMAGE ?= registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3
+FW_CASES ?= all
+FW_LEG ?= f45
+FW_OUT ?= $(CURDIR)/fw-out
+test-fw-harness:
+	@test "$$CI" = true || { echo "test-fw-harness runs only in CI (a throwaway runner or VM with CI=true)"; exit 1; }
+	mkdir -p "$(FW_OUT)"
+	docker run --rm --privileged -e BSC_FW_IMAGE="$(FW_IMAGE)" \
+	  -v "$(CURDIR):/src:ro" -v "$(FW_OUT):/out" "$(FW_IMAGE)" \
+	  bash /src/tests/fw/ci-run.sh "$(FW_CASES)" /out "$(FW_LEG)"

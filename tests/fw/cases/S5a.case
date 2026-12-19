@@ -1,0 +1,12 @@
+ID S5a
+DESC ipset hash:ip {198.18.0.2} bound to trusted, vh in drop
+ZONE vh drop
+SETUP firewall-cmd --permanent --new-ipset=bscset --type=hash:ip && firewall-cmd --permanent --ipset=bscset --add-entry=198.18.0.2 && firewall-cmd --reload
+SETUP firewall-cmd --zone=trusted --add-source=ipset:bscset
+LISTEN 1:tcp:*:2222
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> DROP
+PROBE fd00:b5c::2 tcp 2222 -> DROP
+PROBE fd00:b5c::3 tcp 2222 -> DROP
+VERDICT 1 limited
+LABEL 1 198.18.0.2/32 zone trusted

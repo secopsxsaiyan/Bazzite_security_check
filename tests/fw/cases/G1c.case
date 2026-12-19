@@ -1,0 +1,15 @@
+ID G1c
+DESC P1 with LogDenied=all: identical
+CONF LogDenied=all
+SETUP firewall-cmd --permanent --new-policy=bscp && firewall-cmd --permanent --policy=bscp --add-ingress-zone=ANY && firewall-cmd --permanent --policy=bscp --add-egress-zone=HOST && firewall-cmd --permanent --policy=bscp --set-priority=-100 && firewall-cmd --permanent --policy=bscp --add-rich-rule='rule port port="2222" protocol="tcp" drop' && firewall-cmd --reload
+SETUP firewall-cmd --zone=trusted --add-source=198.18.0.2/32
+LISTEN 1:tcp:*:2222
+LISTEN 2:tcp:*:5000
+PROBE 198.18.0.2 tcp 2222 -> DROP
+PROBE 198.18.0.3 tcp 2222 -> DROP
+PROBE fd00:b5c::2 tcp 2222 -> DROP
+PROBE fd00:b5c::3 tcp 2222 -> DROP
+PROBE 198.18.0.2 tcp 5000 -> ACCEPT
+VERDICT 1 closed
+VERDICT 2 open
+LABEL 1 policy bscp

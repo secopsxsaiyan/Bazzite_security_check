@@ -1,0 +1,17 @@
+ID F1
+DESC public without ssh, forward-port 8080 -> 22: 22 is reached through 8080
+V1
+NOTE a forward-port without toaddr is IPv4 only: firewall/core/nftables.py sets meta nfproto ipv4 unless toaddr is IPv6, so 8080 over IPv6 is rejected by the zone
+ZONE vh public
+SETUP firewall-cmd --zone=public --remove-service=ssh && firewall-cmd --zone=public --add-forward-port=port=8080:proto=tcp:toport=22
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 8080 -> ACCEPT
+PROBE 198.18.0.3 tcp 8080 -> ACCEPT
+PROBE fd00:b5c::2 tcp 8080 -> REJECT
+PROBE fd00:b5c::3 tcp 8080 -> REJECT
+PROBE 198.18.0.2 tcp 22 -> REJECT
+PROBE 198.18.0.3 tcp 22 -> REJECT
+PROBE fd00:b5c::2 tcp 22 -> REJECT
+PROBE fd00:b5c::3 tcp 22 -> REJECT
+VERDICT 1 open
+LABEL 1 dnat from 8080/tcp zone public

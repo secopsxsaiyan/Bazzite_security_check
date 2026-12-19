@@ -1,0 +1,16 @@
+ID P3c
+DESC policy ANY->HOST priority -100 with target ACCEPT; public opens ssh
+ZONE vh public
+SETUP firewall-cmd --permanent --new-policy=bscp && firewall-cmd --permanent --policy=bscp --add-ingress-zone=ANY && firewall-cmd --permanent --policy=bscp --add-egress-zone=HOST && firewall-cmd --permanent --policy=bscp --set-priority=-100 && firewall-cmd --permanent --policy=bscp --set-target=ACCEPT && firewall-cmd --reload
+LISTEN 1:tcp:*:22
+LISTEN 2:tcp:*:2222
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+PROBE 198.18.0.3 tcp 22 -> ACCEPT
+PROBE fd00:b5c::2 tcp 22 -> ACCEPT
+PROBE fd00:b5c::3 tcp 22 -> ACCEPT
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::3 tcp 2222 -> ACCEPT
+VERDICT 1 open
+VERDICT 2 open

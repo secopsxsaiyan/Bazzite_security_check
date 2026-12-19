@@ -1,0 +1,6 @@
+ID C2
+DESC a stray ACK (conntrack invalid) is dropped before the zone
+DOC documents ct state invalid drop; with nf_conntrack_tcp_loose=1 the kernel may track it as new instead
+NOTE an ACCEPT here means a RST came back: the ACK reached the TCP stack
+PROBE 198.18.0.2 ack 2222 -> DROP
+PROBE 198.18.0.3 syn 2222 -> ACCEPT

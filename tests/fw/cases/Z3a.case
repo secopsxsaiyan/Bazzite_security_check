@@ -1,0 +1,11 @@
+ID Z3a
+DESC public with target DROP: 2222 is decided by the target
+STRICT
+ZONE vh public
+SETUP firewall-cmd --permanent --zone=public --set-target=DROP && firewall-cmd --reload
+LISTEN 1:tcp:*:2222
+PROBE 198.18.0.2 tcp 2222 -> DROP
+PROBE 198.18.0.3 tcp 2222 -> DROP
+PROBE fd00:b5c::2 tcp 2222 -> DROP
+PROBE fd00:b5c::3 tcp 2222 -> DROP
+VERDICT 1 closed

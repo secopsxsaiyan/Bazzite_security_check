@@ -1,0 +1,16 @@
+ID G2
+DESC a runtime-only port: reachable until --reload
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-port=2222/tcp
+LISTEN 1:tcp:*:2222
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::3 tcp 2222 -> ACCEPT
+VERDICT 1 open
+SETUP firewall-cmd --reload
+PROBE 198.18.0.2 tcp 2222 -> REJECT
+PROBE 198.18.0.3 tcp 2222 -> REJECT
+PROBE fd00:b5c::2 tcp 2222 -> REJECT
+PROBE fd00:b5c::3 tcp 2222 -> REJECT
+VERDICT 1 closed

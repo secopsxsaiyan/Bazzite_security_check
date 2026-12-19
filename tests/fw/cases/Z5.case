@@ -1,0 +1,10 @@
+ID Z5
+DESC icmp-block echo-request, then with icmp-block-inversion
+DOC no TCP/UDP verdict; documents icmp-block and its inversion
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-icmp-block=echo-request
+PROBE 198.18.0.2 icmp - -> NOTACCEPT
+PROBE fd00:b5c::2 icmp - -> NOTACCEPT
+SETUP firewall-cmd --zone=public --add-icmp-block-inversion
+PROBE 198.18.0.2 icmp - -> ACCEPT
+PROBE fd00:b5c::2 icmp - -> ACCEPT

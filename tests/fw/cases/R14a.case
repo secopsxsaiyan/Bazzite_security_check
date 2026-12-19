@@ -1,0 +1,10 @@
+ID R14a
+DESC rich reject type="tcp-reset" on 2222 (reject kind checked)
+STRICT
+NOTE a reject type needs a rule family (firewall/core/rich.py), so R14a is IPv4 only
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" port port="2222" protocol="tcp" reject type="tcp-reset"'
+LISTEN 1:tcp:*:2222
+PROBE 198.18.0.2 tcp 2222 -> REJECT:rst
+PROBE 198.18.0.3 tcp 2222 -> REJECT:rst
+VERDICT 1 closed
