@@ -1243,8 +1243,9 @@ got=$(sha256sum -- "$d/$rpm" | cut -d' ' -f1)
 if [ "$(printf '%s\n' "$want" | grep -c .)" != 1 ] || [ "$got" != "$want" ]; then echo "$rpm does not match its checksum in the release's SHA256SUMS. Nothing was installed."; exit 1; fi
 if [ "$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' "$d/$rpm" 2>/dev/null)" != @PKG@" "@VER@ ]; then echo "$rpm is not ClamUI's helper "@VER@". Nothing was installed."; exit 1; fi
 # A copy of the checked file stays in Security Check's own folder (root's
-# only): undoing a later update puts this version back from it.
-if install -d -m 700 @KEEP@ && install -m 600 "$d/$rpm" @KEEP@/"$rpm"; then :; else echo "Could not keep a copy of $rpm: undoing a later update cannot put this version back."; fi
+# only): undoing a later update puts this version back from it. Without
+# that copy nothing is layered.
+if install -d -m 700 @KEEP@ && install -m 600 "$d/$rpm" @KEEP@/"$rpm"; then :; else echo "Could not keep a copy of $rpm, so undoing a later update could not put this version back. Nothing was installed."; exit 1; fi
 @INSTALL@ "$d/$rpm"
 EOS
 
@@ -1298,7 +1299,7 @@ EOS
 # release's SHA256SUMS and is the helper of that version. The key comes
 # with this tool; gpg works in a throwaway folder, deleted with the
 # downloads at the end. Any failure stops the fix before rpm-ostree runs,
-# so nothing is layered. A copy of the file it layers is kept in
+# so nothing is layered - also when the copy below cannot be kept. A copy of the file it layers is kept in
 # STATE_DIR/clamui-helper; when OLD's copy is there, the undo puts OLD back.
 fix_clamui_helper() {
     local v="$1" a="$2" old="${3:-}" script undo inst="rpm-ostree install" keep="${STATE_DIR}/clamui-helper" kept="" back
@@ -1905,8 +1906,9 @@ alarm), then change passwords used on this PC if one of them was run."
         # such as "flatpak run" failing: see below.)
         finding high "ClamAV found $([[ $ninfected -gt 0 ]] && echo "${ninfected} " || true)infected file(s)" \
 "clamscan reported infected files (exit ${rc}$([[ $ninfected -gt 0 ]] && echo ", ${ninfected} in its summary" || true)), but its list of them could not be read.
-Without that list this cannot stay Expected: a later scan cannot tell these
-files from others, so each scan that reports infected files counts again." \
+Without that list it stays Expected only while the scan reports exactly the
+same: a later scan cannot tell these files from others, so any change in its
+report counts again." \
 "Run the check again, or scan these folders with ClamUI or ClamTk, to see which
 files: $(_join ', ' "${targets[@]}"). Then delete them (or check them on
 virustotal.com if you think it is a false alarm), and change passwords used on

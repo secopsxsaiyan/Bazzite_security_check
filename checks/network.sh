@@ -163,7 +163,7 @@ home, ...)." \
 
     local def ifc z prob
     local -A seen=() used=()
-    local -a bad_zones=() bad_ifaces=() bad_src=() desc=()
+    local -a bad_zones=() bad_ifaces=() bad_src=() desc=() few_src=() few_desc=() zsrc_list=()
     def=$(_fw_default_zone)
     check_note "firewalld is running; default zone: ${def}"
     # Zones bound to sources come first for devices with those addresses.
@@ -172,11 +172,18 @@ home, ...)." \
     srcs=$(_fw_all_sources)
     for z in $(printf '%s\n' "${!_FW_SRC[@]}" | sort); do
         check_note "zone ${z}: devices from ${_FW_SRC[$z]// /, } get it, before the zone of the connection"
-        srcnote+="${srcnote:+ }Devices from ${_FW_SRC[$z]// /, } get the zone '${z}' instead (it is bound to those addresses)$(prob=$(_fw_zone_problem "$z") && printf ', which %s' "$prob")."
         # A wide zone bound to addresses lets those devices in as much as
-        # one on a connection: it counts the same way.
+        # one on a connection: it counts the same way. Bound to a few
+        # addresses or a small network (a NAS, a phone) it is an allowance
+        # someone made on purpose: a finding of its own, low, by hand.
         _fw_zone_load "$z"
-        if prob=$(_fw_zone_problem "$z"); then
+        read -ra zsrc_list <<< "${_FW_SRC[$z]}"
+        if ! prob=$(_fw_zone_problem "$z"); then
+            srcnote+="${srcnote:+ }Devices from ${_FW_SRC[$z]// /, } get the zone '${z}' instead (it is bound to those addresses)."
+        elif _narrow_sources "${zsrc_list[@]}"; then
+            few_src+=("$z")
+            few_desc+=("zone '${z}' (for devices from ${_FW_SRC[$z]// /, }) ${prob}")
+        else
             bad_src+=("$z")
             seen["$z"]=1
             bad_zones+=("$z")
@@ -209,10 +216,36 @@ home, ...)." \
         desc+=("the default zone '${def}', which new connections get, ${prob}")
     fi
 
-    if [[ ${#bad_zones[@]} -eq 0 ]]; then
-        return 0
-    fi
-    local sev where
+    [[ ${#bad_zones[@]} -gt 0 ]] && _fw_wide_finding
+    [[ ${#few_src[@]} -gt 0 ]] && _fw_few_finding
+    return 0
+}
+
+# _fw_src_by_hand ZONE... — manual steps that move the sources of each ZONE
+# to the zone fix_firewall_zone builds: first those the fix moves itself,
+# then those it leaves (see _fw_src_movable), each said as such.
+_fw_src_by_hand() {
+    local z fsrc moved="" left="" names=""
+    for z in "$@"; do
+        for fsrc in ${_FW_SRC[$z]:-}; do
+            if _fw_src_movable "$z" "$fsrc"; then
+                moved+=$'\n'"firewall-cmd --permanent --zone=${z} --remove-source=${fsrc}"
+                moved+=$'\n'"firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=${fsrc}"
+            else
+                names+="${names:+, }${fsrc} (zone '${z}')"
+                left+=$'\n'"firewall-cmd --permanent --zone=${z} --remove-source=${fsrc}"
+                left+=$'\n'"firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=${fsrc}"
+            fi
+        done
+    done
+    [[ -n "$moved" ]] && printf '\n%s%s' "Move the addresses bound to a wide zone to it (then firewall-cmd --reload):" "$moved"
+    [[ -n "$left" ]] && printf '\n%s%s' "The firewall fix leaves ${names} (the zone 'trusted', ipsets and MAC addresses stay as they are). To move them by hand (then firewall-cmd --reload):" "$left"
+    return 0
+}
+
+# _fw_wide_finding — check_firewall's finding for wide zones (its locals).
+_fw_wide_finding() {
+    local sev where z ifc
     if [[ ${#bad_ifaces[@]} -eq 0 && ${#bad_src[@]} -eq 0 ]]; then
         # Only the default zone, which no connection uses right now.
         sev=$(_ctx medium low)
@@ -238,15 +271,18 @@ home, ...)." \
             fi
         fi
     fi
-    # Addresses bound to a wide zone move to the new zone too.
-    local srcman="" fsrc
+    # Addresses bound to a wide zone move to the new zone too. The fix is
+    # offered when it changes something: a connection's zone, the default
+    # zone, or addresses it moves (not when the only wide zones are ones it
+    # leaves, such as 'trusted').
+    local srcman fw_fixable=0 fsrc
+    local -a fixfn=()
+    srcman=$(_fw_src_by_hand "${bad_src[@]}")
+    [[ ${#bad_ifaces[@]} -gt 0 || $unused_default -eq 1 ]] && fw_fixable=1
     for z in "${bad_src[@]}"; do
-        for fsrc in ${_FW_SRC[$z]}; do
-            srcman+=$'\n'"firewall-cmd --permanent --zone=${z} --remove-source=${fsrc}"
-            srcman+=$'\n'"firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=${fsrc}"
-        done
+        for fsrc in ${_FW_SRC[$z]}; do _fw_src_movable "$z" "$fsrc" && fw_fixable=1; done
     done
-    [[ -n "$srcman" ]] && srcman=$'\nMove the addresses bound to a wide zone to it (then firewall-cmd --reload):'"$srcman"
+    (( fw_fixable )) && fixfn=(fix_firewall_zone "$def" "${bad_zones[*]}" "${bad_ifaces[@]}")
     finding "$sev" "The firewall lets in far more than this PC needs" \
 "$(_join '; ' "${desc[@]}") (${where}).${srcnote:+
 ${srcnote}}
@@ -260,18 +296,22 @@ firewall-cmd --permanent --new-zone=${AUDIT_ZONE}
 firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-service=mdns  (and others you need)
 firewall-cmd --reload && firewall-cmd --set-default-zone=${AUDIT_ZONE}${srcman}
 Or use the Firewall settings app (firewall-config)." \
-        fix_firewall_zone "$def" "${bad_zones[*]}" "${bad_ifaces[@]}"
-    finding_change "$(_join '; ' "${desc[@]}")" "zone '${AUDIT_ZONE}' that allows only what you tick" \
-        "blocks the rest|Anything you leave unticked can no longer be reached from other devices. This PC can still connect out, and games and browsing are not affected."
-    finding_affects \
-        "remote_play?|The fix lists it and keeps it reachable from other devices if you tick it there." \
-        "sunshine?|The fix lists it and keeps it reachable from other devices if you tick it there." \
-        "kdeconnect?|The fix lists it and keeps it reachable from other devices if you tick it there." \
-        "ssh?|The fix lists it and keeps it reachable from other devices if you tick it there." \
-        "sharing?|The fix lists it and keeps it reachable from other devices if you tick it there." \
-        "media?|The fix lists the media servers set up here and keeps them reachable from other devices if you tick them there." \
-        "discovery?|The fix lists mDNS (ticked); leave it ticked to keep finding printers and other devices." \
-        "game_server?|Ports you opened yourself stay ticked in the fix's list; anything you untick can no longer be reached by other players."
+        "${fixfn[@]}"
+    if (( ! fw_fixable )); then
+        finding_change "$(_join '; ' "${desc[@]}")" "those addresses in a zone that opens only what you choose (manual)"
+    else
+        finding_change "$(_join '; ' "${desc[@]}")" "zone '${AUDIT_ZONE}' that allows only what you tick" \
+            "blocks the rest|Anything you leave unticked can no longer be reached from other devices. This PC can still connect out, and games and browsing are not affected."
+        finding_affects \
+            "remote_play?|The fix lists it and keeps it reachable from other devices if you tick it there." \
+            "sunshine?|The fix lists it and keeps it reachable from other devices if you tick it there." \
+            "kdeconnect?|The fix lists it and keeps it reachable from other devices if you tick it there." \
+            "ssh?|The fix lists it and keeps it reachable from other devices if you tick it there." \
+            "sharing?|The fix lists it and keeps it reachable from other devices if you tick it there." \
+            "media?|The fix lists the media servers set up here and keeps them reachable from other devices if you tick them there." \
+            "discovery?|The fix lists mDNS (ticked); leave it ticked to keep finding printers and other devices." \
+            "game_server?|Ports you opened yourself stay ticked in the fix's list; anything you untick can no longer be reached by other players."
+    fi
     # Each zone with what it opens and the connections that use it: another
     # range, service or connection counts again.
     local -a zkeys=("${desc[@]}")
@@ -279,6 +319,30 @@ Or use the Firewall settings app (firewall-config)." \
     for ifc in "${bad_ifaces[@]}"; do zkeys+=("connection ${ifc}"); done
     for z in "${bad_src[@]}"; do zkeys+=("zone '${z}' sources: ${_FW_SRC[$z]}"); done
     finding_keep_key "${zkeys[@]}"
+    return 0
+}
+
+# _fw_few_finding — check_firewall's finding for wide zones bound only to a
+# few addresses or a small network (its locals): someone let those devices
+# in on purpose, so it is low, and only said how to change by hand.
+_fw_few_finding() {
+    local z fsrc
+    local -a fkeys=("${few_desc[@]}")
+    finding low "A few devices get a wide firewall zone" \
+"$(_join '; ' "${few_desc[@]}"). Only devices with these addresses get it (it is
+bound to them), most likely on purpose - a NAS, a phone, another PC of yours. If
+one of them is taken over or its address is given to another device, that
+device can reach every service this PC opens to it. The firewall fix leaves
+these zones as they are." \
+"If these devices should reach only what you choose, move their addresses to a
+zone that opens only that - the zone ${AUDIT_ZONE} the firewall fix makes, or a
+new one with the services they need:
+firewall-cmd --permanent --new-zone=${AUDIT_ZONE}  (when it does not exist yet)$(
+for z in "${few_src[@]}"; do for fsrc in ${_FW_SRC[$z]}; do printf '\nfirewall-cmd --permanent --zone=%s --remove-source=%s\nfirewall-cmd --permanent --zone=%s --add-source=%s' "$z" "$fsrc" "$AUDIT_ZONE" "$fsrc"; done; done)
+firewall-cmd --reload"
+    finding_change "$(_join '; ' "${few_desc[@]}")" "their addresses in a zone that opens only what they need (manual)"
+    for z in "${few_src[@]}"; do fkeys+=("zone '${z}' sources: ${_FW_SRC[$z]}"); done
+    finding_keep_key "${fkeys[@]}"
     return 0
 }
 
@@ -342,6 +406,15 @@ _fw_item_ports() {
 
 # _fw_has_service NAME — firewalld knows the predefined service NAME.
 _fw_has_service() { grep -qx "$1" < <(firewall-cmd --get-services 2>/dev/null | tr ' ' '\n'); }
+
+# _fw_src_movable ZONE SOURCE — fix_firewall_zone moves SOURCE from ZONE to
+# its new zone: an address or network, not one of the zone 'trusted' (bound
+# there on purpose), nor an ipset or a MAC address.
+_fw_src_movable() {
+    [[ "$1" != trusted ]] || return 1
+    [[ "$2" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] && return 1
+    [[ "$2" =~ ^[0-9.]+(/[0-9.]+)?$ || ( "$2" == *:* && "$2" =~ ^[0-9A-Fa-f:.]+(/[0-9]+)?$ ) ]]
+}
 
 # fix_firewall_zone OLD_DEFAULT "BAD_ZONES" IFACE... — build a zone from what
 # is installed (the user ticks what to keep) and move the connections to it.
@@ -489,9 +562,15 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         if (( ${#add[@]} > n_add )); then kept+=("${short[$t]:-$t}"); else missing+=("${short[$t]:-$t}"); fi
     done
 
-    local script="" undo="" ifc uuid czone zone_exists=0
+    local script="" undo="" ifc uuid czone zone_exists=0 zfile="/etc/firewalld/zones/${AUDIT_ZONE}.xml"
     grep -qx "$AUDIT_ZONE" < <(firewall-cmd --permanent --get-zones 2>/dev/null | tr ' ' '\n') && zone_exists=1
-    [[ $zone_exists -eq 1 ]] && script+="firewall-cmd --permanent --delete-zone=${AUDIT_ZONE}"$'\n'
+    # A zone of that name from an earlier run is rebuilt: its file is kept
+    # first, and the undo writes it back (with its mode and owner) instead
+    # of deleting the zone, so its services, ports and addresses return.
+    if [[ $zone_exists -eq 1 ]]; then
+        script+="$(_backup_cmd "$zfile")"$'\n'
+        script+="firewall-cmd --permanent --delete-zone=${AUDIT_ZONE}"$'\n'
+    fi
     script+="firewall-cmd --permanent --new-zone=${AUDIT_ZONE}"$'\n'
     script+="firewall-cmd --permanent --zone=${AUDIT_ZONE} --set-description='Home gaming/dev desktop: only what you chose in bazzite-sec-audit'"$'\n'
     if [[ ${#add[@]} -gt 0 ]]; then
@@ -509,12 +588,20 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     # reload applies it at once); the undo binds them to their zone again.
     # Not those of the zone 'trusted' (bound there on purpose), nor an
     # ipset or a MAC address: they stay, and the person is told how.
+    # Bindings in the saved configuration move there; one made only for
+    # this session (firewall-cmd without --permanent) moves only for this
+    # session, after the reload, and the undo binds it back the same way.
+    local rt_move="" rt_back="" perm
+    local -a src_rt=()
+    local -A in_perm=()
     _fw_src_load
     for z2 in $zones_str; do
-        [[ "$z2" != "$AUDIT_ZONE" && -n "${_FW_SRC[$z2]:-}" ]] || continue
-        for fsrc in ${_FW_SRC[$z2]}; do
-            if [[ "$z2" == trusted || "$fsrc" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] \
-               || ! [[ "$fsrc" =~ ^[0-9.]+(/[0-9.]+)?$ || ( "$fsrc" == *:* && "$fsrc" =~ ^[0-9A-Fa-f:.]+(/[0-9]+)?$ ) ]]; then
+        [[ "$z2" != "$AUDIT_ZONE" ]] || continue
+        perm=$(firewall-cmd --permanent --zone="$z2" --list-sources 2>/dev/null || true)
+        in_perm=()
+        for fsrc in $perm; do
+            in_perm["$fsrc"]=1
+            if ! _fw_src_movable "$z2" "$fsrc"; then
                 src_left+=("$fsrc (zone '${z2}')")
                 continue
             fi
@@ -524,8 +611,19 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             unmove+="firewall-cmd --permanent --zone=${AUDIT_ZONE} --remove-source=$(_q "$fsrc") || true"$'\n'
             unmove+="firewall-cmd --permanent --zone=$(_q "$z2") --add-source=$(_q "$fsrc")"$'\n'
         done
+        for fsrc in ${_FW_SRC[$z2]:-}; do
+            [[ -z "${in_perm[$fsrc]:-}" ]] || continue
+            if ! _fw_src_movable "$z2" "$fsrc"; then
+                src_left+=("$fsrc (zone '${z2}')")
+                continue
+            fi
+            src_moved+=("$fsrc"); src_rt+=("$fsrc")
+            rt_move+="firewall-cmd --zone=$(_q "$z2") --remove-source=$(_q "$fsrc") || true"$'\n'
+            rt_move+="firewall-cmd --zone=${AUDIT_ZONE} --add-source=$(_q "$fsrc")"$'\n'
+            rt_back+="firewall-cmd --zone=$(_q "$z2") --add-source=$(_q "$fsrc") || true"$'\n'
+        done
     done
-    script+="firewall-cmd --reload"$'\n'
+    script+="firewall-cmd --reload"$'\n'"${rt_move}"
     if [[ " $zones_str " == *" $old_def "* ]]; then
         script+="firewall-cmd --set-default-zone=${AUDIT_ZONE}"$'\n'
         undo+="firewall-cmd --set-default-zone=$(_q "$old_def")"$'\n'
@@ -543,8 +641,15 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             undo+="firewall-cmd --zone=$(_q "$czone") --change-interface=$(_q "$ifc")"$'\n'
         fi
     done
-    undo+="${unmove}firewall-cmd --permanent --delete-zone=${AUDIT_ZONE} || true"$'\n'
+    undo+="${unmove}"
+    if [[ $zone_exists -eq 1 ]]; then
+        # The zone as it was: its file written back, read by the reload.
+        undo+="$(_restore_cmd "$zfile")"$'\n'
+    else
+        undo+="firewall-cmd --permanent --delete-zone=${AUDIT_ZONE} || true"$'\n'
+    fi
     undo+="firewall-cmd --reload"
+    [[ -n "$rt_back" ]] && undo+=$'\n'"${rt_back%$'\n'}"
     local allows="nothing (all incoming connections blocked)" newdef=""
     [[ ${#kept[@]} -gt 0 ]] && allows=$(_join ', ' "${kept[@]}")
     [[ " $zones_str " == *" $old_def "* ]] && newdef=" (new default)"
@@ -559,7 +664,10 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     if [[ ${#missing[@]} -gt 0 ]]; then
         CHANGE_WARN+=("not available|firewalld has no predefined service for: $(_join ', ' "${missing[@]}"). They stay blocked; open their ports in the Firewall app if you need them.")
     fi
-    [[ $zone_exists -eq 1 ]] && CHANGE_WARN+=("replaces zone|A zone named '${AUDIT_ZONE}' exists from an earlier run; it is deleted and rebuilt from what you ticked.")
+    if [[ ${#src_rt[@]} -gt 0 ]]; then
+        CHANGE_WARN+=("for this session only|Bound to their zone only until the next reload or restart (not saved), so moved only for this session: $(_join ', ' "${src_rt[@]}"). After a restart those devices get the zone of the connection.")
+    fi
+    [[ $zone_exists -eq 1 ]] && CHANGE_WARN+=("replaces zone|A zone named '${AUDIT_ZONE}' exists from an earlier run; it is rebuilt from what you ticked (the undo puts it back as it was).")
     # The new zone keeps services and ports only; say what else goes.
     local -a extras=()
     local x
@@ -740,7 +848,7 @@ _pid_in_media() {
                     elif [[ -n "$user" && "$path" == "$user"* && "${path#"$user"}" =~ ^app\.slice/[^/]+\.service/${pay} ]]; then rest="${BASH_REMATCH[1]}"
                     fi
                     if [[ -n "$rest" ]]; then
-                        for cx in $cids; do [[ "$rest" == "$cx"* ]] && return 0; done
+                        for cx in $cids; do [[ "$rest" == "$cx"* || "$cx" == "$rest"* ]] && return 0; done
                     fi ;;
             esac
         done
@@ -1012,16 +1120,12 @@ _fw_mask_prefix() {
 
 # _fw_who_everyone WHO — an accept from WHO (see _fw_rule_eval) is as good
 # as one from everyone: no source, one address family, every address but
-# some, a destination only, or a network wider than the largest private
-# range ("0.0.0.0/1" is half the internet; "10.0.0.0/8" and fc00::/7 are a
-# LAN someone chose, so they stay a source).
+# some, a destination only, or a network wider than _narrow_sources allows
+# ("0.0.0.0/1", "10.0.0.0/8"). A reject cannot shut out what such a rule
+# lets in, so the port is not blocked by one and the rule is not copied.
 _fw_who_everyone() {
-    local n
-    case "$1" in ""|IPv4|IPv6|not:*|destination) return 0 ;; mac:*|ipset:*) return 1 ;; esac
-    [[ "$1" == */* ]] || return 1
-    n="${1##*/}"
-    [[ "$n" =~ ^[0-9]+$ ]] || return 0
-    if [[ "$1" == *:* ]]; then (( 10#$n < 7 )); else (( 10#$n < 8 )); fi
+    case "$1" in ""|IPv4|IPv6|not:*|destination) return 0 ;; esac
+    ! _narrow_sources "$1"
 }
 
 _fw_rule_eval() {
@@ -1285,7 +1389,8 @@ _reject_zones() {
 # one address family, from every address but some ("source NOT ...") or for
 # a destination only: firewalld checks that rule before the reject (at
 # priority -1 or 0), so the reject would change nothing for most devices.
-# A network wider than _narrow_sources allows ("0.0.0.0/1", "10.0.0.0/8")
+# A network wider than _narrow_sources allows (wider than an IPv4 /24 or an
+# IPv6 /64: "0.0.0.0/1", the private "10.0.0.0/8", the public "1.0.0.0/8")
 # counts as everyone too. Only an accept from a real, narrow source (an
 # address or small network, an ipset or a MAC address) is harmless: it
 # keeps those sources' access, or is copied before the reject
@@ -1332,8 +1437,9 @@ _rule_priority() {
 # or protocol: "source address=... accept") counts too; its copy is for
 # this port alone. Only rules limited to a real source - an address or
 # small network (_narrow_sources), an ipset or a MAC address - count: one
-# limited only to a family, a destination, "not ..." or a wide network
-# ("0.0.0.0/1", "10.0.0.0/8") is not an allowance of some sources.
+# limited only to a family, a destination, "not ..." or a network wider
+# than _narrow_sources allows ("0.0.0.0/1", the private "10.0.0.0/8", the
+# public "1.0.0.0/8") is not an allowance of some sources.
 _fw_limited_accepts() {
     local r pr fam src dst
     while IFS= read -r r; do

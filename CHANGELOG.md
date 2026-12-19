@@ -33,8 +33,9 @@ All notable changes to this project are listed here. The format follows
   before the reject, and undo removes those too. When a rule with a negative
   priority lets the port in from everyone, from one address family (IPv4 or
   IPv6, also written as a `0.0.0.0/0` or `::/0` source or a netmask written
-  out, `0.0.0.0/0.0.0.0`), from a network wider than any private
-  range (`0.0.0.0/1`; not copied as a limited source either),
+  out, `0.0.0.0/0.0.0.0`), from a network wider than an IPv4 /24
+  or an IPv6 /64 (`0.0.0.0/1`, `10.0.0.0/8`, `1.0.0.0/8`; none is copied as a
+  limited source either),
   from every address but some (`source NOT ...`) or for a destination
   only, a reject would change nothing for most devices, so the port has
   manual steps.
@@ -112,7 +113,8 @@ All notable changes to this project are listed here. The format follows
   note (never a downgrade). The fix keeps a copy of the RPM it layers
   (root's only, in `/var/lib/bazzite-sec-audit/clamui-helper`): the undo of
   a later update layers that copy again; without one it only takes the new
-  helper out, and the fix says so.
+  helper out, and the fix says so. When the copy cannot be kept, nothing is
+  layered.
 - Settings → Virus scanning → "Extra virus signatures (third-party, free,
   opt-in)", off by default (also in the kdialog and terminal settings). When
   on, the deep check offers to add Sanesecurity's and InterServer's free
@@ -180,8 +182,8 @@ All notable changes to this project are listed here. The format follows
   that did not run keeps its items the earlier way until that check runs).
   A port kept with an earlier version, now used by two programs, is carried
   over to neither, and the problem counts. Infected files that ClamAV
-  counted but did not list cannot stay Expected: each scan's report is a
-  new item.
+  counted but did not list stay Expected only while the scan reports exactly
+  the same: any change in its report counts again.
 - Firewall rules are read in the order firewalld applies them (rules with a
   negative priority first, then reject rules, then what the zone allows, then
   the rest): a port blocked by a reject rule is closed, one that a rule lets
@@ -203,7 +205,15 @@ All notable changes to this project are listed here. The format follows
   problem of its own, as severe as on a connection, named with its
   addresses; the zone fix moves those addresses to the new zone (undo moves
   them back), except for the zone `trusted`, an ipset or a MAC address,
-  which it names with the commands to move them by hand.
+  which it names with the commands to move them by hand (the manual steps
+  say the same). Addresses bound only until the next reload are moved for
+  this session only, and undo binds them back the same way. When the only
+  wide zones are ones the fix leaves, it is not offered. A wide zone bound
+  only to a few addresses or a small network (an address, a /24, an IPv6
+  /64, an ipset or a MAC address) is an allowance made on purpose: a low
+  problem of its own, with manual steps only. A zone named
+  `bazzite-desktop` from an earlier run is rebuilt by the fix, and undo puts
+  its file back as it was instead of deleting it.
 - A port that the firewall lets in only from a few addresses you named
   (an accept rule for one address or a small network) is a note, not a
   problem.
