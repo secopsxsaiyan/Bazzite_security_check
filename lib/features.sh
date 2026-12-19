@@ -1180,18 +1180,25 @@ expected_items_save() {
 # ticks as Expected items of the finding under review and sets the array
 # VAR to the tags that are not ticked: the ones to fix. Status 1 when the
 # list was closed. UI_CHOOSE_TITLE and UI_CHOOSE_OK may be set for it.
+# XP_FRESH may name tags (space-separated) that are this run's choice only:
+# a tick saved earlier for their ITEM does not tick them, and their own
+# tick or untick is not saved (nor does it change what was saved for ITEM).
 expected_pick() {
     local -n _xp_out="$1"
     local _xp_text="$2" _xp_t _xp_on _xp_offered="" _xp_chosen
     shift 2
     local -a _xp_items=() _xp_tags=() _xp_exp=()
-    local -A _xp_key=() _xp_picked=()
+    local -A _xp_key=() _xp_picked=() _xp_fresh=()
     _XP_LIST="${XP_LIST:-}"
     while [[ $# -ge 4 ]]; do
         _xp_on="$4"
-        _expected_item_saved "${CURRENT_FINDING:-x}" "$2" && _xp_on=on
+        if [[ " ${XP_FRESH:-} " == *" $1 "* ]]; then
+            _xp_fresh["$1"]=1
+        else
+            _expected_item_saved "${CURRENT_FINDING:-x}" "$2" && _xp_on=on
+            _xp_offered+="$2"$'\n'
+        fi
         _xp_items+=("$1" "$3" "$_xp_on"); _xp_tags+=("$1"); _xp_key["$1"]="$2"
-        _xp_offered+="$2"$'\n'
         shift 4
     done
     _xp_out=()
@@ -1200,7 +1207,8 @@ expected_pick() {
         ui_checklist "$_xp_text" "${_xp_items[@]}") || { _XP_LIST=""; return 1; }
     while IFS= read -r _xp_t; do [[ -n "$_xp_t" ]] && _xp_picked["$_xp_t"]=1; done <<< "$_xp_chosen"
     for _xp_t in "${_xp_tags[@]}"; do
-        if [[ -n "${_xp_picked[$_xp_t]:-}" ]]; then _xp_exp+=("${_xp_key[$_xp_t]}"); else _xp_out+=("$_xp_t"); fi
+        if [[ -z "${_xp_picked[$_xp_t]:-}" ]]; then _xp_out+=("$_xp_t")
+        elif [[ -z "${_xp_fresh[$_xp_t]:-}" ]]; then _xp_exp+=("${_xp_key[$_xp_t]}"); fi
     done
     if [[ ${#_xp_out[@]} -eq 0 ]]; then
         # Everything ticked: there is nothing to apply, so the main button

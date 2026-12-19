@@ -16,7 +16,12 @@ firewall range was checked.
 - In the item list of a fix, a **tick means Expected**: that item stays as it
   is, and is saved as Expected. Everything not ticked is fixed. Ticked at the
   start: what this PC uses (feature detection, the risk of the change) and
-  what was marked Expected before.
+  what was marked Expected before. One exception: in the firewall zone fix,
+  a media server whose container publishes no ports (or uses another
+  container's network) always starts unticked, even if it was ticked in an
+  earlier run while its container published ports. Its tick counts for that
+  run only and is not saved (`XP_FRESH` in `expected_pick`), and the tick
+  saved for the server stays for when its container publishes ports again.
 - The file used to be `/var/lib/bazzite-sec-audit/kept`. It is read while
   there is no `expected` file, and replaced by it at the first save.
 - A problem marked Expected in an earlier check-up shows a single

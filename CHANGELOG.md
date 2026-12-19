@@ -307,8 +307,10 @@ All notable changes to this project are listed here. The format follows
   does not count); otherwise ClamAV's default `/var/lib/clamav` is used, since
   fixes delete files there as root. The extra-signature fixes check that
   folder again right before they delete anything; when that check fails they
-  delete nothing, say "not deleted", and end with a failure instead of
-  reporting the files deleted.
+  delete nothing and, instead of reporting the files deleted, say once the fix
+  is done that they were not deleted and must be deleted by hand. The rest of
+  the change stays made (the fix no longer ends with a failure, which offered
+  to roll it back and so turned the lists on again).
 - Backups and restores of root's files check every folder up to `/`, not only
   the file's own: a folder of root's below one that others may write is
   refused.
@@ -324,8 +326,8 @@ All notable changes to this project are listed here. The format follows
   put there since) says so and fails, but still does the rest: the other
   file, and restarting the services.
 - An undo that cannot delete a file of root's that the fix created fails.
-- Settings are saved through a new temporary file of their own, then moved
-  into place.
+- Settings, the saved answers (`profile.conf`) and the last run's score are
+  saved through a new temporary file of their own, then moved into place.
 - clamd's fix counts the virus definitions only when they are regular files,
   not links.
 - The manual steps for ClamUI's helper are as strict as the fix: HTTPS only,
@@ -365,15 +367,23 @@ All notable changes to this project are listed here. The format follows
   (`-p 127.0.0.1:8096:8096`) is not opened, and the list says so. A server
   whose container publishes no port to other devices (and does not use the
   host's network) is listed unticked ("publishes no ports"), instead of
-  opening its usual ports, which may be another program's; one on the host's
-  network gets its usual ports.
+  opening its usual ports, which may be another program's. It always starts
+  unticked, even if it was ticked in an earlier run while its container
+  published ports, and a tick of it counts for that run only. Those usual
+  ports, when the old zone opens them or something listens on them, get
+  their own rows as any other open port. One on another container's network
+  is listed unticked the same way (its ports are not known), unless that
+  container uses the host's network; one on the host's network gets its
+  usual ports.
 - The firewall zone fix lists a media server in a container that is not
   running now (stopped, or a Quadlet or restart-policy one not started yet)
   unticked, with its ports, so it can be kept reachable by hand. A tick is
   remembered under the server itself, so it carries over once the container
   runs. Each container engine is asked once for that list. A paused,
-  stopping or being-removed container counts as not running, and one that
-  publishes its ports on a loopback address only is left out.
+  stopping or being-removed container counts as not running (also where
+  running containers are looked for, which "ps" lists them with), and one
+  that publishes its ports on a loopback address only is left out.
+- Whether an ipset holds a few devices is read once per run.
 - A problem that cannot be marked Expected (it has no list of items) but was
   marked before says that the old mark no longer applies, instead of
   dropping it silently.

@@ -39,16 +39,18 @@ _flatpak_installed() {
 # it; a port published only on a loopback address (127.0.0.0/8, ::1:
 # "-p 127.0.0.1:8096:8096") is not one of them, but is in LO ("-" for
 # none). NET is "host" when the container uses the host's network (its
-# ports are then the host's own, and none is listed as published), else
-# "-": asked with one "inspect" of all of an engine's containers. With -a,
-# every container (stopped ones too), each engine asked once ("ps" only,
-# NET is "-"): each line starts with "running" or "stopped" and a tab
-# (stopped: created, exited, dead, paused, stopping, removing and the like,
-# as the engine's State says; anything else is as "ps" without -a lists
-# it).
+# ports are then the host's own, and none is listed as published),
+# "other" when it uses another container's network (its ports are that
+# one's, not known here) unless that one uses the host's (then "host"),
+# else "-": asked with one "inspect" of all of an engine's containers. A
+# container is running when its State is not one of created, exited,
+# dead, paused, stopping, removing and the like (those are "stopped"):
+# "ps" lists a paused one too, and it is left out. With -a, every
+# container (stopped ones too), each engine asked once ("ps" only, NET is
+# "-"): each line starts with "running" or "stopped" and a tab.
 _ctr_images() {
-    local f='{{.Image}} {{.ID}} @@{{.Ports}}' st=0 all=""
-    if [[ "${1:-}" == -a ]]; then all=-a; f="{{.State}} ${f}"; st=1; fi
+    local f='{{.State}} {{.Image}} {{.ID}} @@{{.Ports}}' st=0 all=""
+    if [[ "${1:-}" == -a ]]; then all=-a; st=1; fi
     {
         _have docker && _unit_active docker.service && _ctr_ps "$f" "$all" timeout 10 docker
         if _have podman; then
@@ -58,14 +60,13 @@ _ctr_images() {
             [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _ctr_ps "$f" "$all" _as_desktop_user timeout 10 podman
         fi
     } | LC_ALL=C awk -v st="$st" '{
-            # The network mode first (from _ctr_ps), then with -a the state.
-            net = $1; if (net != "host") net = "-"
+            # The network mode first (from _ctr_ps), then the state.
+            net = $1; if (net != "host" && net != "other") net = "-"
             sub(/^[ \t]*[^ \t]+[ \t]*/, "")
-            state = ""
-            if (st == 1) {
-                state = ($1 ~ /^(created|exited|dead|configured|stopped|initialized|paused|stopping|removing)$/) ? "stopped" : "running"
-                sub(/^[ \t]*[^ \t]+[ \t]*/, "")
-            }
+            # The state: without -a, a container that is not running is left out.
+            state = ($1 ~ /^(created|exited|dead|configured|stopped|initialized|paused|stopping|removing)$/) ? "stopped" : "running"
+            sub(/^[ \t]*[^ \t]+[ \t]*/, "")
+            if (st == 0 && state == "stopped") next
             # The published ports ("0.0.0.0:9000->8096/tcp, [::]:9000->8096/tcp,
             # 127.0.0.1:8920->8920/tcp") come after " @@": their host side,
             # as PORT/PROTO; one on a loopback address only apart.
@@ -102,12 +103,14 @@ _ctr_images() {
 
 # _ctr_ps FORMAT ALL ENGINE... — one engine's "ps" lines (FORMAT; every
 # container with ALL "-a"), each with the container's network mode in
-# front: "host" when it uses the host's network, else "-". Without -a the
-# modes come from one "inspect" of all the containers listed (none per
-# container); with -a they are not asked ("-"). ENGINE is the command
-# that runs the engine (with timeout, and as the desktop user for theirs).
+# front: "host" when it uses the host's network, "other" when it uses
+# another container's ("container:ID"; "host" when that one, listed too,
+# uses the host's), else "-". Without -a the modes come from one "inspect"
+# of all the containers listed (none per container); with -a they are not
+# asked ("-"). ENGINE is the command that runs the engine (with timeout,
+# and as the desktop user for theirs).
 _ctr_ps() {
-    local f="$1" out line id mode
+    local f="$1" out line id mode tgt
     local -a psall=() ids=()
     local -A net=()
     [[ "$2" == -a ]] && psall=(-a)
@@ -121,13 +124,22 @@ _ctr_ps() {
         done <<< "$out"
         if [[ ${#ids[@]} -gt 0 ]]; then
             while read -r id mode _; do
-                [[ "$id" =~ ^[0-9a-f]{12,64}$ && "$mode" == host ]] && net["${id:0:12}"]=host
+                [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] && net["${id:0:12}"]="$mode"
             done < <("$@" inspect --format '{{.Id}} {{.HostConfig.NetworkMode}}' "${ids[@]}" 2>/dev/null || true)
         fi
     fi
     while IFS= read -r line; do
         id="${line%% @@*}"; id="${id##* }"
-        mode="-"; [[ "$id" =~ ^[0-9a-f]{12,64}$ && -n "${net[${id:0:12}]:-}" ]] && mode=host
+        mode="-"
+        if [[ "$id" =~ ^[0-9a-f]{12,64}$ ]]; then
+            mode="${net[${id:0:12}]:--}"
+            # Another container's network: that one's mode, one level.
+            if [[ "$mode" == container:* ]]; then
+                tgt="${mode#container:}"
+                if [[ "$tgt" =~ ^[0-9a-f]{12,64}$ && "${net[${tgt:0:12}]:-}" == host ]]; then mode=host; else mode=other; fi
+            fi
+            [[ "$mode" == host || "$mode" == other ]] || mode="-"
+        fi
         printf '%s %s\n' "$mode" "$line"
     done <<< "$out"
 }
@@ -203,7 +215,8 @@ _img_named() {
 # image, with "cid:ID" for each such container's ID and "cport:ID:PORTS"
 # for the host ports it publishes to other devices, when known; then
 # "clo:ID:PORTS" for those it publishes on a loopback address only, and
-# "cnet:ID:host" when it uses the host's network). A container counts
+# "cnet:ID:host" when it uses the host's network, "cnet:ID:other" when it
+# uses another container's, so its ports are not known). A container counts
 # only with its ID: without one nothing could be matched to it, so it is
 # not found (and none of its ports is opened). Looked up once per run: a
 # service (running or set to start), a Flatpak, or a running container.
@@ -249,9 +262,10 @@ _media_servers() {
             # ("cport:ID:9000/tcp,7359/udp"; "-" for none).
             [[ "$cports" =~ ^(-|[0-9a-z/ -]+)$ ]] && how["$key"]+=" cport:${cid}:${cports// /,}"
             # Those it publishes on a loopback address only ("clo:ID:..."),
-            # and whether it uses the host's network ("cnet:ID:host").
+            # and whether it uses the host's network ("cnet:ID:host") or
+            # another container's ("cnet:ID:other").
             [[ "$clo" =~ ^([0-9a-z/ -]+)$ && "$clo" != - ]] && how["$key"]+=" clo:${cid}:${clo// /,}"
-            [[ "$cnet" == host ]] && how["$key"]+=" cnet:${cid}:host"
+            [[ "$cnet" == host || "$cnet" == other ]] && how["$key"]+=" cnet:${cid}:${cnet}"
         done < <(_ctr_images)
         for key in "${order[@]}"; do out+="${key}"$'\t'"${why[$key]}"$'\t'"${how[$key]:-}"$'\n'; done
         _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1
@@ -346,16 +360,25 @@ _media_preselect() {
     [[ "$USE_MEDIA" -eq 1 ]] || { [[ "$MEDIA_UNASKED" -eq 1 && -n "${DETECTED[media]:-}" ]]; }
 }
 
+# save_profile — the answers, written to a new file of its own next to
+# the profile (mktemp: a file or link already there under a fixed name is
+# never written through) and then put in place (mv -T: never into a
+# folder of that name), as save_settings.
 save_profile() {
-    local f
+    local f tmp
     MEDIA_UNASKED=0
     f=$(_profile_file)
     mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
-    {
+    tmp=$(mktemp "${f}.XXXXXX") || return 1
+    if {
         printf 'USE_GAMING=%s\nUSE_STREAMING=%s\nUSE_DEV=%s\nUSE_SSH=%s\nUSE_SHARING=%s\nUSE_MEDIA=%s\nUSE_PORTABLE=%s\n' \
             "$USE_GAMING" "$USE_STREAMING" "$USE_DEV" "$USE_SSH" "$USE_SHARING" "$USE_MEDIA" "$USE_PORTABLE"
         printf 'DEEP=%s\nFIX_MODE=%s\nREPORT_DIR=%s\n' "$DEEP" "$FIX_MODE" "$REPORT_DIR"
-    } > "$f.tmp" && mv -f "$f.tmp" "$f"
+    } > "$tmp" && mv -fT -- "$tmp" "$f"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
 }
 
 # _default_report_dir — ~/Documents/bazzite-security-check for the desktop
@@ -416,12 +439,18 @@ load_last_run() {
 }
 
 # save_last_run — remember this run's score, when it ran every standard
-# check (a run limited with --check/--skip is not comparable).
+# check (a run limited with --check/--skip is not comparable). Written
+# the way save_profile writes the profile.
 save_last_run() {
     [[ ${#RUN_ONLY[@]} -eq 0 && ${#SKIP_CHECKS[@]} -eq 0 ]] || return 0
-    local f
+    local f tmp
     f=$(_last_run_file)
-    printf 'RUN_ID=%s\nSCORE=%s\nGRADE=%s\n' "$RUN_ID" "$SCORE_NOW" "$GRADE_NOW" > "$f.tmp" && mv -f "$f.tmp" "$f"
+    tmp=$(mktemp "${f}.XXXXXX") || return 1
+    if printf 'RUN_ID=%s\nSCORE=%s\nGRADE=%s\n' "$RUN_ID" "$SCORE_NOW" "$GRADE_NOW" > "$tmp" && mv -fT -- "$tmp" "$f"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
 }
 
 # _run_date RUN_ID — "2026-11-04 05:31".

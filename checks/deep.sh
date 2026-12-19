@@ -1230,7 +1230,7 @@ _clamui_helper_manual() {
     local v="$1" a="$2" old="${3:-}" base inst fpr="$_CLAMUI_KEY_FPR" pkg="$_CLAMUI_HELPER_PKG"
     base="${_CLAMUI_RELEASES}/v${v}"
     if [[ "$IS_OSTREE" -eq 1 ]]; then
-        inst="sudo rpm-ostree install${old:+ --uninstall=${old}} \"./\$rpm\" && systemctl reboot"
+        inst="sudo rpm-ostree install${old:+ --uninstall=$(_q "$old")} \"./\$rpm\" && systemctl reboot"
     else
         inst="sudo dnf install \"./\$rpm\""
     fi
@@ -1600,12 +1600,15 @@ _clamav_extra_retired() {
 # _clamav_db_rms DB LINES — LINES (rm lines for files in DB, each on a line
 # of its own after a line break) run only when DB passes _clam_db_ok right
 # before them; otherwise they are skipped, with a message ("not deleted"),
-# and _CLAMAV_DB_KEPT at the script's end makes the fix fail, saying so:
-# the fix never reports files deleted that are still there.
+# and _CLAMAV_DB_KEPT at the script's end says so again, as the fix's
+# after-note (_fix_note, see _run_change): the fix never reports files
+# deleted that are still there. The rest of the change is made and stays
+# (the fix ends with status 0): a failed fix would offer to roll it back,
+# which turns the lists on again.
 _clamav_db_rms() {
-    printf '\nif _clam_db_ok %s; then%s\nelse _clam_kept=1\nfi' "$(_q "$1")" "$2"
+    printf '\nif _clam_db_ok %s; then%s\nelse _clam_kept=%s\nfi' "$(_q "$1")" "$2" "$(_q "$1")"
 }
-readonly _CLAMAV_DB_KEPT='if [ -n "${_clam_kept:-}" ]; then echo "The rest of the change was made, but the files of the lists were not deleted (see above): delete them by hand." >&2; exit 1; fi'
+readonly _CLAMAV_DB_KEPT='if [ -n "${_clam_kept:-}" ]; then _clam_msg="The rest of the change was made, but the files of the lists in ${_clam_kept} were not deleted (another account can change that folder): delete them by hand."; echo "$_clam_msg" >&2; if [ -n "${_fix_note:-}" ]; then printf "%s\n" "$_clam_msg" > "$_fix_note"; fi; fi'
 
 
 # fix_clamav_extra_rewrite DB URL... — write the block again with these
@@ -1642,7 +1645,7 @@ fix_clamav_extra_rewrite() {
     [[ -z "$rms" ]] || reload+=$'\n'"${_CLAMAV_DB_KEPT}"
     apply_change "$(_with_root_file_fn "$(_clamav_extra_replace "${now[@]}")${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}${reload}")" \
         "$(_with_root_file_fn "$(_undo_block "$(_clamav_extra_replace "${was[@]}")")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
-        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has are deleted from ${db} (checked right before: if another account can change that folder they are not, and the fix stops and says so); undo lists them again, and freshclam downloads them at its next update (until then their detections stay on)." || true) ${_CLAMAV_EXTRA_TRUST}"
+        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has are deleted from ${db} (checked right before: if another account can change that folder they are not, and the fix says so when it ends); undo lists them again, and freshclam downloads them at its next update (until then their detections stay on)." || true) ${_CLAMAV_EXTRA_TRUST}"
 }
 
 # fix_clamav_extra_off DB URL... — take the block out of freshclam.conf and
@@ -1664,7 +1667,7 @@ fix_clamav_extra_off() {
     if [[ -n "$rms" ]]; then
         rms=$(_clamav_db_rms "$db" "$rms")
         kept_check=$'\n'"${_CLAMAV_DB_KEPT}"
-        rm_note=" The lists' files in ${db} are deleted only if root alone can change that folder (checked right before); otherwise they are not, and the fix stops and says so."
+        rm_note=" The lists' files in ${db} are deleted only if root alone can change that folder (checked right before); otherwise they are not, and the fix says so when it ends."
     fi
     apply_change "$(_with_root_file_fn "$(_clamav_extra_del)${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}"$'\n'"${_CLAMAV_EXTRA_RELOAD}${kept_check}")" \
         "$(_with_root_file_fn "$(_undo_block "$(_clamav_extra_add "$@")")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \

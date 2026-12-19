@@ -539,22 +539,29 @@ fix_firewall_zone() {
     # A port its container publishes on a loopback address only is not
     # opened (only this PC reaches it), and said. A server only in
     # containers that publish no port to other devices (and do not use
-    # the host's network) is listed unticked, with its usual ports.
+    # the host's network), or that use another container's network (its
+    # ports not known), is listed unticked, with its usual ports: always,
+    # whatever was ticked before (XP_FRESH), as they may be another
+    # program's.
     local mkey mwhy mhow mports mst mlo mlab
+    local -a mhowa=()
     local -A mitem_ports=() mnoports=()
     while IFS=$'\t' read -r mkey mwhy mhow; do
         [[ -n "$mkey" ]] || continue
         mst=0
-        # shellcheck disable=SC2086
-        mports=$(_media_open_ports "$mkey" $mhow) || mst=$?
-        # shellcheck disable=SC2086
-        mlo=$(_media_lo_ports "$mkey" $mhow)
+        read -ra mhowa <<< "$mhow"
+        mports=$(_media_open_ports "$mkey" "${mhowa[@]}") || mst=$?
+        mlo=$(_media_lo_ports "$mkey" "${mhowa[@]}")
         [[ -n "$mports" ]] || continue
         mitem_ports["$mkey"]="$mports"
         mlab=""; [[ -n "$mlo" ]] && mlab="; ${mlo// /, } published only on this PC (a loopback address), not opened"
         if [[ $mst -eq 2 ]]; then
             items+=("$mkey" "$(_media_name "$mkey") media server: its container publishes no ports to other devices${mlab} - tick it only if other devices should reach it on its usual ports (${mports// /, }), which may be another program's" off)
             short["$mkey"]="$(_media_name "$mkey") (container publishes no ports)"
+            mnoports["$mkey"]=1
+        elif [[ $mst -eq 3 ]]; then
+            items+=("$mkey" "$(_media_name "$mkey") media server: its container uses another container's network, so the ports it uses are not known${mlab} - tick it only if other devices should reach it on its usual ports (${mports// /, }), which may be another program's" off)
+            short["$mkey"]="$(_media_name "$mkey") (ports not known)"
             mnoports["$mkey"]=1
         else
             items+=("$mkey" "$(_media_name "$mkey") media server (ports ${mports// /, }${mlab})" "$(_onoff "$USE_MEDIA")")
@@ -576,11 +583,14 @@ fix_firewall_zone() {
     # What the current zone(s) let in on purpose - their own services and
     # narrow port ranges (Fedora's samba-client, a game server port you
     # added) - stays ticked, so what works today keeps working. Ports an
-    # item above already opens are not listed twice.
+    # item above already opens are not listed twice; those of a media
+    # server listed unticked above (its ports not its own for sure) are
+    # listed as any other open port.
     local proto port proc z open key svc i p
     local -A done_ports=() have=([ssh]=1)
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         case "${items[$i]}" in steam) have[steam-streaming]=1 ;; *) have["${items[$i]}"]=1 ;; esac
+        [[ -z "${mnoports[${items[$i]}]:-}" ]] || continue
         if [[ -n "${mitem_ports[${items[$i]}]:-}" ]]; then
             for p in ${mitem_ports[${items[$i]}]}; do done_ports["$p"]=1; done
         else
@@ -650,21 +660,25 @@ fix_firewall_zone() {
     # (ticked again the next time). Everything not ticked is blocked.
     local -a quads=() todo=()
     # A media server in a container not running now is remembered under the
-    # server's own key (as when it runs), so the tick carries over.
+    # server's own key (as when it runs), so the tick carries over. One
+    # listed unticked for its ports (mnoports) is this run's choice only:
+    # a tick saved for the server does not tick it, and its own is not saved.
+    local fresh=""
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         quads+=("${items[$i]}" "${items[$i]#stopped:}" "${items[$((i + 1))]}" "${items[$((i + 2))]}")
+        [[ -z "${mnoports[${items[$i]}]:-}" ]] || fresh+="${fresh:+ }${items[$i]}"
     done
     # Remembered apart from the problem's own items (a list of its own).
-    UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_NOTE=0 UI_CHOOSE_OK="Continue" XP_LIST="what stays reachable" \
+    XP_FRESH="$fresh" UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_NOTE=0 UI_CHOOSE_OK="Continue" XP_LIST="what stays reachable" \
         expected_pick todo "Choose what other devices on your network may reach on this PC.
 Everything not ticked is blocked for incoming connections (this PC can still
 connect out to anything, and games and browsing are not affected).
 Pre-selected from what is installed, how you said you use the PC and what you
 ticked before. What you tick is remembered as Expected." "${quads[@]}" || return 1
 
-    local -a add=() kept=() dropped=() missing=()
+    local -a add=() kept=() dropped=() missing=() add_new=()
     local t n_add
-    local -A picked=() unpicked=()
+    local -A picked=() unpicked=() added=()
     for t in "${todo[@]}"; do [[ -n "$t" ]] && unpicked["$t"]=1; done
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         [[ -n "${unpicked[${items[$i]}]:-}" ]] || picked["${items[$i]}"]=1
@@ -687,6 +701,14 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             svc:*) add+=("--add-service=${t#svc:}") ;;
             *) if _fw_has_service "$t"; then add+=("--add-service=${t}"); fi ;;
         esac
+        # A port ticked twice (a media server's usual port, and the same
+        # port's own row) is added once.
+        if (( ${#add[@]} > n_add )); then
+            add_new=("${add[@]:n_add}")
+            add=("${add[@]:0:n_add}")
+            for p in "${add_new[@]}"; do [[ -n "${added[$p]:-}" ]] || { added["$p"]=1; add+=("$p"); }; done
+            (( ${#add[@]} > n_add )) || { kept+=("${short[$t]:-$t}"); continue; }
+        fi
         # firewalld may have no predefined service for a ticked item.
         if (( ${#add[@]} > n_add )); then kept+=("${short[$t]:-$t}"); else missing+=("${short[$t]:-$t}"); fi
     done
@@ -888,9 +910,11 @@ _media_proc() {
 # Space-separated. A server found only in containers that publish no port
 # to other devices (none, or only on a loopback address) and do not use the
 # host's network opens nothing by itself: its usual ports are printed for
-# a tick by hand, with status 2 (they may well be another program's).
+# a tick by hand, with status 2 (they may well be another program's); with
+# status 3 when one uses another container's network ("cnet:ID:other": the
+# ports it uses are not known here).
 _media_open_ports() {
-    local key="$1" h g cx cpub chost hostp="" usual=0 bare=0 p res="" rc=0
+    local key="$1" h g cx cpub chost hostp="" usual=0 bare=0 unk=0 p res="" rc=0
     local -A seen=()
     shift
     for h in "$@"; do
@@ -901,13 +925,17 @@ _media_open_ports() {
                 for g in "$@"; do
                     [[ "$g" == "cport:${cx}:"* ]] && cpub="${g#"cport:${cx}:"}"
                     [[ "$g" == "cnet:${cx}:host" ]] && chost=1
+                    [[ "$g" == "cnet:${cx}:other" ]] && chost=2
                 done
                 if [[ -n "$cpub" && "$cpub" != - ]]; then hostp+=" ${cpub//,/ }"
-                elif (( chost )); then usual=1
+                elif (( chost == 1 )); then usual=1
+                elif (( chost == 2 )); then unk=1
                 else bare=1; fi ;;
         esac
     done
-    if [[ $usual -eq 0 && -z "$hostp" && $bare -eq 1 ]]; then rc=2; fi
+    if [[ $usual -eq 0 && -z "$hostp" ]]; then
+        if [[ $unk -eq 1 ]]; then rc=3; elif [[ $bare -eq 1 ]]; then rc=2; fi
+    fi
     if [[ $usual -eq 1 || -z "$hostp" ]]; then hostp+=" $(_fw_item_ports "$key")"; fi
     for p in $hostp; do
         [[ -z "${seen[$p]:-}" ]] || continue
@@ -990,7 +1018,7 @@ _media_found_ports() {
 _ctr_media_for_port() {
     local key why how h g cx cpub id p line path ppid="" n=0 one=""
     local re='(libpod-conmon-|libpod-|docker-)([0-9a-f]{12,64})\.scope(/|$)'
-    local -a ids=()
+    local -a ids=() howa=()
     if [[ "${3:-}" =~ ^[0-9]+$ ]]; then
         ppid=$(timeout 2 awk '/^PPid:/ { print $2; exit }' "$(_r "/proc/$3/status")" 2>/dev/null) || ppid=""
         [[ "$ppid" =~ ^[0-9]+$ && "$ppid" -gt 1 ]] || ppid=""
@@ -1003,10 +1031,11 @@ _ctr_media_for_port() {
     fi
     while IFS=$'\t' read -r key why how; do
         [[ -n "$key" && " $how " == *" ctr "* ]] || continue
-        for h in $how; do
+        read -ra howa <<< "$how"
+        for h in "${howa[@]}"; do
             [[ "$h" =~ ^cid:([0-9a-f]{12,64})$ ]] || continue
             cx="${BASH_REMATCH[1]}"; cpub=""
-            for g in $how; do [[ "$g" == "cport:${cx}:"* ]] && cpub="${g#"cport:${cx}:"}"; done
+            for g in "${howa[@]}"; do [[ "$g" == "cport:${cx}:"* ]] && cpub="${g#"cport:${cx}:"}"; done
             if [[ -n "$cpub" ]]; then
                 [[ "$cpub" != - ]] && _ports_cover "${cpub//,/ }" "$1" "$2" || continue
             else
@@ -1102,11 +1131,12 @@ _pid_in_media() {
 # Status 1 for anything else.
 _media_server_of() {
     local k key why how
+    local -a howa=()
     k=$(_media_proc "$1") || return 1
     while IFS=$'\t' read -r key why how; do
         [[ "$key" == "$k" ]] || continue
-        # shellcheck disable=SC2086
-        _pid_in_media "$2" $how && { echo "$k"; return 0; }
+        read -ra howa <<< "$how"
+        _pid_in_media "$2" "${howa[@]}" && { echo "$k"; return 0; }
     done < <(_media_servers)
     return 1
 }
@@ -1279,8 +1309,18 @@ _few_sources() {
 # may go on over the lines after "entries:", up to the next field: only the
 # fields firewall-cmd --info-ipset writes (type, options, entries; summary
 # and description with -v) start one, so a wrapped MAC or IPv6 entry
-# ("aa:bb:...", "ab::/16") is an entry.
+# ("aa:bb:...", "ab::/16") is an entry. Read once per ipset per run
+# (_FW_IPSET_FEW: "1" for yes, "0" for no); call it directly, not in
+# $(...), for the answer to be kept.
+declare -gA _FW_IPSET_FEW=()
 _fw_ipset_few() {
+    [[ -n "$1" ]] || return 1
+    if [[ -z "${_FW_IPSET_FEW[$1]+x}" ]]; then
+        if _fw_ipset_few_read "$1"; then _FW_IPSET_FEW["$1"]=1; else _FW_IPSET_FEW["$1"]=0; fi
+    fi
+    [[ "${_FW_IPSET_FEW[$1]}" == 1 ]]
+}
+_fw_ipset_few_read() {
     local info rt line key val type="" t isopts="" ents="" saved="" o e cidr pass
     info=$(firewall-cmd --permanent --info-ipset="$1" 2>/dev/null) || return 1
     rt=$(firewall-cmd --info-ipset="$1" 2>/dev/null) || return 1

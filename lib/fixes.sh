@@ -376,8 +376,11 @@ apply_change() {
 }
 
 # _run_change TITLE SCRIPT UNDO [REBOOT_REASON]
+# SCRIPT may write a line for the person to read after it worked (what it
+# left for them to do by hand) to the file named in $_fix_note: it is shown
+# once the fix is done, and logged.
 _run_change() {
-    local title="$1" script="$2" undo="$3" reboot="${4:-}" out rc=0 tmpfile
+    local title="$1" script="$2" undo="$3" reboot="${4:-}" out rc=0 tmpfile notef="" note=""
     log "Applying fix: ${title}"
     log "--- script ---"$'\n'"${script}"
     ui_busy_start "Applying: ${title}…"
@@ -387,7 +390,9 @@ _run_change() {
     # else's file), so the fix is not run at all.
     if [[ -z "${RUN_TMP:-}" || ! -d "$RUN_TMP" ]] \
        || ! tmpfile=$(mktemp "${RUN_TMP}/bazzite-fix.XXXXXX") \
-       || ! printf '%s\n' 'set -euo pipefail' 'umask 022' "$script" > "$tmpfile"; then
+       || ! notef=$(mktemp "${RUN_TMP}/bazzite-note.XXXXXX") \
+       || ! printf '%s\n' 'set -euo pipefail' 'umask 022' "_fix_note=$(_q "$notef")" "$script" > "$tmpfile"; then
+        [[ -z "$notef" ]] || rm -f -- "$notef"
         ui_busy_stop
         print_status "ERR" "Fix not run: ${title}"
         ui_error "Could not create a private temporary file for \"${title}\", so nothing was changed."
@@ -404,6 +409,8 @@ _run_change() {
     _run_logged "fix: " bash "$tmpfile" || rc=$?
     out=$_RUN_OUT
     rm -f -- "$tmpfile"
+    note=$(head -c 2000 -- "$notef" 2>/dev/null | tr -d '\000') || note=""
+    rm -f -- "$notef"
     log "--- end of the output (exit ${rc}) ---"
     local kept=""
     if [[ $rc -eq 0 ]]; then
@@ -428,6 +435,10 @@ _run_change() {
             fi
         fi
         print_status "OK" "Applied: ${title}"
+        if [[ -n "$note" ]]; then
+            print_status "WARN" "${title}: ${note}"
+            [[ "$UI_MODE" == kde ]] && ui_msg "\"${title}\" was applied. ${note}"
+        fi
         return 0
     fi
     print_status "ERR" "Fix failed: ${title}"
@@ -660,7 +671,7 @@ _recheck() {
         F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_NOEXP=()
         F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
         CHECK_NOTE=(); CHECK_NA=(); CHECK_SKIPPED=(); CHECK_FAILED=(); CHECK_ERRORS=()
-        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
+        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0; _FW_IPSET_FEW=()
         CURRENT_CHECK="$id"
         _run_isolated "$id" > /dev/null 2>&1
         if [[ -n "${CHECK_SKIPPED[$id]:-}" || "${CHECK_ERRORS[$id]:-0}" -gt 0 ]]; then
