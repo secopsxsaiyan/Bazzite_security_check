@@ -187,6 +187,8 @@ jobs:
           rc=0
           make test-fw-harness FW_IMAGE="$FW_IMAGE" FW_CASES="$FW_CASES" FW_LEG="$FW_LEG" \
             FW_OUT="$RUNNER_TEMP/fw-out" || rc=$?
+          # The container writes as root: let the runner read the fixtures.
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/fw-out" 2>/dev/null || true
           if [ -f "$RUNNER_TEMP/fw-out/summary.md" ]; then
             cat "$RUNNER_TEMP/fw-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
