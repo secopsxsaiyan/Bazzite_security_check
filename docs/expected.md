@@ -48,7 +48,11 @@ firewall range was checked.
   ipset, a MAC address) count; the copy names this port alone, with the
   rule's family and destination. One limited only to a family, a
   destination or "not ..." (firewalld writes `source NOT address=...`) is
-  not copied. The item's row says "addresses your rules allow
+  not copied. A limit on the accept (`accept limit value="1/m"`, with its
+  burst) is kept on the copy, so those sources are not let in more often
+  than before; a log or audit element is not copied. When the limit cannot
+  be read as firewalld writes it, the port is not blocked with a rule: it
+  gets manual steps. The item's row says "addresses your rules allow
   (10.0.0.5) keep access". Undo removes exactly the rules that were added,
   now and permanently. After that, the port counts as open only to those
   addresses.

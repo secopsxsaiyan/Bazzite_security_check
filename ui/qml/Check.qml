@@ -195,7 +195,7 @@ Item {
                                         QQC2.Label {
                                             Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
                                             font.weight: Font.DemiBold; text: card.f.title || ""
-                                            Accessible.role: Accessible.Heading
+                                            Accessible.ignored: true    // the card's name says it
                                         }
                                         QQC2.Label {
                                             Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText

@@ -1533,24 +1533,22 @@ _fw_rule_hits() {
 }
 
 # _fw_split_hits PORT PROTO — _fw_rule_hits for the rule _fw_rule_split
-# last split.
+# last split. A port element is read by its attributes, in any order; one
+# without a port or a protocol does not decide (it is not about every port).
 _fw_split_hits() {
     local port="$1" proto="$2" bare=" ${_FR_BARE} " p
-    if [[ "$bare" == *' port port="" protocol=""'* ]]; then
-        _fw_elem port || return 1
+    if _fw_elem port; then
         _fw_attr port || return 1
         [[ "$_FA_VAL" =~ ^[0-9]+(-[0-9]+)?$ ]] || return 1
         p="$_FA_VAL"
         _fw_attr protocol || return 1
         [[ "$_FA_VAL" =~ ^[a-z]+$ ]] || return 1
         _ports_cover "${p}/${_FA_VAL}" "$port" "$proto"
-    elif [[ "$bare" == *' service name=""'* ]]; then
-        _fw_elem service || return 1
+    elif _fw_elem service; then
         _fw_attr name || return 1
         [[ "$_FA_VAL" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
         _ports_cover "$(_fw_service_ports "$_FA_VAL")" "$port" "$proto"
-    elif [[ "$bare" == *' protocol value=""'* ]]; then
-        _fw_elem protocol || return 1
+    elif _fw_elem protocol; then
         _fw_attr value || return 1
         [[ "$_FA_VAL" == "$proto" ]]
     elif [[ "$bare" =~ \ (icmp-block|icmp-type|masquerade|forward-port|source-port|tcp-mss-clamp)[\ =] ]]; then
@@ -1862,6 +1860,8 @@ _reject_zones() {
 # one address family, from every address but some ("source NOT ...") or for
 # a destination only: firewalld checks that rule before the reject (at
 # priority -1 or 0), so the reject would change nothing for most devices.
+# Nor when an accept of some sources has a limit that cannot be copied
+# (_fw_limited_accepts).
 # A network wider than _narrow_sources allows (wider than an IPv4 /24 or an
 # IPv6 /64: "0.0.0.0/1", the private "10.0.0.0/8", the public "1.0.0.0/8")
 # counts as everyone too, as does an ipset that holds networks. Only an
@@ -1886,7 +1886,10 @@ _rejectable_in_zone() {
         _ports_cover "$e" "$port" "$proto" && { hit=1; break; }
     done
     for p in $(_fw_zone_field "$z" protocols); do [[ "$p" == "$proto" ]] && hit=1; done
-    (( hit ))
+    (( hit )) || return 1
+    # An accept rule whose limit cannot be copied before the reject: the
+    # person blocks the port by hand (manual steps).
+    _fw_limited_accepts "$z" "$port" "$proto" > /dev/null
 }
 
 # _reject_rule PORT/PROTO [PRIORITY] — the rich rule that blocks PORT/PROTO
@@ -1902,6 +1905,44 @@ _rule_priority() {
     if [[ "$1" =~ ^rule\ priority=\"(-?[0-9]+)\" ]]; then printf '%s' "${BASH_REMATCH[1]}"; else printf '0'; fi
 }
 
+# _fw_action_limit — the limit of the action (accept, reject, drop) of the
+# rule _fw_rule_split last split, as firewalld writes it back
+# (' limit value="1/m"', with ' burst=N' when it has one), in _FA_VAL;
+# empty when the action has no limit. A log's or audit's own limit is not
+# this one. Status 1 when it has one firewalld would not take as it is
+# read here: a rate of 1 or more per s, m, h or d (or second, minute,
+# hour, day), not faster than 10000 a second nor 1/d, and a burst of
+# 0 to 10000000.
+_fw_action_limit() {
+    local i n=${#_FR_TOK[@]} ltok v="" b="" r d secs
+    _FA_VAL=""
+    for (( i = 0; i < n; i++ )); do
+        [[ "${_FR_TOK[i]}" =~ ^(accept|reject|drop)$ ]] && break
+    done
+    (( i < n )) || return 0
+    [[ "${_FR_TOK[i + 1]:-}" == limit ]] || return 0
+    for ltok in "${_FR_TOK[@]:i + 2}"; do
+        [[ "$ltok" == ?*=* ]] || break
+        case "${ltok%%=*}" in
+            value) v="${ltok#*=}" ;;
+            burst) b="${ltok#*=}" ;;
+            *) return 1 ;;
+        esac
+    done
+    [[ "$v" =~ ^([1-9][0-9]{0,8})/(s|m|h|d|second|minute|hour|day)$ ]] || return 1
+    r="${BASH_REMATCH[1]}"; d="${BASH_REMATCH[2]:0:1}"
+    case "$d" in s) secs=1 ;; m) secs=60 ;; h) secs=3600 ;; *) secs=86400 ;; esac
+    (( 10000 * secs / r >= 1 )) || return 1
+    [[ "${r}/${d}" != 1/d ]] || return 1
+    if [[ -n "$b" ]]; then
+        [[ "$b" =~ ^[0-9]{1,8}$ ]] || return 1
+        (( 10#$b <= 10000000 )) || return 1
+    fi
+    _FA_VAL=" limit value=\"${r}/${d}\""
+    [[ -n "$b" ]] && (( 10#$b > 0 )) && _FA_VAL+=" burst=$((10#$b))"
+    return 0
+}
+
 # _fw_limited_accepts ZONE PORT PROTO — ZONE's accept rules for PORT/PROTO
 # that only some sources get and that firewalld does not check before the
 # reject rule at priority -1 (their priority is -1 or more), with what keeps
@@ -1914,9 +1955,13 @@ _rule_priority() {
 # address - count: one limited only to a family, a destination, "not ...",
 # a network wider than _narrow_sources allows ("0.0.0.0/1", the private
 # "10.0.0.0/8", the public "1.0.0.0/8") or an ipset that holds networks is
-# not an allowance of some sources.
+# not an allowance of some sources. An accept with a limit
+# (accept limit value="1/m") is copied with the same limit, so the port
+# does not let those sources in more often once it is blocked; status 1
+# when a limit could not be read (_fw_action_limit): that rule is not
+# copied, and the port is left to manual steps (_rejectable_in_zone).
 _fw_limited_accepts() {
-    local r pr fam src dst k inv
+    local r pr fam src dst k inv alim nocopy=0
     while IFS= read -r r; do
         [[ -n "$r" ]] || continue
         pr=$(_rule_priority "$r")
@@ -1937,10 +1982,14 @@ _fw_limited_accepts() {
             for k in address ipset; do _fw_attr "$k" && { dst="destination ${inv}${k}=\"${_FA_VAL}\" "; break; }; done
             [[ -n "$dst" && "$_FA_VAL" =~ ^[A-Za-z0-9.:/_-]+$ ]] || continue
         fi
-        printf '%s\trule priority="-2" %ssource %s %sport port="%s" protocol="%s" accept\n' \
-            "$_FV_WHO" "${fam:+family=\"${fam}\" }" "$src" "$dst" "$2" "$3"
+        # The accept's own limit, kept on the copy; a log or audit element
+        # (with its own limit) is not copied.
+        _fw_action_limit || { nocopy=1; continue; }
+        alim="$_FA_VAL"
+        printf '%s\trule priority="-2" %ssource %s %sport port="%s" protocol="%s" accept%s\n' \
+            "$_FV_WHO" "${fam:+family=\"${fam}\" }" "$src" "$dst" "$2" "$3" "$alim"
     done < <(_fw_rich_rules "$1")
-    return 0
+    (( ! nocopy ))
 }
 
 # _rule_at_priority RULE PRIORITY — RULE with that priority.
@@ -2017,7 +2066,7 @@ check_listening_services() {
     fi
     local proto addr port proc pid label entries what pkey reach nlan=0 m k
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=()
-    local -A media=() media_root=()
+    local -A media=() media_root=() oddz=()
     # Looked up once here; _media_server_of reads it in subshells.
     _media_servers > /dev/null
     local llmnr=0
@@ -2105,6 +2154,12 @@ check_listening_services() {
             exposed+=("${port}/${proto}  ${what}  on ${addr}${m:+ - ${m} media server}${how}")
             ekeys+=("$pkey")
             for z in "${openz[@]}"; do
+                # A zone name the fix does not pass to firewall-cmd (it
+                # skips it): not offered, the port is closed there by hand.
+                if [[ ! "$z" =~ ^[A-Za-z0-9_-]+$ ]]; then
+                    man=1; oddz["${z//[^[:graph:]]/?}"]=1
+                    continue
+                fi
                 if entries=$(_closable_in_zone "$z" "$port" "$proto"); then
                     while IFS= read -r ent; do
                         [[ -n "$ent" && -z "${close_seen[$ent]:-}" ]] || continue
@@ -2155,6 +2210,11 @@ choose \"Media server\" in the setup (or --use media) and it is listed as expect
             fi
         fi
         for e in "${exposed[@]}"; do eports+=("${e%%  *}"); done
+        if [[ ${#oddz[@]} -gt 0 ]]; then
+            mtext+="
+The fix leaves zone(s) $(printf '%s\n' "${!oddz[@]}" | sort | sed "s/.*/'&'/" | paste -sd, - | sed 's/,/, /g') alone: the name has
+characters it does not pass to firewall-cmd. Close the port there by hand (manual steps)."
+        fi
         if [[ ${#close[@]} -gt 0 ]]; then
             fixargs=(fix_close_ports "${close[@]}")
             warn="other devices lose access|Other devices on your network can no longer connect to the ports you close. Programs on this PC (and containers using host networking) still can."
@@ -2197,22 +2257,33 @@ then firewall-cmd --reload (see also the firewall finding)." \
 
     # Ports opened by hand stay open after the program that needed them is
     # gone; the next program on that port is reachable at once.
-    local -a stale=() stale_desc=()
-    local s
+    local -a stale=() stale_desc=() sfix=()
+    local s sodd=""
     while IFS= read -r s; do
         [[ -n "$s" ]] || continue
         stale+=("${s}|nothing listening now|port")
         stale_desc+=("${s#*|} (zone '${s%%|*}')")
+        # A zone name the fix does not pass to firewall-cmd: by hand.
+        if [[ "${s%%|*}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            sfix+=("${s}|nothing listening now|port")
+        else
+            sodd="
+The fix leaves the zone(s) with characters in the name that it does not pass to
+firewall-cmd alone: close those ports by hand (manual steps)."
+        fi
     done < <(_stale_port_entries)
+    stale_desc=("${stale_desc[@]//[^[:print:]]/?}")
     if [[ ${#stale[@]} -gt 0 ]]; then
+        local -a sargs=()
+        [[ ${#sfix[@]} -gt 0 ]] && sargs=(fix_close_ports "${sfix[@]}")
         finding "$(_ctx low info)" "The firewall opens ${#stale[@]} port(s) that nothing uses" \
 "These ports are open in the firewall, but no program listens on them now:
 $(printf -- '- %s\n' "${stale_desc[@]}")
 Whatever starts on one of them later - a dev server, a database - is reachable
-from your network at once, without anyone deciding it should be." \
+from your network at once, without anyone deciding it should be.${sodd}" \
 "firewall-cmd --permanent --zone=ZONE --remove-port=PORT/PROTO
 firewall-cmd --reload" \
-            fix_close_ports "${stale[@]}"
+            "${sargs[@]}"
         finding_change "open: $(_join ', ' "${stale_desc[@]}")" "closed (open them again in the Firewall app when you need them)" \
             "other devices lose access|A program you start on one of these ports later is only reachable from this PC until you open the port again."
         local -a sports=() saff=()

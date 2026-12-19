@@ -1500,6 +1500,11 @@ def sc_a11y():
         check((area is not None and area.inherits("QQuickFlickable")) == scrolls, "%s: scrollArea is the page's scrolling area" % what)
         twice = said_twice()
         check(not twice, "%s: no control or text is said a second time by a label inside it%s" % (what, "" if not twice else ": " + cut(twice[:3], 240)))
+        if mode == "check":
+            # A card's name has its title: the title is not said again.
+            titles = [f.get("title") for f in data.get("findings", []) if f.get("title")]
+            again = [name for role, name, desc in said if name in titles]
+            check(titles and not again, "%s: a problem's title is said once, in its card's name%s" % (what, "" if not again else ": " + cut(again[:2], 160)))
         no_warnings(what)
 
     if (yield from show("y-d", "dashboard", tagged, "dashboard, texts from the PC")):

@@ -1145,7 +1145,8 @@ expected_items_save() {
     done <<< "$offered"
     for t in "$@"; do [[ -n "$t" ]] && want["$(_item_key "$t")"]=1; done
     for k in "${!KEPT[@]}"; do
-        if [[ "$k" != "$base ["*"]" ]]; then rows+=("${k}"$'\t'"${KEPT[$k]}"); continue; fi
+        # $base is a literal prefix (a "*" or "[" in a title is text).
+        if [[ "$k" != "$base"\ \[*\] ]]; then rows+=("${k}"$'\t'"${KEPT[$k]}"); continue; fi
         IFS=$'\x1f' read -r ed ef ev <<< "${KEPT[$k]//$'\t'/$'\x1f'}"
         [[ -n "$ed" && ( -z "$date" || "$ed" < "$date" ) ]] && date="$ed"
         [[ -z "$feats" ]] && feats="$ef"

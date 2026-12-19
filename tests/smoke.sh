@@ -3245,6 +3245,21 @@ PODMAN
         )
         [[ "${CHECK_NOTE["check_listening_services"]}" == *" Jellyfin runs as root"* && "${CHECK_NOTE["check_listening_services"]}" != *"Plex runs as root"* ]] \
             && echo "media-root-note-only-for-root"
+        # A zone whose name the fix does not pass to firewall-cmd (it would
+        # skip it) is not offered: manual steps, said in the problem.
+        (
+            _listener_reach() { printf 'if\tbad zone\topen\t1\teth0\n'; }
+            _closable_in_zone() { printf '%s|8096/tcp\n' "$1"; }; _rejectable_in_zone() { return 0; }
+            _stale_port_entries() { printf 'bad zone|5000/tcp\nFedoraWorkstation|5001/tcp\n'; }
+            F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); F_FIX=(); CHECK_NOTE=(); _FEATURE_SEEN=()
+            check_listening_services
+            ozi=-1
+            for ozk in "${!F_TITLE[@]}"; do [[ "${F_TITLE[ozk]}" == "The firewall opens 2 port(s) that nothing uses" ]] && ozi=$ozk; done
+            [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
+               && "${F_DETAIL[0]}" == *"The fix leaves zone(s) 'bad zone' alone"* && "${F_AFFECT[0]}" == "media~|"* \
+               && $ozi -gt 0 && "${F_FIX[ozi]}" == *"5001/tcp"* && "${F_FIX[ozi]}" != *bad* && "${F_DETAIL[ozi]}" == *"close those ports by hand"* ]] \
+                && echo "odd-zone-name-left-to-manual"
+        )
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
         _proc_owner() { echo "$U"; }
         check_listening_services
@@ -3971,6 +3986,13 @@ DOCKER
         KEPT["$b0 [x]"]=$'2026-12-01\t\t'
         [[ "$b0" == *'a*' && "$b1" == *'a[b]' && -z "$r1" && "$(_kept_related 0)" == "cover"$'\t'"$b0 [x]" && -z "$(_kept_related 1)" ]] \
             && echo "expected-title-pattern-characters-literal"
+        # Saving the items of "a*" leaves the entry of the title "ab" as it is.
+        reset_findings; KEPT=()
+        F_SEV=(medium medium); F_CHECK=(check_t11 check_t11); F_TITLE=("a*" "ab"); F_STATE=(open open); F_KEYX=("y" "x")
+        printf '%s [x]\t2026-12-01\t\tmedium\n%s [y]\t2026-12-01\t\tmedium\n' "$(_kept_base 1)" "$(_kept_base 0)" > "$KS/expected"; kept_load
+        expected_items_save 0 $'y\nz' y z
+        sv1=$(grep -cF "$(_kept_base 1) [x]"$'\t' "$KS/expected"); sv0=$(grep -cF "$(_kept_base 0) [y,z]"$'\t' "$KS/expected")
+        [[ "$sv1" == 1 && "$sv0" == 1 && "$(wc -l < "$KS/expected")" == 2 ]] && echo "expected-save-title-pattern-literal"
         # C. Only a plain reject (or drop) rule closes a port.
         ( _fw_running() { return 0; }; _addr_iface() { echo eth0; }; _virtual_iface() { return 1; }; _fw_zone_of() { printf Z; }
           _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
@@ -3987,6 +4009,26 @@ DOCKER
         grep -q 'finding_keep_key "${what\[@\]}"' "$HERE/../checks/boot.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${h} mode ${m}"' "$HERE/../checks/accounts.sh" && n=$((n + 1))
         [[ $n -eq 7 && "$(printf 'x' | _content_hash)" == 2d711642b726b044 ]] && echo "expected-more-problems-keyed"
+        # Two of them run: marked Expected, the same items stay Expected; one
+        # more item (a changed mode, another autostart entry) counts again.
+        (
+            HP="$W/exp3-home"; rm -rf "$HP"; mkdir -p "$HP/alice/.config/autostart"
+            REGULAR_USERS=(alice); hm=757
+            _home_of() { printf '%s/%s' "$HP" "$1"; }
+            _user_cat() { cat -- "$2" 2>/dev/null || true; }
+            _mode() { printf '%s' "$hm"; }
+            printf '[Desktop Entry]\nExec=/tmp/a/run\n' > "$HP/alice/.config/autostart/a.desktop"
+            key_run() { reset_findings; CURRENT_CHECK="$1"; "$1"; CURRENT_CHECK=""; CHECK_STATUS=(["$1"]=fail); kept_load; kept_apply; }
+            : > "$KS/expected"; kept_load; kn=0
+            key_run check_home_permissions; expected_change add 0
+            key_run check_home_permissions; [[ "${F_STATE[0]}" == expected ]] && kn=$((kn + 1))
+            hm=775; key_run check_home_permissions; [[ "${F_STATE[0]}" == open ]] && kn=$((kn + 1))
+            key_run check_deep_autostart; [[ "${F_TITLE[0]}" == "Autostart entries run code from suspicious places" ]] && expected_change add 0
+            key_run check_deep_autostart; [[ "${F_STATE[0]}" == expected ]] && kn=$((kn + 1))
+            printf '[Desktop Entry]\nExec=/tmp/b/run\n' > "$HP/alice/.config/autostart/b.desktop"
+            key_run check_deep_autostart; [[ "${F_TITLE[0]}" == "Autostart entries run code from suspicious places" && "${F_STATE[0]}" == open ]] && kn=$((kn + 1))
+            [[ $kn -eq 4 ]] && echo "expected-more-problems-keyed-run"
+        )
         # The zone fix's ticks are remembered apart from the problem's items.
         reset_findings; : > "$KS/expected"; kept_load
         CURRENT_CHECK=check_firewall
@@ -4609,6 +4651,24 @@ DOCKER
            && "$(_fw_limited_accepts LZ2 8080 tcp)" == "10.0.0.9"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.9" port port="8080" protocol="tcp" accept' \
            && "$(_fw_limited_accepts LZ2 4000 tcp | sed -n 2p)" == "10.0.0.7"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.7" port port="4000" protocol="tcp" accept' ]] \
             && echo "limited-accepts-real-sources-this-port"
+        # An accept with a limit is copied with that limit (the log's own
+        # limit is not the accept's, and the log is not copied); one whose
+        # limit cannot be read is not copied, and the port gets manual steps.
+        _FW_ZONE_ALL["LZ4"]=$'LZ4 (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule family="ipv4" source address="10.0.0.9" port port="3000" protocol="tcp" log prefix="x" level="info" limit value="5/m" accept limit value="1/m" burst=3\n\trule source address="10.0.0.8" port port="3001" protocol="tcp" accept limit value="2/minute"\n\trule source address="10.0.0.7" port port="3002" protocol="tcp" accept limit value="1/d"\n\trule source address="10.0.0.6" port port="3003" protocol="tcp" accept limit value="1/w"'
+        [[ "$(_fw_limited_accepts LZ4 3000 tcp)" == "10.0.0.9"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.9" port port="3000" protocol="tcp" accept limit value="1/m" burst=3' \
+           && "$(_fw_limited_accepts LZ4 3001 tcp)" == "10.0.0.8"$'\t''rule priority="-2" source address="10.0.0.8" port port="3001" protocol="tcp" accept limit value="2/m"' ]] \
+            && _fw_limited_accepts LZ4 3001 tcp > /dev/null && _rejectable_in_zone LZ4 3001 tcp \
+            && ! _fw_limited_accepts LZ4 3002 tcp > /dev/null && [[ -z "$(_fw_limited_accepts LZ4 3002 tcp)" ]] \
+            && ! _rejectable_in_zone LZ4 3002 tcp && ! _rejectable_in_zone LZ4 3003 tcp \
+            && echo "limited-accept-limit-kept"
+        # A port element is read by its attributes, in any order; without a
+        # protocol it decides nothing (it is not about every port).
+        _fw_rule_hits 'rule source address="10.0.0.5" port protocol="tcp" port="3000" accept' 3000 tcp \
+            && ! _fw_rule_hits 'rule source address="10.0.0.5" port protocol="tcp" port="3000" accept' 3001 tcp \
+            && ! _fw_rule_hits 'rule source address="10.0.0.5" port port="3000" accept' 3000 tcp \
+            && ! _fw_rule_hits 'rule source address="10.0.0.5" port port="3000" accept' 4000 tcp \
+            && _fw_rule_hits 'rule source address="10.0.0.5" accept' 4000 tcp \
+            && echo "port-element-attributes-any-order"
         # Blocking 3000 keeps 10.0.0.9's access (its rule was for every
         # port): a copy for 3000 before the reject; the undo removes both.
         ui_checklist() { return 0; }
@@ -5417,6 +5477,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
          source-rebind-failure-fails-the-step source-session-move-checked rebind-zone-named-once few-sources-ipset-read few-sources-ipset-options-and-wrapped-entries ipset-read-once-per-run media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-fix-moves-and-undo-restores source-zone-moved-is-fixed source-zone-session-only-moved-for-session source-zone-existing-zone-restored-by-undo source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once source-zone-netmask-and-bare-mac source-zone-verdicts only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         limited-accept-limit-kept port-element-attributes-any-order odd-zone-name-left-to-manual expected-more-problems-keyed-run expected-save-title-pattern-literal \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
