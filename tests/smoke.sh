@@ -4634,6 +4634,9 @@ DOCKER
         _qml_ok() { return 0; }
         ui_app() { [[ "$1" == confirm ]] && printf '%s' "$2" > "$W/exp5-confirm.json"; [[ "$1" == choose ]] && printf '{"tags":["3389/tcp"]}'; [[ "$1" == confirm ]] && printf '{"choice":"skip"}'; return 0; }
         firewall-cmd() { return 1; }
+        # The fix checks each port again as the zone is now: both open, and
+        # blockable with a reject rule.
+        _fw_port_verdict() { echo open; }; _rejectable_in_zone() { return 0; }
         fix_close_ports "Z|3389/tcp|krdpserver (pid 1)|reject|3389/tcp /usr/bin/krdpserver" "Z|8765/tcp|python3 (pid 2)|reject|8765/tcp /usr/bin/python3" || true
         unset -f firewall-cmd
         python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["affects"]==[], d["affects"]; assert "8765" in d["commands"] and "3389" not in d["commands"]' "$W/exp5-confirm.json" \
