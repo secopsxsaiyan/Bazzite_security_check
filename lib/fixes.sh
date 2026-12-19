@@ -117,13 +117,60 @@ _chmod_by_hand() {
 # keep their own "before" copy and undo in the right order).
 _bk_path() { printf '%s/backups/%s/f%s%s' "$STATE_DIR" "$RUN_ID" "${CURRENT_FINDING:-0}" "$1"; }
 
-# _root_dir_check DIR — a shell test (for the lines below) that DIR is a
-# real folder only root can change: owned by root, not writable by group or
-# others (and not a link). Otherwise another account could swap the file in
-# it between the check and the copy.
+# _root_dir_check DIR — a shell test (for the lines below) that DIR and
+# every folder above it, up to /, is a real folder only root can change:
+# owned by root, not writable by group or others (a shared folder like /tmp,
+# sticky or not, does not count), and not a link. Otherwise another account
+# could swap the file in it, or the folder itself, between the check and
+# the copy.
 _root_dir_check() {
-    printf '{ _p=$(stat -c %s -- %s 2>/dev/null) && [ "${_p%%%% *}" = 0 ] && [ "${_p##* }" = directory ] && _p=${_p#* } && [ $(( 0${_p%%%% *} & 022 )) -eq 0 ]; }' \
-        "'%u %a %F'" "$(_q "$1")"
+    printf '%s' '{ _d='"$(_q "$1")"'; while :; do case "$_d" in /*) ;; *) break ;; esac; _p=$(stat -c '"'%u %a %F'"' -- "$_d" 2>/dev/null) && [ "${_p%% *}" = 0 ] && [ "${_p##* }" = directory ] && _p=${_p#* } && [ $(( 0${_p%% *} & 022 )) -eq 0 ] || break; if [ "$_d" = / ]; then _d=; break; fi; _d=$(dirname -- "$_d"); done; [ -z "$_d" ]; }'
+}
+
+# _ROOT_FILE_FN — shell functions for fix and undo scripts that rewrite a
+# configuration file as root (with _ROOT_CHMOD_FN's _root_only_above):
+# _root_file_ok FILE — FILE is not a link, and root alone can change every
+#   folder above it (otherwise the file could be swapped for a link to
+#   another file between a check and the write);
+# _root_replace TMP FILE — put TMP (written in FILE's folder) in FILE's
+#   place, with FILE's owner, mode and label; the file is replaced, never
+#   written through. Checked again right before: refused, TMP is deleted
+#   and FILE stays as it is;
+# _clam_db_ok DIR — files in DIR may be deleted as root: DIR is a real
+#   folder of root or clamupdate that group and others cannot write, and
+#   root alone can change every folder above it.
+readonly _ROOT_FILE_FN="${_ROOT_CHMOD_FN}"'
+_root_file_ok() {
+    [ ! -L "$1" ] || { echo "not changed: $1 (it is a link)" >&2; return 1; }
+    _root_only_above "$1"
+}
+_root_replace() {
+    _root_file_ok "$2" || { rm -f -- "$1"; return 1; }
+    if [ -e "$2" ]; then
+        { chown --reference="$2" -- "$1" && chmod --reference="$2" -- "$1"; } || { rm -f -- "$1"; return 1; }
+        chcon --reference="$2" -- "$1" 2>/dev/null || :
+    fi
+    mv -fT -- "$1" "$2"
+}
+_clam_db_ok() {
+    local s
+    s=$(stat -c "%U %a %F" -- "$1" 2>/dev/null) || s=""
+    case "$s" in
+        "root "*" directory"|"clamupdate "*" directory")
+            s="${s#* }"; s="0${s%% *}"
+            [ $(( s & 022 )) -eq 0 ] || s="" ;;
+        *) s="" ;;
+    esac
+    if [ -n "$s" ] && [ ! -L "$1" ] && _root_only_above "$1" 2>/dev/null; then return 0; fi
+    echo "not deleted: the lists'"'"' files in $1 (another account can change that folder; delete them by hand)" >&2
+    return 1
+}'
+
+# _with_root_file_fn SCRIPT — SCRIPT with _ROOT_FILE_FN's functions: the
+# lines first (the confirmation shows the start of a script), the
+# functions after them.
+_with_root_file_fn() {
+    printf 'changes() {\n%s\n}\n%s\nchanges' "$1" "$_ROOT_FILE_FN"
 }
 
 # _UNDO_TRAP — the first line of every undo step: a file restore refused
@@ -159,7 +206,8 @@ _backup_cmd() {
 
 # _restore_cmd FILE [OWNER] — shell lines that put FILE back as it was
 # before. With OWNER the file is written as that user (root never writes
-# into a folder the user controls). Without OWNER, neither the backup nor
+# into a folder the user controls); a write or delete that fails sets
+# _undo_fail too. Without OWNER, neither the backup nor
 # FILE is read or written through a symbolic link, nor written in a folder
 # another account can change (see _root_dir_check); the file is replaced,
 # never written through (cp --remove-destination). A refused restore says
@@ -169,7 +217,7 @@ _restore_cmd() {
     local f="$1" owner="${2:-}" b
     b=$(_bk_path "$f")
     if [[ -n "$owner" ]]; then
-        printf 'if [ -e %s ]; then runuser -u %s -- tee -- %s < %s > /dev/null; elif [ -e %s.absent ]; then runuser -u %s -- rm -f -- %s; fi\n' \
+        printf 'if [ -e %s ]; then runuser -u %s -- tee -- %s < %s > /dev/null || _undo_fail=1; elif [ -e %s.absent ]; then runuser -u %s -- rm -f -- %s || _undo_fail=1; fi\n' \
             "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")"
     else
         printf 'if [ -L %s ] || [ -L %s ]; then echo %s >&2; _undo_fail=1; elif ! %s; then echo %s >&2; _undo_fail=1; elif [ -e %s ]; then cp -aT --no-dereference --remove-destination -- %s %s || _undo_fail=1; elif [ -e %s.absent ]; then rm -f -- %s; fi\n' \
@@ -177,6 +225,15 @@ _restore_cmd() {
             "$(_root_dir_check "$(dirname -- "$f")")" "$(_q "$(dirname -- "$f") can be changed by another account (or is a link): ${f} not restored")" \
             "$(_q "$b")" "$(_q "$b")" "$(_q "$f")" "$(_q "$b")" "$(_q "$f")"
     fi
+}
+
+# _rollback_said WHAT — the shell line, after a rollback inside a fix
+# script (_restore_cmd lines), that says WHAT went wrong and whether the
+# file was put back: "restored" only when no restore was refused on the
+# way (_undo_fail empty), "NOT restored" otherwise.
+_rollback_said() {
+    printf 'if [ -z "${_undo_fail:-}" ]; then echo %s >&2; else echo %s >&2; fi;' \
+        "$(_q "${1}; restored")" "$(_q "${1}; NOT restored (see above): check the file by hand")"
 }
 
 # ====================== APPLY ======================

@@ -192,7 +192,7 @@ $(_backup_cmd "$file")
 sed -i '${edit}' -- $(_q "$file")
 if ! visudo -c >/dev/null 2>&1; then
     $(printf '%s' "$restore_cmd" | tr '\n' ';')
-    echo 'visudo rejected the change; restored' >&2
+    $(_rollback_said "visudo rejected the change")
     exit 1
 fi
 EOF

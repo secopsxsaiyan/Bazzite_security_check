@@ -302,8 +302,45 @@ All notable changes to this project are listed here. The format follows
   for example, "No firewall"; they now read the command's output whole.
 - The deep check takes `DatabaseDirectory` from `/etc/freshclam.conf` only
   when it is a real folder (not a link, no `..` in its path) owned by root or
-  `clamupdate`; otherwise ClamAV's default `/var/lib/clamav` is used, since
-  fixes delete files there as root.
+  `clamupdate`, that group and others cannot write, below folders that root
+  alone owns and can change (a shared folder such as `/tmp`, sticky or not,
+  does not count); otherwise ClamAV's default `/var/lib/clamav` is used, since
+  fixes delete files there as root. The extra-signature fixes check that
+  folder again right before they delete anything, and skip the deletion with
+  a message when it fails.
+- Backups and restores of root's files check every folder up to `/`, not only
+  the file's own: a folder of root's below one that others may write is
+  refused.
+- The ClamAV fixes and their undo steps (clamd's `scan.conf`, `NotifyClamd`,
+  the extra signatures, a failing extra source) no longer write a
+  configuration file in place: they refuse a link in its place or a folder
+  above it that another account can change, checked again when the undo
+  runs, and replace the file (keeping its owner, mode and label).
+- clamd's fix counts the virus definitions only when they are regular files,
+  not links.
+- The manual steps for ClamUI's helper check that the downloaded key is
+  ClamUI's (its fingerprint, and no other key) and that the signature is good
+  before they install anything, and stop otherwise.
+- Undoing ClamUI's helper quotes the package names it takes out; an older
+  helper copy is kept only when an undo step names that exact file.
+- A rollback inside a fix (visudo or sshd rejecting the change) says
+  "restored" only when the file was put back, and "NOT restored" otherwise;
+  an undo that cannot write back or delete a file in an account's home
+  fails.
+- When the firewall refuses to bind an address to its zone again (for this
+  session), the fix or undo says which one and ends with a failure.
+- An ipset bound to a wide zone counts as "a few devices" only when it holds
+  single addresses or MAC addresses (`hash:ip`, `hash:mac`); one with a
+  network, of another type, or that cannot be read is the wide problem.
+- A container's port is matched to a media server by the host ports that
+  container publishes (Jellyfin with `-p 9000:8096` serves 9000), not by the
+  server's usual ports, so another container on 8096 is not taken for it.
+- The firewall zone fix lists a media server in a container that is not
+  running now (stopped, or a Quadlet or restart-policy one not started yet)
+  unticked, with its ports, so it can be kept reachable by hand.
+- A problem that cannot be marked Expected (it has no list of items) but was
+  marked before says that the old mark no longer applies, instead of
+  dropping it silently.
 - The screen-reader name of a problem's card in the window is its title as
   plain text (tags removed, entities decoded).
 

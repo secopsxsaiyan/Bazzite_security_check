@@ -493,6 +493,17 @@ _fw_src_ip() {
     printf '%s/%s' "$a" "$((10#$p))"
 }
 
+# _fw_rebind_line ZONE SOURCE — the line that binds SOURCE to ZONE again for
+# this session only (after a reload): when firewalld refuses, it says which
+# source was not bound again and sets _undo_fail, so the step ends with a
+# failure (an undo step through _UNDO_TRAP, the fix through
+# _FW_REBIND_CHECK at its end) instead of passing over it.
+_fw_rebind_line() {
+    printf 'firewall-cmd --zone=%s --add-source=%s || { echo %s >&2; _undo_fail=1; }' "$1" "$(_q "$2")" \
+        "$(_q "Not bound again (for this session): ${2} to the zone '${1}'.")"
+}
+readonly _FW_REBIND_CHECK='if [ -n "${_undo_fail:-}" ]; then echo "Some addresses were not bound to their zone again (see above): bind them by hand, or restart the firewall." >&2; exit 1; fi'
+
 # fix_firewall_zone OLD_DEFAULT "BAD_ZONES" IFACE... — build a zone from what
 # is installed (the user ticks what to keep) and move the connections to it.
 fix_firewall_zone() {
@@ -529,6 +540,19 @@ fix_firewall_zone() {
         [[ -n "$mports" ]] || continue
         items+=("$mkey" "$(_media_name "$mkey") media server (ports ${mports// /, })" "$(_onoff "$USE_MEDIA")")
     done < <(_media_servers)
+    # A media server in a container that is not running now (stopped, or a
+    # Quadlet or restart-policy one not started yet) serves nothing now, so
+    # it is listed unticked: tick it to keep its ports (those it publishes,
+    # else the server's usual ones) reachable for when it runs.
+    local -A stopped_ports=()
+    local simg spub
+    while IFS=$'\t' read -r mkey simg spub; do
+        mports="${spub:-$(_fw_item_ports "$mkey")}"
+        [[ -n "$mports" ]] || continue
+        stopped_ports["stopped:${mkey}"]="$mports"
+        items+=("stopped:${mkey}" "$(_media_name "$mkey") media server in a container that is not running now (${simg}; ports ${mports// /, }) - tick it if other devices should reach it when it runs" off)
+        short["stopped:${mkey}"]="$(_media_name "$mkey") (container not running)"
+    done < <(_ctr_stopped_media)
 
     # What the current zone(s) let in on purpose - their own services and
     # narrow port ranges (Fedora's samba-client, a game server port you
@@ -538,7 +562,7 @@ fix_firewall_zone() {
     local -A done_ports=() have=([ssh]=1)
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         case "${items[$i]}" in steam) have[steam-streaming]=1 ;; *) have["${items[$i]}"]=1 ;; esac
-        for p in $(_fw_item_ports "${items[$i]}"); do done_ports["$p"]=1; done
+        for p in $(_fw_item_ports "${items[$i]}") ${stopped_ports[${items[$i]}]:-}; do done_ports["$p"]=1; done
     done
     for z in $zones_str; do
         _fw_zone_load "$z"
@@ -632,6 +656,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             jellyfin|plex|emby|navidrome|minidlna)
                 for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done ;;
             port:*) add+=("--add-port=${t#port:}") ;;
+            stopped:*) for p in ${stopped_ports[$t]:-}; do add+=("--add-port=${p}"); done ;;
             svc:*) add+=("--add-service=${t#svc:}") ;;
             *) if _fw_has_service "$t"; then add+=("--add-service=${t}"); fi ;;
         esac
@@ -682,7 +707,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         for fsrc in ${_FW_SRC[$AUDIT_ZONE]:-}; do
             [[ " ${own_perm//$'\n'/ } " == *" ${fsrc} "* ]] && continue
             own_rt+=("$fsrc")
-            own_back+="firewall-cmd --zone=${AUDIT_ZONE} --add-source=$(_q "$fsrc") || true"$'\n'
+            own_back+="$(_fw_rebind_line "$AUDIT_ZONE" "$fsrc")"$'\n'
         done
     fi
     for z2 in $zones_str; do
@@ -713,7 +738,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             # Taken off the new zone first (firewalld binds an address to one
             # zone only), whatever the reload before it left there.
             rt_back+="firewall-cmd --zone=${AUDIT_ZONE} --remove-source=$(_q "$fsrc") || true"$'\n'
-            rt_back+="firewall-cmd --zone=$(_q "$z2") --add-source=$(_q "$fsrc") || true"$'\n'
+            rt_back+="$(_fw_rebind_line "$(_q "$z2")" "$fsrc")"$'\n'
         done
     done
     script+="firewall-cmd --reload"$'\n'"${own_back}${rt_move}"
@@ -778,6 +803,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     if [[ ${#extras[@]} -gt 0 ]]; then
         CHANGE_WARN+=("not carried over|The new zone only has the services and ports you ticked. These settings of the old zone are not copied: $(_join '; ' "${extras[@]}"). Add them to the zone '${AUDIT_ZONE}' in the Firewall app (firewall-config) if you still need them.")
     fi
+    [[ -n "$own_back" ]] && script+="${_FW_REBIND_CHECK}"$'\n'
     apply_change "${script%$'\n'}" "$undo" \
         "You can change the allowed services later in the Firewall app (firewall-config) under the zone '${AUDIT_ZONE}', or undo this with --undo."
 }
@@ -875,9 +901,12 @@ _media_found_ports() {
 # for rootlessport) names one (libpod-ID.scope, libpod-conmon-ID.scope,
 # docker-ID.scope); a forwarder of another container is not the server's.
 # Without an ID it is the server's only when exactly one media container
-# found here serves that port.
+# found here serves that port. A container serves the host ports it
+# publishes (its "cport:" in _media_servers: "-p 9000:8096" serves 9000,
+# not 8096); only when the engine did not list them, the server's usual
+# ports count instead.
 _ctr_media_for_port() {
-    local key why how h cx id p line path ppid="" n=0 one=""
+    local key why how h g cx cpub id p line path ppid="" n=0 one=""
     local re='(libpod-conmon-|libpod-|docker-)([0-9a-f]{12,64})\.scope(/|$)'
     local -a ids=()
     if [[ "${3:-}" =~ ^[0-9]+$ ]]; then
@@ -892,10 +921,15 @@ _ctr_media_for_port() {
     fi
     while IFS=$'\t' read -r key why how; do
         [[ -n "$key" && " $how " == *" ctr "* ]] || continue
-        _ports_cover "$(_media_ports "$key" | tr '\n' ' ')" "$1" "$2" || continue
         for h in $how; do
             [[ "$h" =~ ^cid:([0-9a-f]{12,64})$ ]] || continue
-            cx="${BASH_REMATCH[1]}"
+            cx="${BASH_REMATCH[1]}"; cpub=""
+            for g in $how; do [[ "$g" == "cport:${cx}:"* ]] && cpub="${g#"cport:${cx}:"}"; done
+            if [[ -n "$cpub" ]]; then
+                [[ "$cpub" != - ]] && _ports_cover "${cpub//,/ }" "$1" "$2" || continue
+            else
+                _ports_cover "$(_media_ports "$key" | tr '\n' ' ')" "$1" "$2" || continue
+            fi
             for id in "${ids[@]}"; do
                 [[ "$id" == "$cx"* || "$cx" == "$id"* ]] && { echo "$key"; return 0; }
             done
@@ -1118,20 +1152,43 @@ _narrow_sources() {
 }
 
 # _few_sources SOURCE... — every SOURCE is one device: a single address
-# (IPv4 /32, IPv6 /128, or no prefix), a MAC address or an ipset. Stricter
-# than _narrow_sources: a zone bound to a network, even a /24 (every device
-# on a home LAN, the PC's own connected subnet included), is not "a few
-# devices".
+# (IPv4 /32, IPv6 /128, or no prefix), a MAC address or an ipset of such
+# (_fw_ipset_few). Stricter than _narrow_sources: a zone bound to a
+# network, even a /24 (every device on a home LAN, the PC's own connected
+# subnet included), is not "a few devices".
 _few_sources() {
     local s cidr
     [[ $# -gt 0 ]] || return 1
     for s in "$@"; do
         case "$s" in
-            mac:*|ipset:*) continue ;;
+            mac:*) continue ;;
+            ipset:*) _fw_ipset_few "${s#ipset:}" || return 1; continue ;;
             not:*|destination|IPv4|IPv6) return 1 ;;
         esac
         _fw_src_mac "$s" && continue
         cidr=$(_fw_src_ip "$s") || return 1
+        [[ "$cidr" == */32 && "$cidr" != *:* ]] || [[ "$cidr" == */128 && "$cidr" == *:* ]] || return 1
+    done
+    return 0
+}
+
+# _fw_ipset_few NAME — the ipset NAME (as saved) holds single devices only:
+# its type is hash:ip or hash:mac, and every entry is one address (no
+# prefix, or /32 or /128) or one MAC address. Any other type (hash:net, a
+# range, ...), an entry that is a network, or an ipset that cannot be read
+# is not.
+_fw_ipset_few() {
+    local info type e cidr
+    info=$(firewall-cmd --permanent --info-ipset="$1" 2>/dev/null) || return 1
+    type=$(sed -n 's/^[[:space:]]*type:[[:space:]]*//p' <<< "$info" | head -n 1)
+    type="${type%"${type##*[![:space:]]}"}"
+    [[ "$type" == hash:ip || "$type" == hash:mac ]] || return 1
+    for e in $(sed -n 's/^[[:space:]]*entries:[[:space:]]*//p' <<< "$info"); do
+        if [[ "$type" == hash:mac ]]; then
+            _fw_src_mac "$e" || return 1
+            continue
+        fi
+        cidr=$(_fw_src_ip "$e") || return 1
         [[ "$cidr" == */32 && "$cidr" != *:* ]] || [[ "$cidr" == */128 && "$cidr" == *:* ]] || return 1
     done
     return 0
@@ -2199,13 +2256,13 @@ fix_ssh_dropin() {
     done
     local restore
     restore="$(_restore_cmd "$_SSH_DROPIN" | tr '\n' ';')"
-    script+="sshd -t || { ${restore} echo 'sshd -t rejected the change; restored' >&2; exit 1; }"$'\n'
+    script+="sshd -t || { ${restore} $(_rollback_said "sshd -t rejected the change") exit 1; }"$'\n'
     # An earlier file in sshd_config.d can set the same directive first, and
     # then this drop-in changes nothing: check what sshd will really use.
     script+="eff=\$(sshd -T 2>/dev/null) || eff=''"$'\n'
-    script+="[ -n \"\$eff\" ] || { ${restore} echo 'could not read the effective SSH configuration (sshd -T failed); restored' >&2; exit 1; }"$'\n'
+    script+="[ -n \"\$eff\" ] || { ${restore} $(_rollback_said "could not read the effective SSH configuration (sshd -T failed)") exit 1; }"$'\n'
     for line in "$@"; do
-        script+="grep -qixF -- '${line,,}' <<< \"\$eff\" || { ${restore} echo 'another file in /etc/ssh/sshd_config.d sets ${line%% *} first; restored' >&2; exit 1; }"$'\n'
+        script+="grep -qixF -- '${line,,}' <<< \"\$eff\" || { ${restore} $(_rollback_said "another file in /etc/ssh/sshd_config.d sets ${line%% *} first") exit 1; }"$'\n'
     done
     script+="systemctl try-reload-or-restart sshd.service"
     apply_change "$script" "$(_restore_cmd "$_SSH_DROPIN")

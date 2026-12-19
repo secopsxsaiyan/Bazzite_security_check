@@ -31,19 +31,39 @@ _flatpak_installed() {
 # socket or service is on): asking creates that storage. The names come
 # from the user's own store and end up in root's dialogs and reports: only
 # A-Z a-z 0-9 . _ / : @ - are kept (anything else becomes "_"), and at
-# most 120 characters. Each line is "IMAGE<TAB>ID", the container's ID
-# (12 to 64 hex digits) left out when the engine did not give one.
+# most 120 characters. Each line is "IMAGE<TAB>ID<TAB>PORTS", the
+# container's ID (12 to 64 hex digits) left out when the engine did not
+# give one; PORTS (only with an ID, when the engine listed them) the host
+# ports it publishes, as "9000/tcp 7359/udp" ("-" for none), whatever
+# port they lead to inside it. With -a, stopped containers too.
 _ctr_images() {
-    local f='{{.Image}} {{.ID}}'
+    local f='{{.Image}} {{.ID}} @@{{.Ports}}'
+    local -a all=()
+    [[ "${1:-}" == -a ]] && all=(-a)
     {
-        _have docker && _unit_active docker.service && timeout 10 docker ps --format "$f" 2>/dev/null
+        _have docker && _unit_active docker.service && timeout 10 docker ps "${all[@]}" --format "$f" 2>/dev/null
         if _have podman; then
             if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
-                timeout 10 podman ps --format "$f" 2>/dev/null
+                timeout 10 podman ps "${all[@]}" --format "$f" 2>/dev/null
             fi
-            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps --format "$f" 2>/dev/null
+            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps "${all[@]}" --format "$f" 2>/dev/null
         fi
     } | LC_ALL=C awk '{
+            # The published ports ("0.0.0.0:9000->8096/tcp, [::]:9000->8096/tcp")
+            # come after " @@": their host side only, as PORT/PROTO.
+            ports = ""; has = 0; k = index($0, " @@")
+            if (k > 0) {
+                has = 1; raw = substr($0, k + 3); $0 = substr($0, 1, k - 1)
+                n = split(raw, it, ",")
+                for (j = 1; j <= n; j++) {
+                    e = it[j]; gsub(/[ \t]/, "", e)
+                    if (e !~ /->/) continue
+                    h = e; sub(/->.*/, "", h); sub(/.*:/, "", h)
+                    pr = e; sub(/.*\//, "", pr)
+                    if (h !~ /^[0-9]+(-[0-9]+)?$/ || pr !~ /^(tcp|udp|sctp)$/) continue
+                    if (index(" " ports " ", " " h "/" pr " ") == 0) ports = ports (ports == "" ? "" : " ") h "/" pr
+                }
+            }
             # The trailing hex ID is split off before the name is cleaned
             # (cleaning would not change it, but the name must not take it
             # with it), and an image name has no spaces: the last field
@@ -51,8 +71,43 @@ _ctr_images() {
             id = ""
             if (NF > 1 && $NF ~ /^[0-9a-f]+$/ && length($NF) >= 12 && length($NF) <= 64) { id = $NF; sub(/[ \t]+[^ \t]+[ \t]*$/, "") }
             gsub(/[^A-Za-z0-9._\/:@-]/, "_")
-            print substr($0, 1, 120) (id == "" ? "" : "\t" id)
+            print substr($0, 1, 120) (id == "" ? "" : "\t" id (has ? "\t" (ports == "" ? "-" : ports) : ""))
         }' | LC_ALL=C sort -u || true
+}
+
+# _img_media_key IMAGE — "KEY<TAB>Name" of the media server IMAGE is made
+# from (see _img_named); status 1 for any other image.
+_img_media_key() {
+    if   _img_named "$1" jellyfin;        then printf 'jellyfin\tJellyfin\n'
+    elif _img_named "$1" pms-docker plex; then printf 'plex\tPlex\n'
+    elif _img_named "$1" embyserver emby; then printf 'emby\tEmby\n'
+    elif _img_named "$1" navidrome;       then printf 'navidrome\tNavidrome\n'
+    elif _img_named "$1" minidlna;        then printf 'minidlna\tMiniDLNA\n'
+    else return 1
+    fi
+}
+
+# _ctr_stopped_media — the media servers that are in a container that is
+# not running now (stopped, or not started yet: a Quadlet or restart-policy
+# container) and not found running here in another way (_media_servers),
+# one per line as "KEY<TAB>IMAGE<TAB>PORTS" (the host ports it publishes
+# when the engine lists them, as in _ctr_images; else empty). Such a
+# container serves nothing now, so
+# its ports are not opened by themselves; the firewall zone fix lists them
+# unticked, so they can be kept reachable by hand.
+_ctr_stopped_media() {
+    local img cid rest key name
+    local -A run=() seen=()
+    while IFS=$'\t' read -r img cid rest; do [[ -n "$cid" ]] && run["$cid"]=1; done < <(_ctr_images)
+    while IFS=$'\t' read -r key rest; do [[ -n "$key" ]] && seen["$key"]=1; done < <(_media_servers)
+    while IFS=$'\t' read -r img cid rest; do
+        [[ "$cid" =~ ^[0-9a-f]{12,64}$ && -z "${run[$cid]:-}" ]] || continue
+        IFS=$'\t' read -r key name < <(_img_media_key "$img") || continue
+        [[ -n "$key" && -z "${seen[$key]:-}" ]] || continue
+        seen["$key"]=1
+        [[ "$rest" =~ ^[0-9a-z/\ -]+$ && "$rest" != - ]] || rest=""
+        printf '%s\t%s\t%s\n' "$key" "$img" "$rest"
+    done < <(_ctr_images -a)
 }
 
 # _user_podman_used — the desktop user has used Podman: their container
@@ -82,7 +137,8 @@ _img_named() {
 # HOW how it was found, space-separated: "unit:NAME.service" for a system
 # service, "uunit:NAME.service" for one of the desktop user's,
 # "flatpak:APP", "ctr" for a running container made from the server's
-# image, with "cid:ID" for each such container's ID). A container counts
+# image, with "cid:ID" for each such container's ID and "cport:ID:PORTS"
+# for the host ports it publishes, when known). A container counts
 # only with its ID: without one nothing could be matched to it, so it is
 # not found (and none of its ports is opened). Looked up once per run: a
 # service (running or set to start), a Flatpak, or a running container.
@@ -92,7 +148,7 @@ _media_servers() {
     if [[ "$_MEDIA_LOOKED" -eq 0 ]]; then
         local -A why=() how=()
         local -a order=()
-        local out="" e key unit name app img cid w h
+        local out="" e key unit name app img cid cports w h
         for e in jellyfin:jellyfin:Jellyfin plex:plexmediaserver:Plex emby:emby-server:Emby \
                  navidrome:navidrome:Navidrome minidlna:minidlna:MiniDLNA; do
             IFS=: read -r key unit name <<< "$e"
@@ -114,21 +170,19 @@ _media_servers() {
             [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} is installed (Flatpak)"; }
             how["$key"]+="${how["$key"]:+ }flatpak:${app}"
         done
-        while IFS=$'\t' read -r img cid; do
+        while IFS=$'\t' read -r img cid cports; do
             [[ -n "$img" ]] || continue
-            key=""
-            if   _img_named "$img" jellyfin;          then key=jellyfin; name=Jellyfin
-            elif _img_named "$img" pms-docker plex;   then key=plex; name=Plex
-            elif _img_named "$img" embyserver emby;   then key=emby; name=Emby
-            elif _img_named "$img" navidrome;         then key=navidrome; name=Navidrome
-            elif _img_named "$img" minidlna;          then key=minidlna; name=MiniDLNA
-            fi
+            key=""; name=""
+            IFS=$'\t' read -r key name < <(_img_media_key "$img") || true
             # Its processes are matched only by the container's ID: a
             # container without one is not taken for the server.
             [[ -n "$key" && "$cid" =~ ^[0-9a-f]{12,64}$ ]] || continue
             [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} runs in a container (${img//[[:cntrl:]]/ })"; }
             [[ " ${how["$key"]:-} " == *" ctr "* ]] || how["$key"]+="${how["$key"]:+ }ctr"
             how["$key"]+=" cid:${cid}"
+            # The host ports it publishes, when the engine listed them
+            # ("cport:ID:9000/tcp,7359/udp"; "-" for none).
+            [[ "$cports" =~ ^(-|[0-9a-z/ -]+)$ ]] && how["$key"]+=" cport:${cid}:${cports// /,}"
         done < <(_ctr_images)
         for key in "${order[@]}"; do out+="${key}"$'\t'"${why[$key]}"$'\t'"${how[$key]:-}"$'\n'; done
         _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1

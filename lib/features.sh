@@ -864,7 +864,10 @@ kept_apply() {
     for i in "${!F_SEV[@]}"; do
         F_EXP_NOTE[i]=""
         [[ "${F_STATE[$i]}" =~ ^(open|skipped|failed)$ && "${F_SEV[$i]}" != "info" && "${F_VERIFY[$i]:-}" != "gone" ]] || continue
-        [[ -z "${F_NOEXP[$i]:-}" ]] || continue
+        if [[ -n "${F_NOEXP[$i]:-}" ]]; then
+            _kept_any_entry "$i" && F_EXP_NOTE[i]="$_KEPT_NOEXP_NOTE"
+            continue
+        fi
         if _kept_match "$i" >/dev/null; then
             IFS=$'\t' read -r v d p f <<< "$(_kept_view "$i")"
             F_EXP_PREV[i]="${F_STATE[$i]}"
@@ -883,6 +886,21 @@ kept_apply() {
     _kept_recount
 }
 
+# Said on a problem that cannot be Expected (finding_no_expected) when an
+# entry marks it Expected: made before, it no longer counts.
+readonly _KEPT_NOEXP_NOTE="Marked Expected before, which no longer applies: this problem cannot be Expected, because it has no list of files (or other items) to tell one occurrence from the next."
+
+# _kept_any_entry I — an entry names finding I's problem (with or without
+# items, under its key now or the old all-"#" one).
+_kept_any_entry() {
+    [[ ${#KEPT[@]} -gt 0 ]] || return 1
+    local base leg k
+    base=$(_kept_base "$1"); leg="${F_CHECK[$1]}"$'\t'"$(_finding_key_legacy "${F_TITLE[$1]}")"
+    [[ -n "${KEPT[$base]+x}" || -n "${KEPT[$leg]+x}" ]] && return 0
+    for k in "${!KEPT[@]}"; do [[ "$k" == "$base"\ \[*\] ]] && return 0; done
+    return 1
+}
+
 # _kept_itemless_old I — finding I lists items, and an entry of an earlier
 # version names the problem without items (under its key now or the old
 # all-"#" one): it was marked Expected before its items were listed. Prints
@@ -897,12 +915,23 @@ _kept_itemless_old() {
     fi
 }
 
+# The fix functions that show a list where items are ticked as Expected
+# (they call expected_pick). A fix that starts to call it is added here
+# (the smoke test compares this list with the sources).
+readonly -a _ITEM_LIST_FIXES=(
+    fix_close_ports fix_firewall_zone fix_containers_localhost fix_flatpak_restrict
+    fix_kargs_delete fix_sysctl fix_layered_remove fix_chmod_files
+    fix_remove_world_write fix_strip_suid
+)
+
 # _fix_lists_items I — finding I's fix shows a list where items are ticked
-# as Expected (its function calls expected_pick).
+# as Expected (its function is one of _ITEM_LIST_FIXES).
 _fix_lists_items() {
-    local fn="${F_FIX[$1]:-}"
+    local fn="${F_FIX[$1]:-}" x
     fn="${fn%% *}"
-    [[ -n "$fn" ]] && grep -q 'expected_pick ' < <(declare -f "$fn" 2>/dev/null)
+    [[ -n "$fn" ]] || return 1
+    for x in "${_ITEM_LIST_FIXES[@]}"; do [[ "$x" == "$fn" ]] && return 0; done
+    return 1
 }
 
 # _kept_unapply — every Expected finding back to the state it had.
