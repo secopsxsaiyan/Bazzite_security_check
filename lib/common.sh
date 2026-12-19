@@ -143,8 +143,10 @@ out(r)' "$1"
 #   F_VERIFY         for applied fixes: verified | still | reboot | unchecked
 #   F_RECHECK        what the check found when it ran again after the fix
 #   F_NOEXP          1: it cannot be marked Expected (finding_no_expected)
+#   F_FIXNOTE        what an applied fix left to do by hand (its _fix_note),
+#                    shown with the finding's state in the report
 declare -ga F_SEV=() F_CHECK=() F_TITLE=() F_DETAIL=() F_MANUAL=() F_FIX=() F_STATE=()
-declare -ga F_NOW=() F_AFTER=() F_WARN=() F_VERIFY=() F_RECHECK=() F_NOEXP=()
+declare -ga F_NOW=() F_AFTER=() F_WARN=() F_VERIFY=() F_RECHECK=() F_NOEXP=() F_FIXNOTE=()
 declare -gA CHECK_STATUS=() CHECK_FAILED=() CHECK_ERRORS=()
 declare -gA CHECK_SKIPPED=() CHECK_NA=() CHECK_NOTE=()
 CURRENT_CHECK=""
@@ -195,6 +197,7 @@ finding() {
     F_MANUAL+=("$manual")
     F_FIX+=("$fix")
     F_STATE+=("open")
+    F_FIXNOTE[${#F_SEV[@]} - 1]=""
     F_NOW+=(""); F_AFTER+=(""); F_WARN+=(""); F_VERIFY+=(""); F_RECHECK+=(""); F_AFFECT+=(""); F_KEYX+=(""); F_NOEXP+=("")
     [[ "$sev" != "info" ]] && CHECK_FAILED["$id"]=1
     record_finding "$id" "$title" "$sev" "$detail"

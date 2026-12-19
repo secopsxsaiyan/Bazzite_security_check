@@ -285,7 +285,7 @@ Item {
                                         onActiveFocusChanged: if (activeFocus && visualFocus) page.reveal(this)
                                         text: qsTr("How to fix it yourself")
                                         // One such button per finding: which one it is.
-                                        Accessible.name: Util.fill(qsTr("How to fix it yourself: %1"), [card.f.title || ""])
+                                        Accessible.name: Util.fill(qsTr("How to fix it yourself: %1"), [Util.plain(card.f.title || "")])
                                         icon.name: card.manualOpen ? "go-down" : "go-next"
                                         // The steps open below the button: bring them into view.
                                         onClicked: { card.manualOpen = !card.manualOpen; steps.justOpened = card.manualOpen }

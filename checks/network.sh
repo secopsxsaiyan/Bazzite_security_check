@@ -702,7 +702,9 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             *) if _fw_has_service "$t"; then add+=("--add-service=${t}"); fi ;;
         esac
         # A port ticked twice (a media server's usual port, and the same
-        # port's own row) is added once.
+        # port's own row) is added once. Only the same entry counts: ranges
+        # that overlap but differ ("8000-8100/tcp" and "8080/tcp") are both
+        # added, which firewalld accepts.
         if (( ${#add[@]} > n_add )); then
             add_new=("${add[@]:n_add}")
             add=("${add[@]:0:n_add}")
@@ -1402,13 +1404,13 @@ _fw_port_entry() {
 # PORT/PROTO in (from some or all sources). A rule that names no port,
 # service or protocol accepts every port; it counts as covering.
 _fw_rich_accepts() {
-    local z="$1" port="$2" proto="$3" rule bare
+    local z="$1" port="$2" proto="$3" rule
     while IFS= read -r rule; do
         # The action word, read outside quoted values (a log prefix may say
         # "accept").
-        bare=$(sed -E 's/"[^"]*"/""/g' <<< "$rule")
-        [[ " $bare " =~ \ accept(\ |$) ]] || continue
-        _fw_rule_hits "$rule" "$port" "$proto" "$bare" && return 0
+        _fw_rule_split "$rule"
+        [[ " $_FR_BARE " =~ \ accept(\ |$) ]] || continue
+        _fw_split_hits "$port" "$proto" && return 0
     done < <(awk '
         { line = $0; sub(/^[ \t]+/, "", line) }
         /^\t/ { if (in_rich && line != "") print line; next }
@@ -1441,24 +1443,116 @@ _fw_zone_allows() {
     return 1
 }
 
-# _fw_rule_hits RULE PORT PROTO [BARE] — the rich rule is about PORT/PROTO:
+# _fw_rule_split RULE — split a rich rule into words (_FR_TOK): a word
+# outside quotes as it is ("source", "NOT", "accept"), an attribute as
+# NAME=VALUE with its quotes taken off (a backslash in a quoted value keeps
+# the next character), a quoted value with no name as "=VALUE". _FR_BARE is
+# the rule with every value emptied (NAME=""), so a word inside a quoted
+# value (a log prefix may say "source address=...", "reject" or
+# "destination") is never read as an element or an action.
+_FR_TOK=(); _FR_BARE=""
+_fw_rule_split() {
+    local s="$1 " c key="" val="" word="" i inq=0 esc=0 attr=0
+    _FR_TOK=(); _FR_BARE=""
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        if (( inq )); then
+            if (( esc )); then val+="$c"; esc=0
+            elif [[ "$c" == "\\" ]]; then esc=1
+            elif [[ "$c" == '"' ]]; then inq=0
+            else val+="$c"; fi
+        elif [[ "$c" == '"' ]]; then
+            inq=1
+            (( attr )) || { attr=1; key="$word"; word=""; }
+        elif [[ "$c" == [[:space:]] ]]; then
+            if (( attr )); then _FR_TOK+=("${key}=${val}"); _FR_BARE+="${key}=\"\" "
+            elif [[ -n "$word" ]]; then _FR_TOK+=("$word"); _FR_BARE+="${word} "; fi
+            key=""; val=""; word=""; attr=0
+        elif (( attr )); then val+="$c"
+        elif [[ "$c" == "=" ]]; then attr=1; key="$word"; word=""
+        else word+="$c"; fi
+    done
+    # A quote left open takes the rest of the rule as its value.
+    if (( attr )); then _FR_TOK+=("${key}=${val}"); _FR_BARE+="${key}=\"\""; fi
+    _FR_BARE="${_FR_BARE% }"
+}
+
+# _fw_elem NAME — find element NAME (a word outside quotes, so not one
+# inside a log prefix) in the rule _fw_rule_split last split: sets _FE_NOT
+# (1 when "NOT" follows it) and _FE_ATTR, the NAME=VALUE attributes after
+# it. Status 1 when the rule has no such element.
+_FE_NOT=0; _FE_ATTR=()
+_fw_elem() {
+    local i j n=${#_FR_TOK[@]}
+    _FE_NOT=0; _FE_ATTR=()
+    for (( i = 0; i < n; i++ )); do
+        [[ "${_FR_TOK[i]}" == "$1" ]] || continue
+        j=$((i + 1))
+        if [[ "${_FR_TOK[j]:-}" =~ ^[Nn][Oo][Tt]$ ]]; then _FE_NOT=1; j=$((j + 1)); fi
+        while (( j < n )) && [[ "${_FR_TOK[j]}" == ?*=* ]]; do
+            _FE_ATTR+=("${_FR_TOK[j]}"); j=$((j + 1))
+        done
+        return 0
+    done
+    return 1
+}
+
+# _fw_attr NAME — the value of attribute NAME of the element _fw_elem
+# found, in _FA_VAL; status 1 when it has none.
+_FA_VAL=""
+_fw_attr() {
+    local a
+    _FA_VAL=""
+    for a in "${_FE_ATTR[@]}"; do
+        [[ "${a%%=*}" == "$1" ]] || continue
+        _FA_VAL="${a#*=}"; return 0
+    done
+    return 1
+}
+
+# _fw_rule_family — the family="ipv4" or "ipv6" of the rule _fw_rule_split
+# last split ("ipv4", "ipv6"), in _FA_VAL; status 1 when it has none.
+_fw_rule_family() {
+    local t
+    _FA_VAL=""
+    for t in "${_FR_TOK[@]}"; do
+        [[ "$t" =~ ^family=(ipv[46])$ ]] || continue
+        _FA_VAL="${BASH_REMATCH[1]}"; return 0
+    done
+    return 1
+}
+
+# _fw_rule_hits RULE PORT PROTO — the rich rule is about PORT/PROTO:
 # it names it (port, or a service that has it), its protocol, or no port,
 # service or protocol at all (then it is about every port). The element is
-# read outside quoted values (BARE, the rule with them emptied: a log
-# prefix may name one), and "source-port" or "forward-port" is not "port".
+# read outside quoted values (a log prefix may name one), and "source-port"
+# or "forward-port" is not "port".
 _fw_rule_hits() {
-    local r="$1" port="$2" proto="$3" bare="${4:-}"
-    [[ -n "$bare" ]] || bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
-    bare=" ${bare} "
+    _fw_rule_split "$1"
+    _fw_split_hits "$2" "$3"
+}
+
+# _fw_split_hits PORT PROTO — _fw_rule_hits for the rule _fw_rule_split
+# last split.
+_fw_split_hits() {
+    local port="$1" proto="$2" bare=" ${_FR_BARE} " p
     if [[ "$bare" == *' port port="" protocol=""'* ]]; then
-        [[ " $r" =~ \ port\ port=\"([0-9]+(-[0-9]+)?)\"\ protocol=\"([a-z]+)\" ]] || return 1
-        _ports_cover "${BASH_REMATCH[1]}/${BASH_REMATCH[3]}" "$port" "$proto"
+        _fw_elem port || return 1
+        _fw_attr port || return 1
+        [[ "$_FA_VAL" =~ ^[0-9]+(-[0-9]+)?$ ]] || return 1
+        p="$_FA_VAL"
+        _fw_attr protocol || return 1
+        [[ "$_FA_VAL" =~ ^[a-z]+$ ]] || return 1
+        _ports_cover "${p}/${_FA_VAL}" "$port" "$proto"
     elif [[ "$bare" == *' service name=""'* ]]; then
-        [[ " $r" =~ \ service\ name=\"([A-Za-z0-9_.-]+)\" ]] || return 1
-        _ports_cover "$(_fw_service_ports "${BASH_REMATCH[1]}")" "$port" "$proto"
+        _fw_elem service || return 1
+        _fw_attr name || return 1
+        [[ "$_FA_VAL" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+        _ports_cover "$(_fw_service_ports "$_FA_VAL")" "$port" "$proto"
     elif [[ "$bare" == *' protocol value=""'* ]]; then
-        [[ " $r" =~ \ protocol\ value=\"([a-z]+)\" ]] || return 1
-        [[ "${BASH_REMATCH[1]}" == "$proto" ]]
+        _fw_elem protocol || return 1
+        _fw_attr value || return 1
+        [[ "$_FA_VAL" == "$proto" ]]
     elif [[ "$bare" =~ \ (icmp-block|icmp-type|masquerade|forward-port|source-port|tcp-mss-clamp)[\ =] ]]; then
         return 1
     else
@@ -1502,28 +1596,34 @@ _fw_who_everyone() {
 }
 
 _fw_rule_eval() {
-    local r="$1" bare inv kind plen a
+    local bare k kind="" plen a
     _FV_ACT=""; _FV_WHO=""
-    bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
-    _fw_rule_hits "$r" "$2" "$3" "$bare" || return 1
-    [[ " $bare " =~ \ (accept|reject|drop)(\ |$) ]] || return 1
+    _fw_rule_split "$1"
+    _fw_split_hits "$2" "$3" || return 1
+    bare=" ${_FR_BARE} "
+    [[ "$bare" =~ \ (accept|reject|drop)(\ |$) ]] || return 1
     _FV_ACT="${BASH_REMATCH[1]}"
-    # firewalld writes an inverted source as "source NOT address=...".
-    if [[ "$r" =~ source\ ([Nn][Oo][Tt]\ )?(address|ipset|mac)=\"([^\"]*)\" ]]; then
-        case "${BASH_REMATCH[2]}" in address) _FV_WHO="${BASH_REMATCH[3]}" ;; *) _FV_WHO="${BASH_REMATCH[2]}:${BASH_REMATCH[3]}" ;; esac
-        inv="${BASH_REMATCH[1]}"; kind="${BASH_REMATCH[2]}"
+    # The source, destination and family are elements outside quoted values
+    # (a log prefix may say "source address=..."); the value is the one of
+    # that element. firewalld writes an inverted source as
+    # "source NOT address=...".
+    if _fw_elem source; then
+        for k in address ipset mac; do _fw_attr "$k" && { kind="$k"; break; }; done
+    fi
+    if [[ -n "$kind" ]]; then
+        case "$kind" in address) _FV_WHO="$_FA_VAL" ;; *) _FV_WHO="${kind}:${_FA_VAL}" ;; esac
         if [[ "$kind" == address && "$_FV_WHO" =~ ^([^/]+)/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             a="${BASH_REMATCH[1]}"
             plen=$(_fw_mask_prefix "${BASH_REMATCH[2]}") && _FV_WHO="${a}/${plen}"
         fi
-        if [[ -n "$inv" ]]; then _FV_WHO="not:${_FV_WHO}"
+        if (( _FE_NOT )); then _FV_WHO="not:${_FV_WHO}"
         # A /0 network ("0.0.0.0/0", "0/0", "::/0") is every address of its
         # family: not a limited source.
         elif [[ "$kind" == address && "$_FV_WHO" =~ /0+$ ]]; then
             if [[ "$_FV_WHO" == *:* ]]; then _FV_WHO="IPv6"; else _FV_WHO="IPv4"; fi
         fi
-    elif [[ "$bare" == *" destination "* ]]; then _FV_WHO="destination"
-    elif [[ "$r" =~ family=\"ipv([46])\" ]]; then _FV_WHO="IPv${BASH_REMATCH[1]}"
+    elif _fw_elem destination; then _FV_WHO="destination"
+    elif _fw_rule_family; then _FV_WHO="IPv${_FA_VAL#ipv}"
     fi
     _FV_WHO="${_FV_WHO//[^A-Za-z0-9.:\/_-]/}"
     [[ -z "$_FV_WHO" && "$_FV_ACT" != accept && "$bare" == *" limit "* ]] && return 1
@@ -1541,15 +1641,15 @@ _fw_rule_eval() {
 # "reject"); a reject or drop rule with a limit is not counted, as it may
 # let some connections through.
 _fw_port_verdict() {
-    local z="$1" port="$2" proto="$3" r pr bare act only="" target stage
+    local z="$1" port="$2" proto="$3" r pr act only="" target stage
     local -a rules=() pre=() deny=() allow=() post=()
     mapfile -t rules < <(_fw_rich_rules "$z")
     for r in "${rules[@]}"; do
         [[ -n "$r" ]] || continue
         pr=$(_rule_priority "$r")
-        bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
+        _fw_rule_split "$r"
         act=""
-        [[ " $bare " =~ \ (accept|reject|drop)(\ |$) ]] && act="${BASH_REMATCH[1]}"
+        [[ " $_FR_BARE " =~ \ (accept|reject|drop)(\ |$) ]] && act="${BASH_REMATCH[1]}"
         if (( pr < 0 )); then pre+=("${pr}"$'\t'"${r}")
         elif (( pr > 0 )); then post+=("${pr}"$'\t'"${r}")
         elif [[ "$act" == reject || "$act" == drop ]]; then deny+=("0"$'\t'"${r}")
@@ -1816,7 +1916,7 @@ _rule_priority() {
 # "10.0.0.0/8", the public "1.0.0.0/8") or an ipset that holds networks is
 # not an allowance of some sources.
 _fw_limited_accepts() {
-    local r pr fam src dst
+    local r pr fam src dst k inv
     while IFS= read -r r; do
         [[ -n "$r" ]] || continue
         pr=$(_rule_priority "$r")
@@ -1824,12 +1924,19 @@ _fw_limited_accepts() {
         _fw_rule_eval "$r" "$2" "$3" || continue
         [[ "$_FV_ACT" == accept ]] || continue
         _fw_who_everyone "$_FV_WHO" && continue
-        [[ "$r" =~ source\ (address|ipset|mac)=\"([^\"]*)\" ]] || continue
-        src="${BASH_REMATCH[1]}=\"${BASH_REMATCH[2]}\""
-        fam=""; [[ "$r" =~ family=\"(ipv4|ipv6)\" ]] && fam="${BASH_REMATCH[1]}"
+        # The elements as _fw_rule_eval split them (outside quoted values);
+        # a value that could not be written back as it is is not copied.
+        _fw_elem source || continue
+        src=""
+        for k in address ipset mac; do _fw_attr "$k" && { src="${k}=\"${_FA_VAL}\""; break; }; done
+        [[ -n "$src" && "$_FA_VAL" =~ ^[A-Za-z0-9.:/_-]+$ ]] || continue
+        fam=""; _fw_rule_family && fam="$_FA_VAL"
         dst=""
-        [[ "$r" =~ destination\ ([Nn][Oo][Tt]\ )?(address|ipset)=\"([^\"]*)\" ]] \
-            && dst="destination ${BASH_REMATCH[1]}${BASH_REMATCH[2]}=\"${BASH_REMATCH[3]}\" "
+        if _fw_elem destination; then
+            inv=""; (( _FE_NOT )) && inv="NOT "
+            for k in address ipset; do _fw_attr "$k" && { dst="destination ${inv}${k}=\"${_FA_VAL}\" "; break; }; done
+            [[ -n "$dst" && "$_FA_VAL" =~ ^[A-Za-z0-9.:/_-]+$ ]] || continue
+        fi
         printf '%s\trule priority="-2" %ssource %s %sport port="%s" protocol="%s" accept\n' \
             "$_FV_WHO" "${fam:+family=\"${fam}\" }" "$src" "$dst" "$2" "$3"
     done < <(_fw_rich_rules "$1")
@@ -2150,9 +2257,9 @@ _port_typical() {
     esac
 }
 
-# _port_close_risk PORT/PROTO — "RISK|WARNING|on|off" for closing a port:
-# high (and unticked) when it belongs to a feature this PC uses, medium when
-# that cannot be told, low otherwise.
+# _port_close_risk PORT/PROTO — "RISK|WARNING" for closing a port: high
+# when it belongs to a feature this PC uses (its row starts ticked, to stay
+# open), medium when that cannot be told, low otherwise.
 _port_close_risk() {
     local a key st why
     a=$(_ports_affects "!" "x" "$1")
@@ -2160,11 +2267,11 @@ _port_close_risk() {
         key=$(_affect_key "$a"); st=$(feature_status "$key"); why=""
         [[ "$st" == *$'\t'* ]] && why="${st#*$'\t'}"
         case "${st%%$'\t'*}" in
-            in)      echo "high|Closing it stops ${FEATURE_NAME[$key]} from other devices (in use here: ${why}).|off"; return 0 ;;
-            unknown) echo "medium|It belongs to ${FEATURE_NAME[$key]}${why:+ (${why})}; other devices lose it if you use that.|off"; return 0 ;;
+            in)      echo "high|Closing it stops ${FEATURE_NAME[$key]} from other devices (in use here: ${why})."; return 0 ;;
+            unknown) echo "medium|It belongs to ${FEATURE_NAME[$key]}${why:+ (${why})}; other devices lose it if you use that."; return 0 ;;
         esac
     fi
-    echo "low|A program you start on this port later is only reachable from this PC until you open it again.|on"
+    echo "low|A program you start on this port later is only reachable from this PC until you open it again."
 }
 
 # fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW[|KEY]"... — block ports in the
@@ -2176,7 +2283,7 @@ _port_close_risk() {
 # that would also drop other runtime-only changes.
 fix_close_ports() {
     local -a items=() todo=() order=()
-    local a z e what how risk warn on t key zl
+    local a z e what how risk warn t key zl
     # One row per port: closing it applies to every zone listed for it.
     local -A zones_of=() what_of=() key_of=()
     for a in "$@"; do
@@ -2195,7 +2302,7 @@ fix_close_ports() {
         [[ -n "${key_of[$e]:-}" ]] || key_of["$e"]="${key:-$e}"
     done
     for e in "${order[@]}"; do
-        IFS='|' read -r risk warn on <<< "$(_port_close_risk "$e")"
+        IFS='|' read -r risk warn <<< "$(_port_close_risk "$e")"
         zl=""
         local keepers=""
         for t in ${zones_of[$e]}; do

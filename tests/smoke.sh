@@ -2800,9 +2800,9 @@ assert d["review"] is True and [x["id"] for x in f]==["0","1"] and f[0]["check"]
         r1=$(cat "$W/fixrun")
         APP_RC=3; : > "$W/fixrun"; run_review; APP_RC=0
         [[ "$r1" == 0 && -s "$W/fixrun" && -z "$(tr -d '\n' < "$W/fixrun")" ]] && echo "review-fixes-chosen-or-list"
-        # Closing a port of a feature in use is high risk and starts unticked.
+        # Closing a port of a feature in use is high risk (its row starts ticked, to stay open).
         feature_status() { [[ "$1" == remote_play ]] && printf 'in\tSteam is installed' || printf 'out'; }
-        [[ "$(_port_close_risk 27036/tcp)" == "high|"*"in use here: Steam is installed"*"|off" && "$(_port_close_risk 8000/tcp)" == low\|*\|on ]] \
+        [[ "$(_port_close_risk 27036/tcp)" == "high|"*"in use here: Steam is installed)." && "$(_port_close_risk 8000/tcp)" == low\|* ]] \
             && echo "port-close-risk"
         # Where a tick keeps something (the firewall list) there is no "Low
         # risk only"; the fix list rates a fix that may stop an undetectable
@@ -3075,6 +3075,8 @@ PODMAN
         # The profile is written to a new file of its own (a link under the
         # old fixed temp name is not written through), and a folder in its
         # place is not written into: the save fails and leaves no temp file.
+        # The link at the old fixed name only guards against going back to
+        # the old code: the new code never uses that name.
         echo keep > "$W/profile-target"; ln -sfn "$W/profile-target" "$MS/profile.conf.tmp"
         p1=1; save_profile || p1=0
         rm -f "$MS/profile.conf.tmp"; mv "$MS/profile.conf" "$W/profile.saved"; mkdir "$MS/profile.conf"
@@ -3412,7 +3414,9 @@ PODMAN
         # is listed unticked the same way.
         _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:- cnet:0123456789ab:other\n'; }; mz
         n6=0; grep -qx 'jellyfin=off' "$W/media-items.txt" && grep -q "^jellyfin|Jellyfin media server: its container uses another container's network, so the ports it uses are not known - tick it only if" "$W/media-labels.txt" \
-            && ! grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && n6=1
+            && ! grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && [[ $'\n'"$_XP_P_OFF" != *$'\n'"jellyfin"$'\n'* ]] \
+            && _XP_LIST="what stays reachable" _expected_item_saved 0 jellyfin && n6=1
+        _XP_LIST=""
         _media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:- > /dev/null; s1=$?
         _media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:- cnet:0123456789ab:host > /dev/null; s2=$?
         _media_open_ports jellyfin unit:jellyfin.service ctr cid:0123456789ab cport:0123456789ab:- > /dev/null; s3=$?
@@ -4503,7 +4507,7 @@ DOCKER
         pgrep() { [[ "$*" == "-x krdpserver" ]] && echo 4242; return 0; }
         [[ "$(_ports_affects "!" s 3389/tcp 7070/tcp 21116/tcp)" == "remote_desktop!|s" \
            && "$(AUDIT_ROOT="$KS/fx"; feature_status remote_desktop)" == in$'\t'"krdpserver is running" \
-           && "$(AUDIT_ROOT="$KS/fx"; _port_close_risk 3389/tcp)" == "high|Closing it stops Remote desktop from other devices (in use here: krdpserver is running).|off" ]] \
+           && "$(AUDIT_ROOT="$KS/fx"; _port_close_risk 3389/tcp)" == "high|Closing it stops Remote desktop from other devices (in use here: krdpserver is running)." ]] \
             && echo "remote-desktop-feature"
         # A process named xrdp that runs some other file (any account can
         # start one): whether remote desktop is used cannot be told.
@@ -4680,6 +4684,16 @@ DOCKER
             && [[ -z "$(_fw_limited_accepts WZ 6034 tcp)" ]] && _fw_who_everyone 1.0.0.0/8 && _fw_who_everyone 10.0.0.0/8 && ! _fw_who_everyone 10.0.0.0/24 \
             && [[ "$(_fw_limited_accepts WZ 6033 tcp | cut -f1)" == "10.0.0.0/24" ]] \
             && [[ "$(_fw_mask_prefix 255.255.255.0)" == 24 ]] && ! _fw_mask_prefix 255.0.255.0 && echo "wide-source-is-everyone"
+        # A log prefix that names a source, a family or a destination is
+        # text: the accept is still for everyone. The port is open, the rule
+        # is not copied, and at a negative priority it defeats a reject.
+        _FW_ZONE_ALL["XZ"]=$'XZ (active)\n  target: default\n  ports: \n  rich rules: \n\trule port port="6040" protocol="tcp" log prefix="source address=\\"10.0.0.5\\"" level="info" accept\n\trule port port="6041" protocol="tcp" log prefix="family=\\"ipv6\\"" level="info" accept\n\trule port port="6042" protocol="tcp" log prefix="destination address=\\"192.168.1.2\\"" level="info" accept'
+        _FW_ZONE_ALL["YZ"]=$'YZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" port port="6043" protocol="tcp" log prefix="source address=\\"10.0.0.5\\"" level="info" accept\n\trule priority="-5" port port="6044" protocol="tcp" log prefix="family=\\"ipv6\\"" level="info" accept\n\trule priority="-5" port port="6045" protocol="tcp" log prefix="destination address=\\"192.168.1.2\\"" level="info" accept'
+        [[ "$(_fw_port_verdict XZ 6040 tcp)" == open && "$(_fw_port_verdict XZ 6041 tcp)" == open && "$(_fw_port_verdict XZ 6042 tcp)" == open ]] \
+            && [[ -z "$(_fw_limited_accepts XZ 6040 tcp)" && -z "$(_fw_limited_accepts XZ 6041 tcp)" && -z "$(_fw_limited_accepts XZ 6042 tcp)" ]] \
+            && ! _rejectable_in_zone YZ 6043 tcp && ! _rejectable_in_zone YZ 6044 tcp && ! _rejectable_in_zone YZ 6045 tcp \
+            && _rejectable_in_zone YZ 6046 tcp && _fw_rule_eval 'rule port port="1" protocol="tcp" log prefix="source address=\"10.0.0.5\"" accept' 1 tcp \
+            && [[ "$_FV_ACT" == accept && -z "$_FV_WHO" ]] && echo "log-prefix-source-is-text"
     )
 
     # Two programs on one port are two listeners; the same program on IPv4
@@ -5275,6 +5289,15 @@ DOCKER
     o2=$(QUIET=0 _run_change "t6 quiet" "true" "" 2>&1)
     [[ $rc -eq 0 && "$o" == *"t6 note: Delete the old files by hand."* && "$o2" != *"t6 quiet:"* \
        && -z "$(find "$RUN_TMP" -name 'bazzite-note.*' -print -quit)" ]] && echo "fix-after-note-shown"
+    # The note stays with its finding: the report says it where it says
+    # the finding was fixed.
+    (
+        finding medium "t6 noted" "d" "m"; CURRENT_FINDING=$(( ${#F_SEV[@]} - 1 ))
+        _run_change "t6 noted" 'printf "%s\n" "Delete the old files by hand." > "$_fix_note"' "" > /dev/null 2>&1 || exit 0
+        F_STATE[CURRENT_FINDING]=fixed; F_VERIFY[CURRENT_FINDING]=verified
+        [[ "$(_finding_state_label "$CURRENT_FINDING")" == "Fixed during this run - checked again: gone. Delete the old files by hand." \
+           && "$(_write_markdown 2> /dev/null)" == *"gone. Delete the old files by hand."* ]] && echo "fix-after-note-in-report"
+    )
     RUN_TMP=""
     rc=0; _run_change "t6 no tmp" "touch $W/no-private-tmp" "" > /dev/null 2>&1 || rc=$?
     [[ $rc -eq 3 && ! -e "$W/no-private-tmp" ]] && echo "fix-needs-private-tmp"
@@ -5390,7 +5413,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          avc-count-sources rootless-by-protocol-no-docker-fix pkexec-error-shown \
          undo-ignores-swapped-symlink root-chmod-on-root-path chmod-by-hand-left-out undo-ignores-swapped-folder undo-ignores-swapped-file \
          interrupt-keeps-undo password-line-break-refused md-text-not-markup copy-changeable-noted ctr-other-account-warned \
-         fix-args-kept repo-section-not-run fix-umask-022 fix-after-note-shown \
+         fix-args-kept repo-section-not-run fix-umask-022 fix-after-note-shown fix-after-note-in-report \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
          source-rebind-failure-fails-the-step source-session-move-checked rebind-zone-named-once few-sources-ipset-read few-sources-ipset-options-and-wrapped-entries ipset-read-once-per-run media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-fix-moves-and-undo-restores source-zone-moved-is-fixed source-zone-session-only-moved-for-session source-zone-existing-zone-restored-by-undo source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once source-zone-netmask-and-bare-mac source-zone-verdicts only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
@@ -5417,7 +5440,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          media-by-found-server-not-name media-port-only-for-found-server media-name-alone-not-trusted media-unasked-note \
          media-forwarded-port-only-for-container-server media-forwarder-matched-by-id media-zone-opens-own-ports media-other-account-not-the-server media-unit-system-or-user-exact-place media-quadlet-container-by-id media-scope-container-by-id media-container-without-id-matches-nothing media-system-and-user-units-apart media-use-not-turned-on-by-upgrade \
          container-image-names-cleaned inverted-source-uppercase-not rule-element-outside-quotes \
-         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied everyone-source-not-limited wide-source-is-everyone listeners-two-programs-one-port \
+         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied everyone-source-not-limited wide-source-is-everyone log-prefix-source-is-text listeners-two-programs-one-port \
          item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items expected-keys-suid-item-and-unrun-check expected-keys-all-for-a-new-file suid-root-file-starts-unticked \
          dashboard-review-without-fixes expected-rows-built-once expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
     expect "$W/t6.out" "$m" "$m"

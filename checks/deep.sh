@@ -1601,7 +1601,8 @@ _clamav_extra_retired() {
 # of its own after a line break) run only when DB passes _clam_db_ok right
 # before them; otherwise they are skipped, with a message ("not deleted"),
 # and _CLAMAV_DB_KEPT at the script's end says so again, as the fix's
-# after-note (_fix_note, see _run_change): the fix never reports files
+# after-note (_fix_note, see _run_change: shown when the fix is done and
+# kept in the report with the finding): the fix never reports files
 # deleted that are still there. The rest of the change is made and stays
 # (the fix ends with status 0): a failed fix would offer to roll it back,
 # which turns the lists on again.

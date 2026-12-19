@@ -93,7 +93,7 @@ Item {
             topPadding: Kirigami.Units.smallSpacing; bottomPadding: Kirigami.Units.smallSpacing
             text: qsTr("✓ Expected")
             Accessible.role: Accessible.Button
-            Accessible.name: Util.fill(qsTr("Expected, change: %1"), [pill.title])
+            Accessible.name: Util.fill(qsTr("Expected, change: %1"), [Util.plain(pill.title)])
             Accessible.description: qsTr("Marked Expected in an earlier check-up. Opens Fix, Expected and Ignore.")
             QQC2.ToolTip.visible: hovered
             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
@@ -144,7 +144,7 @@ Item {
                 Layout.preferredWidth: Math.max(implicitWidth, Kirigami.Units.gridUnit * 5)
                 text: pill.label(modelData)
                 Accessible.role: Accessible.RadioButton
-                Accessible.name: Util.fill(qsTr("%1: %2"), [pill.label(modelData), pill.title])
+                Accessible.name: Util.fill(qsTr("%1: %2"), [pill.label(modelData), Util.plain(pill.title)])
                 Accessible.description: modelData === "fix" ? (enabled ? qsTr("Its fix is shown with its commands before it runs.") : qsTr("There is no automatic fix; see how to fix it yourself."))
                                       : modelData === "expected" ? qsTr("It no longer counts, now and in later check-ups, unless it gets worse.")
                                       : qsTr("Nothing now; it counts and comes back at the next check-up.")

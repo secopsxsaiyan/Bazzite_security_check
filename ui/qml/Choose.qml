@@ -137,8 +137,8 @@ Item {
                         }
 
                         Accessible.role: Accessible.CheckBox
-                        Accessible.name: Util.riskLabel(modelData.label, modelData.risk)
-                        Accessible.description: Util.describe(modelData.detail, modelData.warn)
+                        Accessible.name: Util.riskLabel(Util.plain(modelData.label), modelData.risk)
+                        Accessible.description: Util.describe(Util.plain(modelData.detail || ""), Util.plain(modelData.warn || ""))
                         Accessible.onPressAction: flip()
                         Accessible.onToggleAction: flip()
 

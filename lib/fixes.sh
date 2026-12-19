@@ -378,7 +378,8 @@ apply_change() {
 # _run_change TITLE SCRIPT UNDO [REBOOT_REASON]
 # SCRIPT may write a line for the person to read after it worked (what it
 # left for them to do by hand) to the file named in $_fix_note: it is shown
-# once the fix is done, and logged.
+# once the fix is done, and logged, and kept with the finding being fixed
+# (F_FIXNOTE), so the report says it too.
 _run_change() {
     local title="$1" script="$2" undo="$3" reboot="${4:-}" out rc=0 tmpfile notef="" note=""
     log "Applying fix: ${title}"
@@ -393,6 +394,7 @@ _run_change() {
        || ! notef=$(mktemp "${RUN_TMP}/bazzite-note.XXXXXX") \
        || ! printf '%s\n' 'set -euo pipefail' 'umask 022' "_fix_note=$(_q "$notef")" "$script" > "$tmpfile"; then
         [[ -z "$notef" ]] || rm -f -- "$notef"
+        [[ -z "${tmpfile:-}" ]] || rm -f -- "$tmpfile"
         ui_busy_stop
         print_status "ERR" "Fix not run: ${title}"
         ui_error "Could not create a private temporary file for \"${title}\", so nothing was changed."
@@ -438,6 +440,10 @@ _run_change() {
         if [[ -n "$note" ]]; then
             print_status "WARN" "${title}: ${note}"
             [[ "$UI_MODE" == kde ]] && ui_msg "\"${title}\" was applied. ${note}"
+            if [[ -n "$CURRENT_FINDING" ]]; then
+                note="${note//$'\n'/ }"
+                F_FIXNOTE[CURRENT_FINDING]="${F_FIXNOTE[$CURRENT_FINDING]:-}${F_FIXNOTE[$CURRENT_FINDING]:+ }${note% }"
+            fi
         fi
         return 0
     fi
@@ -668,7 +674,7 @@ _recheck() {
     (
         FINDINGS_FILE=""; VERBOSE=0; QUIET=1
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
-        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_NOEXP=()
+        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_NOEXP=(); F_FIXNOTE=()
         F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
         CHECK_NOTE=(); CHECK_NA=(); CHECK_SKIPPED=(); CHECK_FAILED=(); CHECK_ERRORS=()
         _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0; _FW_IPSET_FEW=()

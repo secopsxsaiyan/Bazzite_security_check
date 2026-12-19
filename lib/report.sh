@@ -6,9 +6,10 @@ REPORT_MD=""
 REPORT_HTML=""
 REPORT_FALLBACK=0     # 1: the report folder could not be written; only the root copy exists
 
-# _finding_state_label I — where finding I stands after this run's fixes.
+# _finding_state_label I — where finding I stands after this run's fixes;
+# for a fixed one, with what the fix left to do by hand (F_FIXNOTE).
 _finding_state_label() {
-    local i="$1"
+    local i="$1" s
     if [[ "${F_STATE[$i]}" != "fixed" && "${F_VERIFY[$i]}" == "gone" ]]; then
         echo "Gone - no longer found after this run's fixes (checked again)"
         return 0
@@ -16,11 +17,12 @@ _finding_state_label() {
     case "${F_STATE[$i]}" in
         fixed)
             case "${F_VERIFY[$i]}" in
-                verified) echo "Fixed during this run - checked again: gone${F_RECHECK[$i]:+ (${F_RECHECK[$i]})}" ;;
-                still)    echo "Fix applied during this run, but the check still finds it${F_RECHECK[$i]:+: ${F_RECHECK[$i]}}" ;;
-                reboot)   echo "Fixed during this run - takes effect after a reboot" ;;
-                *)        echo "Fixed during this run (not checked again)" ;;
-            esac ;;
+                verified) s="Fixed during this run - checked again: gone${F_RECHECK[$i]:+ (${F_RECHECK[$i]})}" ;;
+                still)    s="Fix applied during this run, but the check still finds it${F_RECHECK[$i]:+: ${F_RECHECK[$i]}}" ;;
+                reboot)   s="Fixed during this run - takes effect after a reboot" ;;
+                *)        s="Fixed during this run (not checked again)" ;;
+            esac
+            echo "${s}${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
         expected) echo "Expected$([[ -n ${F_EXP_DATE[$i]:-} ]] && printf ' since %s' "${F_EXP_DATE[$i]}")$([[ -n ${F_EXP_FEATS[$i]:-} ]] && printf ' (for %s)' "${F_EXP_FEATS[$i]}") - not counted" ;;
         skipped) echo "Fix offered, skipped" ;;
         failed)  echo "Fix attempted, failed" ;;

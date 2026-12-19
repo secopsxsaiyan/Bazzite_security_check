@@ -303,7 +303,7 @@ Item {
                                         Layout.alignment: Qt.AlignTop
                                         text: entry.gone ? qsTr("Keep") : qsTr("Remove")
                                         icon.name: entry.gone ? "edit-undo" : "list-remove"
-                                        Accessible.name: Util.fill(entry.gone ? qsTr("Keep: %1") : qsTr("Remove: %1"), [entry.modelData.title || ""])
+                                        Accessible.name: Util.fill(entry.gone ? qsTr("Keep: %1") : qsTr("Remove: %1"), [Util.plain(entry.modelData.title || "")])
                                         onClicked: page.setRemoving(entry.modelData.id, !entry.gone)
                                     }
                                 }
