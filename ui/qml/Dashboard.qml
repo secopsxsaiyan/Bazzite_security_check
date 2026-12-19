@@ -420,8 +420,8 @@ Item {
                                     }
                                     Accessible.role: Accessible.Button
                                     Accessible.name: (modelData.affects || "") !== ""
-                                        ? Util.fill(qsTr("%1, %2: %3. %4"), [Util.plain(modelData.title), Util.stateName(state_), Util.plain(modelData.summary || ""), Util.plain(modelData.affects)])
-                                        : Util.fill(qsTr("%1, %2: %3"), [Util.plain(modelData.title), Util.stateName(state_), Util.plain(modelData.summary || "")])
+                                        ? Util.fill(qsTr("%1, %2: %3. %4"), [modelData.title || "", Util.stateName(state_), modelData.summary || "", modelData.affects])
+                                        : Util.fill(qsTr("%1, %2: %3"), [modelData.title || "", Util.stateName(state_), modelData.summary || ""])
                                     Accessible.description: qsTr("Opens this check")
                                     // Inside the row: the rows touch each other.
                                     FocusRing { target: row; outset: 0; z: 1 }

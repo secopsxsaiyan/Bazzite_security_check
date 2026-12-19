@@ -217,8 +217,8 @@ Item {
                             Component.onCompleted: { checked = page.picked === modelData.tag; page.listWidth = Math.max(page.listWidth, implicitWidth) }
                             onImplicitWidthChanged: page.listWidth = Math.max(page.listWidth, implicitWidth)
                             onCheckedChanged: if (checked) page.picked = modelData.tag
-                            Accessible.name: Util.riskLabel(Util.plain(modelData.label), modelData.risk)
-                            Accessible.description: Util.describe(Util.plain(modelData.detail || ""), Util.plain(modelData.warn || ""))
+                            Accessible.name: Util.riskLabel(modelData.label || "", modelData.risk)
+                            Accessible.description: Util.describe(modelData.detail || "", modelData.warn || "")
                             // The row says its label, risk, detail and
                             // warning as its name and description: the
                             // labels in it are not said a second time.

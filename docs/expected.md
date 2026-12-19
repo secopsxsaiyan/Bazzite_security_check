@@ -49,13 +49,20 @@ firewall range was checked.
   rule's family and destination. One limited only to a family, a
   destination or "not ..." (firewalld writes `source NOT address=...`) is
   not copied. A limit on the accept (`accept limit value="1/m"`, with its
-  burst) is kept on the copy, so those sources are not let in more often
-  than before; a log or audit element is not copied. When the limit cannot
-  be read as firewalld writes it, the port is not blocked with a rule: it
-  gets manual steps. The item's row says "addresses your rules allow
-  (10.0.0.5) keep access". Undo removes exactly the rules that were added,
-  now and permanently. After that, the port counts as open only to those
-  addresses.
+  burst) is kept on the copy, so those sources keep access at the rate
+  that rule sets. That limit now really applies: before, the range let
+  them in anyway once the limit was reached; after, the reject refuses
+  what goes over it. A log or audit element is not copied. When such a
+  rule cannot be copied as it is (its limit cannot be read as firewalld
+  writes it, or its source or destination has other characters than
+  letters, digits and `.:/_-`), the port is not blocked with a rule: it
+  gets manual steps, as the reject would cut those sources off. The fix
+  checks this again as the zone is when it runs; a port that can no
+  longer be blocked this way is left, and the note after the fix says so.
+  The item's row says "addresses your rules allow (10.0.0.5) keep access"
+  (", at the rate your rules set" when a copied rule has a limit). Undo
+  removes exactly the rules that were added, now and permanently. After
+  that, the port counts as open only to those addresses.
 - A rule with a negative priority that accepts the port from everyone comes
   before any reject the fix could add, so such a port is not blocked with a
   rule: it gets manual steps.

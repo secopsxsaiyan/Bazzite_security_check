@@ -1102,7 +1102,8 @@ _expected_item_saved() {
     base="$(_kept_base "$1")${_XP_LIST:+ (${_XP_LIST})}"
     ik=$(_item_key "$2")
     for k in "${!KEPT[@]}"; do
-        [[ "$k" == "$base ["*"]" ]] || continue
+        # $base is a literal prefix (a "*" or "[" in a title is text).
+        [[ "$k" == "$base"\ \[*\] ]] || continue
         _csv_has "$(_entry_items "$k")" "$ik" && return 0
         # Saved by an earlier version, the old way (until this version
         # first saves the entries).

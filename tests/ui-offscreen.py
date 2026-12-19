@@ -1501,10 +1501,12 @@ def sc_a11y():
         twice = said_twice()
         check(not twice, "%s: no control or text is said a second time by a label inside it%s" % (what, "" if not twice else ": " + cut(twice[:3], 240)))
         if mode == "check":
-            # A card's name has its title: the title is not said again.
+            # Each card has one heading, its title, said once (and not as a
+            # name of anything else).
             titles = [f.get("title") for f in data.get("findings", []) if f.get("title")]
-            again = [name for role, name, desc in said if name in titles]
-            check(titles and not again, "%s: a problem's title is said once, in its card's name%s" % (what, "" if not again else ": " + cut(again[:2], 160)))
+            named = [(role, name) for role, name, desc in said if name in titles]
+            check(titles and sorted(name for role, name in named) == sorted(titles) and all(role == "Heading" for role, name in named),
+                  "%s: a problem's title is said once, as its card's heading: %s" % (what, cut(named[:4], 200)))
         no_warnings(what)
 
     if (yield from show("y-d", "dashboard", tagged, "dashboard, texts from the PC")):
@@ -1513,6 +1515,18 @@ def sc_a11y():
         check(any(n.endswith("A <b>bold</b> & plain reason") for n in names) and len(shown) == 1
               and shown[0].endswith("A &lt;b&gt;bold&lt;/b&gt; &amp; plain reason"),
               "dashboard: a reason from the PC with tags in it is spoken as it is and shown as text, not as markup: %r" % shown)
+
+    # A title is plain text: spoken exactly as shown, "<" and "&amp;" too,
+    # in its heading and in the names that carry it.
+    odd = "bind <addr> for R&amp;D"
+    oddcheck = dict(S["check"], findings=[dict(S["check"]["findings"][0], title=odd)] + S["check"]["findings"][1:])
+    if (yield from show("y-h", "check", oddcheck, "check, a title with \"<\" and \"&amp;\"")):
+        said = spoken()
+        shown = [i.property("text") for i in items_under(page_root()) if i.inherits("QQuickText") and i.isVisible() and odd in (i.property("text") or "")]
+        heads = [name for role, name, desc in said if role == "Heading" and name == odd]
+        carried = [name for role, name, desc in said if name.endswith(": " + odd)]
+        check(shown == [odd] and len(heads) == 1 and carried and all(n.endswith(": " + odd) for n in carried),
+              "check: a plain-text title with \"<\" and \"&amp;\" is spoken as shown (%r, heading %r, %d names)" % (shown, heads, len(carried)))
 
     # ---- the report folder's description (wizard, Options)
     for rid, data, chosen in (("y-f0", no_folder, False), ("y-f1", dict(S["wizard"], start_step=2), True)):

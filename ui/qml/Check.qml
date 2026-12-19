@@ -165,8 +165,9 @@ Item {
                             border.width: 1
                             border.color: on ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.highlightColor, 0.55)
                                              : Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.2)
-                            Accessible.role: Accessible.Grouping
-                            Accessible.name: Util.fill(qsTr("%1: %2"), [Util.sevName(f.sev), Util.plain(f.title || "")])
+                            // The card is not named itself: its title is its
+                            // one heading (below), said once and found with
+                            // heading navigation.
 
                             Rectangle {
                                 id: strip
@@ -195,7 +196,10 @@ Item {
                                         QQC2.Label {
                                             Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
                                             font.weight: Font.DemiBold; text: card.f.title || ""
-                                            Accessible.ignored: true    // the card's name says it
+                                            // The card's one heading: the title as it is shown
+                                            // (plain text, so spoken as it is, "<" and "&" too).
+                                            Accessible.role: Accessible.Heading
+                                            Accessible.name: text
                                         }
                                         QQC2.Label {
                                             Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
@@ -285,7 +289,7 @@ Item {
                                         onActiveFocusChanged: if (activeFocus && visualFocus) page.reveal(this)
                                         text: qsTr("How to fix it yourself")
                                         // One such button per finding: which one it is.
-                                        Accessible.name: Util.fill(qsTr("How to fix it yourself: %1"), [Util.plain(card.f.title || "")])
+                                        Accessible.name: Util.fill(qsTr("How to fix it yourself: %1"), [card.f.title || ""])
                                         icon.name: card.manualOpen ? "go-down" : "go-next"
                                         // The steps open below the button: bring them into view.
                                         onClicked: { card.manualOpen = !card.manualOpen; steps.justOpened = card.manualOpen }

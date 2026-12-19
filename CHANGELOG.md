@@ -38,7 +38,18 @@ All notable changes to this project are listed here. The format follows
   limited source either),
   from every address but some (`source NOT ...`) or for a destination
   only, a reject would change nothing for most devices, so the port has
-  manual steps.
+  manual steps. An accept with a limit is copied with that limit, so those
+  addresses keep access at the rate the rule sets (the reject now refuses
+  the rest). An accept that cannot be copied as it is (a limit that cannot
+  be read, a source or destination with other characters) leaves the port
+  to manual steps; the fix checks this again when it runs and says which
+  ports it left. A firewall zone whose name has characters other than
+  letters, digits, `_` and `-` is left to manual steps by the port fixes and
+  the zone fix, and named in the problem.
+- What a fix leaves to do by hand is kept with its problem in the report
+  also when the fix failed or was skipped.
+- In the window, a problem's title and other text from the PC is spoken
+  exactly as it is shown, and each problem's title is a heading.
 - A "media server" use (`--use media`, and "Media server" in the wizard) for
   a PC that serves films and music to other devices. It is pre-selected when
   Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a system or user

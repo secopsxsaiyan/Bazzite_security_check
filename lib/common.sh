@@ -143,7 +143,7 @@ out(r)' "$1"
 #   F_VERIFY         for applied fixes: verified | still | reboot | unchecked
 #   F_RECHECK        what the check found when it ran again after the fix
 #   F_NOEXP          1: it cannot be marked Expected (finding_no_expected)
-#   F_FIXNOTE        what an applied fix left to do by hand (its _fix_note),
+#   F_FIXNOTE        what a fix (worked or not) left to do by hand (its _fix_note),
 #                    shown with the finding's state in the report
 declare -ga F_SEV=() F_CHECK=() F_TITLE=() F_DETAIL=() F_MANUAL=() F_FIX=() F_STATE=()
 declare -ga F_NOW=() F_AFTER=() F_WARN=() F_VERIFY=() F_RECHECK=() F_NOEXP=() F_FIXNOTE=()

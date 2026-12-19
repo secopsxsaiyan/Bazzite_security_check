@@ -427,6 +427,12 @@ _run_change() {
     fi
     ui_busy_stop
     _signals_release
+    # What the fix left to do by hand stays with its finding, whether it
+    # worked or not: the report says it with the finding's state.
+    if [[ -n "$note" && -n "$CURRENT_FINDING" ]]; then
+        local fnote="${note//$'\n'/ }"
+        F_FIXNOTE[CURRENT_FINDING]="${F_FIXNOTE[$CURRENT_FINDING]:-}${F_FIXNOTE[$CURRENT_FINDING]:+ }${fnote% }"
+    fi
     if [[ $rc -eq 0 ]]; then
         if [[ -n "$reboot" ]]; then
             NEEDS_REBOOT=1
@@ -440,14 +446,11 @@ _run_change() {
         if [[ -n "$note" ]]; then
             print_status "WARN" "${title}: ${note}"
             [[ "$UI_MODE" == kde ]] && ui_msg "\"${title}\" was applied. ${note}"
-            if [[ -n "$CURRENT_FINDING" ]]; then
-                note="${note//$'\n'/ }"
-                F_FIXNOTE[CURRENT_FINDING]="${F_FIXNOTE[$CURRENT_FINDING]:-}${F_FIXNOTE[$CURRENT_FINDING]:+ }${note% }"
-            fi
         fi
         return 0
     fi
     print_status "ERR" "Fix failed: ${title}"
+    [[ -n "$note" ]] && print_status "WARN" "${title}: ${note}"
     ui_error "The change \"${title}\" did not complete (exit ${rc}).
 
 Output:

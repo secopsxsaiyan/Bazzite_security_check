@@ -7,7 +7,8 @@ REPORT_HTML=""
 REPORT_FALLBACK=0     # 1: the report folder could not be written; only the root copy exists
 
 # _finding_state_label I — where finding I stands after this run's fixes;
-# for a fixed one, with what the fix left to do by hand (F_FIXNOTE).
+# for a fixed, failed or skipped one, with what the fix left to do by hand
+# (F_FIXNOTE).
 _finding_state_label() {
     local i="$1" s
     if [[ "${F_STATE[$i]}" != "fixed" && "${F_VERIFY[$i]}" == "gone" ]]; then
@@ -24,8 +25,8 @@ _finding_state_label() {
             esac
             echo "${s}${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
         expected) echo "Expected$([[ -n ${F_EXP_DATE[$i]:-} ]] && printf ' since %s' "${F_EXP_DATE[$i]}")$([[ -n ${F_EXP_FEATS[$i]:-} ]] && printf ' (for %s)' "${F_EXP_FEATS[$i]}") - not counted" ;;
-        skipped) echo "Fix offered, skipped" ;;
-        failed)  echo "Fix attempted, failed" ;;
+        skipped) echo "Fix offered, skipped${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
+        failed)  echo "Fix attempted, failed${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
         *)
             if [[ -n "${F_EXP_NOTE[$i]:-}" ]]; then echo "Counts again. ${F_EXP_NOTE[$i]}"
             elif [[ "${F_VERIFY[$i]}" == "undone" ]]; then echo "Open (fixed during this run, then undone)"
