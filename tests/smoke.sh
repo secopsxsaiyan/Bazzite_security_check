@@ -3259,7 +3259,7 @@ PODMAN
                && "${F_DETAIL[0]}" == *"The fix leaves zone(s) 'bad zone' alone"* && "${F_AFFECT[0]}" == "media~|"* \
                && $ozi -gt 0 && "${F_FIX[ozi]}" == *"5001/tcp"* && "${F_FIX[ozi]}" != *bad* && "${F_DETAIL[ozi]}" == *"close those ports by hand"* ]] \
                 && echo "odd-zone-name-left-to-manual"
-            [[ -n "${F_TITLE[0]:-}" ]] && printf 'oz diag: ozi=%s titles=[%s] fix0=[%s] det0=[%s] aff0=[%s] fixo=[%s] deto=[%s]\n' "$ozi" "$(IFS='|'; echo "${F_TITLE[*]}")" "${F_FIX[0]:-}" "$(tr '\n' ' ' <<< "${F_DETAIL[0]:-}" | cut -c1-400)" "${F_AFFECT[0]:-}" "${F_FIX[ozi]:-}" "$(tr '\n' ' ' <<< "${F_DETAIL[ozi]:-}" | cut -c1-300)"
+            [[ -n "${F_TITLE[0]:-}" ]] && printf 'oz diag: ozi=%s titles=[%s] fix0=[%s] det0=[%s] aff0=[%s] fixo=[%s] deto=[%s]\n' "$ozi" "$(IFS='|'; echo "${F_TITLE[*]}")" "${F_FIX[0]:-}" "$(tr '\n' '~' <<< "${F_DETAIL[0]:-}" | cut -c300-1200)" "${F_AFFECT[0]:-}" "${F_FIX[ozi]:-}" "$(tr '\n' '~' <<< "${F_DETAIL[ozi]:-}" | cut -c250-900)"
         )
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
         _proc_owner() { echo "$U"; }
