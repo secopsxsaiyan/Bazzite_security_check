@@ -30,10 +30,19 @@ load_settings() {
     return 0
 }
 
+# save_settings — written to a new file of its own in STATE_DIR (mktemp: a
+# file or link already there under a fixed name is never written through)
+# and then put in place (mv -T: never into a folder of that name).
 save_settings() {
-    local f
+    local f tmp
     f=$(_settings_file)
-    printf 'THEME=%s\nUPDATE_CHECK=%s\nCLAMAV_EXTRA_SIGS=%s\n' "$UI_THEME" "$UPDATE_CHECK" "$CLAMAV_EXTRA_SIGS" > "$f.tmp" && mv -f -- "$f.tmp" "$f"
+    tmp=$(mktemp "${STATE_DIR}/settings.conf.XXXXXX") || return 1
+    if printf 'THEME=%s\nUPDATE_CHECK=%s\nCLAMAV_EXTRA_SIGS=%s\n' "$UI_THEME" "$UPDATE_CHECK" "$CLAMAV_EXTRA_SIGS" > "$tmp" \
+       && mv -fT -- "$tmp" "$f"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
 }
 
 # _json KEY VALUE... — a JSON object of string values (for the front end).

@@ -1217,37 +1217,43 @@ for x in pick:
             sys.exit(0)' "$1" "$2" <<< "$RPMOSTREE_JSON" 2>/dev/null || true
 }
 
-# _clamui_helper_manual VERSION ARCH [OLD] — the manual steps: find the
-# helper's file in ClamUI's release, download it, check that the key is
-# ClamUI's (the pinned fingerprint, and no other key), check the signature
-# against it, install - each step only when the one before it was good.
+# _clamui_helper_manual VERSION ARCH [OLD] — the manual steps, as strict as
+# the fix: HTTPS only; the one helper file of the release for ARCH (none,
+# or more than one, stops); the key is ClamUI's (the pinned fingerprint,
+# and no other key); a good signature by it (gpg's "[GNUPG:]" status
+# lines); its line in the release's SHA256SUMS; the package's name and
+# version; then install - each step only when the one before it was good
+# (they run in a subshell that stops at the first that is not).
 _clamui_helper_manual() {
-    local v="$1" a="$2" old="${3:-}" base inst
+    local v="$1" a="$2" old="${3:-}" base inst fpr="$_CLAMUI_KEY_FPR" pkg="$_CLAMUI_HELPER_PKG"
     base="${_CLAMUI_RELEASES}/v${v}"
     if [[ "$IS_OSTREE" -eq 1 ]]; then
-        inst="        sudo rpm-ostree install${old:+ --uninstall=${old}} \"./\$rpm\" && systemctl reboot"
+        inst="sudo rpm-ostree install${old:+ --uninstall=${old}} \"./\$rpm\" && systemctl reboot"
     else
-        inst="        sudo dnf install \"./\$rpm\""
+        inst="sudo dnf install \"./\$rpm\""
     fi
-    printf '%s\n' "# From ClamUI's release on GitHub, checked against ClamUI's signing key:" \
-        "cd \"\$(mktemp -d)\"" \
-        "rpm=\$(curl -fsSL ${_CLAMUI_API}/v${v} | grep -oE '${_CLAMUI_HELPER_PKG}-${v//./\\.}-[0-9]+\\.${a}\\.rpm' | sort -u)" \
-        "curl -fLO \"${base}/\$rpm\"" \
-        "curl -fLO \"${base}/\$rpm.asc\"" \
-        "curl -fsSLo key.asc https://raw.githubusercontent.com/linx-systems/clamui/master/signing-key.asc" \
+    printf '%s\n' "# From ClamUI's release on GitHub, checked against ClamUI's signing key;" \
+        "# each step runs only when the one before it was good." \
+        "cd \"\$(mktemp -d)\" && (" \
+        "stop() { echo \"\$*: stop here.\"; exit 1; }" \
+        "get() { curl -fsSL --proto '=https' --proto-redir '=https' \"\$@\"; }" \
+        "# The one helper file for ${a} in the release's list of files:" \
+        "rpm=\$(get ${_CLAMUI_API}/v${v} | grep -oE '\"name\": *\"${pkg}-${v//./\\.}-[0-9]+\\.${a}\\.rpm\"' | sed 's/.*\"\\(.*\\)\"\$/\\1/' | sort -u)" \
+        "[ \"\$(printf '%s\\n' \"\$rpm\" | grep -c .)\" = 1 ] || stop \"ClamUI's release ${v} has no single helper file for ${a}\"" \
+        "get -o \"\$rpm\" \"${base}/\$rpm\" && get -o \"\$rpm.asc\" \"${base}/\$rpm.asc\" && get -o SHA256SUMS ${base}/SHA256SUMS || stop \"A download failed\"" \
+        "get -o key.asc https://raw.githubusercontent.com/linx-systems/clamui/master/signing-key.asc || stop \"The key's download failed\"" \
         "# (or the key that comes with Security Check: cp $(_q "$_CLAMUI_KEY") key.asc)" \
-        "mkdir -m 700 gnupg && gpg --homedir gnupg --import key.asc" \
-        "# Only ClamUI's key, ${_CLAMUI_KEY_FPR}, and nothing else:" \
-        "if [ \"\$(gpg --homedir gnupg --with-colons --fingerprint | awk -F: '\$1 == \"pub\" { p = 1; next } p && \$1 == \"fpr\" { printf \"%s \", \$10; p = 0 }')\" != '${_CLAMUI_KEY_FPR} ' ]; then" \
-        "    echo \"key.asc is not ClamUI's signing key (${_CLAMUI_KEY_FPR}): stop here.\"" \
-        "else" \
-        "    # A good signature by that key (gpg's VALIDSIG line names it), none bad or expired:" \
-        "    if gpg --homedir gnupg --status-fd 1 --verify \"\$rpm.asc\" \"\$rpm\" 2> /dev/null | awk -v f='${_CLAMUI_KEY_FPR}' '\$2 == \"VALIDSIG\" && \$NF == f { ok = 1 } \$2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)\$/ { bad = 1 } END { exit !(ok && !bad) }'; then" \
+        "mkdir -m 700 gnupg && gpg --batch --homedir gnupg --import key.asc 2> /dev/null || stop \"key.asc could not be read\"" \
+        "# Only ClamUI's key, ${fpr}, and nothing else:" \
+        "[ \"\$(gpg --batch --homedir gnupg --with-colons --fingerprint | awk -F: '\$1 == \"pub\" { p = 1; next } p && \$1 == \"fpr\" { printf \"%s \", \$10; p = 0 }')\" = '${fpr} ' ] || stop \"key.asc is not ClamUI's signing key (${fpr})\"" \
+        "# A good signature by that key (gpg's VALIDSIG line names it), none bad or expired:" \
+        "gpg --batch --homedir gnupg --status-fd 1 --verify \"\$rpm.asc\" \"\$rpm\" 2> /dev/null | awk -v f='${fpr}' '\$1 == \"[GNUPG:]\" && \$2 == \"VALIDSIG\" && \$NF == f { ok = 1 } \$1 == \"[GNUPG:]\" && \$2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)\$/ { bad = 1 } END { exit !(ok && !bad) }' || stop \"The signature of \$rpm is not good\"" \
+        "# Its one line in the release's SHA256SUMS, and the package itself:" \
+        "want=\$(awk -v f=\"\$rpm\" '\$2 == f || \$2 == \"*\" f { print \$1 }' SHA256SUMS)" \
+        "[ \"\$(printf '%s\\n' \"\$want\" | grep -c .)\" = 1 ] && [ \"\$(sha256sum -- \"\$rpm\" | cut -d' ' -f1)\" = \"\$want\" ] || stop \"\$rpm does not match its checksum in SHA256SUMS\"" \
+        "[ \"\$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' \"\$rpm\" 2> /dev/null)\" = '${pkg} ${v}' ] || stop \"\$rpm is not ClamUI's helper ${v}\"" \
         "$inst" \
-        "    else" \
-        "        echo \"The signature of \$rpm is not good: stop here.\"" \
-        "    fi" \
-        "fi"
+        ")"
 }
 
 # The fix's script (see fix_clamui_helper); @NAME@ are filled in, quoted.
@@ -1591,10 +1597,14 @@ _clamav_extra_retired() {
 
 # _clamav_db_rms DB LINES — LINES (rm lines for files in DB, each on a line
 # of its own after a line break) run only when DB passes _clam_db_ok right
-# before them; otherwise they are skipped, with a message.
+# before them; otherwise they are skipped, with a message ("not deleted"),
+# and _CLAMAV_DB_KEPT at the script's end makes the fix fail, saying so:
+# the fix never reports files deleted that are still there.
 _clamav_db_rms() {
-    printf '\nif _clam_db_ok %s; then%s\nfi' "$(_q "$1")" "$2"
+    printf '\nif _clam_db_ok %s; then%s\nelse _clam_kept=1\nfi' "$(_q "$1")" "$2"
 }
+readonly _CLAMAV_DB_KEPT='if [ -n "${_clam_kept:-}" ]; then echo "The rest of the change was made, but the files of the lists were not deleted (see above): delete them by hand." >&2; exit 1; fi'
+
 
 # fix_clamav_extra_rewrite DB URL... — write the block again with these
 # sources, in its place, when it differs from what this tool writes
@@ -1627,9 +1637,10 @@ fix_clamav_extra_rewrite() {
         reload=$'\n'"${_CLAMAV_EXTRA_RELOAD}"
         CHANGE_WARN+=("undo leaves files out|Undo lists $(_join ', ' "${gone[@]}") in freshclam.conf again but does not bring back the deleted file: the detections it switched off stay on until freshclam's next update downloads it again.")
     fi
+    [[ -z "$rms" ]] || reload+=$'\n'"${_CLAMAV_DB_KEPT}"
     apply_change "$(_with_root_file_fn "$(_clamav_extra_replace "${now[@]}")${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}${reload}")" \
         "$(_with_root_file_fn "$(_clamav_extra_replace "${was[@]}")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
-        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has were deleted from ${db}; undo lists them again, and freshclam downloads them at its next update (until then their detections stay on)." || true) ${_CLAMAV_EXTRA_TRUST}"
+        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has are deleted from ${db} (checked right before: if another account can change that folder they are not, and the fix stops and says so); undo lists them again, and freshclam downloads them at its next update (until then their detections stay on)." || true) ${_CLAMAV_EXTRA_TRUST}"
 }
 
 # fix_clamav_extra_off DB URL... — take the block out of freshclam.conf and
@@ -1647,10 +1658,15 @@ fix_clamav_extra_off() {
         [[ -n "${known[$u]:-}" && -z "${out[$u]:-}" ]] || continue
         rms+=$'\n'"    rm -f -- $(_q "${db}/$(_clamav_custom_file "$u")")"
     done
-    [[ -z "$rms" ]] || rms=$(_clamav_db_rms "$db" "$rms")
-    apply_change "$(_with_root_file_fn "$(_clamav_extra_del)${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}"$'\n'"${_CLAMAV_EXTRA_RELOAD}")" \
+    local kept_check="" rm_note=""
+    if [[ -n "$rms" ]]; then
+        rms=$(_clamav_db_rms "$db" "$rms")
+        kept_check=$'\n'"${_CLAMAV_DB_KEPT}"
+        rm_note=" The lists' files in ${db} are deleted only if root alone can change that folder (checked right before); otherwise they are not, and the fix stops and says so."
+    fi
+    apply_change "$(_with_root_file_fn "$(_clamav_extra_del)${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}"$'\n'"${_CLAMAV_EXTRA_RELOAD}${kept_check}")" \
         "$(_with_root_file_fn "$(_clamav_extra_add "$@")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
-        "ClamAV's own definitions stay. A running clamd (ClamUI's) reloads its definitions, so it drops the lists at once. Undo lists the extra sources again; freshclam downloads them at its next update."
+        "ClamAV's own definitions stay.${rm_note} A running clamd (ClamUI's) reloads its definitions, so it drops the lists at once. Undo lists the extra sources again; freshclam downloads them at its next update."
 }
 
 # _clamav_extra_check DB — the Settings choice "Extra virus signatures"

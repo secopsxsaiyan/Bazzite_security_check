@@ -179,8 +179,12 @@ so system settings, software installs and more are approved silently." \
 # fix_sudo_line FILE LINE TEXT — make the rule ask for a password again
 # (NOPASSWD: becomes PASSWD:, so the account keeps its sudo rights; a
 # "!authenticate" Defaults line is commented out), validated by visudo.
+# The edited copy is written beside the file and put in its place
+# (_root_replace, see _with_root_file_fn): never through a link, nor in a
+# folder another account can change.
 fix_sudo_line() {
-    local file="$1" no="$2" text="$3" edit script restore_cmd
+    local file="$1" no="$2" text="$3" edit script restore_cmd qf
+    qf=$(_q "$file")
     if [[ "$text" == *NOPASSWD:* ]]; then
         edit="${no}s/NOPASSWD:/PASSWD:/g"
     else
@@ -189,7 +193,10 @@ fix_sudo_line() {
     restore_cmd=$(_restore_cmd "$file")
     script=$(cat <<EOF
 $(_backup_cmd "$file")
-sed -i '${edit}' -- $(_q "$file")
+_root_file_ok ${qf} || exit 1
+tmp=\$(mktemp ${qf}.XXXXXX)
+sed '${edit}' -- ${qf} > "\$tmp" || { rm -f -- "\$tmp"; exit 1; }
+_root_replace "\$tmp" ${qf} || exit 1
 if ! visudo -c >/dev/null 2>&1; then
     $(printf '%s' "$restore_cmd" | tr '\n' ';')
     $(_rollback_said "visudo rejected the change")
@@ -197,7 +204,7 @@ if ! visudo -c >/dev/null 2>&1; then
 fi
 EOF
 )
-    apply_change "$script" "$restore_cmd" "visudo checks the edited rules; if it rejects them, the file is put back as it was."
+    apply_change "$(_with_root_file_fn "$script")" "$restore_cmd" "visudo checks the edited rules; if it rejects them, the file is put back as it was."
 }
 
 # ====================== AUTOMATIC LOGIN ======================

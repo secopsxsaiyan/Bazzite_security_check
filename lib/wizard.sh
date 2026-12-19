@@ -35,11 +35,14 @@ _flatpak_installed() {
 # container's ID (12 to 64 hex digits) left out when the engine did not
 # give one; PORTS (only with an ID, when the engine listed them) the host
 # ports it publishes, as "9000/tcp 7359/udp" ("-" for none), whatever
-# port they lead to inside it. With -a, stopped containers too.
+# port they lead to inside it. With -a, every container (stopped ones
+# too), each engine asked once: each line starts with "running" or
+# "stopped" and a tab (stopped: created, exited, dead and the like, as the
+# engine's State says; anything else is as "ps" without -a lists it).
 _ctr_images() {
-    local f='{{.Image}} {{.ID}} @@{{.Ports}}'
+    local f='{{.Image}} {{.ID}} @@{{.Ports}}' st=0
     local -a all=()
-    [[ "${1:-}" == -a ]] && all=(-a)
+    if [[ "${1:-}" == -a ]]; then all=(-a); f="{{.State}} ${f}"; st=1; fi
     {
         _have docker && _unit_active docker.service && timeout 10 docker ps "${all[@]}" --format "$f" 2>/dev/null
         if _have podman; then
@@ -48,7 +51,13 @@ _ctr_images() {
             fi
             [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps "${all[@]}" --format "$f" 2>/dev/null
         fi
-    } | LC_ALL=C awk '{
+    } | LC_ALL=C awk -v st="$st" '{
+            # With -a: the state first.
+            state = ""
+            if (st == 1) {
+                state = ($1 ~ /^(created|exited|dead|configured|stopped|initialized)$/) ? "stopped" : "running"
+                sub(/^[ \t]*[^ \t]+[ \t]*/, "")
+            }
             # The published ports ("0.0.0.0:9000->8096/tcp, [::]:9000->8096/tcp")
             # come after " @@": their host side only, as PORT/PROTO.
             ports = ""; has = 0; k = index($0, " @@")
@@ -71,7 +80,7 @@ _ctr_images() {
             id = ""
             if (NF > 1 && $NF ~ /^[0-9a-f]+$/ && length($NF) >= 12 && length($NF) <= 64) { id = $NF; sub(/[ \t]+[^ \t]+[ \t]*$/, "") }
             gsub(/[^A-Za-z0-9._\/:@-]/, "_")
-            print substr($0, 1, 120) (id == "" ? "" : "\t" id (has ? "\t" (ports == "" ? "-" : ports) : ""))
+            print (st == 1 ? state "\t" : "") substr($0, 1, 120) (id == "" ? "" : "\t" id (has ? "\t" (ports == "" ? "-" : ports) : ""))
         }' | LC_ALL=C sort -u || true
 }
 
@@ -96,12 +105,12 @@ _img_media_key() {
 # its ports are not opened by themselves; the firewall zone fix lists them
 # unticked, so they can be kept reachable by hand.
 _ctr_stopped_media() {
-    local img cid rest key name
-    local -A run=() seen=()
-    while IFS=$'\t' read -r img cid rest; do [[ -n "$cid" ]] && run["$cid"]=1; done < <(_ctr_images)
+    local state img cid rest key name
+    local -A seen=()
     while IFS=$'\t' read -r key rest; do [[ -n "$key" ]] && seen["$key"]=1; done < <(_media_servers)
-    while IFS=$'\t' read -r img cid rest; do
-        [[ "$cid" =~ ^[0-9a-f]{12,64}$ && -z "${run[$cid]:-}" ]] || continue
+    # One "ps -a" per engine; its state column says which are not running.
+    while IFS=$'\t' read -r state img cid rest; do
+        [[ "$state" == stopped && "$cid" =~ ^[0-9a-f]{12,64}$ ]] || continue
         IFS=$'\t' read -r key name < <(_img_media_key "$img") || continue
         [[ -n "$key" && -z "${seen[$key]:-}" ]] || continue
         seen["$key"]=1

@@ -306,38 +306,53 @@ All notable changes to this project are listed here. The format follows
   alone owns and can change (a shared folder such as `/tmp`, sticky or not,
   does not count); otherwise ClamAV's default `/var/lib/clamav` is used, since
   fixes delete files there as root. The extra-signature fixes check that
-  folder again right before they delete anything, and skip the deletion with
-  a message when it fails.
+  folder again right before they delete anything; when that check fails they
+  delete nothing, say "not deleted", and end with a failure instead of
+  reporting the files deleted.
 - Backups and restores of root's files check every folder up to `/`, not only
   the file's own: a folder of root's below one that others may write is
   refused.
 - The ClamAV fixes and their undo steps (clamd's `scan.conf`, `NotifyClamd`,
-  the extra signatures, a failing extra source) no longer write a
-  configuration file in place: they refuse a link in its place or a folder
-  above it that another account can change, checked again when the undo
-  runs, and replace the file (keeping its owner, mode and label).
+  the extra signatures, a failing extra source), the sudo rule fix, the LLMNR
+  fix and the SSH server fix no longer write a configuration file in place:
+  they refuse a link in its place or a folder above it that another account
+  can change, checked again right before the write (and when the undo runs),
+  and replace the file (keeping its owner, mode and label).
+- Settings are saved through a new temporary file of their own, then moved
+  into place.
 - clamd's fix counts the virus definitions only when they are regular files,
   not links.
-- The manual steps for ClamUI's helper check that the downloaded key is
-  ClamUI's (its fingerprint, and no other key) and that the signature is good
-  before they install anything, and stop otherwise.
+- The manual steps for ClamUI's helper are as strict as the fix: HTTPS only,
+  exactly one helper file in the release, the key is ClamUI's (its
+  fingerprint, and no other key), a good signature by it, its line in the
+  release's `SHA256SUMS`, and the package's name and version, before they
+  install anything; they stop at the first step that fails.
 - Undoing ClamUI's helper quotes the package names it takes out; an older
   helper copy is kept only when an undo step names that exact file.
 - A rollback inside a fix (visudo or sshd rejecting the change) says
   "restored" only when the file was put back, and "NOT restored" otherwise;
   an undo that cannot write back or delete a file in an account's home
   fails.
-- When the firewall refuses to bind an address to its zone again (for this
-  session), the fix or undo says which one and ends with a failure.
+- When the firewall refuses to bind an address to a zone for this session
+  (bound again after a reload, or moved to the new zone), the fix or undo
+  says which one, names the zone as it is, and ends with a failure.
 - An ipset bound to a wide zone counts as "a few devices" only when it holds
-  single addresses or MAC addresses (`hash:ip`, `hash:mac`); one with a
+  single addresses or MAC addresses (`hash:ip`, `hash:mac`), without a
+  `netmask=` other than 32 or 128 and without a `timeout=`; one with a
   network, of another type, or that cannot be read is the wide problem.
+  Entries listed over several lines are all read.
 - A container's port is matched to a media server by the host ports that
   container publishes (Jellyfin with `-p 9000:8096` serves 9000), not by the
   server's usual ports, so another container on 8096 is not taken for it.
+  The firewall zone fix lists and opens those published ports for a media
+  server in a running container too (its usual ports only when the engine
+  lists none), and the listening-services check names such a port as the
+  server's.
 - The firewall zone fix lists a media server in a container that is not
   running now (stopped, or a Quadlet or restart-policy one not started yet)
-  unticked, with its ports, so it can be kept reachable by hand.
+  unticked, with its ports, so it can be kept reachable by hand. A tick is
+  remembered under the server itself, so it carries over once the container
+  runs. Each container engine is asked once for that list.
 - A problem that cannot be marked Expected (it has no list of items) but was
   marked before says that the old mark no longer applies, instead of
   dropping it silently.

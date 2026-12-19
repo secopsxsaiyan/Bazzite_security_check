@@ -493,13 +493,14 @@ _fw_src_ip() {
     printf '%s/%s' "$a" "$((10#$p))"
 }
 
-# _fw_rebind_line ZONE SOURCE — the line that binds SOURCE to ZONE again for
-# this session only (after a reload): when firewalld refuses, it says which
-# source was not bound again and sets _undo_fail, so the step ends with a
-# failure (an undo step through _UNDO_TRAP, the fix through
-# _FW_REBIND_CHECK at its end) instead of passing over it.
+# _fw_rebind_line ZONE SOURCE — the line that binds SOURCE to ZONE (its name
+# as it is: quoted here) for this session only (after a reload): when
+# firewalld refuses, it says which source was not bound again and sets
+# _undo_fail, so the step ends with a failure (an undo step through
+# _UNDO_TRAP, the fix through _FW_REBIND_CHECK at its end) instead of
+# passing over it.
 _fw_rebind_line() {
-    printf 'firewall-cmd --zone=%s --add-source=%s || { echo %s >&2; _undo_fail=1; }' "$1" "$(_q "$2")" \
+    printf 'firewall-cmd --zone=%s --add-source=%s || { echo %s >&2; _undo_fail=1; }' "$(_q "$1")" "$(_q "$2")" \
         "$(_q "Not bound again (for this session): ${2} to the zone '${1}'.")"
 }
 readonly _FW_REBIND_CHECK='if [ -n "${_undo_fail:-}" ]; then echo "Some addresses were not bound to their zone again (see above): bind them by hand, or restart the firewall." >&2; exit 1; fi'
@@ -533,23 +534,27 @@ fix_firewall_zone() {
     [[ $sync -eq 1 ]] && items+=(syncthing "Syncthing file sync (22000, 21027)" "$(_onoff "$USE_SHARING")")
     [[ $lsend -eq 1 ]] && items+=(localsend "LocalSend file transfers (53317)" on)
     # Media servers found here: their own ports, listed as they are opened
-    # (firewalld's services of the same name open other ports too).
-    local mkey mwhy mports
-    while IFS=$'\t' read -r mkey mwhy; do
-        mports=$(_fw_item_ports "$mkey")
+    # (firewalld's services of the same name open other ports too); for one
+    # in a running container, the host ports it publishes (_media_open_ports).
+    local mkey mwhy mhow mports
+    local -A mitem_ports=()
+    while IFS=$'\t' read -r mkey mwhy mhow; do
+        [[ -n "$mkey" ]] || continue
+        # shellcheck disable=SC2086
+        mports=$(_media_open_ports "$mkey" $mhow)
         [[ -n "$mports" ]] || continue
+        mitem_ports["$mkey"]="$mports"
         items+=("$mkey" "$(_media_name "$mkey") media server (ports ${mports// /, })" "$(_onoff "$USE_MEDIA")")
     done < <(_media_servers)
     # A media server in a container that is not running now (stopped, or a
     # Quadlet or restart-policy one not started yet) serves nothing now, so
     # it is listed unticked: tick it to keep its ports (those it publishes,
     # else the server's usual ones) reachable for when it runs.
-    local -A stopped_ports=()
     local simg spub
     while IFS=$'\t' read -r mkey simg spub; do
         mports="${spub:-$(_fw_item_ports "$mkey")}"
         [[ -n "$mports" ]] || continue
-        stopped_ports["stopped:${mkey}"]="$mports"
+        mitem_ports["stopped:${mkey}"]="$mports"
         items+=("stopped:${mkey}" "$(_media_name "$mkey") media server in a container that is not running now (${simg}; ports ${mports// /, }) - tick it if other devices should reach it when it runs" off)
         short["stopped:${mkey}"]="$(_media_name "$mkey") (container not running)"
     done < <(_ctr_stopped_media)
@@ -562,7 +567,11 @@ fix_firewall_zone() {
     local -A done_ports=() have=([ssh]=1)
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         case "${items[$i]}" in steam) have[steam-streaming]=1 ;; *) have["${items[$i]}"]=1 ;; esac
-        for p in $(_fw_item_ports "${items[$i]}") ${stopped_ports[${items[$i]}]:-}; do done_ports["$p"]=1; done
+        if [[ -n "${mitem_ports[${items[$i]}]:-}" ]]; then
+            for p in ${mitem_ports[${items[$i]}]}; do done_ports["$p"]=1; done
+        else
+            for p in $(_fw_item_ports "${items[$i]}"); do done_ports["$p"]=1; done
+        fi
     done
     for z in $zones_str; do
         _fw_zone_load "$z"
@@ -623,8 +632,10 @@ fix_firewall_zone() {
     # A tick keeps the item reachable: it is Expected, and saved as such
     # (ticked again the next time). Everything not ticked is blocked.
     local -a quads=() todo=()
+    # A media server in a container not running now is remembered under the
+    # server's own key (as when it runs), so the tick carries over.
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
-        quads+=("${items[$i]}" "${items[$i]}" "${items[$((i + 1))]}" "${items[$((i + 2))]}")
+        quads+=("${items[$i]}" "${items[$i]#stopped:}" "${items[$((i + 1))]}" "${items[$((i + 2))]}")
     done
     # Remembered apart from the problem's own items (a list of its own).
     UI_CHOOSE_TITLE="What may other devices reach on this PC?" UI_CHOOSE_NOTE=0 UI_CHOOSE_OK="Continue" XP_LIST="what stays reachable" \
@@ -653,10 +664,9 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
                 if _fw_has_service steam-streaming; then add+=("--add-service=steam-streaming" "--add-port=27040/tcp")
                 else for p in $(_fw_item_ports steam); do add+=("--add-port=${p}"); done; fi ;;
             sunshine|localsend) for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done ;;
-            jellyfin|plex|emby|navidrome|minidlna)
-                for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done ;;
+            jellyfin|plex|emby|navidrome|minidlna|stopped:*)
+                for p in ${mitem_ports[$t]:-}; do add+=("--add-port=${p}"); done ;;
             port:*) add+=("--add-port=${t#port:}") ;;
-            stopped:*) for p in ${stopped_ports[$t]:-}; do add+=("--add-port=${p}"); done ;;
             svc:*) add+=("--add-service=${t#svc:}") ;;
             *) if _fw_has_service "$t"; then add+=("--add-service=${t}"); fi ;;
         esac
@@ -734,11 +744,11 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             fi
             src_moved+=("$fsrc"); src_rt+=("$fsrc")
             rt_move+="firewall-cmd --zone=$(_q "$z2") --remove-source=$(_q "$fsrc") || true"$'\n'
-            rt_move+="firewall-cmd --zone=${AUDIT_ZONE} --add-source=$(_q "$fsrc")"$'\n'
+            rt_move+="$(_fw_rebind_line "$AUDIT_ZONE" "$fsrc")"$'\n'
             # Taken off the new zone first (firewalld binds an address to one
             # zone only), whatever the reload before it left there.
             rt_back+="firewall-cmd --zone=${AUDIT_ZONE} --remove-source=$(_q "$fsrc") || true"$'\n'
-            rt_back+="$(_fw_rebind_line "$(_q "$z2")" "$fsrc")"$'\n'
+            rt_back+="$(_fw_rebind_line "$z2" "$fsrc")"$'\n'
         done
     done
     script+="firewall-cmd --reload"$'\n'"${own_back}${rt_move}"
@@ -803,7 +813,8 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     if [[ ${#extras[@]} -gt 0 ]]; then
         CHANGE_WARN+=("not carried over|The new zone only has the services and ports you ticked. These settings of the old zone are not copied: $(_join '; ' "${extras[@]}"). Add them to the zone '${AUDIT_ZONE}' in the Firewall app (firewall-config) if you still need them.")
     fi
-    [[ -n "$own_back" ]] && script+="${_FW_REBIND_CHECK}"$'\n'
+    # Any session-only bind above that firewalld refused fails the fix here.
+    [[ -n "${own_back}${rt_move}" ]] && script+="${_FW_REBIND_CHECK}"$'\n'
     apply_change "${script%$'\n'}" "$undo" \
         "You can change the allowed services later in the Firewall app (firewall-config) under the zone '${AUDIT_ZONE}', or undo this with --undo."
 }
@@ -848,6 +859,33 @@ _media_proc() {
         minidlnad|minidlna)                     echo minidlna ;;
         *) return 1 ;;
     esac
+}
+
+# _media_open_ports KEY HOW... — the ports the firewall zone fix opens for
+# the media server KEY found here, HOW as in _media_servers: a running
+# container's host ports it publishes ("cport:ID:9000/tcp": "-p 9000:8096"
+# serves 9000, not 8096); the server's usual ports (_fw_item_ports) for a
+# service or a Flatpak, and for a container the engine listed no published
+# ports for (as for a stopped one, _ctr_stopped_media). Space-separated.
+_media_open_ports() {
+    local key="$1" h g cx cpub hostp="" usual=0 p res=""
+    local -A seen=()
+    shift
+    for h in "$@"; do
+        case "$h" in
+            unit:*|uunit:*|flatpak:*) usual=1 ;;
+            cid:*)
+                cx="${h#cid:}"; cpub=""
+                for g in "$@"; do [[ "$g" == "cport:${cx}:"* ]] && cpub="${g#"cport:${cx}:"}"; done
+                if [[ -n "$cpub" && "$cpub" != - ]]; then hostp+=" ${cpub//,/ }"; else usual=1; fi ;;
+        esac
+    done
+    if [[ $usual -eq 1 || -z "$hostp" ]]; then hostp+=" $(_fw_item_ports "$key")"; fi
+    for p in $hostp; do
+        [[ -z "${seen[$p]:-}" ]] || continue
+        seen["$p"]=1; res+="${res:+ }${p}"
+    done
+    printf '%s' "$res"
 }
 
 # _media_name KEY — how a media server is called.
@@ -1052,7 +1090,17 @@ _listener_known() {
         fi
         return 1
     fi
-    _ctr_forwarder "$p" && { echo "Container port (see the containers check)"; return 0; }
+    # A container's published port; one of a media server found in a
+    # container here (_ctr_media_for_port: "-p 9000:8096" serves 9000) is
+    # named as that server.
+    if _ctr_forwarder "$p"; then
+        if k=$(_ctr_media_for_port "$port" "$proto" "$pid"); then
+            echo "Container port (see the containers check) - $(_media_name "$k") media server"
+        else
+            echo "Container port (see the containers check)"
+        fi
+        return 0
+    fi
     case "$p" in
         steam|steamwebhelper)          echo "Steam" ;;
         kdeconnectd|kdeconnect*)       echo "KDE Connect" ;;
@@ -1175,15 +1223,35 @@ _few_sources() {
 # _fw_ipset_few NAME — the ipset NAME (as saved) holds single devices only:
 # its type is hash:ip or hash:mac, and every entry is one address (no
 # prefix, or /32 or /128) or one MAC address. Any other type (hash:net, a
-# range, ...), an entry that is a network, or an ipset that cannot be read
-# is not.
+# range, ...), an entry that is a network, an ipset that cannot be read, a
+# netmask= option other than 32 or 128 (each entry then stands for a
+# network) or a timeout= option (its entries are added for a while, not
+# saved: nothing here says who they are) is not. The entries may go on over
+# the lines after "entries:", up to the next "key:" field.
 _fw_ipset_few() {
-    local info type e cidr
+    local info line key="" val type="" isopts="" ents="" o e cidr
     info=$(firewall-cmd --permanent --info-ipset="$1" 2>/dev/null) || return 1
-    type=$(sed -n 's/^[[:space:]]*type:[[:space:]]*//p' <<< "$info" | head -n 1)
-    type="${type%"${type##*[![:space:]]}"}"
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*([a-z][a-z-]*):([[:space:]]+(.*))?$ ]]; then
+            key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[3]}"
+            [[ "$key" == type && -z "$type" ]] && type="${val//[[:space:]]/}"
+        else
+            # The name on the first line, or a field going on over lines.
+            val="$line"
+        fi
+        case "$key" in
+            options) isopts+=" ${val}" ;;
+            entries) ents+=" ${val}" ;;
+        esac
+    done <<< "$info"
     [[ "$type" == hash:ip || "$type" == hash:mac ]] || return 1
-    for e in $(sed -n 's/^[[:space:]]*entries:[[:space:]]*//p' <<< "$info"); do
+    for o in $isopts; do
+        case "$o" in
+            netmask=*) [[ "${o#netmask=}" == 32 || "${o#netmask=}" == 128 ]] || return 1 ;;
+            timeout=*) return 1 ;;
+        esac
+    done
+    for e in $ents; do
         if [[ "$type" == hash:mac ]]; then
             _fw_src_mac "$e" || return 1
             continue
@@ -1765,7 +1833,6 @@ check_listening_services() {
         fi
         [[ -n "$m" ]] && media["$m"]=1
         if label=$(_listener_known "$proc" "$port" "$proto" "$pid"); then
-            [[ -n "$m" ]] && _ctr_forwarder "$proc" && label+=" - ${m} media server"
             known+=("${port}/${proto} ${label}")
             continue
         fi
@@ -2104,12 +2171,18 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
         "Open a port again in the Firewall app (firewall-config), or undo this with --undo."
 }
 
+# fix_llmnr — a resolved drop-in that turns LLMNR off; written beside its
+# place and put there (_root_replace, see _with_root_file_fn): never
+# through a link, nor in a folder another account can change.
 fix_llmnr() {
     local f=/etc/systemd/resolved.conf.d/90-bazzite-sec-audit.conf
-    apply_change "mkdir -p /etc/systemd/resolved.conf.d
+    apply_change "$(_with_root_file_fn "mkdir -p /etc/systemd/resolved.conf.d
 $(_backup_cmd "$f")
-printf '[Resolve]\nLLMNR=no\n' > $f
-systemctl try-restart systemd-resolved" \
+_root_file_ok $f || exit 1
+tmp=\$(mktemp $f.XXXXXX)
+{ printf '[Resolve]\nLLMNR=no\n' > \"\$tmp\" && chmod 644 \"\$tmp\"; } || { rm -f -- \"\$tmp\"; exit 1; }
+_root_replace \"\$tmp\" $f || exit 1
+systemctl try-restart systemd-resolved")" \
         "$(_restore_cmd "$f")
 systemctl try-restart systemd-resolved"
 }
@@ -2247,25 +2320,32 @@ fix_disable_units() {
 # drop-in (read before Fedora's 50-redhat.conf, so it wins), validated with
 # sshd -t before reloading.
 fix_ssh_dropin() {
-    local script line key
-    script="$(_backup_cmd "$_SSH_DROPIN")"$'\n'"touch ${_SSH_DROPIN} && chmod 600 ${_SSH_DROPIN}"$'\n'
+    local script line key sedx="" newlines=""
+    # The new drop-in is written beside it (mode 600: a new one; an old one
+    # keeps its own) and put in its place (_root_replace, see
+    # _with_root_file_fn): never through a link, nor in a folder another
+    # account can change. Its earlier lines for these directives go.
     for line in "$@"; do
         key="${line%% *}"
-        script+="sed -i '/^${key}[[:space:]]/Id' ${_SSH_DROPIN}"$'\n'
-        script+="echo '${line}' >> ${_SSH_DROPIN}"$'\n'
+        sedx+=" -e '/^${key}[[:space:]]/Id'"
+        newlines+=" '${line}'"
     done
+    script="$(_backup_cmd "$_SSH_DROPIN")"$'\n'"_root_file_ok ${_SSH_DROPIN} || exit 1"$'\n'
+    script+="tmp=\$(mktemp ${_SSH_DROPIN}.XXXXXX)"$'\n'
+    script+="{ { [ ! -e ${_SSH_DROPIN} ] || sed${sedx} -- ${_SSH_DROPIN}; } && printf '%s\\n'${newlines}; } > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }"$'\n'
+    script+="_root_replace \"\$tmp\" ${_SSH_DROPIN} || exit 1"$'\n'
     local restore
     restore="$(_restore_cmd "$_SSH_DROPIN" | tr '\n' ';')"
     script+="sshd -t || { ${restore} $(_rollback_said "sshd -t rejected the change") exit 1; }"$'\n'
     # An earlier file in sshd_config.d can set the same directive first, and
-    # then this drop-in changes nothing: check what sshd will really use.
+    # then this sedx-in changes nothing: check what sshd will really use.
     script+="eff=\$(sshd -T 2>/dev/null) || eff=''"$'\n'
     script+="[ -n \"\$eff\" ] || { ${restore} $(_rollback_said "could not read the effective SSH configuration (sshd -T failed)") exit 1; }"$'\n'
     for line in "$@"; do
         script+="grep -qixF -- '${line,,}' <<< \"\$eff\" || { ${restore} $(_rollback_said "another file in /etc/ssh/sshd_config.d sets ${line%% *} first") exit 1; }"$'\n'
     done
     script+="systemctl try-reload-or-restart sshd.service"
-    apply_change "$script" "$(_restore_cmd "$_SSH_DROPIN")
+    apply_change "$(_with_root_file_fn "$script")" "$(_restore_cmd "$_SSH_DROPIN")
 systemctl try-reload-or-restart sshd.service" \
         "sshd -t checks the new settings and sshd -T confirms that they take effect; otherwise the file is put back as it was."
 }
