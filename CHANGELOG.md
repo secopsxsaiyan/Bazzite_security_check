@@ -476,6 +476,9 @@ All notable changes to this project are listed here. The format follows
   dropping it silently.
 - The screen-reader name of a problem's card in the window is its title as
   plain text (tags removed, entities decoded).
+- firewalld always lets this PC reach itself (loopback) before any zone or
+  rule, so rules about 127.0.0.0/8 or ::1 are read as changing nothing, and
+  no fix ever blocks loopback.
 
 ## [1.6.0] - 2026-11-21
 

@@ -589,6 +589,9 @@ _fw_zone_extras() {
     while IFS= read -r r; do
         [[ -n "$r" ]] || continue
         _fw_rule_split "$r"
+        # A rule about loopback only changes nothing (_fw_split_loopback):
+        # nothing is lost when it is not copied.
+        _fw_split_loopback && continue
         if [[ " $_FR_BARE " =~ \ (reject|drop)(\ |$) ]] && _fw_rule_clean "$r" > /dev/null; then continue; fi
         nrich=$((nrich + 1))
     done < <(_fw_rich_rules "$1")
@@ -632,6 +635,12 @@ _fw_deny_rules() {
         [[ -n "$r" ]] || continue
         _fw_rule_split "$r"
         [[ " $_FR_BARE " =~ \ (reject|drop)(\ |$) ]] || continue
+        # One about loopback only blocks nothing (_fw_split_loopback): never
+        # a catch-all, copied when it is clean, else left out harmlessly.
+        if _fw_split_loopback; then
+            if c=$(_fw_rule_clean "$r"); then _FW_DENY_OK+=("$c"); fi
+            continue
+        fi
         if _fw_deny_catchall "$r"; then _FW_DENY_ALL+=("$r")
         elif c=$(_fw_rule_clean "$r"); then _FW_DENY_OK+=("$c")
         else _FW_DENY_BAD+=("$r"); fi
@@ -1099,6 +1108,15 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         # (checked after the zone's ports and services) never blocks a
         # ticked item: copied as it is.
         _fw_rule_split "$dr"
+        # One about loopback only blocks no ticked item (firewalld accepts
+        # loopback first, _fw_split_loopback): copied as it is, never said.
+        if _fw_split_loopback; then
+            deny_keep+=("$dr")
+            z="${deny_from[$dr]}"
+            [[ -n "${deny_n[$z]:-}" ]] || deny_zones+=("$z")
+            deny_n["$z"]=$(( ${deny_n[$z]:-0} + 1 ))
+            continue
+        fi
         _fw_rule_who; dwho="$_FV_WHO"
         if _fw_elem destination && { _fw_attr address || _fw_attr ipset; }; then
             ddest="$_FA_VAL"; (( _FE_NOT )) && ddest="all but ${ddest}"
@@ -1862,6 +1880,8 @@ _fw_rich_accepts() {
         # "accept").
         _fw_rule_split "$rule"
         [[ " $_FR_BARE " =~ \ accept(\ |$) ]] || continue
+        # One about loopback only lets no other device in (_fw_split_loopback).
+        _fw_split_loopback && continue
         _fw_split_hits "$port" "$proto" && return 0
     done < <(awk '
         { line = $0; sub(/^[ \t]+/, "", line) }
@@ -2184,6 +2204,9 @@ _fw_rule_eval() {
     _FV_ACT=""; _FV_WHO=""
     _fw_rule_split "$1"
     _fw_split_hits "$2" "$3" || return 1
+    # A rule about loopback only decides nothing: firewalld accepts loopback
+    # before any zone or rule (_fw_split_loopback).
+    _fw_split_loopback && return 1
     bare=" ${_FR_BARE} "
     [[ "$bare" =~ \ (accept|reject|drop)(\ |$) ]] || return 1
     _FV_ACT="${BASH_REMATCH[1]}"
@@ -2191,6 +2214,47 @@ _fw_rule_eval() {
     (( _FV_NOBODY )) && return 1
     [[ -z "$_FV_WHO" && "$_FV_ACT" != accept && "$bare" == *" limit "* ]] && return 1
     return 0
+}
+
+# _fw_loopback_addr ADDRESS — ADDRESS (an address or a network, as a rich
+# rule writes it: "127.0.0.1", "127.0.0.0/8", "127.0.0.0/255.0.0.0", "::1",
+# "::1/128", "::ffff:127.0.0.1") lies wholly on loopback: inside
+# 127.0.0.0/8, ::1, or an IPv4 loopback address written as ::ffff:127.x.
+# A wider network ("127.0.0.0/7", "::/0") is not.
+_fw_loopback_addr() {
+    local a="${1,,}" p=""
+    if [[ "$a" == */* ]]; then p="${a#*/}"; a="${a%%/*}"; fi
+    if [[ "$p" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then p=$(_fw_mask_prefix "$p") || return 1; fi
+    [[ -z "$p" || "$p" =~ ^[0-9]{1,3}$ ]] || return 1
+    if [[ "$a" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+        (( 10#${p:-32} >= 8 && 10#${p:-32} <= 32 ))
+    elif [[ "$a" =~ ^::ffff:127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+        (( 10#${p:-128} >= 104 && 10#${p:-128} <= 128 ))
+    elif [[ "$a" == ::1 || "$a" =~ ^0{1,4}(:0{1,4}){6}:0{0,3}1$ ]]; then
+        (( 10#${p:-128} == 128 ))
+    else
+        return 1
+    fi
+}
+
+# _fw_split_loopback — the rule _fw_rule_split last split reaches loopback
+# only: its source or its destination (an address, not inverted) is a
+# loopback one (_fw_loopback_addr). firewalld's nftables backend accepts
+# every packet on the loopback interface ("iifname lo accept" in
+# filter_INPUT) before any zone or rich rule, and a packet to or from a
+# loopback address never comes in on another interface, so such a rule
+# changes nothing: a reject or drop blocks nothing (not a catch-all, not
+# counted, copied as it is or left out harmlessly) and an accept lets no
+# other device in (not a limited access). Its globals (_FE_*, _FA_VAL)
+# are those of the last element read.
+_fw_split_loopback() {
+    local el
+    for el in source destination; do
+        _fw_elem "$el" || continue
+        (( ! _FE_NOT )) || continue
+        _fw_attr address && _fw_loopback_addr "$_FA_VAL" && return 0
+    done
+    return 1
 }
 
 # _fw_rule_who — _FV_WHO (see _fw_rule_eval) of the rule _fw_rule_split
@@ -2248,6 +2312,10 @@ _fw_rule_who() {
 # listens on, is that one address (_fw_dest_is). Without ADDRESS, or for a
 # socket on every address (0.0.0.0, ::), it is not counted: the port may
 # be reached on the PC's other addresses, so it is never called closed.
+# Loopback is never modelled as blocked: firewalld always accepts loopback
+# traffic (iifname "lo") before any zone or rule, so a rule whose source or
+# destination is 127.0.0.0/8 or ::1 is not counted here at all
+# (_fw_split_loopback, through _fw_rule_eval), and no fix adds one.
 _fw_port_verdict() {
     local z="$1" port="$2" proto="$3" laddr="${4:-}" r pr act only="" target stage dfam="" famok=""
     local -a rules=() pre=() deny=() allow=() post=()
