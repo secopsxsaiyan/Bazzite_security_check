@@ -50,29 +50,31 @@ _fw_zone_of() {
 }
 
 declare -gA _FW_ZONE_ALL=()
-# _fw_zone_field ZONE FIELD — one field of "firewall-cmd --list-all" (read
-# from the cache when _fw_zone_load filled it).
+# _fw_zone_read ZONE — ZONE's "firewall-cmd --list-all" into _FW_ZONE_ALL,
+# once. Status 1, with nothing cached, when firewall-cmd fails: a failed
+# read is not kept as an empty zone (that would read as "opens nothing");
+# the next call asks again.
+_fw_zone_read() {
+    local zall
+    [[ -z "${_FW_ZONE_ALL[$1]+x}" ]] || return 0
+    zall=$(firewall-cmd --zone="$1" --list-all 2>/dev/null) || return 1
+    _FW_ZONE_ALL["$1"]="$zall"
+}
+
+# _fw_zone_field ZONE FIELD — one field of "firewall-cmd --list-all", from
+# _FW_ZONE_ALL (read first when it is not there). Status 1, printing
+# nothing, when the zone cannot be read.
 _fw_zone_field() {
-    local all
-    if [[ -n "${_FW_ZONE_ALL[$1]+x}" ]]; then
-        all="${_FW_ZONE_ALL[$1]}"
-    else
-        all=$(firewall-cmd --zone="$1" --list-all 2>/dev/null || true)
-    fi
-    awk -v f="$2" '{ line = $0; sub(/^[ \t]+/, "", line) } index(line, f ":") == 1 { sub(/^[^:]*:[ \t]*/, "", line); print line; exit }' <<< "$all" || true
+    _fw_zone_read "$1" || return 1
+    awk -v f="$2" '{ line = $0; sub(/^[ \t]+/, "", line) } index(line, f ":") == 1 { sub(/^[^:]*:[ \t]*/, "", line); print line; exit }' <<< "${_FW_ZONE_ALL[$1]}" || true
 }
 
 # _fw_zone_load ZONE — read ZONE once into the caches (its --list-all and
 # the ports it opens). Call it directly, not in $(...): a subshell's cache
 # is lost when it ends. Status 1, with nothing cached, when firewall-cmd
-# fails: a failed read is not kept as an empty zone (that would read as
-# "opens nothing"); the next call asks again.
+# fails (see _fw_zone_read).
 _fw_zone_load() {
-    local zall
-    if [[ -z "${_FW_ZONE_ALL[$1]+x}" ]]; then
-        zall=$(firewall-cmd --zone="$1" --list-all 2>/dev/null) || return 1
-        _FW_ZONE_ALL["$1"]="$zall"
-    fi
+    _fw_zone_read "$1" || return 1
     _fw_zone_open "$1" > /dev/null
 }
 
@@ -80,15 +82,21 @@ _fw_zone_load() {
 # saved (permanent) settings have it, without the port ENTRY when one is
 # given: what the next reload brings back. "unread" when they cannot be
 # read. Run it in $(...): it fills the caches of that subshell only.
+# ENTRY may be several, space-separated (every entry the fix removes in the
+# zone). Only the zone's own settings are the saved ones: the ports of its
+# services come from the service definitions as firewalld runs them now
+# (_fw_service_ports asks without --permanent), so a service whose saved
+# definition was changed since the last reload is read as it runs.
 _fw_perm_verdict() {
     local pall
     if ! pall=$(firewall-cmd --permanent --zone="$1" --list-all 2>/dev/null) || [[ -z "$pall" ]]; then
         echo unread; return 0
     fi
     if [[ -n "${4:-}" ]]; then
-        pall=$(awk -v e="$4" '{ line = $0; sub(/^[ \t]+/, "", line) }
+        pall=$(awk -v e="$4" 'BEGIN { m = split(e, x, /[ \t]+/); for (i = 1; i <= m; i++) if (x[i] != "") skip[x[i]] = 1 }
+            { line = $0; sub(/^[ \t]+/, "", line) }
             index(line, "ports:") == 1 { n = split(line, w, /[ \t]+/); out = ""
-                for (i = 1; i <= n; i++) if (w[i] != e && w[i] != "") out = out (out == "" ? "" : " ") w[i]
+                for (i = 1; i <= n; i++) if (!(w[i] in skip) && w[i] != "") out = out (out == "" ? "" : " ") w[i]
                 print "  " out; next }
             { print }' <<< "$pall")
     fi
@@ -110,9 +118,12 @@ declare -gA _FW_ZONE_OPEN=()
 # _fw_zone_open ZONE — every port entry the zone opens (own ports, those of
 # its services, and every port of a protocol it allows as a whole),
 # space-separated; "ALL" when its target accepts everything.
+# Status 1, printing and caching nothing, when the zone cannot be read: an
+# empty result is kept only for a zone that was read.
 _fw_zone_open() {
     local z="$1" target svc p out=""
     if [[ -z "${_FW_ZONE_OPEN[$z]+x}" ]]; then
+        _fw_zone_read "$z" || return 1
         target=$(_fw_zone_field "$z" target)
         if [[ "$target" == "ACCEPT" ]]; then
             out="ALL"
@@ -193,11 +204,17 @@ home, ...)." \
     local def ifc z prob
     local -A seen=() used=()
     local -a bad_zones=() bad_ifaces=() bad_src=() desc=() few_src=() few_desc=() zsrc_list=() few_cand=()
-    local -A few_cdesc=()
+    local -A few_cdesc=() unread=()
     def=$(_fw_default_zone)
     check_note "firewalld is running; default zone: ${def}"
     # Zones bound to sources come first for devices with those addresses.
     _fw_src_load
+    # A zone that cannot be read is not modelled at all: not reported as
+    # tight (nothing is known about it), only said, once.
+    for z in "${_FW_SRC_UNREAD[@]}"; do
+        unread["$z"]=1
+        check_note "zone ${z//[^[:graph:]]/?} could not be read (the addresses bound to it are not known)"
+    done
     local srcs srcnote=""
     srcs=$(_fw_all_sources)
     local zs
@@ -210,7 +227,11 @@ home, ...)." \
         # addresses, MAC addresses or ipsets (a NAS, a phone) it is an
         # allowance someone made on purpose: a finding of its own, low, by
         # hand. A network, even a /24, is every device on a home LAN.
-        _fw_zone_load "$z"
+        if ! _fw_zone_load "$z"; then
+            [[ -n "${unread[$z]:-}" ]] || check_note "zone ${z//[^[:graph:]]/?} could not be read"
+            unread["$z"]=1
+            continue
+        fi
         read -ra zsrc_list <<< "${_FW_SRC[$z]}"
         if ! prob=$(_fw_zone_problem "$z"); then
             srcnote+="${srcnote:+ }Devices from ${_FW_SRC[$z]// /, } get the zone ${zs} instead (it is bound to those addresses)."
@@ -232,7 +253,11 @@ home, ...)." \
         [[ -n "$z" ]] || continue
         check_note "${ifc}: zone ${z}"
         used["$z"]=1
-        _fw_zone_load "$z"
+        if ! _fw_zone_load "$z"; then
+            [[ -n "${unread[$z]:-}" ]] || check_note "zone ${z//[^[:graph:]]/?} could not be read"
+            unread["$z"]=1
+            continue
+        fi
         if prob=$(_fw_zone_problem "$z"); then
             bad_ifaces+=("$ifc")
             if [[ -z "${seen[$z]:-}" ]]; then
@@ -245,8 +270,11 @@ home, ...)." \
     # New connections (the next Wi-Fi you join) get the default zone, even
     # when no connection uses it right now - for example on an offline laptop.
     local unused_default=0
-    [[ -n "$def" ]] && _fw_zone_load "$def"
-    if [[ -n "$def" && -z "${used[$def]:-}" ]] && prob=$(_fw_zone_problem "$def"); then
+    if [[ -n "$def" ]] && ! _fw_zone_load "$def"; then
+        [[ -n "${unread[$def]:-}" ]] || check_note "zone ${def//[^[:graph:]]/?} could not be read"
+        unread["$def"]=1
+    fi
+    if [[ -n "$def" && -z "${used[$def]:-}" && -z "${unread[$def]:-}" ]] && prob=$(_fw_zone_problem "$def"); then
         unused_default=1
         if [[ -z "${seen[$def]:-}" ]]; then
             seen["$def"]=1
@@ -271,14 +299,16 @@ home, ...)." \
     return 0
 }
 
-# _fw_src_by_hand ZONE... — manual steps that move the sources of each ZONE
-# to the zone fix_firewall_zone builds: first those the fix moves itself,
-# then those it leaves (see _fw_src_movable), each said as such.
+# _fw_src_by_hand "LEFT" ZONE... — manual steps that move the sources of
+# each ZONE to the zone fix_firewall_zone builds: first those the fix moves
+# itself, then those it leaves (see _fw_src_movable, and the zones in the
+# space-separated LEFT, which it leaves whole), each said as such.
 _fw_src_by_hand() {
-    local z fsrc moved="" left="" names=""
+    local z fsrc moved="" left="" names="" zleft=" $1 "
+    shift
     for z in "$@"; do
         for fsrc in ${_FW_SRC[$z]:-}; do
-            if [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] && _fw_src_movable "$z" "$fsrc"; then
+            if [[ "$z" =~ ^[A-Za-z0-9_-]+$ && "$zleft" != *" ${z} "* ]] && _fw_src_movable "$z" "$fsrc"; then
                 moved+=$'\n'"firewall-cmd --permanent --zone=${z} --remove-source=${fsrc}"
                 moved+=$'\n'"firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=${fsrc}"
             else
@@ -291,7 +321,7 @@ _fw_src_by_hand() {
         done
     done
     [[ -n "$moved" ]] && printf '\n%s%s' "Move the addresses bound to a wide zone to it (then firewall-cmd --reload):" "$moved"
-    [[ -n "$left" ]] && printf '\n%s%s' "The firewall fix leaves ${names} (the zone 'trusted', zones with other characters in the name, ipsets and MAC addresses stay as they are). To move them by hand (then firewall-cmd --reload):" "$left"
+    [[ -n "$left" ]] && printf '\n%s%s' "The firewall fix leaves ${names} (the zone 'trusted', zones with other characters in the name or with reject or drop rules it cannot copy, ipsets and MAC addresses stay as they are). To move them by hand (then firewall-cmd --reload):" "$left"
     return 0
 }
 
@@ -330,28 +360,39 @@ _fw_wide_finding() {
     # A zone whose name has other characters than letters, digits, "_" and
     # "-" is left out of the fix (as when closing ports): manual steps, said
     # in the finding. The fix gets the rest as one space-separated string.
-    local srcman fw_fixable=0 fsrc oddnote=""
-    local -a fixfn=() fzones=() fifaces=() oddw=()
+    # A zone with a reject or drop rule that the fix cannot copy to the new
+    # zone safely (_fw_rule_clean: a log prefix with a space, ...) is left
+    # out too: the new zone would let in what that rule blocks.
+    local srcman fw_fixable=0 fsrc oddnote="" denynote="" iz
+    local -a fixfn=() fzones=() fifaces=() oddw=() denyw=() denyz=()
+    local -A fzset=()
     for z in "${bad_zones[@]}"; do
-        if [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]]; then fzones+=("$z"); else oddw+=("$(_zone_shown "$z")"); fi
+        if [[ ! "$z" =~ ^[A-Za-z0-9_-]+$ ]]; then oddw+=("$(_zone_shown "$z")"); continue; fi
+        _fw_deny_rules "$z"
+        if [[ ${#_FW_DENY_BAD[@]} -gt 0 ]]; then denyw+=("$(_zone_shown "$z")"); denyz+=("$z"); continue; fi
+        fzones+=("$z"); fzset["$z"]=1
     done
     for ifc in "${bad_ifaces[@]}"; do
-        [[ "$(_fw_zone_of "$ifc")" =~ ^[A-Za-z0-9_-]+$ ]] && fifaces+=("$ifc")
+        iz=$(_fw_zone_of "$ifc")
+        [[ -n "$iz" && -n "${fzset[$iz]:-}" ]] && fifaces+=("$ifc")
     done
     [[ ${#oddw[@]} -gt 0 ]] && oddnote="The fix leaves zone(s) $(_join ', ' "${oddw[@]}") alone: the name has characters it does not pass to firewall-cmd. Change those by hand (manual steps)."
-    srcman=$(_fw_src_by_hand "${bad_src[@]}")
+    [[ ${#denyw[@]} -gt 0 ]] && denynote="The fix leaves zone(s) $(_join ', ' "${denyw[@]}") alone: they have reject or drop rules it cannot copy to the new zone safely (such as a log prefix with spaces). Change those by hand (manual steps)."
+    srcman=$(_fw_src_by_hand "${denyz[*]}" "${bad_src[@]}")
     [[ ${#fifaces[@]} -gt 0 ]] && fw_fixable=1
-    [[ $unused_default -eq 1 && "$def" =~ ^[A-Za-z0-9_-]+$ ]] && fw_fixable=1
+    [[ $unused_default -eq 1 && -n "${fzset[$def]:-}" ]] && fw_fixable=1
     for z in "${bad_src[@]}"; do
-        # Not those of a zone the fix leaves (its name has other characters).
-        [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        # Not those of a zone the fix leaves (its name has other characters,
+        # or it has rules the fix cannot copy).
+        [[ -n "${fzset[$z]:-}" ]] || continue
         for fsrc in ${_FW_SRC[$z]}; do _fw_src_movable "$z" "$fsrc" && fw_fixable=1; done
     done
     (( fw_fixable )) && fixfn=(fix_firewall_zone "$def" "${fzones[*]}" "${fifaces[@]}")
     finding "$sev" "The firewall lets in far more than this PC needs" \
 "$(_join '; ' "${desc[@]}") (${where}).${srcnote:+
 ${srcnote}}${oddnote:+
-${oddnote}}
+${oddnote}}${denynote:+
+${denynote}}
 Fedora's desktop zone opens every port above 1024 for convenience. That means
 any dev server, database, game server or tool that listens on the network is
 reachable by every other device on the same network - including public Wi-Fi.
@@ -413,40 +454,130 @@ firewall-cmd --reload"
     return 0
 }
 
-# _fw_zone_problem ZONE — print why ZONE lets in too much (status 1 if it does not).
+# _fw_zone_problem ZONE — print why ZONE lets in too much (status 1 if it
+# does not, or cannot be read). A rich rule that accepts everyone (see
+# _fw_who_everyone) on every port, or on a wide range of ports (or a whole
+# protocol), counts as the zone's own ports and target would.
 _fw_zone_problem() {
-    local wide
-    if [[ "$(_fw_zone_field "$1" target)" == "ACCEPT" ]]; then
+    local target wide r rwide="" all=0 p pr
+    target=$(_fw_zone_field "$1" target) || return 1
+    if [[ "$target" == "ACCEPT" ]]; then
         echo "accepts all incoming connections"
         return 0
     fi
     wide=$(_wide_ranges "$(_fw_zone_open "$1")")
-    [[ -n "$wide" ]] || return 1
-    echo "opens ${wide% }"
+    while IFS= read -r r; do
+        [[ -n "$r" ]] || continue
+        _fw_rule_split "$r"
+        # A port to ask _fw_rule_eval about: the low end of the rule's
+        # port range, any port of its protocol, or any port at all.
+        if _fw_elem port; then
+            _fw_attr port || continue; p="$_FA_VAL"
+            _fw_attr protocol || continue; pr="$_FA_VAL"
+            [[ "$p" =~ ^[0-9]+(-[0-9]+)?$ && "$pr" =~ ^[a-z]+$ && -n "$(_wide_ranges "${p}/${pr}")" ]] || continue
+            p="${p%-*}"
+        elif _fw_elem service; then
+            continue
+        elif _fw_elem protocol; then
+            _fw_attr value || continue; pr="$_FA_VAL"
+            [[ "$pr" =~ ^(tcp|udp|sctp|dccp)$ ]] || continue
+            p=1
+        else
+            p=1; pr=tcp
+        fi
+        _fw_rule_eval "$r" "$p" "$pr" || continue
+        if [[ "$_FV_ACT" != accept ]] || ! _fw_who_everyone "$_FV_WHO"; then continue; fi
+        if _fw_elem port; then
+            _fw_attr port; rwide+="${rwide:+ }${_FA_VAL}/${pr}"
+        elif _fw_elem protocol; then
+            rwide+="${rwide:+ }1-65535/${pr}"
+        else
+            all=1
+        fi
+    done < <(_fw_rich_rules "$1")
+    if (( all )); then
+        echo "accepts all incoming connections (by a rich rule)"
+        return 0
+    fi
+    [[ -n "$wide" || -n "$rwide" ]] || return 1
+    if [[ -n "$wide" && -n "$rwide" ]]; then
+        echo "opens ${wide% }, and ${rwide} by a rich rule"
+    elif [[ -n "$wide" ]]; then
+        echo "opens ${wide% }"
+    else
+        echo "opens ${rwide} by a rich rule"
+    fi
 }
 
 # _fw_zone_extras ZONE — settings of ZONE that the zone built by
-# fix_firewall_zone does not copy (it only keeps services and ports), one
-# short description per line. Rich rules and forwarded ports follow their
-# header on lines of their own, indented with a tab.
+# fix_firewall_zone does not copy (it keeps services, ports and the reject
+# and drop rules _fw_deny_rules can copy), one short description per line.
+# Rich rules and forwarded ports follow their header on lines of their own,
+# indented with a tab.
 _fw_zone_extras() {
+    local r nrich=0
     _fw_zone_load "$1"
     awk '
-        /^\t/ { if ($0 ~ /[^ \t]/) { if (cur == "rich") nrich++; else if (cur == "fwd") nfwd++ }; next }
+        /^\t/ { if ($0 ~ /[^ \t]/ && cur == "fwd") nfwd++; next }
         {
             cur = ""; line = $0; sub(/^[ \t]+/, "", line)
             i = index(line, ":"); if (i == 0) next
             k = substr(line, 1, i - 1); v = substr(line, i + 1); gsub(/^[ \t]+|[ \t]+$/, "", v)
-            if (k == "rich rules")         { cur = "rich"; if (v != "") nrich++ }
-            else if (k == "forward-ports") { cur = "fwd"; if (v != "") nfwd++ }
+            if (k == "forward-ports") { cur = "fwd"; if (v != "") nfwd++ }
             else if (k == "masquerade" && v == "yes") print "masquerading (NAT)"
             else if (k == "source-ports" && v != "") print "source ports " v
             else if (k == "protocols" && v != "") print "allowed protocols " v
         }
         END {
             if (nfwd) print nfwd " port forwarding rule(s)"
-            if (nrich) print nrich " rich rule(s)"
         }' <<< "${_FW_ZONE_ALL[$1]:-}" 2>/dev/null || true
+    while IFS= read -r r; do
+        [[ -n "$r" ]] || continue
+        _fw_rule_split "$r"
+        if [[ " $_FR_BARE " =~ \ (reject|drop)(\ |$) ]] && _fw_rule_clean "$r" > /dev/null; then continue; fi
+        nrich=$((nrich + 1))
+    done < <(_fw_rich_rules "$1")
+    (( nrich == 0 )) || echo "${nrich} rich rule(s)"
+}
+
+# _fw_rule_clean RULE — RULE written again from its words (_fw_rule_split),
+# when it splits cleanly: it starts with "rule", has no backslash and no
+# quote left open, every word is plain letters ("source", "NOT", "reject")
+# and every value only letters, digits and ". : / _ -" (an address, a
+# port, a type; a log prefix with a space is not). Status 1 otherwise: such
+# a rule is never written to the root script.
+_fw_rule_clean() {
+    local t out="" q="${1//[^\"]/}"
+    if [[ "$1" == *\\* ]] || (( ${#q} % 2 )); then return 1; fi
+    _fw_rule_split "$1"
+    [[ "${_FR_TOK[0]:-}" == rule ]] || return 1
+    for t in "${_FR_TOK[@]}"; do
+        if [[ "$t" == *=* ]]; then
+            [[ "${t%%=*}" =~ ^[a-z][a-z-]*$ && "${t#*=}" =~ ^[A-Za-z0-9.:/_-]+$ ]] || return 1
+            out+="${out:+ }${t%%=*}=\"${t#*=}\""
+        else
+            [[ "$t" =~ ^[A-Za-z][A-Za-z-]*$ ]] || return 1
+            out+="${out:+ }${t}"
+        fi
+    done
+    printf '%s' "$out"
+}
+
+# _fw_deny_rules ZONE — ZONE's reject and drop rich rules (the action word
+# read outside quoted values): those _fw_rule_clean writes again into
+# _FW_DENY_OK (as it writes them), the others as listed into _FW_DENY_BAD.
+# Call it directly, not in $(...).
+_FW_DENY_OK=(); _FW_DENY_BAD=()
+_fw_deny_rules() {
+    local r c
+    _FW_DENY_OK=(); _FW_DENY_BAD=()
+    while IFS= read -r r; do
+        [[ -n "$r" ]] || continue
+        _fw_rule_split "$r"
+        [[ " $_FR_BARE " =~ \ (reject|drop)(\ |$) ]] || continue
+        if c=$(_fw_rule_clean "$r"); then _FW_DENY_OK+=("$c"); else _FW_DENY_BAD+=("$r"); fi
+    done < <(_fw_rich_rules "$1")
+    return 0
 }
 
 # _fw_item_ports TAG — the ports a checklist item of fix_firewall_zone opens
@@ -553,11 +684,27 @@ readonly _FW_REBIND_CHECK='if [ -n "${_undo_fail:-}" ]; then echo "Some addresse
 # fix_firewall_zone OLD_DEFAULT "BAD_ZONES" IFACE... — build a zone from what
 # is installed (the user ticks what to keep) and move the connections to it.
 fix_firewall_zone() {
-    local old_def="$1" zones_str="" z def_in=0
+    local old_def="$1" zones_str="" z def_in=0 dr
     # Only zone names of letters, digits, "_" and "-" (the finding leaves
     # the others to manual steps): split on spaces safely.
+    # The new zone keeps the reject and drop rules of the old ones (read
+    # again here): a zone with one that cannot be copied safely, or that
+    # cannot be read now, is left as it is (manual steps, said in a
+    # warning), as are its connections and addresses.
+    local -a deny_add=() deny_left=() zone_unread=()
+    local -A deny_seen=()
     for z in $2; do
         [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        if ! _fw_zone_load "$z"; then zone_unread+=("'${z}'"); continue; fi
+        _fw_deny_rules "$z"
+        if [[ ${#_FW_DENY_BAD[@]} -gt 0 ]]; then
+            for dr in "${_FW_DENY_BAD[@]}"; do deny_left+=("${dr//[^[:print:]]/?} (zone '${z}')"); done
+            continue
+        fi
+        for dr in "${_FW_DENY_OK[@]}"; do
+            [[ -n "${deny_seen[$dr]:-}" ]] && continue
+            deny_seen["$dr"]=1; deny_add+=("$dr")
+        done
         zones_str+="${zones_str:+ }${z}"
         [[ "$z" == "$old_def" ]] && def_in=1
     done
@@ -599,7 +746,7 @@ fix_firewall_zone() {
     # 22/tcp, a remapped 9000/tcp) are listed in an unticked row of their
     # own, the same way, and a wide range (1025-65535/tcp) is never opened.
     local mkey mwhy mhow mports mst mlo mlab mp musual mother mwide okey olab
-    local -a mhowa=()
+    local -a mhowa=() mwide_only=()
     local -A mitem_ports=() mnoports=()
     while IFS=$'\t' read -r mkey mwhy mhow; do
         [[ -n "$mkey" ]] || continue
@@ -635,6 +782,9 @@ fix_firewall_zone() {
             items+=("$mkey" "$(_media_name "$mkey") media server (ports ${musual// /, }${mlab})" "$(_onoff "$USE_MEDIA")")
             olab=""
         fi
+        # Only a wide range published (no usual port, no other port): no
+        # row (nothing here would be opened), but the person is told.
+        [[ -n "$musual" || -n "$mother" || -z "$mwide" ]] || mwide_only+=("$(_media_name "$mkey") media server: its container publishes only ${mwide// /, }")
         # Published by the container, not the server's usual ports: a row
         # of their own, unticked, this run's choice only (as above). With
         # no usual port, it is the server's own row.
@@ -820,6 +970,11 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     if [[ ${#add[@]} -gt 0 ]]; then
         script+="firewall-cmd --permanent --zone=${AUDIT_ZONE}$(printf ' %q' "${add[@]}")"$'\n'
     fi
+    # The old zones' reject and drop rules, as _fw_rule_clean wrote them
+    # (the undo's zone file or zone removal takes them away again).
+    for dr in "${deny_add[@]}"; do
+        script+="firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-rich-rule=$(_q "$dr")"$'\n'
+    done
     # The rebuilt zone keeps the addresses bound to it before.
     local fsrc z2 unmove="" own_perm=""
     local -a src_moved=() src_left=() own_rt=()
@@ -916,11 +1071,21 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     (( def_in )) && newdef=" (new default)"
     CHANGE_AFTER="zone '${AUDIT_ZONE}'${newdef} allows: ${allows}"
     [[ ${#src_moved[@]} -gt 0 ]] && CHANGE_AFTER+="; devices from $(_join ', ' "${src_moved[@]}") get it too"
+    [[ ${#deny_add[@]} -gt 0 ]] && CHANGE_AFTER+="; keeps the old zone's ${#deny_add[@]} reject/drop rule(s)"
+    if [[ ${#deny_left[@]} -gt 0 || ${#zone_unread[@]} -gt 0 ]]; then
+        local dl_why=""
+        [[ ${#deny_left[@]} -gt 0 ]] && dl_why="reject or drop rules that cannot be copied to the new zone safely: $(_join '; ' "${deny_left[@]}")"
+        [[ ${#zone_unread[@]} -gt 0 ]] && dl_why+="${dl_why:+. }zone(s) that could not be read now: $(_join ', ' "${zone_unread[@]}")"
+        CHANGE_WARN+=("left to manual steps|Left as they are, with their connections and addresses (they still let in what they did), because of ${dl_why}. Copy those rules to the zone '${AUDIT_ZONE}' by hand (firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-rich-rule='RULE'), then move the connections to it.")
+    fi
     if [[ ${#src_left[@]} -gt 0 ]]; then
         CHANGE_WARN+=("addresses not moved|Not moved, so those devices still get their wide zone: $(_join ', ' "${src_left[@]}"). The fix leaves the zone 'trusted', ipsets and MAC addresses as they are. If they should get only what you ticked, move each one: firewall-cmd --permanent --zone=ZONE --remove-source=SOURCE, then firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=SOURCE and firewall-cmd --reload.")
     fi
     if [[ ${#dropped[@]} -gt 0 ]]; then
         CHANGE_WARN+=("no longer reachable|No longer reachable from other devices: $(_join ', ' "${dropped[@]}").")
+    fi
+    if [[ ${#mwide_only[@]} -gt 0 ]]; then
+        CHANGE_WARN+=("not opened: a wide range|Not opened in the new zone: $(_join '; ' "${mwide_only[@]}") - a range too wide to open here. Open the ports it needs by hand (firewall-config) if other devices should reach it.")
     fi
     if [[ ${#missing[@]} -gt 0 ]]; then
         CHANGE_WARN+=("not available|firewalld has no predefined service for: $(_join ', ' "${missing[@]}"). They stay blocked; open their ports in the Firewall app if you need them.")
@@ -1351,7 +1516,10 @@ _listener_reach() {
         z=$(_fw_zone_of "$ifc")
         [[ -n "$z" && -z "${zseen[$z]:-}" ]] || continue
         zseen["$z"]=1
-        v=$(_fw_port_verdict "$z" "$port" "$proto")
+        # A zone that cannot be read counts as open: the port is reported
+        # as reachable (and the fix reads the zone again, leaving it to
+        # manual steps when it still cannot), never passed over as closed.
+        if _fw_zone_load "$z"; then v=$(_fw_port_verdict "$z" "$port" "$proto"); else v=open; fi
         [[ "$v" == closed ]] || printf 'if\t%s\t%s\t%s\t%s\n' "$z" "$v" "$(_others_local "$ifc" "$v4" "$v6" "$srcs")" "$ifc"
     done
     return 0
@@ -1500,9 +1668,16 @@ _listener_zones() {
 }
 
 # _fw_port_entry ENTRY — ENTRY is a single port or a narrow range
-# ("8001/tcp", "6000-6010/udp") that a zone can open on its own.
+# ("8001/tcp", "6000-6010/udp") that a zone can open on its own, every
+# port in 1-65535.
 _fw_port_entry() {
-    [[ "$1" =~ ^[0-9]+(-[0-9]+)?/(tcp|udp|sctp|dccp)$ ]] && [[ -z "$(_wide_ranges "$1")" ]]
+    [[ "$1" =~ ^([0-9]+)(-([0-9]+))?/(tcp|udp|sctp|dccp)$ ]] || return 1
+    local lo="${BASH_REMATCH[1]}" hi="${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}"
+    # Ports 1-65535 only, a range low to high (leading zeros read as decimal;
+    # more than five digits is never a port).
+    [[ ${#lo} -le 5 && ${#hi} -le 5 ]] || return 1
+    (( 10#$lo >= 1 && 10#$hi <= 65535 && 10#$lo <= 10#$hi )) || return 1
+    [[ -z "$(_wide_ranges "$1")" ]]
 }
 
 # _fw_rich_accepts ZONE PORT PROTO — an accept rich rule of ZONE lets
@@ -1525,9 +1700,11 @@ _fw_rich_accepts() {
     return 1
 }
 
-# _fw_rich_rules ZONE — ZONE's rich rules, one per line.
+# _fw_rich_rules ZONE — ZONE's rich rules, one per line. Status 1, printing
+# nothing, when the zone cannot be read: callers that must not take that
+# for "no rules" read the zone first (_fw_zone_load) and decide.
 _fw_rich_rules() {
-    _fw_zone_load "$1"
+    _fw_zone_load "$1" || return 1
     awk '
         { line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line) }
         /^\t/ { if (in_rich && line != "") print line; next }
@@ -1781,19 +1958,27 @@ _fw_port_verdict() {
 }
 
 # _fw_lets_in ZONE PORT PROTO — ZONE lets every device it applies to reach
-# PORT/PROTO.
-_fw_lets_in() { _fw_zone_load "$1"; [[ "$(_fw_port_verdict "$1" "$2" "$3")" == open ]]; }
+# PORT/PROTO. A zone that cannot be read counts as letting it in: a port
+# said to be reachable is checked, one said to be closed is not.
+_fw_lets_in() {
+    _fw_zone_load "$1" || return 0
+    [[ "$(_fw_port_verdict "$1" "$2" "$3")" == open ]]
+}
 
 # ---- zones bound to sources ----
 # firewalld gives a connection from an address a zone is bound to (its
 # "sources") that zone, before the zone of the interface it came in on.
 declare -gA _FW_SRC=()
+declare -ga _FW_SRC_UNREAD=()
 _FW_SRC_DONE=0
 # _fw_src_load — the active zones that have sources, into _FW_SRC (zone ->
-# sources). Call it directly, not in $(...).
+# sources). Call it directly, not in $(...). An active zone that cannot be
+# read goes to _FW_SRC_UNREAD instead: its sources are not known, so it is
+# not in _FW_SRC (the devices it may hold count as getting the zone of
+# their connection), and check_firewall says so.
 _fw_src_load() {
     (( _FW_SRC_DONE )) && return 0
-    _FW_SRC_DONE=1; _FW_SRC=()
+    _FW_SRC_DONE=1; _FW_SRC=(); _FW_SRC_UNREAD=()
     _fw_running || return 0
     local z src
     # A zone's line is not indented: its whole name, then " (default)" on
@@ -1804,7 +1989,10 @@ _fw_src_load() {
     while IFS= read -r z; do
         [[ "$z" == [[:space:]]* || -z "$z" ]] && continue
         z="${z% (default)}"
-        _fw_zone_load "$z"
+        if ! _fw_zone_load "$z"; then
+            _FW_SRC_UNREAD+=("$z")
+            continue
+        fi
         src=$(_fw_zone_field "$z" sources)
         [[ -n "$src" ]] && _FW_SRC["$z"]="$src"
     done < <(firewall-cmd --get-active-zones 2>/dev/null || true)
@@ -1974,8 +2162,10 @@ _zone_shown() { printf "'%s'" "${1//[^[:graph:]]/?}"; }
 # directly, not in $(...), to read it).
 _rejectable_in_zone() {
     local z="$1" port="$2" proto="$3" e p r hit=0
+    _RJ_WHY="the zone name has characters that cannot be passed to firewall-cmd"
+    [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
     _RJ_WHY="the firewall rules changed since the check"
-    [[ "$z" =~ ^[A-Za-z0-9_-]+$ && "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
+    [[ "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
     _RJ_WHY="could not read the zone"
     _fw_zone_load "$z" || return 1
     _RJ_WHY="not open to other devices any more"
@@ -2524,7 +2714,7 @@ fix_close_ports() {
         zl=""
         local keepers="" klim=0 la
         for t in ${zones_of[$e]}; do
-            zl+="${zl:+, }zone '${t%%:*}'$([[ ${t##*:} == reject ]] && printf ' (blocked with a firewall rule: it opens it in a range)')"
+            zl+="${zl:+, }zone $(_zone_shown "${t%%:*}")$([[ ${t##*:} == reject ]] && printf ' (blocked with a firewall rule: it opens it in a range)')"
             if [[ -n "${zbad[${t%%:*}]:-}" ]]; then
                 zl+=" (could not read the zone: left to manual steps)"
             elif [[ "${t##*:}" == reject ]]; then
@@ -2564,35 +2754,73 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
         done
     done
 
-    local script="" undo="" perm rt qz qe rule qr ents ent v pv ok
-    local -a closed=() lmanual=() already=()
-    for t in "${pairs[@]}"; do
-        IFS='|' read -r z e how lp <<< "$t"
-        qz=$(_q "$z"); qe=$(_q "$e")
+    # Every pair is decided first; then the port entries of pairs that went
+    # to manual steps (nothing of theirs is removed) are taken out of
+    # rmset, and every pair is decided again, until nothing changes: a port
+    # still open through an entry that is left is not said to be blocked.
+    # The firewall is asked once per question (_FCP_Q), not once per round.
+    local script="" undo="" perm rt qz qe zs rule qr ents ent v pv ok rmz changed round=0
+    local -a closed=() lmanual=() already=() pman=()
+    local -A _FCP_Q=()
+    # _fcp_q KEY CMD... — CMD's status, asked once per KEY in this fix.
+    _fcp_q() {
+        local k="$1"; shift
+        if [[ -z "${_FCP_Q[$k]+x}" ]]; then "$@" > /dev/null 2>&1; _FCP_Q["$k"]=$?; fi
+        return "${_FCP_Q[$k]}"
+    }
+    # _fcp_pv ZONE PORT PROTO ENTRIES — _fw_perm_verdict, asked once per
+    # argument list.
+    _fcp_pv() {
+        local k="pv|$1|$2|$3|$4"
+        [[ -n "${_FCP_Q[$k]+x}" ]] || _FCP_Q["$k"]=$(_fw_perm_verdict "$@")
+        printf '%s' "${_FCP_Q[$k]}"
+    }
+    # _fcp_rm ZONE — this run's port entries for ZONE (rmset), space-separated.
+    _fcp_rm() {
+        local k out=""
+        for k in "${!rmset[@]}"; do [[ "${k%%|*}" == "$1" ]] && out+="${out:+ }${k#*|}"; done
+        printf '%s' "$out"
+    }
+    # _fcp_one — decide the pair z|e|how|lp (fix_close_ports' locals):
+    # its steps into script and undo, its line into closed, lmanual or
+    # already; a port pair left without any removal into pman.
+    _fcp_one() {
+        local -a lim=() adds=()
+        local lr u_rt="" u_pm=""
+        qz=$(_q "$z"); qe=$(_q "$e"); zs=$(_zone_shown "$z")
+        # A port pair whose entry nothing below removes: out of rmset next
+        # round (set back where the entry is removed).
+        [[ "$how" == port ]] && pman+=("${z}|${e}")
         if [[ -n "${zbad[$z]:-}" ]]; then
-            lmanual+=("${e} (zone '${z}': could not read the zone)")
-            continue
+            lmanual+=("${e} (zone ${zs}: could not read the zone)")
+            return 0
         fi
         v=$(_fw_port_verdict "$z" "$lp" "${e#*/}")
         # Closed now: "already closed" only when the saved settings keep it
-        # closed too (the next reload brings those back). A port entry left
-        # only in the saved settings is removed there, when that closes it.
+        # closed too (the next reload brings those back), without every
+        # entry of this zone this run removes. A port entry left only in
+        # the saved settings is removed there, when that closes it.
         if [[ "$v" == closed ]]; then
             perm=0
-            [[ "$how" == port ]] && firewall-cmd --permanent --zone="$z" --query-port="$e" >/dev/null 2>&1 && perm=1
-            pv=$(_fw_perm_verdict "$z" "$lp" "${e#*/}" "$( (( perm )) && printf '%s' "$e")")
+            [[ "$how" == port ]] && _fcp_q "pq|$z|$e" firewall-cmd --permanent --zone="$z" --query-port="$e" && perm=1
+            rmz=$(_fcp_rm "$z")
+            (( perm )) && [[ " $rmz " != *" ${e} "* ]] && rmz+="${rmz:+ }${e}"
+            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$rmz")
             if [[ "$pv" == closed && $perm -eq 1 ]]; then
                 script+="firewall-cmd --permanent --zone=${qz} --remove-port=${qe}"$'\n'
                 undo+="firewall-cmd --permanent --zone=${qz} --add-port=${qe}"$'\n'
-                closed+=("${e} (zone '${z}', in the saved settings)")
+                closed+=("${e} (zone ${zs}, in the saved settings)")
+                [[ "$how" == port ]] && unset "pman[$(( ${#pman[@]} - 1 ))]"
             elif [[ "$pv" == closed ]]; then
-                already+=("${e} (zone '${z}')")
+                already+=("${e} (zone ${zs})")
             elif [[ "$pv" == unread ]]; then
-                lmanual+=("${e} (zone '${z}': closed now, but its saved settings could not be read)")
+                lmanual+=("${e} (zone ${zs}: closed now, but its saved settings could not be read)")
+            elif [[ "$pv" == only* ]]; then
+                lmanual+=("${e} (zone ${zs}: closed only until the next reload; the saved settings let it in from some addresses)")
             else
-                lmanual+=("${e} (zone '${z}': closed only until the next reload; the saved settings open it)")
+                lmanual+=("${e} (zone ${zs}: closed only until the next reload; the saved settings open it)")
             fi
-            continue
+            return 0
         fi
         if [[ "$how" == reject ]]; then
             # Checked again now, as the zone is: let in only from some
@@ -2602,78 +2830,108 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
             # accept from everyone that comes first; no range opens it any
             # more). Then the port is left to manual steps, with the reason.
             if [[ "$v" != open ]]; then
-                lmanual+=("${e} (zone '${z}': let in only from ${v#only } by a rule now)")
-                continue
+                lmanual+=("${e} (zone ${zs}: let in only from ${v#only } by a rule now)")
+                return 0
             fi
             if ! _rejectable_in_zone "$z" "${e%/*}" "${e#*/}"; then
-                lmanual+=("${e} (zone '${z}': ${_RJ_WHY:-the firewall rules changed since the check})")
-                continue
+                lmanual+=("${e} (zone ${zs}: ${_RJ_WHY:-the firewall rules changed since the check})")
+                return 0
             fi
             # Sources the person's own accept rules let in keep access: those
             # rules are added again before the reject (a negative priority
             # runs first), and the reject gets a negative priority too, so it
             # comes after them. Nothing else of the zone changes.
-            local -a lim=() adds=()
-            local lr
             mapfile -t lim < <(_fw_limited_accepts "$z" "${e%/*}" "${e#*/}")
             for lr in "${lim[@]}"; do
                 [[ -n "$lr" ]] && adds+=("${lr#*$'\t'}")
             done
             if [[ ${#adds[@]} -gt 0 ]]; then adds+=("$(_reject_rule "$e" -1)"); else adds=("$(_reject_rule "$e")"); fi
-            local u_rt="" u_pm=""
             for rule in "${adds[@]}"; do
                 qr=$(_q "$rule")
-                firewall-cmd --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
+                _fcp_q "rq|$z|$rule" firewall-cmd --zone="$z" --query-rich-rule="$rule" \
                     || { script+="firewall-cmd --zone=${qz} --add-rich-rule=${qr}"$'\n'; u_rt="firewall-cmd --zone=${qz} --remove-rich-rule=${qr}"$'\n'"${u_rt}"; }
-                firewall-cmd --permanent --zone="$z" --query-rich-rule="$rule" >/dev/null 2>&1 \
+                _fcp_q "prq|$z|$rule" firewall-cmd --permanent --zone="$z" --query-rich-rule="$rule" \
                     || { script+="firewall-cmd --permanent --zone=${qz} --add-rich-rule=${qr}"$'\n'; u_pm="firewall-cmd --permanent --zone=${qz} --remove-rich-rule=${qr}"$'\n'"${u_pm}"; }
             done
             # The undo takes away exactly what was added, the reject first.
             undo+="${u_rt}${u_pm}"
-            closed+=("${e} (zone '${z}', blocked by a rule$([[ ${#adds[@]} -gt 1 ]] && printf '; the addresses your rules allow keep access'))")
-            continue
+            closed+=("${e} (zone ${zs}, blocked by a rule$([[ ${#adds[@]} -gt 1 ]] && printf '; the addresses your rules allow keep access'))")
+            return 0
         fi
         perm=0; rt=0
-        firewall-cmd --permanent --zone="$z" --query-port="$e" >/dev/null 2>&1 && perm=1
-        firewall-cmd --zone="$z" --query-port="$e" >/dev/null 2>&1 && rt=1
+        _fcp_q "pq|$z|$e" firewall-cmd --permanent --zone="$z" --query-port="$e" && perm=1
+        _fcp_q "q|$z|$e" firewall-cmd --zone="$z" --query-port="$e" && rt=1
         if [[ $rt -eq 1 ]]; then
             # Removing the entries must still close the port it was
             # chosen for: not when the zone now opens it another way too (a
             # range such as 1025-65535/tcp, a service, an accept rule), nor
-            # when another entry that opens it is not removed in this run.
+            # when another entry that opens it is not removed in this run
+            # (this pair's own entry counts as removed: it is the one asked
+            # about, even after an earlier round took it out of rmset).
             ents=$(_closable_in_zone "$z" "$lp" "${e#*/}") || ents=""
             ok=0
             [[ $'\n'"${ents}"$'\n' == *$'\n'"${z}|${e}"$'\n'* ]] && ok=1
             while IFS= read -r ent; do
-                [[ -z "$ent" || -n "${rmset[$ent]:-}" ]] || ok=0
+                [[ -z "$ent" || "$ent" == "${z}|${e}" || -n "${rmset[$ent]:-}" ]] || ok=0
             done <<< "$ents"
             if [[ $ok -eq 0 ]]; then
-                lmanual+=("${e} (zone '${z}': it is open another way too now, such as a range of ports)")
-                continue
+                lmanual+=("${e} (zone ${zs}: it is open another way too now, such as a range of ports)")
+                return 0
+            fi
+            # Nor when the saved settings, without this run's entries for
+            # the zone, still open it: the next reload would open it again.
+            # Saved settings that cannot be read do not stop the removal
+            # (the port is closed now; the check after the fix says more).
+            rmz=$(_fcp_rm "$z")
+            [[ " $rmz " == *" ${e} "* ]] || rmz+="${rmz:+ }${e}"
+            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$rmz")
+            if [[ "$pv" == open ]]; then
+                lmanual+=("${e} (zone ${zs}: open again at the next reload: the saved settings open it another way)")
+                return 0
+            elif [[ "$pv" == only* ]]; then
+                lmanual+=("${e} (zone ${zs}: open again at the next reload: the saved settings let it in from some addresses)")
+                return 0
             fi
             script+="firewall-cmd --zone=${qz} --remove-port=${qe}"$'\n'
             undo+="firewall-cmd --zone=${qz} --add-port=${qe}"$'\n'
         elif [[ $perm -eq 0 ]]; then
             # The entry is gone, and the port is open some other way.
-            lmanual+=("${e} (zone '${z}': the firewall rules changed since the check)")
-            continue
+            lmanual+=("${e} (zone ${zs}: the firewall rules changed since the check)")
+            return 0
         fi
+        # From here the entry is removed: it stays in rmset.
+        unset "pman[$(( ${#pman[@]} - 1 ))]"
         if [[ $perm -eq 1 ]]; then
             script+="firewall-cmd --permanent --zone=${qz} --remove-port=${qe}"$'\n'
             undo+="firewall-cmd --permanent --zone=${qz} --add-port=${qe}"$'\n'
             # Only the saved entry: the port is open now another way.
             if [[ $rt -eq 0 ]]; then
-                lmanual+=("${e} (zone '${z}': it is open another way now; only the saved entry was removed)")
-                continue
+                lmanual+=("${e} (zone ${zs}: it is open another way now; only the saved entry was removed)")
+                return 0
             fi
         fi
-        closed+=("${e} (zone '${z}')")
+        closed+=("${e} (zone ${zs})")
+    }
+    while :; do
+        round=$((round + 1))
+        script=""; undo=""; closed=(); lmanual=(); already=(); pman=()
+        for t in "${pairs[@]}"; do
+            IFS='|' read -r z e how lp <<< "$t"
+            _fcp_one
+        done
+        changed=0
+        for t in "${pman[@]}"; do
+            [[ -n "${rmset[$t]:-}" ]] || continue
+            unset "rmset[$t]"; changed=1
+        done
+        (( changed && round < 50 )) || break
     done
+    unset -f _fcp_q _fcp_pv _fcp_rm _fcp_one
     # What the fix did not change, and why: said after it, and kept with
     # the problem (the report says it too). Written first by the root
     # script, so it is there even when a later step fails.
     local lnote=""
-    [[ ${#lmanual[@]} -gt 0 ]] && lnote="Not blocked, left to manual steps: $(_join '; ' "${lmanual[@]}"). The firewall rules changed since the check, so these could not be blocked safely; block them by hand (see the problem's steps)."
+    [[ ${#lmanual[@]} -gt 0 ]] && lnote="Not blocked, left to manual steps: $(_join '; ' "${lmanual[@]}"). Some ports could not be blocked safely; the reason is given for each. Block them by hand (see the problem's steps)."
     [[ ${#already[@]} -gt 0 ]] && lnote+="${lnote:+ }Already closed: $(_join ', ' "${already[@]}")."
     if [[ -n "$lnote" ]]; then
         if [[ -z "$script" ]]; then

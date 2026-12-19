@@ -46,6 +46,15 @@ All notable changes to this project are listed here. The format follows
   ports it left. A firewall zone whose name has characters other than
   letters, digits, `_` and `-` is left to manual steps by the port fixes and
   the zone fix, and named in the problem.
+- A firewall zone whose own target is "default" but that has a rich rule
+  accepting everyone (no source, one address family, or a wide network) on
+  every port, on a whole protocol, or on a wide range of ports (1025-65535)
+  is reported as a wide zone too.
+- The firewall zone fix copies the old zone's reject and drop rules to the
+  new zone, so addresses you blocked stay blocked (undo takes them away with
+  the rest). A zone with such a rule that cannot be copied safely (a log
+  prefix with a space, for example) is left as it is, with manual steps,
+  and named in the problem and in the fix.
 - What a fix leaves to do by hand is kept with its problem in the report
   also when the fix failed or was skipped.
 - In the window, a problem's title and other text from the PC is spoken
@@ -303,6 +312,23 @@ All notable changes to this project are listed here. The format follows
   was not root's was still read, and saving into a folder named `kept`
   reported success.
 - Two programs listening on the same port were reported as one.
+- A firewall zone that could not be read was taken as one that opens
+  nothing, and kept that way for the rest of the check even once it could be
+  read. Now the firewall check says the zone could not be read and leaves it
+  out, and a listening port behind it counts as reachable.
+- A port outside 1-65535 (99999/tcp) or a range written high to low was
+  accepted as a port a zone may open.
+- The port fix could report a port as blocked while an entry it left to
+  manual steps still opened it; entries left are now checked against the
+  others again. It also leaves a port to manual steps when the saved
+  firewall settings would open it again at the next reload, counts a port as
+  "already closed" only when the saved settings keep it closed without every
+  entry the fix removes in that zone, and says when they let it in from
+  some addresses. Its note gives the reason for each port it left, instead
+  of always saying the rules changed since the check.
+- A media server whose container publishes only a wide range of ports was
+  left out of the zone fix's list without a word; the fix now says which
+  range it does not open.
 - The Markdown report escapes a finding's check and state line.
 - The window's screen-reader text for rich dialogs (`plain()` in
   `ui/qml/util.mjs`) removes tags until none is left and decodes entities,
