@@ -541,7 +541,7 @@ fix_firewall_zone() {
     # containers that publish no port to other devices (and do not use
     # the host's network) is listed unticked, with its usual ports.
     local mkey mwhy mhow mports mst mlo mlab
-    local -A mitem_ports=()
+    local -A mitem_ports=() mnoports=()
     while IFS=$'\t' read -r mkey mwhy mhow; do
         [[ -n "$mkey" ]] || continue
         mst=0
@@ -555,6 +555,7 @@ fix_firewall_zone() {
         if [[ $mst -eq 2 ]]; then
             items+=("$mkey" "$(_media_name "$mkey") media server: its container publishes no ports to other devices${mlab} - tick it only if other devices should reach it on its usual ports (${mports// /, }), which may be another program's" off)
             short["$mkey"]="$(_media_name "$mkey") (container publishes no ports)"
+            mnoports["$mkey"]=1
         else
             items+=("$mkey" "$(_media_name "$mkey") media server (ports ${mports// /, }${mlab})" "$(_onoff "$USE_MEDIA")")
         fi
@@ -636,6 +637,9 @@ fix_firewall_zone() {
             *) fkey="" ;;
         esac
         [[ -n "$fkey" ]] || continue
+        # A media server whose container publishes no ports stays unticked,
+        # even when the media use is on: ticking it opens ports it may not own.
+        [[ -z "${mnoports[${items[$i]}]:-}" ]] || continue
         fst=$(feature_status "$fkey"); fwhy=""; [[ "$fst" == *$'\t'* ]] && fwhy="${fst#*$'\t'}"
         case "${fst%%$'\t'*}" in
             in) items[i + 1]=$(ui_item "${items[$((i + 1))]}" "" high "Untick it and other devices can no longer use ${FEATURE_NAME[$fkey]} (in use here: ${fwhy})."); items[i + 2]=on ;;

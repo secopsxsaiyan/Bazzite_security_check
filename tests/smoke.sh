@@ -3374,8 +3374,7 @@ PODMAN
         _media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:- > /dev/null; s1=$?
         _media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:- cnet:0123456789ab:host > /dev/null; s2=$?
         _media_open_ports jellyfin unit:jellyfin.service ctr cid:0123456789ab cport:0123456789ab:- > /dev/null; s3=$?
-        if [[ "$n1$n2$n3$n4" == 1111 && $s1 -eq 2 && $s2 -eq 0 && $s3 -eq 0 ]]; then echo "media-container-without-ports-not-opened"
-        else echo "media diag: n=$n1$n2$n3$n4 s=$s1$s2$s3"; mz > /dev/null 2>&1; echo "media diag: items=$(tr '\n' ' ' < "$W/media-items.txt" 2>/dev/null) labels=$(tr '\n' ' ' < "$W/media-labels.txt" 2>/dev/null) fw=$(grep -o -- '--add-port=[^ ]*' "$W/media-fw.sh" 2>/dev/null | tr '\n' ' ')"; fi )
+        [[ "$n1$n2$n3$n4" == 1111 && $s1 -eq 2 && $s2 -eq 0 && $s3 -eq 0 ]] && echo "media-container-without-ports-not-opened" )
         unset -f _ctr_stopped_media
     )
     # Which media containers are not running: listed by "ps -a" (with an
@@ -5322,7 +5321,6 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          dashboard-review-without-fixes expected-rows-built-once expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
     expect "$W/t6.out" "$m" "$m"
 done
-grep -h ' diag: ' "$W/t6.out" | cut -c1-900 || true
 # --install and the other actions that change the PC only after a "yes"
 # say so and stop when nobody can answer (no terminal, no desktop).
 mkdir -p "$W/unatt-state"; chmod 700 "$W/unatt-state"
