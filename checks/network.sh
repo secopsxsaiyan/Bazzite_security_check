@@ -163,7 +163,7 @@ home, ...)." \
 
     local def ifc z prob
     local -A seen=() used=()
-    local -a bad_zones=() bad_ifaces=() desc=()
+    local -a bad_zones=() bad_ifaces=() bad_src=() desc=()
     def=$(_fw_default_zone)
     check_note "firewalld is running; default zone: ${def}"
     # Zones bound to sources come first for devices with those addresses.
@@ -173,6 +173,15 @@ home, ...)." \
     for z in $(printf '%s\n' "${!_FW_SRC[@]}" | sort); do
         check_note "zone ${z}: devices from ${_FW_SRC[$z]// /, } get it, before the zone of the connection"
         srcnote+="${srcnote:+ }Devices from ${_FW_SRC[$z]// /, } get the zone '${z}' instead (it is bound to those addresses)$(prob=$(_fw_zone_problem "$z") && printf ', which %s' "$prob")."
+        # A wide zone bound to addresses lets those devices in as much as
+        # one on a connection: it counts the same way.
+        _fw_zone_load "$z"
+        if prob=$(_fw_zone_problem "$z"); then
+            bad_src+=("$z")
+            seen["$z"]=1
+            bad_zones+=("$z")
+            desc+=("zone '${z}' (for devices from ${_FW_SRC[$z]// /, }) ${prob}")
+        fi
     done
     while IFS= read -r ifc; do
         [[ -n "$ifc" ]] || continue
@@ -204,18 +213,23 @@ home, ...)." \
         return 0
     fi
     local sev where
-    if [[ ${#bad_ifaces[@]} -eq 0 ]]; then
+    if [[ ${#bad_ifaces[@]} -eq 0 && ${#bad_src[@]} -eq 0 ]]; then
         # Only the default zone, which no connection uses right now.
         sev=$(_ctx medium low)
         [[ "${desc[*]}" == *"accepts all incoming"* ]] && sev=$(_ctx high medium)
         where="no connection uses it right now, but the next network you join will"
     else
         if [[ "${desc[*]}" == *"accepts all incoming"* ]]; then sev="high"; else sev=$(_ctx high medium); fi
-        where="on: ${bad_ifaces[*]}"
+        where=""
+        [[ ${#bad_ifaces[@]} -gt 0 ]] && where="on: ${bad_ifaces[*]}"
+        for z in "${bad_src[@]}"; do
+            where+="${where:+; }for devices from ${_FW_SRC[$z]// /, } (zone '${z}')"
+        done
         [[ $unused_default -eq 1 ]] && where+="; the default zone applies to networks you join later"
         # Every device on those networks gets a zone bound to its address:
         # this zone is left to addresses behind a router (and new networks).
-        if [[ -n "$srcs" ]]; then
+        # Not when a zone bound to addresses is the wide one itself.
+        if [[ -n "$srcs" && ${#bad_src[@]} -eq 0 ]]; then
             local others=0
             for ifc in "${bad_ifaces[@]}"; do [[ "$(_others_local "$ifc" 1 1 "$srcs")" == 1 ]] && others=1; done
             if (( ! others )); then
@@ -224,6 +238,15 @@ home, ...)." \
             fi
         fi
     fi
+    # Addresses bound to a wide zone move to the new zone too.
+    local srcman="" fsrc
+    for z in "${bad_src[@]}"; do
+        for fsrc in ${_FW_SRC[$z]}; do
+            srcman+=$'\n'"firewall-cmd --permanent --zone=${z} --remove-source=${fsrc}"
+            srcman+=$'\n'"firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=${fsrc}"
+        done
+    done
+    [[ -n "$srcman" ]] && srcman=$'\nMove the addresses bound to a wide zone to it (then firewall-cmd --reload):'"$srcman"
     finding "$sev" "The firewall lets in far more than this PC needs" \
 "$(_join '; ' "${desc[@]}") (${where}).${srcnote:+
 ${srcnote}}
@@ -235,7 +258,7 @@ everything working without that exposure." \
 "Create a zone with only the services you use and make it the default:
 firewall-cmd --permanent --new-zone=${AUDIT_ZONE}
 firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-service=mdns  (and others you need)
-firewall-cmd --reload && firewall-cmd --set-default-zone=${AUDIT_ZONE}
+firewall-cmd --reload && firewall-cmd --set-default-zone=${AUDIT_ZONE}${srcman}
 Or use the Firewall settings app (firewall-config)." \
         fix_firewall_zone "$def" "${bad_zones[*]}" "${bad_ifaces[@]}"
     finding_change "$(_join '; ' "${desc[@]}")" "zone '${AUDIT_ZONE}' that allows only what you tick" \
@@ -254,6 +277,7 @@ Or use the Firewall settings app (firewall-config)." \
     local -a zkeys=("${desc[@]}")
     for z in "${bad_zones[@]}"; do zkeys+=("zone '${z}' services: $(_fw_zone_field "$z" services)"); done
     for ifc in "${bad_ifaces[@]}"; do zkeys+=("connection ${ifc}"); done
+    for z in "${bad_src[@]}"; do zkeys+=("zone '${z}' sources: ${_FW_SRC[$z]}"); done
     finding_keep_key "${zkeys[@]}"
     return 0
 }
@@ -473,6 +497,34 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     if [[ ${#add[@]} -gt 0 ]]; then
         script+="firewall-cmd --permanent --zone=${AUDIT_ZONE}$(printf ' %q' "${add[@]}")"$'\n'
     fi
+    # The rebuilt zone keeps the addresses bound to it before.
+    local fsrc z2 unmove=""
+    local -a src_moved=() src_left=()
+    if [[ $zone_exists -eq 1 ]]; then
+        for fsrc in $(firewall-cmd --permanent --zone="$AUDIT_ZONE" --list-sources 2>/dev/null || true); do
+            script+="firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=$(_q "$fsrc")"$'\n'
+        done
+    fi
+    # Addresses bound to one of the old zones get the new zone instead (the
+    # reload applies it at once); the undo binds them to their zone again.
+    # Not those of the zone 'trusted' (bound there on purpose), nor an
+    # ipset or a MAC address: they stay, and the person is told how.
+    _fw_src_load
+    for z2 in $zones_str; do
+        [[ "$z2" != "$AUDIT_ZONE" && -n "${_FW_SRC[$z2]:-}" ]] || continue
+        for fsrc in ${_FW_SRC[$z2]}; do
+            if [[ "$z2" == trusted || "$fsrc" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] \
+               || ! [[ "$fsrc" =~ ^[0-9.]+(/[0-9.]+)?$ || ( "$fsrc" == *:* && "$fsrc" =~ ^[0-9A-Fa-f:.]+(/[0-9]+)?$ ) ]]; then
+                src_left+=("$fsrc (zone '${z2}')")
+                continue
+            fi
+            src_moved+=("$fsrc")
+            script+="firewall-cmd --permanent --zone=$(_q "$z2") --remove-source=$(_q "$fsrc")"$'\n'
+            script+="firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=$(_q "$fsrc")"$'\n'
+            unmove+="firewall-cmd --permanent --zone=${AUDIT_ZONE} --remove-source=$(_q "$fsrc") || true"$'\n'
+            unmove+="firewall-cmd --permanent --zone=$(_q "$z2") --add-source=$(_q "$fsrc")"$'\n'
+        done
+    done
     script+="firewall-cmd --reload"$'\n'
     if [[ " $zones_str " == *" $old_def "* ]]; then
         script+="firewall-cmd --set-default-zone=${AUDIT_ZONE}"$'\n'
@@ -491,12 +543,16 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             undo+="firewall-cmd --zone=$(_q "$czone") --change-interface=$(_q "$ifc")"$'\n'
         fi
     done
-    undo+="firewall-cmd --permanent --delete-zone=${AUDIT_ZONE} || true"$'\n'
+    undo+="${unmove}firewall-cmd --permanent --delete-zone=${AUDIT_ZONE} || true"$'\n'
     undo+="firewall-cmd --reload"
     local allows="nothing (all incoming connections blocked)" newdef=""
     [[ ${#kept[@]} -gt 0 ]] && allows=$(_join ', ' "${kept[@]}")
     [[ " $zones_str " == *" $old_def "* ]] && newdef=" (new default)"
     CHANGE_AFTER="zone '${AUDIT_ZONE}'${newdef} allows: ${allows}"
+    [[ ${#src_moved[@]} -gt 0 ]] && CHANGE_AFTER+="; devices from $(_join ', ' "${src_moved[@]}") get it too"
+    if [[ ${#src_left[@]} -gt 0 ]]; then
+        CHANGE_WARN+=("addresses not moved|Not moved, so those devices still get their wide zone: $(_join ', ' "${src_left[@]}"). The fix leaves the zone 'trusted', ipsets and MAC addresses as they are. If they should get only what you ticked, move each one: firewall-cmd --permanent --zone=ZONE --remove-source=SOURCE, then firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=SOURCE and firewall-cmd --reload.")
+    fi
     if [[ ${#dropped[@]} -gt 0 ]]; then
         CHANGE_WARN+=("no longer reachable|No longer reachable from other devices: $(_join ', ' "${dropped[@]}").")
     fi
@@ -624,12 +680,14 @@ _ctr_media_for_port() {
 # ("flatpak:APP", in the desktop user's user@UID.service) or a container's
 # ("ctr": Docker or root's Podman in system.slice or machine.slice, rootless
 # Podman or Docker in the desktop user's user@UID.service, or a Quadlet's
-# UNIT.service/libpod-payload-ID whose ID is one of the "cid:ID" given).
+# UNIT.service/libpod-payload-ID). The container's ID (from the scope's
+# name) must be one of the "cid:ID" given; any container counts only when
+# none is given, except a Quadlet's, which always needs its ID.
 # A program's name alone says
 # nothing: any program can be called "jellyfin"; nor does a unit or scope
 # of that name in another account's session.
 _pid_in_media() {
-    local pid="$1" h line path rest n cx user="" cre='(docker|libpod)-[0-9a-f]{12,}\.scope(/|$)'
+    local pid="$1" h line path rest n cx user="" cre='(docker|libpod)-([0-9a-f]{12,64})\.scope(/|$)'
     local pay='libpod-payload-([0-9a-f]{12,64})(/|$)' cids=" "
     shift
     [[ "$pid" =~ ^[0-9]+$ && $# -gt 0 ]] || return 1
@@ -659,8 +717,20 @@ _pid_in_media() {
                     rest="/${path#"$user"}/"
                     [[ "$rest" =~ /app-flatpak-([^/]+)-[0-9]+\.scope/ && "${BASH_REMATCH[1]}" == "${h#flatpak:}" ]] && return 0 ;;
                 ctr)
-                    [[ "$path" =~ ^/(system|machine)\.slice/(.*/)?${cre} ]] && return 0
-                    [[ "$path" =~ ^/docker/[0-9a-f]{12,}(/|$) ]] && return 0
+                    # Docker's or Podman's own scope (docker-ID.scope,
+                    # libpod-ID.scope; /docker/ID on cgroup v1): its ID must
+                    # be that of a container found (either may be the short
+                    # form); any container counts only when no IDs were found.
+                    rest=""
+                    if [[ "$path" =~ ^/(system|machine)\.slice/(.*/)?${cre} ]]; then rest="${BASH_REMATCH[4]}"
+                    elif [[ "$path" =~ ^/docker/([0-9a-f]{12,64})(/|$) ]]; then rest="${BASH_REMATCH[1]}"
+                    elif [[ -n "$user" && "$path" == "$user"* && "/${path#"$user"}" =~ /${cre} ]]; then rest="${BASH_REMATCH[2]}"
+                    fi
+                    if [[ -n "$rest" ]]; then
+                        [[ "$cids" == " " ]] && return 0
+                        for cx in $cids; do [[ "$rest" == "$cx"* || "$cx" == "$rest"* ]] && return 0; done
+                        continue
+                    fi
                     # Podman's --cgroups=split (Quadlet): the container runs
                     # in UNIT.service/libpod-payload-ID, root's in
                     # system.slice, the desktop user's in app.slice; it
@@ -671,11 +741,7 @@ _pid_in_media() {
                     fi
                     if [[ -n "$rest" ]]; then
                         for cx in $cids; do [[ "$rest" == "$cx"* ]] && return 0; done
-                        continue
-                    fi
-                    [[ -n "$user" && "$path" == "$user"* ]] || continue
-                    rest="/${path#"$user"}"
-                    [[ "$rest" =~ /${cre} ]] && return 0 ;;
+                    fi ;;
             esac
         done
     done < <(timeout 2 head -c 65536 -- "$(_r "/proc/${pid}/cgroup")" 2>/dev/null || true)
@@ -924,12 +990,42 @@ _fw_rule_hits() {
 # quoted values, as a log prefix may say "reject") and _FV_WHO (the
 # sources it is limited to: "10.0.0.5", "not:10.0.0.0/8", "ipset:NAME",
 # "mac:...", "IPv4", "IPv6" (a family alone, or a /0 source address),
-# "destination"; empty for everyone). Status 1
+# "destination"; empty for everyone). A netmask written out
+# ("0.0.0.0/0.0.0.0") is read as its prefix length. Status 1
 # when it does not decide: about other ports, no action (only a log), or a
 # reject or drop with a limit (which may let some connections through).
 _FV_ACT=""; _FV_WHO=""
+
+# _fw_mask_prefix MASK — the prefix length of a dotted IPv4 netmask
+# ("255.255.255.0" is 24); status 1 when it is not one (a gap in its bits).
+_fw_mask_prefix() {
+    local o b n=0 zero=0
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for o in "${BASH_REMATCH[@]:1}"; do
+        (( 10#$o <= 255 )) || return 1
+        for (( b = 7; b >= 0; b-- )); do
+            if (( (10#$o >> b) & 1 )); then (( zero )) && return 1; n=$((n + 1)); else zero=1; fi
+        done
+    done
+    printf '%s' "$n"
+}
+
+# _fw_who_everyone WHO — an accept from WHO (see _fw_rule_eval) is as good
+# as one from everyone: no source, one address family, every address but
+# some, a destination only, or a network wider than the largest private
+# range ("0.0.0.0/1" is half the internet; "10.0.0.0/8" and fc00::/7 are a
+# LAN someone chose, so they stay a source).
+_fw_who_everyone() {
+    local n
+    case "$1" in ""|IPv4|IPv6|not:*|destination) return 0 ;; mac:*|ipset:*) return 1 ;; esac
+    [[ "$1" == */* ]] || return 1
+    n="${1##*/}"
+    [[ "$n" =~ ^[0-9]+$ ]] || return 0
+    if [[ "$1" == *:* ]]; then (( 10#$n < 7 )); else (( 10#$n < 8 )); fi
+}
+
 _fw_rule_eval() {
-    local r="$1" bare
+    local r="$1" bare inv kind plen a
     _FV_ACT=""; _FV_WHO=""
     bare=$(sed -E 's/"[^"]*"/""/g' <<< "$r")
     _fw_rule_hits "$r" "$2" "$3" "$bare" || return 1
@@ -938,10 +1034,15 @@ _fw_rule_eval() {
     # firewalld writes an inverted source as "source NOT address=...".
     if [[ "$r" =~ source\ ([Nn][Oo][Tt]\ )?(address|ipset|mac)=\"([^\"]*)\" ]]; then
         case "${BASH_REMATCH[2]}" in address) _FV_WHO="${BASH_REMATCH[3]}" ;; *) _FV_WHO="${BASH_REMATCH[2]}:${BASH_REMATCH[3]}" ;; esac
-        if [[ -n "${BASH_REMATCH[1]}" ]]; then _FV_WHO="not:${_FV_WHO}"
+        inv="${BASH_REMATCH[1]}"; kind="${BASH_REMATCH[2]}"
+        if [[ "$kind" == address && "$_FV_WHO" =~ ^([^/]+)/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            a="${BASH_REMATCH[1]}"
+            plen=$(_fw_mask_prefix "${BASH_REMATCH[2]}") && _FV_WHO="${a}/${plen}"
+        fi
+        if [[ -n "$inv" ]]; then _FV_WHO="not:${_FV_WHO}"
         # A /0 network ("0.0.0.0/0", "0/0", "::/0") is every address of its
         # family: not a limited source.
-        elif [[ "${BASH_REMATCH[2]}" == address && "$_FV_WHO" =~ /0+$ ]]; then
+        elif [[ "$kind" == address && "$_FV_WHO" =~ /0+$ ]]; then
             if [[ "$_FV_WHO" == *:* ]]; then _FV_WHO="IPv6"; else _FV_WHO="IPv4"; fi
         fi
     elif [[ "$bare" == *" destination "* ]]; then _FV_WHO="destination"
@@ -1184,9 +1285,11 @@ _reject_zones() {
 # one address family, from every address but some ("source NOT ...") or for
 # a destination only: firewalld checks that rule before the reject (at
 # priority -1 or 0), so the reject would change nothing for most devices.
-# Only an accept from a real source (an address or network, an ipset or a
-# MAC address) is harmless: it keeps those sources' access, or is copied
-# before the reject (_fw_limited_accepts).
+# A network wider than _narrow_sources allows ("0.0.0.0/1", "10.0.0.0/8")
+# counts as everyone too. Only an accept from a real, narrow source (an
+# address or small network, an ipset or a MAC address) is harmless: it
+# keeps those sources' access, or is copied before the reject
+# (_fw_limited_accepts).
 _rejectable_in_zone() {
     local z="$1" port="$2" proto="$3" e p r hit=0
     [[ "$z" =~ ^[A-Za-z0-9_-]+$ && "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
@@ -1197,7 +1300,7 @@ _rejectable_in_zone() {
         (( $(_rule_priority "$r") < 0 )) || continue
         _fw_rule_eval "$r" "$port" "$proto" || continue
         [[ "$_FV_ACT" == accept ]] || continue
-        case "$_FV_WHO" in ""|IPv4|IPv6|not:*|destination) return 1 ;; esac
+        _fw_who_everyone "$_FV_WHO" && return 1
     done < <(_fw_rich_rules "$z")
     for e in $(_fw_zone_field "$z" ports); do
         [[ "$e" =~ ^([0-9]+)-([0-9]+)/ ]] && (( BASH_REMATCH[2] > BASH_REMATCH[1] )) || continue
@@ -1228,8 +1331,9 @@ _rule_priority() {
 # protocol alone, at priority -2. A rule for every port (no port, service
 # or protocol: "source address=... accept") counts too; its copy is for
 # this port alone. Only rules limited to a real source - an address or
-# network, an ipset or a MAC address - count: one limited only to a family,
-# a destination or "not ..." is not an allowance of some sources.
+# small network (_narrow_sources), an ipset or a MAC address - count: one
+# limited only to a family, a destination, "not ..." or a wide network
+# ("0.0.0.0/1", "10.0.0.0/8") is not an allowance of some sources.
 _fw_limited_accepts() {
     local r pr fam src dst
     while IFS= read -r r; do
@@ -1237,8 +1341,8 @@ _fw_limited_accepts() {
         pr=$(_rule_priority "$r")
         (( pr >= -1 )) || continue
         _fw_rule_eval "$r" "$2" "$3" || continue
-        [[ "$_FV_ACT" == accept && -n "$_FV_WHO" ]] || continue
-        case "$_FV_WHO" in not:*|destination|IPv4|IPv6) continue ;; esac
+        [[ "$_FV_ACT" == accept ]] || continue
+        _fw_who_everyone "$_FV_WHO" && continue
         [[ "$r" =~ source\ (address|ipset|mac)=\"([^\"]*)\" ]] || continue
         src="${BASH_REMATCH[1]}=\"${BASH_REMATCH[2]}\""
         fam=""; [[ "$r" =~ family=\"(ipv4|ipv6)\" ]] && fam="${BASH_REMATCH[1]}"

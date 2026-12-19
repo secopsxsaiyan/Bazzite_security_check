@@ -81,7 +81,7 @@ firewall range was checked.
 | User accounts | one problem per account | - | per account | Nothing to convert: each account is its own problem, marked Expected on its own. |
 | sudo rules | sudo works without a password (one problem per rule, all with this title) | the file and the rule | `fix_sudo_line` | One rule per problem, no list. Its rule is its item: marking one rule Expected does not cover a rule added later. |
 | sudo rules | A polkit rule approves admin actions without asking (one per file) | the file and a hash of what is in it | none | No fix. Another file, or this one changed, counts again. |
-| Malware scan (deep) | ClamAV found N infected file(s) | each file with what ClamAV calls it (or, without a list, the count from its summary) | none | No fix. Another infected file counts again. |
+| Malware scan (deep) | ClamAV found N infected file(s) | each file with what ClamAV calls it (or, without a list, the count and a hash of the whole scan report) | none | No fix. Another infected file counts again; without a list each scan is a new item, so it cannot stay Expected. |
 | Malware scan (deep) | freshclam cannot download N extra signature source(s) | sources | `fix_clamav_custom_off` | Turns off every failing source; no list (a failing source is not something to keep). Items count for Expected. |
 | Layered packages | N removed and M replaced base package(s) | packages | none | No fix. Items count for Expected. |
 | Docker and containers | The Docker API listens on the network (port N) | ports | none | No fix. Items count for Expected. |

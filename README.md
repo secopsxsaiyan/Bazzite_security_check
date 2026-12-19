@@ -65,13 +65,16 @@ curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_chec
 ```
 
 Both download the latest release into `~/bazzite-sec-audit` and start it
-there; it asks for your administrator password itself. `get.sh` itself comes
-straight from the `main` branch and is not signed: it is the small starter
-you can read below. The release it downloads is checked before it is even
-unpacked: the signature over its `SHA256SUMS` must be good for the project's
-release key (the same key the app's updater trusts, carried inside
-`get.sh`), and the archive must match its SHA-256 checksum there. If either
-is wrong, it stops without unpacking or changing anything. To read it first:
+there; it asks for your administrator password itself. `get.sh` itself is
+fetched over TLS (HTTPS) straight from the `main` branch and is not signed:
+it is the small starter you can read below. It then checks the release it
+downloads before it is even unpacked: the SSH signature over the release's
+`SHA256SUMS` must be good for the project's release key (the same key the
+app's updater trusts, carried inside `get.sh`), and the archive must match
+its SHA-256 checksum there. If either is wrong, it stops without unpacking
+or changing anything. It never takes a "latest" release older than the copy
+in `~/bazzite-sec-audit` or the installed app (ask for one by name with
+`--version`). To read it first:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh -o get.sh
@@ -205,7 +208,14 @@ first and runs only when you confirm it, as every fix does:
    and layers it only if its signature was made by ClamUI's signing key
    (fingerprint `0372 73A5 18BE 90BA 6EA2 7B3C DEF2 A3E4 73DE 1E26`; the key
    comes with Security Check in `lib/keys/`) and the file matches the
-   release's checksum. Anything else stops the fix and nothing is layered.
+   release's checksum. The release's `SHA256SUMS` is not signed itself; what
+   is checked against the pinned key is the RPM's own detached signature
+   (its `.asc` file in the release). Anything else stops the fix and nothing
+   is layered. A copy of the checked RPM is kept in Security Check's own
+   folder (`/var/lib/bazzite-sec-audit/clamui-helper`, root's only): when a
+   later update replaces that helper, its undo layers the kept copy again.
+   Without a kept copy (a helper layered before this), the undo only takes
+   the new helper out, and the fix says so.
    An expired or revoked signature or key is refused too: before anything
    is downloaded, the fix checks that the key file's fingerprint is the
    pinned one and that the key has not expired or been revoked, and says

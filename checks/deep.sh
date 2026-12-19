@@ -100,6 +100,9 @@ fix_strip_suid() {
     done
     UI_CHOOSE_TITLE="Which files keep the SUID/SGID bit?" UI_CHOOSE_OK="Remove it from the others" \
         expected_pick pick "Which files keep the SUID/SGID bit?
+Only files you marked Expected before start ticked. \"Remove it from the
+others\" removes the bit from every file left unticked: tick each one that
+must keep it.
 $(_expected_pick_text "loses the bit")" "${list[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
     local script="" undo="" u root=0
@@ -1239,13 +1242,18 @@ want=$(awk -v f="$rpm" '$2 == f || $2 == "*" f { print $1 }' "$d/SHA256SUMS")
 got=$(sha256sum -- "$d/$rpm" | cut -d' ' -f1)
 if [ "$(printf '%s\n' "$want" | grep -c .)" != 1 ] || [ "$got" != "$want" ]; then echo "$rpm does not match its checksum in the release's SHA256SUMS. Nothing was installed."; exit 1; fi
 if [ "$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' "$d/$rpm" 2>/dev/null)" != @PKG@" "@VER@ ]; then echo "$rpm is not ClamUI's helper "@VER@". Nothing was installed."; exit 1; fi
+# A copy of the checked file stays in Security Check's own folder (root's
+# only): undoing a later update puts this version back from it.
+if install -d -m 700 @KEEP@ && install -m 600 "$d/$rpm" @KEEP@/"$rpm"; then :; else echo "Could not keep a copy of $rpm: undoing a later update cannot put this version back."; fi
 @INSTALL@ "$d/$rpm"
 EOS
 
 # The undo: take out the helper VERSION for ARCH layered from a file (in
 # the running image or the one waiting for the restart, as _layered_local
 # picks them; never the rollback image, whose packages a later update no
-# longer requests); nothing when the fix layered nothing.
+# longer requests); nothing when the fix layered nothing. When the fix
+# replaced OLD and a copy of OLD's file was kept (KEPT), OLD is layered
+# again from it in the same step, if the copy is still that package.
 read -r -d '' _CLAMUI_HELPER_UNDO << 'EOS' || true
 pk=$(rpm-ostree status --json 2>/dev/null | python3 -I -c '
 import json, re, sys
@@ -1266,7 +1274,18 @@ for i, x in enumerate(deps):
     req = x.get("requested-local-packages")
     found.update(p for p in (req if isinstance(req, list) else []) if isinstance(p, str) and pat.fullmatch(p))
 print(" ".join(sorted(found)))' @PKG@ @VER@ @ARCH@ || true)
-if [ -n "$pk" ]; then rpm-ostree uninstall $pk; fi
+kept=@KEPT@
+if [ -n "$pk" ]; then
+    if [ -n "$kept" ] && [ -f "$kept" ] && [ ! -L "$kept" ] \
+       && [ "$(rpm -qp --nosignature --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$kept" 2>/dev/null)" = @OLD@ ]; then
+        set --
+        for p in $pk; do set -- "$@" "--uninstall=$p"; done
+        rpm-ostree install "$@" "$kept"
+    else
+        [ -z "$kept" ] || echo "The copy of the older helper ($kept) is gone or not that package any more: it is not put back."
+        rpm-ostree uninstall $pk
+    fi
+fi
 EOS
 
 # fix_clamui_helper VERSION ARCH [OLD] — download ClamUI's helper VERSION
@@ -1279,26 +1298,36 @@ EOS
 # release's SHA256SUMS and is the helper of that version. The key comes
 # with this tool; gpg works in a throwaway folder, deleted with the
 # downloads at the end. Any failure stops the fix before rpm-ostree runs,
-# so nothing is layered.
+# so nothing is layered. A copy of the file it layers is kept in
+# STATE_DIR/clamui-helper; when OLD's copy is there, the undo puts OLD back.
 fix_clamui_helper() {
-    local v="$1" a="$2" old="${3:-}" script undo inst="rpm-ostree install"
+    local v="$1" a="$2" old="${3:-}" script undo inst="rpm-ostree install" keep="${STATE_DIR}/clamui-helper" kept="" back
     [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,3}$ && "$a" =~ ^(x86_64|aarch64)$ ]] || return 3
+    [[ -z "$old" || "$old" =~ ^${_CLAMUI_HELPER_PKG}-[0-9A-Za-z.+~_-]+$ ]] || return 3
     [[ -n "$old" ]] && inst+=" --uninstall=$(_q "$old")"
+    [[ -n "$old" && -f "${keep}/${old}.rpm" && ! -L "${keep}/${old}.rpm" ]] && kept="${keep}/${old}.rpm"
     script="$_CLAMUI_HELPER_SCRIPT"
     script="${script//@API@/"$(_q "${_CLAMUI_API}/v${v}")"}"
     script="${script//@BASE@/"$(_q "${_CLAMUI_RELEASES}/v${v}")"}"
     script="${script//@KEY@/"$(_q "$_CLAMUI_KEY")"}"
     script="${script//@FPR@/"$(_q "$_CLAMUI_KEY_FPR")"}"
     script="${script//@INSTALL@/"$inst"}"
+    script="${script//@KEEP@/"$(_q "$keep")"}"
     undo="# Only when this fix layered it."$'\n'"$_CLAMUI_HELPER_UNDO"
+    undo="${undo//@KEPT@/"$(_q "$kept")"}"
+    undo="${undo//@OLD@/"$(_q "$old")"}"
     local x
     for x in script undo; do
         printf -v "$x" '%s' "${!x//@PKG@/"$(_q "$_CLAMUI_HELPER_PKG")"}"
         printf -v "$x" '%s' "${!x//@VER@/"$(_q "$v")"}"
         printf -v "$x" '%s' "${!x//@ARCH@/"$(_q "$a")"}"
     done
+    back=""
+    if [[ -n "$kept" ]]; then back=" Undo takes the new helper out and puts ${old} back, from the copy of its file kept when it was installed."
+    elif [[ -n "$old" ]]; then back=" Undo takes the new helper out; the older one is not put back (no copy of its file was kept)."
+    fi
     apply_change "$script" "$undo" \
-        "The helper changes only ClamAV's settings, and asks for your password each time (polkit). It is updated by running this check again after ClamUI's next version.$([[ -n $old ]] && echo " Undo takes the new helper out; the older one is not put back.")" \
+        "The helper changes only ClamAV's settings, and asks for your password each time (polkit). It is updated by running this check again after ClamUI's next version.${back}" \
         "layer ClamUI's helper on the system image"
 }
 
@@ -1875,14 +1904,17 @@ alarm), then change passwords used on this PC if one of them was run."
         # found". (Exit 1 without a summary is a scanner that did not start,
         # such as "flatpak run" failing: see below.)
         finding high "ClamAV found $([[ $ninfected -gt 0 ]] && echo "${ninfected} " || true)infected file(s)" \
-"clamscan reported infected files (exit ${rc}$([[ $ninfected -gt 0 ]] && echo ", ${ninfected} in its summary" || true)), but its list of them could not be read." \
+"clamscan reported infected files (exit ${rc}$([[ $ninfected -gt 0 ]] && echo ", ${ninfected} in its summary" || true)), but its list of them could not be read.
+Without that list this cannot stay Expected: a later scan cannot tell these
+files from others, so each scan that reports infected files counts again." \
 "Run the check again, or scan these folders with ClamUI or ClamTk, to see which
 files: $(_join ', ' "${targets[@]}"). Then delete them (or check them on
 virustotal.com if you think it is a false alarm), and change passwords used on
 this PC if one of them was run."
-        # No list of files: what the summary says is the item, so more
-        # infected files count again.
-        finding_keep_key "${ninfected} in the summary of $(_join ' ' "${targets[@]}")"
+        # No list of files: the item is the scan's whole report (its hash),
+        # so any other report - another file infected later, even with the
+        # same count - counts again.
+        finding_keep_key "${ninfected} in the summary of $(_join ' ' "${targets[@]}") ($(printf '%s' "$out" | _content_hash))"
     elif (( rc == 124 )); then
         mark_skip "the scan was stopped after $(( _CLAMAV_SCAN_LIMIT / 60 )) minutes, before it finished (it scans $(_join ', ' "${targets[@]}"); many files there make it slow)"
     elif [[ $rc -ne 0 && $rc -ne 1 && $nfiles -eq 0 ]] \

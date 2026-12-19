@@ -1652,6 +1652,10 @@ def sc_a11y():
                 ("plain", "a &amp;lt; b", [], "a &lt; b"),
                 ("plain", "&#039;q&apos; &quot;r&quot;&nbsp;s", [], "'q' \"r\" s"),
                 ("plain", "a<br/>b</li>c", [], "a b c"),
+                ("plain", "&#60;b&#62;", [], "<b>"),
+                ("plain", "&#x3c;", [], "<"),
+                ("plain", "a &amp;#60; b", [], "a &#60; b"),
+                ("plain", "1 < 2 &lt; 3", [], "1 2 < 3"),
                 ("fill", "%1 and %2", ["%2", "b"], "%2 and b"),
                 ("reflow", "a\nb\n\n- c\nd", [], "a b\n\n- c\nd")):
             util.setProperty("a", text)

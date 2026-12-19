@@ -790,6 +790,13 @@ echo "== 5b. the malware scan and ClamAV's setup"
     # A hit in the summary (or exit 1 from a finished scan) without a line that names it: a finding, never "nothing found".
     SCAN_OUT="$(clam_sum 9 0 2)"; SCAN_RC=1; case_
     [[ "${F_SEV[0]:-}" == high && "${F_TITLE[0]}" == "ClamAV found 2 infected file(s)" && "${F_MANUAL[0]}" == "Run the check again, or scan these folders with ClamUI or ClamTk"*"$UH, "* ]] && echo "unlisted-hit-is-a-finding"
+    # Without the list, the item is the scan's whole report (its hash): the
+    # same report is the same item, any other one (another file infected
+    # later, the same count) is not, so Expected never hides a new hit.
+    k1="${F_KEYX[0]:-}"; case_; k2="${F_KEYX[0]:-}"
+    SCAN_OUT=$'LibClamAV Warning: other\n'"$(clam_sum 9 0 2)"; SCAN_RC=1; case_; k3="${F_KEYX[0]:-}"
+    [[ "$k1" == "2 in the summary of $UH"*" ("????????????????")" && "$k1" == "$k2" && "$k1" != "$k3" \
+       && "${F_DETAIL[0]}" == *"this cannot stay Expected"* ]] && echo "unlisted-hit-keyed-by-report"
     # An engine error at exit 0 is shown with the note.
     SCAN_OUT=$'LibClamAV Error: cli_html_normalise: odd\n'"$(clam_sum 3)"; SCAN_RC=0; case_
     [[ "${CHECK_NOTE[check_deep_malware]:-}" == *"ClamAV scanned 3 file(s) in: "*" - nothing found (ClamAV said: LibClamAV Error: cli_html_normalise: odd)" ]] && echo "engine-error-shown-at-exit-0"
@@ -1206,6 +1213,26 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.3-1.x86_64"]},{"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"; r2=$?
     RO_STATUS='[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"; r3=$?
     [[ $r2 -eq 0 && $r3 -eq 0 && -z "$(grep '^rpm-ostree' "$W/helper.log")" ]] && echo "helper-undo-skips-the-rollback-image"
+    # The fix keeps a copy of what it layers (root's only); replacing a
+    # helper whose copy is kept, the undo puts that one back in the same
+    # step, and says so; without the copy it says the old one stays out.
+    apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; printf '%s\n' "$3" > "$W/clam-fix.say"; return 0; }
+    rm -rf "$STATE_DIR/clamui-helper"; hsign; hrun
+    [[ -f "$STATE_DIR/clamui-helper/$HR" && "$(stat -c %a "$STATE_DIR/clamui-helper")" == 700 && "$(stat -c %a "$STATE_DIR/clamui-helper/$HR")" == 600 ]] \
+        && cmp -s "$STATE_DIR/clamui-helper/$HR" "$REL/$HR" && echo "helper-copy-kept"
+    OLDH=clamui-privileged-helper-0.6.1-1.x86_64; printf 'old rpm\n' > "$STATE_DIR/clamui-helper/$OLDH.rpm"
+    hrun "$OLDH"
+    : > "$W/helper.log"
+    RPM_SAYS="$OLDH" RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
+    [[ "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree install --uninstall=clamui-privileged-helper-0.6.2-3.x86_64 $STATE_DIR/clamui-helper/$OLDH.rpm" \
+       && "$(cat "$W/clam-fix.say")" == *"puts $OLDH back, from the copy of its file kept"* ]] && echo "helper-undo-puts-the-old-back"
+    # A copy that is not that package any more: only taken out, and said.
+    : > "$W/helper.log"
+    o=$(RPM_SAYS="something-else" RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo")
+    [[ "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-3.x86_64" && "$o" == *"it is not put back"* ]] && echo "helper-undo-changed-copy-not-used"
+    rm -f "$STATE_DIR/clamui-helper/$OLDH.rpm"; hrun "$OLDH"
+    grep -qx "kept=''" "$W/clam-fix.undo" && grep -q "the older one is not put back (no copy of its file was kept)" "$W/clam-fix.say" && echo "helper-undo-without-copy-said"
+    apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
     # Refused, nothing layered: a key that is not the pinned one ...
     _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not the expected one" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-wrong-key-refused"
@@ -1386,7 +1413,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          undo-restart-failure-keeps-the-restore rate-limit-stops-nothing unreadable-files-are-counted clean-scan-counts-files \
          counts-of-every-account-add-up clamscan-error-is-not-nothing-found one-file-error-is-counted-not-a-stop hit-and-a-stop \
          scan-counts-from-the-real-summary no-error-trap-on-scan-results no-summary-is-not-nothing-found empty-output-is-not-nothing-found \
-         no-file-scanned-is-a-skip unlisted-hit-is-a-finding engine-error-shown-at-exit-0 hit-without-summary-noted \
+         no-file-scanned-is-a-skip unlisted-hit-is-a-finding unlisted-hit-keyed-by-report engine-error-shown-at-exit-0 hit-without-summary-noted \
          stop-at-exit-0-is-not-nothing-found error-after-summary-is-not-a-stop stop-of-one-account-named \
          file-engine-error-is-not-broken-definitions message-of-second-account-quoted \
          clamui-offers-clamd missing-helper-is-offered pending-helper-not-offered helper-needs-clamui-version \
@@ -1394,7 +1421,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          clamd-running-notify-offered clamd-all-set clamd-group-offered clamd-other-group-only-a-note clamd-stopped-only-started \
          clamd-fix-waits-for-definitions clamd-fix-one-socket-line-and-notify clamd-fix-undo clamd-fix-twice-changes-nothing \
          notify-after-a-last-line-without-break helper-good-signature-layered helper-never-applied-live \
-         helper-update-replaces-the-old helper-undo-only-when-layered helper-undo-skips-the-rollback-image helper-wrong-key-refused helper-other-signer-refused \
+         helper-update-replaces-the-old helper-undo-only-when-layered helper-undo-skips-the-rollback-image helper-copy-kept helper-undo-puts-the-old-back helper-undo-changed-copy-not-used helper-undo-without-copy-said helper-wrong-key-refused helper-other-signer-refused \
          shipped-key-is-the-pinned-one helper-changed-file-refused helper-checksum-refused helper-other-package-refused \
          helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
@@ -2781,6 +2808,15 @@ PODMAN
             && ! _pid_in_media 5200 ctr && ! _pid_in_media 5200 ctr cid:fedcba987654 && ! _pid_in_media 5210 ctr cid:fedcba987654 \
             && ! _pid_in_media 5220 ctr cid:0123456789ab && ! _pid_in_media 5200 cid:0123456789ab \
             && echo "media-quadlet-container-by-id"
+        # Docker's or Podman's own scope (docker-ID.scope, libpod-ID.scope)
+        # counts only for a container found here, by its ID (either one the
+        # short form); with no IDs found, any container does.
+        mkdir -p "$MR/proc/5230"
+        echo "0::/system.slice/docker-${cq}.scope" > "$MR/proc/5230/cgroup"
+        _pid_in_media 4600 ctr cid:0123456789ab && _pid_in_media 4960 ctr "cid:${cq}" && _pid_in_media 5230 ctr "cid:${cq}" \
+            && ! _pid_in_media 4600 ctr cid:fedcba987654 && ! _pid_in_media 4960 ctr cid:fedcba987654 \
+            && ! _pid_in_media 5230 ctr cid:fedcba987654 && _pid_in_media 5230 ctr && _pid_in_media 4960 ctr \
+            && echo "media-scope-container-by-id"
         # Players and clients are not media servers: Plexamp, Plex HTPC, Kodi.
         ! _media_proc Plexamp > /dev/null && ! _media_proc 'Plex?HTPC' > /dev/null && ! _media_proc 'Plex?Desktop' > /dev/null \
             && ! USE_MEDIA=1 _listener_known Plexamp 32500 tcp > /dev/null && [[ "$(_media_proc 'Plex?DLNA?Serve')" == plex ]] \
@@ -3161,6 +3197,17 @@ PODMAN
         grep -q 'finding_keep_key "${nopass\[@\]}"' "$HERE/../checks/desktop.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${bkeys\[@\]}"' "$HERE/../checks/system.sh" && n=$((n + 1))
         [[ $n -eq 7 ]] && echo "expected-multi-thing-findings-keyed"
+        # One of them run for real: a polkit rule marked Expected is the file
+        # with what is in it; changed, it counts again.
+        reset_findings; : > "$KS/expected"; kept_load
+        SR="$W/exp2-polkit"; rm -rf "$SR"; mkdir -p "$SR/etc/sudoers.d" "$SR/etc/polkit-1/rules.d"
+        printf 'polkit.addRule(function(a, s) { return polkit.Result.YES; });\n' > "$SR/etc/polkit-1/rules.d/49-all.rules"
+        sudo_run; expected_change add 0
+        sudo_run; pk1="${F_STATE[0]:-}"
+        printf 'polkit.addRule(function(a, s) { if (s.isInGroup("wheel")) return polkit.Result.YES; });\n' > "$SR/etc/polkit-1/rules.d/49-all.rules"
+        sudo_run
+        [[ "$pk1" == expected && ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "A polkit rule approves admin actions without asking" \
+           && "${F_STATE[0]}" == open && "${F_EXP_NOTE[0]}" == *"new: /etc/polkit-1/rules.d/49-all.rules ("* ]] && echo "expected-multi-thing-finding-run"
 
         # 2. A port that a reject rule of the zone blocks is not reachable,
         # not offered again, and not closable a second way.
@@ -3296,6 +3343,26 @@ PODMAN
         [[ "${F_STATE[0]}" == expected ]] && _expected_item_saved 0 "8080/tcp /usr/bin/node" \
             && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[8080/tcp /usr/bin/node,9090/tcp\\]\t2026-11-01\t\tmedium' "$KS/expected" \
             && echo "expected-port-items-carried-over"
+        # Two programs on 8080 now: the old "8080/tcp" could be either, so it
+        # is carried over to neither, and the problem counts.
+        reset_findings
+        printf 'check_listening_services\t# service(s) can be reached from your network [8080/tcp]\t2026-11-01\t\tmedium\n' > "$KS/expected"; kept_load
+        CURRENT_CHECK=check_listening_services
+        finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "8080/tcp /usr/bin/node" "8080/tcp /usr/bin/python3"
+        CHECK_STATUS=(["check_listening_services"]=fail); kept_apply
+        [[ "${F_STATE[0]}" == open ]] && ! _expected_item_saved 0 "8080/tcp /usr/bin/node" && ! _expected_item_saved 0 "8080/tcp /usr/bin/python3" \
+            && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[8080/tcp\\]\t2026-11-01\t\tmedium' "$KS/expected" \
+            && echo "expected-short-port-two-programs-not-carried"
+        # A "*" or "[" in a title is text, not a pattern: the entry of the
+        # title "ab" is not one of "a*", nor "a[b]" one of "a[b]".
+        reset_findings; KEPT=()
+        F_SEV=(medium medium); F_CHECK=(check_t11 check_t11); F_TITLE=("a*" "a[b]"); F_STATE=(open open); F_KEYX=("x" "x")
+        b0=$(_kept_base 0); b1=$(_kept_base 1)
+        KEPT["${b0%\*}b [x]"]=$'2026-12-01\t\t'; KEPT["${b1%\[b\]}b [x]"]=$'2026-12-01\t\t'
+        r1=$(_kept_related 0; _kept_related 1)
+        KEPT["$b0 [x]"]=$'2026-12-01\t\t'
+        [[ "$b0" == *'a*' && "$b1" == *'a[b]' && -z "$r1" && "$(_kept_related 0)" == "cover"$'\t'"$b0 [x]" && -z "$(_kept_related 1)" ]] \
+            && echo "expected-title-pattern-characters-literal"
         # C. Only a plain reject (or drop) rule closes a port.
         ( _fw_running() { return 0; }; _addr_iface() { echo eth0; }; _virtual_iface() { return 1; }; _fw_zone_of() { printf Z; }
           _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
@@ -3330,6 +3397,10 @@ PODMAN
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$3" >> "$KS/list"; shift 3; done; return 1; }
         fix_strip_suid "4755|$KS/bin/sudo" || true
         [[ "$(cat "$KS/list")" == "4755|$KS/bin/sudo=off" && "$(_suid_item "$KS/bin/sudo")" == *" $(stat -c %Z "$KS/bin/sudo"))" ]] && echo "suid-starts-unticked"
+        # The list says plainly what its button does to the unticked files.
+        ui_checklist() { printf '%s' "$1" > "$KS/prompt"; return 1; }
+        fix_strip_suid "4755|$KS/bin/sudo" || true
+        [[ "$(tr '\n' ' ' < "$KS/prompt")" == *'"Remove it from the others" removes the bit from every file left unticked'* ]] && echo "suid-list-says-what-ok-does"
         # and so does a root's file in root's own folders (0755, as /etc, /var
         # and /opt are): an attacker's backdoor there looks just the same.
         : > "$KS/list"
@@ -3443,6 +3514,65 @@ PODMAN
             && grep -q "^firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule=.*3389" "$W/fams-close.txt" \
             && grep -q "^firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule=.*8765" "$W/fams-close.txt" && echo "ports-one-row-per-port-all-zones"
         unset -f firewall-cmd apply_change
+    )
+
+    # A wide zone bound to addresses (192.168.0.0/16 to FedoraWorkstation,
+    # the connection on a tight zone) counts like a connection's zone: the
+    # finding names it and its addresses, and the fix moves them to the new
+    # zone (the undo moves them back). One bound to 'trusted' is high, and
+    # its addresses are left for the person to move; it is found again.
+    (
+        _have() { [[ "$1" == firewall-cmd ]]; }; _fw_running() { return 0; }
+        _fw_default_zone() { echo home2; }; _fw_zone_of() { echo home2; }
+        firewall-cmd() {
+            case "$*" in
+                --get-active-zones) printf '%s\n  sources: 192.168.0.0/16\nhome2 (default)\n  interfaces: wlp3s0\n' "$SZN" ;;
+            esac
+            return 0
+        }
+        ip() { printf '3: wlp3s0    inet 192.168.1.50/24 brd 192.168.1.255 scope global dynamic wlp3s0\n'; }
+        _listeners() { :; }; _media_servers() { :; }
+        expected_pick() { local -n _xo="$1"; _xo=(); return 0; }
+        apply_change() { printf '%s\n' "$1" > "$W/srcz-fix.txt"; printf '%s\n' "$2" > "$W/srcz-undo.txt"; }
+        srcz_run() {
+            _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
+            _FW_ZONE_ALL["home2"]=$'home2 (default, active)\n  target: default\n  interfaces: wlp3s0\n  sources: \n  services: mdns\n  ports: \n  protocols: \n  rich rules: \n'
+            _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (active)\n  target: default\n  interfaces: \n  sources: 192.168.0.0/16\n  services: ssh\n  ports: 1025-65535/udp 1025-65535/tcp\n  protocols: \n  rich rules: \n'
+            _FW_ZONE_ALL["trusted"]=$'trusted (active)\n  target: ACCEPT\n  interfaces: \n  sources: 192.168.0.0/16\n  services: \n  ports: \n  protocols: \n  rich rules: \n'
+            _FW_ZONE_ALL["bazzite-desktop"]=$'bazzite-desktop (active)\n  target: default\n  interfaces: \n  sources: 192.168.0.0/16\n  services: mdns\n  ports: \n  protocols: \n  rich rules: \n'
+            F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+            FINDINGS_FILE=""; USE_PORTABLE=0; CURRENT_CHECK=check_firewall; check_firewall; CURRENT_CHECK=""
+        }
+        SZN=FedoraWorkstation; srcz_run
+        [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" && "${F_SEV[0]}" == medium \
+           && "${F_DETAIL[0]}" == *"zone 'FedoraWorkstation' (for devices from 192.168.0.0/16) opens 1025-65535/udp 1025-65535/tcp"* \
+           && "${F_DETAIL[0]}" == *"(for devices from 192.168.0.0/16 (zone 'FedoraWorkstation'))"* \
+           && "${F_DETAIL[0]}" != *"no device on their own network gets it"* \
+           && "${F_MANUAL[0]}" == *"firewall-cmd --permanent --zone=FedoraWorkstation --remove-source=192.168.0.0/16"* ]] \
+            && echo "source-zone-wide-is-a-finding"
+        CHANGE_WARN=(); CHANGE_AFTER=""; rm -f "$W/srcz-fix.txt" "$W/srcz-undo.txt"
+        fix_firewall_zone home2 "FedoraWorkstation"
+        n_rm=$(grep -nxF 'firewall-cmd --permanent --zone=FedoraWorkstation --remove-source=192.168.0.0/16' "$W/srcz-fix.txt" | cut -d: -f1)
+        n_add=$(grep -nxF 'firewall-cmd --permanent --zone=bazzite-desktop --add-source=192.168.0.0/16' "$W/srcz-fix.txt" | cut -d: -f1)
+        n_rl=$(grep -nxF 'firewall-cmd --reload' "$W/srcz-fix.txt" | cut -d: -f1)
+        u_rm=$(grep -nxF 'firewall-cmd --permanent --zone=bazzite-desktop --remove-source=192.168.0.0/16 || true' "$W/srcz-undo.txt" | cut -d: -f1)
+        u_add=$(grep -nxF 'firewall-cmd --permanent --zone=FedoraWorkstation --add-source=192.168.0.0/16' "$W/srcz-undo.txt" | cut -d: -f1)
+        u_del=$(grep -nxF 'firewall-cmd --permanent --delete-zone=bazzite-desktop || true' "$W/srcz-undo.txt" | cut -d: -f1)
+        [[ -n "$n_rm" && -n "$n_add" && -n "$n_rl" && -n "$u_rm" && -n "$u_add" && -n "$u_del" ]] \
+           && (( n_rm < n_add && n_add < n_rl && u_rm < u_add && u_add < u_del )) \
+           && [[ "$CHANGE_AFTER" == *"devices from 192.168.0.0/16 get it too"* && "${CHANGE_WARN[*]}" != *"addresses not moved"* \
+                 && "$(tail -n1 "$W/srcz-undo.txt")" == "firewall-cmd --reload" ]] && echo "source-zone-fix-moves-and-undo-restores"
+        # After the move the addresses get the new, tight zone: nothing left.
+        SZN=bazzite-desktop; srcz_run
+        [[ ${#F_TITLE[@]} -eq 0 ]] && echo "source-zone-moved-is-fixed"
+        # Bound to 'trusted': high; the fix leaves the addresses and says
+        # how to move them, so the re-check still finds it.
+        SZN=trusted; srcz_run
+        [[ "${F_SEV[0]:-}" == high && "${F_DETAIL[0]}" == *"zone 'trusted' (for devices from 192.168.0.0/16) accepts all incoming connections"* ]] \
+            && CHANGE_WARN=() && fix_firewall_zone home2 "trusted" \
+            && ! grep -q -- '--remove-source' "$W/srcz-fix.txt" && [[ "${CHANGE_WARN[*]}" == *"addresses not moved|Not moved"*"192.168.0.0/16 (zone 'trusted')"* ]] \
+            && srcz_run && [[ "${F_SEV[0]:-}" == high ]] && echo "source-zone-trusted-high-and-left"
+        unset -f firewall-cmd apply_change ip
     )
 
     # A fix's re-check leaves only what was ticked Expected in its list:
@@ -3623,7 +3753,7 @@ PODMAN
             && echo "negative-priority-accept-not-rejectable"
         # Nor one from a family alone, from every address but some, or for a
         # destination: those are not copied before the reject.
-        _FW_ZONE_ALL["QZ"]=$'QZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" family="ipv4" port port="6003" protocol="tcp" accept\n\trule priority="-5" family="ipv6" source NOT address="fd00::/8" port port="6004" protocol="tcp" accept\n\trule priority="-5" family="ipv4" destination address="192.168.1.2" port port="6005" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="10.0.0.0/8" destination address="192.168.1.2" port port="6006" protocol="tcp" accept'
+        _FW_ZONE_ALL["QZ"]=$'QZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" family="ipv4" port port="6003" protocol="tcp" accept\n\trule priority="-5" family="ipv6" source NOT address="fd00::/8" port port="6004" protocol="tcp" accept\n\trule priority="-5" family="ipv4" destination address="192.168.1.2" port port="6005" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="10.0.0.0/24" destination address="192.168.1.2" port port="6006" protocol="tcp" accept'
         ! _rejectable_in_zone QZ 6003 tcp && ! _rejectable_in_zone QZ 6004 tcp && ! _rejectable_in_zone QZ 6005 tcp \
             && _rejectable_in_zone QZ 6006 tcp && _rejectable_in_zone QZ 6007 tcp \
             && echo "negative-priority-family-or-not-accept-not-rejectable"
@@ -3636,11 +3766,20 @@ PODMAN
         # priority it defeats a reject; at priority 0 it is not copied, and
         # the port is open to that whole family, not "only 0.0.0.0/0".
         _FW_ZONE_ALL["AZ"]=$'AZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" family="ipv4" source address="0.0.0.0/0" port port="6010" protocol="tcp" accept\n\trule priority="-5" family="ipv6" source address="::/0" port port="6011" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="0/0" port port="6012" protocol="tcp" accept'
-        _FW_ZONE_ALL["BZ"]=$'BZ (active)\n  target: default\n  ports: \n  rich rules: \n\trule family="ipv4" source address="0.0.0.0/0" port port="6013" protocol="tcp" accept\n\trule family="ipv6" source address="::0/0" port port="6014" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.0/8" port port="6015" protocol="tcp" accept'
+        _FW_ZONE_ALL["BZ"]=$'BZ (active)\n  target: default\n  ports: \n  rich rules: \n\trule family="ipv4" source address="0.0.0.0/0" port port="6013" protocol="tcp" accept\n\trule family="ipv6" source address="::0/0" port port="6014" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.0/24" port port="6015" protocol="tcp" accept'
         ! _rejectable_in_zone AZ 6010 tcp && ! _rejectable_in_zone AZ 6011 tcp && ! _rejectable_in_zone AZ 6012 tcp && _rejectable_in_zone AZ 6016 tcp \
             && [[ -z "$(_fw_limited_accepts BZ 6013 tcp)" && -z "$(_fw_limited_accepts BZ 6014 tcp)" && -n "$(_fw_limited_accepts BZ 6015 tcp)" ]] \
             && [[ "$(_fw_port_verdict BZ 6013 tcp)" == "only IPv4" && "$(_fw_port_verdict BZ 6014 tcp)" == "only IPv6" ]] \
             && ! _narrow_sources IPv4 && ! _narrow_sources IPv6 && echo "everyone-source-not-limited"
+        # So is any network wider than the largest private range
+        # ("0.0.0.0/1") and a netmask written out ("0.0.0.0/0.0.0.0" is /0);
+        # a /8 LAN and a netmask written out as a /24 stay a source.
+        _FW_ZONE_ALL["WZ"]=$'WZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="-5" family="ipv4" source address="0.0.0.0/1" port port="6020" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="128.0.0.0/1" port port="6021" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="0.0.0.0/0.0.0.0" port port="6022" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="10.0.0.0/8" port port="6023" protocol="tcp" accept\n\trule priority="-5" family="ipv4" source address="10.0.0.0/255.255.255.0" port port="6024" protocol="tcp" accept\n\trule family="ipv4" source address="0.0.0.0/1" port port="6030" protocol="tcp" accept\n\trule family="ipv4" source address="0.0.0.0/0.0.0.0" port port="6031" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.0/8" port port="6032" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.0/255.255.255.0" port port="6033" protocol="tcp" accept'
+        ! _rejectable_in_zone WZ 6020 tcp && ! _rejectable_in_zone WZ 6021 tcp && ! _rejectable_in_zone WZ 6022 tcp \
+            && _rejectable_in_zone WZ 6023 tcp && _rejectable_in_zone WZ 6024 tcp \
+            && [[ -z "$(_fw_limited_accepts WZ 6030 tcp)" && -z "$(_fw_limited_accepts WZ 6031 tcp)" && "$(_fw_limited_accepts WZ 6032 tcp | cut -f1)" == "10.0.0.0/8" ]] \
+            && [[ "$(_fw_limited_accepts WZ 6033 tcp | cut -f1)" == "10.0.0.0/24" ]] \
+            && [[ "$(_fw_mask_prefix 255.255.255.0)" == 24 ]] && ! _fw_mask_prefix 255.0.255.0 && echo "wide-source-is-everyone"
     )
 
     # Two programs on one port are two listeners; the same program on IPv4
@@ -3713,23 +3852,39 @@ DOCKER
         (( KEPT_OLD_KEYS )) && _expected_item_saved 0 "a,b" && _KEPT_MIGRATE=1 && _kept_migrate
         [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qxF $'check_t8\tP [a%2Cb,c]\t2026-12-01\t\t' "$KS/expected" \
             && [[ -f "$KS/expected-keys" ]] && echo "item-key-old-entries-carried-over"
-        # Once this version has saved the entries, an item is read as it is
-        # written: a literal "a;b" is not the item "a,b".
-        printf 'check_t9\tQ [a;b]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
+        # Once a check's entries are recorded as this version's (its line in
+        # expected-keys), an item is read as it is written: a literal "a;b"
+        # is not the item "a,b".
+        printf 'check_t9\tQ [a;b]\t2026-12-01\t\t\n' > "$KS/expected"; printf 'check_t9\n' >> "$KS/expected-keys"; kept_load
         F_SEV=(medium); F_CHECK=(check_t9); F_TITLE=(Q); F_STATE=(open); F_KEYX=("a%2Cb")
-        (( ! KEPT_OLD_KEYS )) && ! _expected_item_saved 0 "a,b" && _expected_item_saved 0 "a;b" && _kept_migrate \
+        ! _kept_old_form check_t9 && ! _expected_item_saved 0 "a,b" && _expected_item_saved 0 "a;b" && _kept_migrate \
             && [[ -n "${KEPT[$'check_t9\tQ [a;b]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qxF $'check_t9\tQ [a;b]\t2026-12-01\t\t' "$KS/expected" \
             && echo "item-key-old-form-only-before-first-save"
         # An entry of a check that did not run may still have items the old
-        # way: the save leaves expected-keys unwritten and old items are
-        # still matched; once none is left, it is written.
-        rm -f "$KS/expected-keys"
+        # way: only the checks that ran are recorded in expected-keys, and
+        # the other one's old items are still matched.
+        rm -f "$KS/expected-keys"; CHECK_STATUS=()
         printf 'check_t8\tP [a;b,c]\t2026-12-01\t\t\ncheck_t10\tZ [x;y]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
         F_SEV=(medium); F_CHECK=(check_t8); F_TITLE=(P); F_STATE=(open); F_KEYX=("a%2Cb,c"); _KEPT_MIGRATE=1
         _kept_migrate; kept_load
-        [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && -n "${KEPT[$'check_t10\tZ [x;y]']+x}" && ! -e "$KS/expected-keys" ]] && (( KEPT_OLD_KEYS )) \
-            && _kept_save "check_t8"$'\t'"P [a%2Cb,c]"$'\t2026-12-01\t\t' && [[ -f "$KS/expected-keys" ]] && kept_load && (( ! KEPT_OLD_KEYS )) \
+        [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && -n "${KEPT[$'check_t10\tZ [x;y]']+x}" && "$(cat "$KS/expected-keys")" == check_t8 ]] && (( KEPT_OLD_KEYS )) \
+            && ! _kept_old_form check_t8 && _kept_old_form check_t10 \
+            && F_CHECK=(check_t10) && F_TITLE=(Z) && F_KEYX=("x%2Cy") && _expected_item_saved 0 "x,y" \
             && echo "expected-keys-only-without-old-items"
+        # A SUID file's item has "(" and ")" ("PATH (owner mode inode size
+        # ctime)"): found again by its check, that check is recorded all the
+        # same; a check that did not run is not.
+        rm -f "$KS/expected-keys"; si="/usr/bin/x (root 4755 12 34 56)"
+        printf 'check_suid_files\tS [%s]\t2026-12-01\t\t\ncheck_t10\tZ [x;y]\t2026-12-01\t\t\n' "$si" > "$KS/expected"; kept_load
+        F_SEV=(medium); F_CHECK=(check_suid_files); F_TITLE=(S); F_STATE=(open); F_KEYX=("$si"); CHECK_STATUS=([check_suid_files]=fail); _KEPT_MIGRATE=1
+        _kept_migrate; kept_load
+        [[ "$(cat "$KS/expected-keys")" == check_suid_files ]] && ! _kept_old_form check_suid_files && _kept_old_form check_t10 && (( KEPT_OLD_KEYS )) \
+            && _kept_match 0 > /dev/null && echo "expected-keys-suid-item-and-unrun-check"
+        # A file this version starts is read as written for every check.
+        rm -rf "$KS"; mkdir -p "$KS"; kept_load
+        _kept_save "check_t8"$'\t'"P [a%2Cb]"$'\t2026-12-01\t\t' && [[ "$(cat "$KS/expected-keys")" == all ]] && kept_load && (( ! KEPT_OLD_KEYS )) \
+            && ! _kept_old_form check_t10 && echo "expected-keys-all-for-a-new-file"
+        CHECK_STATUS=()
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -4309,7 +4464,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-fix-moves-and-undo-restores source-zone-moved-is-fixed source-zone-trusted-high-and-left source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
@@ -4331,10 +4486,10 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
          media-user-podman-not-asked-unused media-unusual-port-with-use \
          media-by-found-server-not-name media-port-only-for-found-server media-name-alone-not-trusted media-unasked-note \
-         media-forwarded-port-only-for-container-server media-zone-opens-own-ports media-other-account-not-the-server media-unit-system-or-user-exact-place media-quadlet-container-by-id media-system-and-user-units-apart media-use-not-turned-on-by-upgrade \
+         media-forwarded-port-only-for-container-server media-zone-opens-own-ports media-other-account-not-the-server media-unit-system-or-user-exact-place media-quadlet-container-by-id media-scope-container-by-id media-system-and-user-units-apart media-use-not-turned-on-by-upgrade \
          container-image-names-cleaned inverted-source-uppercase-not rule-element-outside-quotes \
-         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied everyone-source-not-limited listeners-two-programs-one-port \
-         item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items suid-root-file-starts-unticked \
+         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied everyone-source-not-limited wide-source-is-everyone listeners-two-programs-one-port \
+         item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items expected-keys-suid-item-and-unrun-check expected-keys-all-for-a-new-file suid-root-file-starts-unticked \
          dashboard-review-without-fixes expected-rows-built-once expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
     expect "$W/t6.out" "$m" "$m"
 done
@@ -5634,6 +5789,33 @@ PY
     else
         bad "get.sh downgrade checks: ${g12:-0}${g13:-0}${g14:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
     fi
+    # The app installed with --install counts too (here in $G/installed in
+    # place of /usr/local/libexec/bazzite-sec-audit): a newer one there
+    # refuses an older "latest", named with its folder; --version takes it.
+    sed "s#/usr/local/libexec/bazzite-sec-audit#$G/installed#" "$G/get.sh" > "$G/get-i.sh"; chmod a+r "$G/get-i.sh"
+    mkdir -p "$G/installed"; printf 'readonly SCRIPT_VERSION="10.1.0"\n' > "$G/installed/bazzite-sec-audit.sh"; chmod -R a+rX "$G/installed"
+    echo old > "$D/.got-by-get-sh"
+    ! runuser -u "$U" -- env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get-i.sh" --download-only < /dev/null > "$G/out.txt" 2>&1 \
+        && grep -q "older than the 10.1.0 in $G/installed" "$G/out.txt" && [[ "$(cat "$D/.got-by-get-sh")" == old ]] && g15=1
+    runuser -u "$U" -- env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get-i.sh" --download-only --version 9.9.9 < /dev/null > "$G/out.txt" 2>&1 \
+        && [[ "$(cat "$D/.got-by-get-sh")" == 9.9.9 ]] && g16=1
+    # An installed app older than the release is no reason to refuse it.
+    printf 'readonly SCRIPT_VERSION="9.9.8"\n' > "$G/installed/bazzite-sec-audit.sh"
+    runuser -u "$U" -- env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get-i.sh" --download-only < /dev/null > "$G/out.txt" 2>&1 && g17=1
+    rm -rf "$G/installed"
+    if [[ ${g15:-0}${g16:-0}${g17:-0} == 111 ]]; then
+        ok "get.sh counts the installed app's version for a latest release"
+    else
+        bad "get.sh installed-app downgrade checks: ${g15:-0}${g16:-0}${g17:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
+    fi
+    # Versions compare number by number: 2, 3 or 4 parts, leading zeros.
+    gold=0
+    ( source <(sed -n '/^    _older() {/,/^    }$/p' "$GET")
+      _older 1.2 1.10 && ! _older 1.10 1.9 && _older 1.2 1.2.1 && ! _older 1.2.1 1.2 && ! _older 1.0 1.0.0 && ! _older 1.0.0 1.0 \
+        && _older 1.0.0 1.0.1 && _older 1.2.3.4 1.2.3.5 && ! _older 1.2.3.10 1.2.3.9 && _older 1.2.3 1.2.3.1 \
+        && _older 1.08 1.9 && ! _older 1.010 1.9 && ! _older 01.0 1.0 && ! _older 1.0 01.0 && _older 0009.9.9 10.0.0 \
+        && [[ "$(type -t _older)" == function ]] ) && gold=1
+    [[ $gold -eq 1 ]] && ok "get.sh compares versions by number (2-4 parts, leading zeros)" || bad "get.sh _older comparisons"
     # A home folder with a single quote in its name: placed, and the temporary folder is still cleaned up.
     QH="$G/it's home"; mkdir -p "$QH"; chown "$U" "$QH"
     if runuser -u "$U" -- env HOME="$QH" PATH="$G/bin:$PATH" bash "$G/get.sh" --download-only < /dev/null > "$G/out.txt" 2>&1 \

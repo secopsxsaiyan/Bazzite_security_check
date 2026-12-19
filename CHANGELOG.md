@@ -32,8 +32,10 @@ All notable changes to this project are listed here. The format follows
   one for every port, or one at priority -1) is added again for that port
   before the reject, and undo removes those too. When a rule with a negative
   priority lets the port in from everyone, from one address family (IPv4 or
-  IPv6, also written as a `0.0.0.0/0` or `::/0` source, which is not copied
-  as a limited source either), from every address but some (`source NOT ...`) or for a destination
+  IPv6, also written as a `0.0.0.0/0` or `::/0` source or a netmask written
+  out, `0.0.0.0/0.0.0.0`), from a network wider than any private
+  range (`0.0.0.0/1`; not copied as a limited source either),
+  from every address but some (`source NOT ...`) or for a destination
   only, a reject would change nothing for most devices, so the port has
   manual steps.
 - A "media server" use (`--use media`, and "Media server" in the wizard) for
@@ -46,9 +48,9 @@ All notable changes to this project are listed here. The format follows
   are expected (only a server found here, run by its own service, Flatpak
   or container: a system service only in `system.slice`, a user service only
   in the desktop user's `app.slice`, a Flatpak or a rootless container
-  of the desktop user, not of another account, and a Podman Quadlet
-  (`--cgroups=split`) container only when its ID is that of a container
-  found; a program's name alone does
+  of the desktop user, not of another account, and a container (a Docker or
+  Podman scope, or a Podman Quadlet's `--cgroups=split`) only when its ID is
+  that of a container found; a program's name alone does
   not count; not players such as
   Plexamp or Kodi, and not other ports it opens), the firewall zone fix
   lists each server found with the ports it opens (its own ports, not
@@ -72,7 +74,8 @@ All notable changes to this project are listed here. The format follows
   tool's own folder into `~/bazzite-sec-audit` (never a `..` or a link),
   replaces only a copy it placed (a git clone there is moved aside), and
   refuses to run as root. A "latest" release older than the copy already in
-  `~/bazzite-sec-audit` is refused (`--version X` installs it anyway). The old copy is renamed aside on the same file
+  `~/bazzite-sec-audit` or the app installed with `--install` is refused
+  (`--version X` installs it anyway). The old copy is renamed aside on the same file
   system and deleted only once the new one is in place; if that fails, it
   is put back. `--help` works also when the script is piped into bash.
   `make lint` and the smoke test check that its key equals `release-signers`.
@@ -106,7 +109,10 @@ All notable changes to this project are listed here. The format follows
   been revoked; the fix says so plainly when it has, and the check then does
   not offer it. A helper older than ClamUI is offered an update only when it
   was layered from a file, as the fix does; any other is only named in a
-  note (never a downgrade).
+  note (never a downgrade). The fix keeps a copy of the RPM it layers
+  (root's only, in `/var/lib/bazzite-sec-audit/clamui-helper`): the undo of
+  a later update layers that copy again; without one it only takes the new
+  helper out, and the fix says so.
 - Settings → Virus scanning → "Extra virus signatures (third-party, free,
   opt-in)", off by default (also in the kdialog and terminal settings). When
   on, the deep check offers to add Sanesecurity's and InterServer's free
@@ -152,7 +158,8 @@ All notable changes to this project are listed here. The format follows
   remembered, everything else is fixed. What this PC uses starts ticked, but
   a SUID file never does: outside the system image a backdoor that root's
   account planted looks the same as a real helper, so only you mark one
-  Expected. The list of every such problem, and why a few lists stay as they were, is in
+  Expected, and the list says that its button takes the bit from every file
+  left unticked. The list of every such problem, and why a few lists stay as they were, is in
   `docs/expected.md`.
 - Unmarking a problem takes effect at once (before: from the next check-up).
 - A problem about several things (sudo rules, polkit rules, infected files,
@@ -167,9 +174,14 @@ All notable changes to this project are listed here. The format follows
   that uses them at the first check-up. In the file, "%", commas, brackets
   and control characters of an item are written as `%XX`, byte by byte and
   the same in every language setting (accented letters stay as they are), so
-  two items never share a key; items saved the earlier way carry over until
-  the list is saved with none of them left (an entry of a check that did not
-  run keeps its items the earlier way until that check runs).
+  two items never share a key; items saved the earlier way carry over check
+  by check: a check's entries are read as written once a check-up where it
+  ran has carried over or found again every item of it (an entry of a check
+  that did not run keeps its items the earlier way until that check runs).
+  A port kept with an earlier version, now used by two programs, is carried
+  over to neither, and the problem counts. Infected files that ClamAV
+  counted but did not list cannot stay Expected: each scan's report is a
+  new item.
 - Firewall rules are read in the order firewalld applies them (rules with a
   negative priority first, then reject rules, then what the zone allows, then
   the rest): a port blocked by a reject rule is closed, one that a rule lets
@@ -186,7 +198,12 @@ All notable changes to this project are listed here. The format follows
   that no device on this PC's own network can reach freely is a low problem,
   and so is a wide zone that only addresses behind a router get. The port
   fix closes a port in each zone that lets everyone in, and the firewall
-  problem names the zone bound to addresses.
+  problem names the zone bound to addresses. A wide zone bound to addresses
+  (one that accepts everything, as `trusted`, or opens 1025-65535) is a
+  problem of its own, as severe as on a connection, named with its
+  addresses; the zone fix moves those addresses to the new zone (undo moves
+  them back), except for the zone `trusted`, an ipset or a MAC address,
+  which it names with the commands to move them by hand.
 - A port that the firewall lets in only from a few addresses you named
   (an accept rule for one address or a small network) is a note, not a
   problem.
@@ -234,8 +251,9 @@ All notable changes to this project are listed here. The format follows
 - Two programs listening on the same port were reported as one.
 - The Markdown report escapes a finding's check and state line.
 - The window's screen-reader text for rich dialogs (`plain()` in
-  `ui/qml/util.mjs`) removes tags until none is left and decodes entities in
-  one pass, so `&amp;lt;` stays `&lt;`. CodeQL now scans the QML helpers as
+  `ui/qml/util.mjs`) removes tags until none is left and decodes entities,
+  also decimal and hex ones (`&#60;`, `&#x3c;`), in one pass, so `&amp;lt;`
+  stays `&lt;` and `&amp;#60;` stays `&#60;`. CodeQL now scans the QML helpers as
   JavaScript, and this was its finding.
 - Checks that piped a command into `grep -q` could fail at random and report,
   for example, "No firewall"; they now read the command's output whole.

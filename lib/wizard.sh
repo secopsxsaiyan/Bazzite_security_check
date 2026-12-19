@@ -43,6 +43,10 @@ _ctr_images() {
             [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps -a --format "$f" 2>/dev/null
         fi
     } | LC_ALL=C awk '{
+            # The trailing hex ID is split off before the name is cleaned
+            # (cleaning would not change it, but the name must not take it
+            # with it), and an image name has no spaces: the last field
+            # is the ID, everything before it the image.
             id = ""
             if (NF > 1 && $NF ~ /^[0-9a-f]+$/ && length($NF) >= 12 && length($NF) <= 64) { id = $NF; sub(/[ \t]+[^ \t]+[ \t]*$/, "") }
             gsub(/[^A-Za-z0-9._\/:@-]/, "_")
