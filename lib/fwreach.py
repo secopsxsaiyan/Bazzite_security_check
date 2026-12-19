@@ -31,6 +31,30 @@ and a cap on its output. With --ruleset-file it reads only the files named
           TABLE is "family/name" or just "name"
   --fwstate-file  firewalld's state as tests/fw/dumpstate.py writes it
 
+The bsc-block fix (plan section 2; checks/network.sh writes the script):
+
+    fwreach.py gate create|use [--policy bsc-block]
+    fwreach.py verify --listeners SPEC --lan IFACES --closed P/PROTO,...
+                      --before FILE [--known-dnat P/PROTO<FROMPORT,...]
+                      [--policy bsc-block]
+    fwreach.py bindings save|restore FILE
+
+  gate      may the fix go ahead? firewalld 2.0 or later is running on
+            nftables with its table loaded; for create, no saved bsc-block
+            and the running firewall equals the saved settings (bound
+            interfaces and sources aside); for use, bsc-block is as this
+            tool writes it, the same in both. Prints "ok MODE" (exit 0) or
+            "refused WHY" (exit 1); N lines are notes.
+  verify    after the change, against "report --format json" from before
+            it: exit 0 ok; 3 a closed port still has a way in (other than a
+            known forwarded port or a device that was kept); 4 another
+            listener changed or a kept device lost its access; 5 something
+            could not be told; 6 the policy differs between the running
+            firewall and the saved settings, or is not as this tool writes it.
+  bindings  save writes the interfaces and sources bound now to FILE;
+            restore binds again, with firewall-cmd, those a reload dropped
+            (the only mode that changes anything). Exit 1 when any is left.
+
 TSV output, one record per line, tab-separated, every field cleaned (tab,
 CR, LF and anything outside printable ASCII become "?", 300 characters at
 most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
@@ -2581,7 +2605,7 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
             ways, keep, denied = [], [], []
         out.append((L, r, ways, keep, denied))
     return {"engine": engine, "reason": reason, "fw": st, "zones": zones, "drift": dr,
-            "listeners": out, "notes": notes}
+            "listeners": out, "notes": notes, "ex": ex}
 
 
 def report_json(doc):
@@ -2593,7 +2617,8 @@ def report_json(doc):
             "listeners": [{"id": L.id, "proto": L.proto, "addr": L.addr, "port": L.port,
                            "verdict": r["verdict"], "ratelimited": r["ratelimited"],
                            "reason": r["reason"], "ways": [way_json(b) for b in r["ways"][:256]],
-                           "explain": ways, "keepers": keep, "denied_by": denied}
+                           "explain": ways, "keepers": keep, "denied_by": denied,
+                           "sig": listener_sig(r)}
                           for L, r, ways, keep, denied in doc["listeners"]],
             "notes": doc["notes"]}
 
@@ -2638,22 +2663,564 @@ def cmd_report(args, collector=None, rich=None):
     return 0
 
 
+# --- the bsc-block fix: gate, verify, bindings (plan section 2) -------------
+#
+# The fix script (checks/network.sh, _bsc_block_script) calls these:
+#   gate create|use     may the fix go ahead (2.1)? exit 0, or 1 and one line why
+#   bindings save FILE  the runtime interface and source bindings, before the
+#                       one reload the fix ever does (when it creates the policy)
+#   bindings restore FILE  bind again what that reload dropped (firewall-cmd)
+#   verify ...          after the change: is each port closed, did nothing
+#                       else change, does every kept device still get in (2.4)
+
+BSC_POLICY = "bsc-block"
+BSC_PRIORITY = -32768
+# What bsc-block may hold: a reject of one port (no priority, or -1 when a
+# device keeps access), and the accept copies of single devices at -2.
+BSC_RULE_RE = re.compile(
+    r'^rule (priority="(?P<prio>-1|-2)" )?(family="(?P<fam>ipv4|ipv6)" )?'
+    r'(source (address="(?P<addr>[0-9A-Fa-f.:/]+)"|mac="(?P<mac>(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})"'
+    r'|ipset="(?P<ipset>[A-Za-z0-9_.-]+)") )?'
+    r'port port="(?P<port>[0-9]{1,5})" protocol="(?P<proto>tcp|udp)" (?P<action>accept|reject)'
+    r'(?P<limit> limit value="[0-9]{1,9}/[smhd]"( burst=[0-9]{1,8})?)?\Z')
+# Settings of bsc-block that must be empty, and those that are only words.
+BSC_EMPTY = ("services", "ports", "protocols", "source_ports", "icmp_blocks", "forward_ports",
+             "masquerade", "disable", "icmp_block_inversion")
+BSC_WORDS = ("version", "short", "description")
+GATE_MODES = ("create", "use")
+
+
+def bsc_rule(r):
+    """The parts of a rule bsc-block may hold, or None: an accept needs
+    priority -2 and one device as its source; a reject is a whole port (no
+    family, source or limit) at no priority or -1."""
+    m = BSC_RULE_RE.match(r) if isinstance(r, str) else None
+    if not m:
+        return None
+    prio, fam, addr, mac, ipset = m.group("prio"), m.group("fam"), m.group("addr"), m.group("mac"), m.group("ipset")
+    port, proto, action, limit = int(m.group("port")), m.group("proto"), m.group("action"), m.group("limit")
+    if not 0 < port < 65536:
+        return None
+    if action == "accept":
+        if prio != "-2" or not (addr or mac or ipset):
+            return None
+        if addr:
+            f = 4 if fam == "ipv4" else 6 if fam == "ipv6" else None
+            if f is None or not addr_single(addr):
+                return None
+            a = addr.split("/", 1)[0]
+            if ip_int(a, f) is None:
+                return None
+    elif prio == "-2" or fam or addr or mac or ipset or limit:
+        return None
+    return {"prio": prio, "family": fam, "addr": addr, "mac": mac, "ipset": ipset,
+            "port": port, "proto": proto, "action": action}
+
+
+def bsc_shape(s):
+    """None when a policy's settings are as bsc-block is written (2.1),
+    else what is not."""
+    if not isinstance(s, dict):
+        return "its settings could not be read"
+    for k, v in s.items():
+        if k in BSC_EMPTY or k in BSC_WORDS or k in ("target", "priority", "ingress_zones",
+                                                      "egress_zones", "rich_rules", "rules_str"):
+            continue
+        if _norm(v) is not None:
+            return "it has %s" % clean(k)
+    for k in BSC_EMPTY:
+        if _norm(s.get(k)) is not None:
+            return "it has %s" % k.replace("_", " ")
+    if s.get("target") != "CONTINUE":
+        return "its target is %s" % clean(s.get("target"))
+    if num(s.get("priority")) != BSC_PRIORITY:
+        return "its priority is %s" % clean(s.get("priority"))
+    if strs(s.get("ingress_zones")) != ["ANY"] or strs(s.get("egress_zones")) != ["HOST"]:
+        return "it is not from ANY to HOST"
+    for r in rich_rules(s):
+        if bsc_rule(r) is None:
+            return "it has a rule this tool does not write: %s" % clean(r)[:120]
+    return None
+
+
+def fw_version(text):
+    """(major, minor) of a version string such as "2.5.2", or None."""
+    m = re.match(r"^([0-9]{1,4})\.([0-9]{1,4})", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def has_fw_table(doc):
+    """True when an nft -j ruleset holds table inet firewalld."""
+    items = doc.get("nftables") if isinstance(doc, dict) else None
+    for it in items if isinstance(items, list) else []:
+        t = it.get("table") if isinstance(it, dict) else None
+        if isinstance(t, dict) and t.get("family") == "inet" and t.get("name") == "firewalld":
+            return True
+    return False
+
+
+def gate_check(mode, st, ruleset_doc, policy=BSC_POLICY):
+    """(ok, why, notes) for gate create|use (plan 2.1)."""
+    notes = []
+    if st.state == "stopped":
+        return False, "firewalld is not running", notes
+    if st.state != "running":
+        return False, "firewalld could not be read (%s)" % clean(st.reason or st.state), notes
+    v = fw_version(st.version)
+    if v is None:
+        return False, "the firewalld version could not be read", notes
+    if v < (2, 0):
+        return False, "firewalld %s is older than 2.0" % clean(st.version), notes
+    if st.backend != "nftables":
+        return False, "firewalld uses the %s backend, not nftables" % clean(st.backend or "unknown"), notes
+    if not has_fw_table(ruleset_doc):
+        return False, "table inet firewalld is not in the ruleset", notes
+    rt, pm = st.policies.get(policy), st.ppolicies.get(policy)
+    if mode == "create":
+        if policy in st.ppolicies:
+            return False, "policy %s exists already" % policy, notes
+        dr = []
+        for d in drift(st):
+            # The empty copy an undo leaves until the next reload: the
+            # reload replaces it with the new policy.
+            if d[0] == "policy %s" % policy and policy not in st.ppolicies \
+                    and bsc_shape(rt) is None and not rich_rules(rt):
+                continue
+            dr.append(d)
+        if dr:
+            return False, "the running firewall differs from the saved settings: %s" \
+                % "; ".join(drift_text(d) for d in dr[:12]), notes
+    else:
+        if policy not in st.ppolicies:
+            return False, "policy %s is not in the saved settings" % policy, notes
+        if policy not in st.policies:
+            return False, "policy %s is not in the running firewall" % policy, notes
+        for what, s in (("running", rt), ("saved", pm)):
+            why = bsc_shape(s)
+            if why is not None:
+                return False, "%s was changed by hand (%s, %s): not touched" % (policy, what, why), notes
+        keys = _diff_keys(rt, pm)
+        if keys:
+            return False, "%s differs between the running firewall and the saved settings (%s): not touched" \
+                % (policy, ", ".join(keys)), notes
+    for n, s in sorted(st.policies.items()):
+        if n == policy or not isinstance(s, dict):
+            continue
+        if num(s.get("priority")) == BSC_PRIORITY and "HOST" in strs(s.get("egress_zones")):
+            notes.append("policy %s has the same priority (%d) as %s: their order is not defined"
+                         % (zname(n), BSC_PRIORITY, policy))
+    return True, "", notes
+
+
+def load_gate_inputs(args, collector):
+    """(FwState, ruleset document or None) for gate, live or from files."""
+    if args.get("fwstate-file"):
+        st = FwState.from_doc(parse_json_bytes(read_capped(args["fwstate-file"])))
+    else:
+        st = FwState.from_doc(collect_fwstate(collector))
+    if args.get("ruleset-file"):
+        doc = parse_json_bytes(read_capped(args["ruleset-file"]))
+    else:
+        status, out, _e = collector.cmd(["nft", "-j", "list", "ruleset"])
+        doc = parse_json_bytes(out) if status == 0 else None
+    return st, doc
+
+
+def cmd_gate(mode, args, collector=None, out=None):
+    out = out or sys.stdout
+    try:
+        st, doc = load_gate_inputs(args, collector or Collector())
+        ok, why, notes = gate_check(mode, st, doc, args.get("policy", BSC_POLICY))
+    except (BadInput, OSError) as e:
+        ok, why, notes = False, "cannot read the firewall: %s" % (e if isinstance(e, BadInput) else "input"), []
+    except Exception as e:  # a gate that cannot decide refuses
+        ok, why, notes = False, "internal error: %s" % type(e).__name__, []
+    for n in notes:
+        out.write("N\t%s\n" % clean(n))
+    if ok:
+        out.write("ok\t%s\n" % mode)
+        return 0
+    out.write("refused\t%s\n" % clean(why))
+    return 1
+
+
+# --- verify -----------------------------------------------------------------
+
+def parse_closed(text):
+    """[(port, proto)] from "P/PROTO,..."."""
+    out = []
+    for x in [x for x in (text or "").split(",") if x]:
+        m = re.match(r"^([0-9]{1,5})/(tcp|udp)\Z", x)
+        if not m or not 0 < int(m.group(1)) < 65536:
+            raise ValueError("bad port %r" % x[:40])
+        if (int(m.group(1)), m.group(2)) not in out:
+            out.append((int(m.group(1)), m.group(2)))
+    if not out or len(out) > 512:
+        raise ValueError("--closed needs 1 to 512 ports")
+    return out
+
+
+def parse_known_dnat(text):
+    """{(port, proto, forwarded-from port)} from "P/PROTO<FROM,..."."""
+    out = set()
+    for x in [x for x in (text or "").split(",") if x]:
+        m = re.match(r"^([0-9]{1,5})/(tcp|udp)<([0-9]{1,5})\Z", x)
+        if not m or not 0 < int(m.group(1)) < 65536 or not 0 < int(m.group(3)) < 65536:
+            raise ValueError("bad forwarded port %r" % x[:40])
+        out.add((int(m.group(1)), m.group(2), int(m.group(3))))
+    return out
+
+
+def _ivs(s):
+    return [["%x" % lo, "%x" % hi] for lo, hi in s.iv[:256]]
+
+
+def listener_sig(res):
+    """What lets a listener in, in a form that does not depend on how the
+    walk split the regions (a rule for another port that matches on the
+    source first splits them, a reload renumbers the rules): per family,
+    interface, address, forwarded-from port, certainty and rate limit, the
+    union of the source addresses, MACs and source ports accepted."""
+    groups = {}
+    for b in res.get("ways") or []:
+        k = (b.fam, b.iif, ip_str(b.daddr, b.fam), b.odport if b.dnat else None, not b.unc, bool(b.rl))
+        g = groups.setdefault(k, ([], [], []))
+        g[0].extend(b.saddr.iv)
+        g[1].extend(b.mac.iv)
+        g[2].extend(b.sport.iv)
+    out = []
+    for k, g in groups.items():
+        out.append(list(k) + [_ivs(IS.of(g[0])), _ivs(IS.of(g[1])), _ivs(IS.of(g[2]))])
+    out.sort(key=lambda x: json.dumps(x, sort_keys=True))
+    return out[:256]
+
+
+def _sig_key(sig):
+    return json.dumps(sig if isinstance(sig, list) else None, sort_keys=True)
+
+
+def keeper_sources(rules):
+    """[(family, address int | None, mac int | None, rule)] of bsc-block
+    accept copies (K records); ipset copies cannot be checked here."""
+    out = []
+    for r in rules if isinstance(rules, list) else []:
+        p = bsc_rule(r)
+        if p is None or p["action"] != "accept":
+            continue
+        if p["mac"]:
+            fam = 4 if p["family"] == "ipv4" else 6 if p["family"] == "ipv6" else None
+            out.append((fam, None, mac_int(p["mac"]), r))
+        elif p["addr"]:
+            fam = 4 if p["family"] == "ipv4" else 6
+            out.append((fam, ip_int(p["addr"].split("/", 1)[0], fam), None, r))
+    return out
+
+
+def _kept(b, k):
+    fam, addr, mac, _r = k
+    if b.unc or (fam is not None and b.fam != fam):
+        return False
+    if mac is not None:
+        return b.mac.has(mac)
+    return b.saddr.has(addr)
+
+
+def _covered(b, keeps):
+    """True when an accepting branch is only devices the plan kept."""
+    if not (b.src_dev or b.mac_dev):
+        return False
+    if b.mac_dev:
+        macs = IS.of([(m, m) for f, _a, m, _r in keeps if m is not None and f in (None, b.fam)])
+        if b.mac.sub(macs).empty():
+            return True
+    addrs = IS.of([(a, a) for f, a, _m, _r in keeps if a is not None and f == b.fam])
+    return b.src_dev and b.saddr.sub(addrs).empty()
+
+
+def with_closed_ports(spec, closed):
+    """SPEC plus a "*" listener for each closed port nothing listens on (a
+    port entry to remove, plan 2.8): the evaluator takes ports without
+    sockets. Their ids start at 900000000."""
+    have = set()
+    ids = set()
+    for L in parse_listeners(spec):
+        have.add((L.port, L.proto))
+        ids.add(L.id)
+    extra, n = [], 900000000
+    for port, proto in closed:
+        if (port, proto) in have:
+            continue
+        while str(n) in ids:
+            n += 1
+        ids.add(str(n))
+        extra.append("%d:%s:*:%d" % (n, proto, port))
+    return ",".join([x for x in [spec] + extra if x])
+
+
+def verify_check(before, doc, closed, known=(), policy=None):
+    """(exit status, [lines]) after a bsc-block change (plan 2.4):
+    3 a closed port still has a way in that is not a known forwarded port
+      or a device that was kept;
+    4 another listener changed, or a kept device lost its access;
+    5 something could not be told (unknown, unread);
+    6 the policy differs between the running firewall and the saved
+      settings, or is not as this tool writes it;
+    0 none of these."""
+    probs = {3: [], 4: [], 5: [], 6: []}
+    known = set(known)
+    closed = set(closed)
+    if not isinstance(before, dict) or not isinstance(before.get("engine"), dict) \
+            or before["engine"].get("state") != "nft":
+        probs[5].append("the firewall was not read before the change")
+        before = {}
+    if doc["engine"] != "nft":
+        probs[5].append("the firewall cannot be read now: %s" % clean(doc["reason"]))
+    blist = {}
+    for x in before.get("listeners") or []:
+        if isinstance(x, dict) and isinstance(x.get("id"), str):
+            blist[x["id"]] = x
+    ex = doc.get("ex")
+    for L, r, _ways, _keep, _denied in doc["listeners"]:
+        name = "%d/%s" % (L.port, L.proto)
+        b4 = blist.get(L.id)
+        if (L.port, L.proto) in closed:
+            keeps = keeper_sources((b4 or {}).get("keepers"))
+            bad, maybe = [], r["verdict"] == "unknown"
+            for b in r.get("ways") or []:
+                if b.unc:
+                    maybe = True
+                elif b.dnat and b.odport != L.port and (L.port, L.proto, b.odport) in known:
+                    continue
+                elif _covered(b, keeps):
+                    continue
+                else:
+                    bad.append(b)
+            if bad:
+                labels = []
+                if ex is not None:
+                    try:
+                        labels = [w["label"] for w in way_records(ex, L, {"ways": bad})]
+                    except Exception:  # labels are words only
+                        labels = []
+                probs[3].append("%s is still reachable%s" % (name, (": " + "; ".join(labels[:4])) if labels else ""))
+            elif maybe:
+                probs[5].append("%s: cannot tell whether it is closed%s"
+                                % (name, (" (%s)" % clean(r["reason"])) if r.get("reason") else ""))
+            direct = [b for b in r.get("ways") or [] if not (b.dnat and b.odport != L.port)]
+            for k in keeps:
+                if not any(_kept(b, k) for b in direct):
+                    probs[4].append("%s: a device that had access lost it: %s" % (name, clean(k[3])))
+            continue
+        if b4 is None:
+            probs[5].append("%s (listener %s) was not read before the change" % (name, L.id))
+            continue
+        if b4.get("verdict") != r["verdict"] or bool(b4.get("ratelimited")) != bool(r["ratelimited"]) \
+                or _sig_key(b4.get("sig")) != _sig_key(json.loads(json.dumps(listener_sig(r)))):
+            what = "%s (listener %s) changed: %s before, %s now" % (name, L.id, clean(b4.get("verdict")),
+                                                                  r["verdict"])
+            (probs[5] if r["verdict"] == "unknown" else probs[4]).append(what)
+    if policy is not None:
+        st = doc["fw"]
+        if st.state != "running":
+            probs[5].append("firewalld could not be read: %s" % clean(st.reason or st.state))
+        else:
+            rt, pm = st.policies.get(policy), st.ppolicies.get(policy)
+            if policy not in st.policies or policy not in st.ppolicies:
+                probs[6].append("policy %s is not in both the running firewall and the saved settings" % policy)
+            else:
+                for what, s in (("running", rt), ("saved", pm)):
+                    why = bsc_shape(s)
+                    if why is not None:
+                        probs[6].append("policy %s (%s): %s" % (policy, what, why))
+                keys = _diff_keys(rt, pm)
+                if keys:
+                    probs[6].append("policy %s differs between the running firewall and the saved settings: %s"
+                                    % (policy, ", ".join(keys)))
+    for code in (3, 4, 5, 6):
+        if probs[code]:
+            return code, probs[3] + probs[4] + probs[5] + probs[6]
+    return 0, []
+
+
+def cmd_verify(args, collector=None, rich=None, out=None):
+    out = out or sys.stdout
+    closed = parse_closed(args["closed"])                      # ValueError: usage
+    known = parse_known_dnat(args.get("known-dnat"))           # ValueError: usage
+    policy = args.get("policy")
+    if policy is not None and not ZNAME_RE.match(policy):
+        raise ValueError("bad policy name")
+    try:
+        before = parse_json_bytes(read_capped(args["before"]))
+    except (BadInput, OSError):
+        before = None
+    a = dict(args, listeners=with_closed_ports(args["listeners"], closed))
+    doc = build_report(a, collector, rich)
+    code, lines = verify_check(before, doc, closed, known, policy)
+    for ln in lines:
+        out.write("%s\n" % clean(ln))
+    out.write("verify\t%s\n" % ("ok" if code == 0 else "failed %d" % code))
+    return code
+
+
+# --- bindings ---------------------------------------------------------------
+
+SOURCE_RE = re.compile(r"^(ipset:[A-Za-z0-9_.-]{1,64}|([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f.:/]{2,64})\Z")
+
+
+def source_ok(s):
+    if not isinstance(s, str) or not SOURCE_RE.match(s):
+        return False
+    if s.startswith("ipset:") or mac_int(s) is not None:
+        return True
+    try:
+        ipaddress.ip_network(s, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
+def read_bindings(collector):
+    """{zone: {"interfaces": [...], "sources": [...]}} bound now; BadInput
+    when firewalld cannot be asked."""
+    a = collector.bus(FWD_ROOT, FWD_BUS + ".zone", "getActiveZones")
+    if "error" in a:
+        raise BadInput(a["error"])
+    d = answer(a)
+    if not isinstance(d, dict):
+        raise BadInput("no answer from firewalld")
+    out = {}
+    for z, v in list(d.items())[:MAX_NAMES]:
+        if isinstance(z, str) and isinstance(v, dict):
+            out[z] = {"interfaces": strs(v.get("interfaces"))[:1024], "sources": strs(v.get("sources"))[:1024]}
+    return out
+
+
+def write_private(path, data):
+    """Write data to path, a file the fix script made with mktemp (or a
+    new one); never through a symbolic link."""
+    flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+
+
+def restore_plan(saved, now):
+    """([firewall-cmd argv], [problems]) that bind again what was bound in
+    saved and is not now."""
+    cmds, probs = [], []
+    for z in sorted(saved):
+        v = saved[z] if isinstance(saved[z], dict) else {}
+        if not isinstance(z, str) or not ZNAME_RE.match(z):
+            probs.append("zone %s: odd name, not bound again" % zname(z))
+            continue
+        cur = now.get(z) or {"interfaces": [], "sources": []}
+        for i in strs(v.get("interfaces")):
+            if i in cur["interfaces"]:
+                continue
+            if not IFACE_RE.match(i) or i.startswith("-"):
+                probs.append("zone %s: interface %s has an odd name, not bound again" % (z, clean(i)))
+                continue
+            cmds.append(["firewall-cmd", "--zone=" + z, "--change-interface=" + i])
+        for s in strs(v.get("sources")):
+            if s in cur["sources"]:
+                continue
+            if not source_ok(s):
+                probs.append("zone %s: source %s is odd, not bound again" % (z, clean(s)))
+                continue
+            cmds.append(["firewall-cmd", "--zone=" + z, "--change-source=" + s])
+    return cmds, probs
+
+
+def cmd_bindings(what, path, collector=None, run=None, out=None):
+    out = out or sys.stdout
+    collector = collector or Collector()
+    run = run or (lambda argv: run_capped(argv, ERR_CAP)[0])
+    try:
+        now = read_bindings(collector)
+    except BadInput as e:
+        out.write("bindings: firewalld cannot be asked: %s\n" % clean(e))
+        return 1
+    if what == "save":
+        write_private(path, json.dumps({"format": 1, "zones": now}, sort_keys=True) + "\n")
+        return 0
+    try:
+        saved = parse_json_bytes(read_capped(path, 4 * 1024 * 1024))
+    except (BadInput, OSError):
+        out.write("bindings: the saved bindings cannot be read\n")
+        return 1
+    zones = saved.get("zones") if isinstance(saved, dict) else None
+    if not isinstance(zones, dict):
+        out.write("bindings: the saved bindings cannot be read\n")
+        return 1
+    cmds, probs = restore_plan(zones, now)
+    for argv in cmds:
+        rc = run(argv)
+        if rc != 0:
+            probs.append("%s: %s" % (" ".join(argv[1:]), _status_text("firewall-cmd", rc)))
+        else:
+            out.write("bound again: %s\n" % clean(" ".join(argv[1:])))
+    if cmds:
+        try:
+            again, _left = restore_plan(zones, read_bindings(collector))
+            probs.extend("still not bound: %s" % " ".join(a[1:]) for a in again)
+        except BadInput as e:
+            probs.append("firewalld cannot be asked again: %s" % e)
+    for p in probs:
+        out.write("bindings: %s\n" % clean(p))
+    return 1 if probs else 0
+
+
+# --- command line -----------------------------------------------------------
+
 OPTS = {"listeners", "lan", "format", "ruleset-file", "host-file", "sysctl-file", "fwstate-file", "mask"}
+VERIFY_OPTS = OPTS | {"closed", "before", "known-dnat", "policy"}
+GATE_OPTS = {"policy", "ruleset-file", "fwstate-file"}
 
 
-def parse_args(argv):
+def parse_opts(argv, allowed):
     args, i = {}, 0
     while i < len(argv):
         a = argv[i]
-        if not a.startswith("--") or a[2:] not in OPTS or i + 1 >= len(argv):
+        if not a.startswith("--") or a[2:] not in allowed or i + 1 >= len(argv):
             raise ValueError("bad argument %r" % a[:40])
         args[a[2:]] = argv[i + 1]
         i += 2
+    return args
+
+
+def parse_args(argv):
+    args = parse_opts(argv, OPTS)
     if args.get("format", "tsv") not in ("tsv", "json"):
         raise ValueError("--format must be tsv or json")
     if "listeners" not in args or "lan" not in args:
         raise ValueError("--listeners and --lan are required")
     return args
+
+
+def parse_verify_args(argv):
+    args = parse_opts(argv, VERIFY_OPTS)
+    for k in ("listeners", "lan", "closed", "before"):
+        if k not in args:
+            raise ValueError("--listeners, --lan, --closed and --before are required")
+    return args
+
+
+def parse_gate_args(argv):
+    if not argv or argv[0] not in GATE_MODES:
+        raise ValueError("gate create|use")
+    args = parse_opts(argv[1:], GATE_OPTS)
+    if not ZNAME_RE.match(args.get("policy", BSC_POLICY)):
+        raise ValueError("bad policy name")
+    return argv[0], args
+
+
+def parse_bindings_args(argv):
+    if len(argv) != 2 or argv[0] not in ("save", "restore") or not argv[1].startswith("/"):
+        raise ValueError("bindings save|restore /ABSOLUTE/FILE")
+    return argv[0], argv[1]
 
 
 def _alarm(_sig, _frm):
@@ -2664,11 +3231,18 @@ def main(argv):
     if len(argv) < 2 or argv[1] not in ("report", "verify", "gate", "bindings"):
         sys.stderr.write(__doc__)
         return 2
-    if argv[1] != "report":
-        sys.stderr.write("fwreach: mode %s is not available in this version\n" % argv[1])
-        return 2
+    mode = argv[1]
     try:
-        args = parse_args(argv[2:])
+        if mode == "report":
+            parsed = parse_args(argv[2:])
+        elif mode == "verify":
+            parsed = parse_verify_args(argv[2:])
+            parse_closed(parsed["closed"])
+            parse_known_dnat(parsed.get("known-dnat"))
+        elif mode == "gate":
+            parsed = parse_gate_args(argv[2:])
+        else:
+            parsed = parse_bindings_args(argv[2:])
     except ValueError as e:
         sys.stderr.write("fwreach: %s\n" % e)
         return 2
@@ -2676,10 +3250,22 @@ def main(argv):
         signal.signal(signal.SIGALRM, _alarm)
         signal.alarm(ALARM)
     try:
-        return cmd_report(args)
+        if mode == "report":
+            return cmd_report(parsed)
+        if mode == "verify":
+            return cmd_verify(parsed)
+        if mode == "gate":
+            return cmd_gate(parsed[0], parsed[1])
+        return cmd_bindings(parsed[0], parsed[1])
     except Budget:
-        sys.stdout.write("S\tengine\tunavailable\ttime budget\n")
-        return 0
+        if mode == "report":
+            sys.stdout.write("S\tengine\tunavailable\ttime budget\n")
+            return 0
+        sys.stdout.write("%s: time budget\n" % mode)
+        return {"verify": 5, "gate": 1}.get(mode, 1)
+    except ValueError as e:
+        sys.stderr.write("fwreach: %s\n" % e)
+        return 2
     finally:
         if hasattr(signal, "SIGALRM"):
             signal.alarm(0)

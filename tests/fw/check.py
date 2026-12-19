@@ -34,6 +34,13 @@ Case-file keywords (one per line; "#" starts a comment line):
   LABEL <id> <text>                   what lets it in (or, when closed, what
                                       keeps it out): its words, in order,
                                       must be in one of the report's labels
+  PLAN <name> <P/PROTO,...>  write the bsc-block fix and undo scripts for
+                       these ports (tests/fw/fixgen.sh, from the live state)
+  APPLY <name> -> <status> <reloads> [<text>]   run the fix as the tool does:
+                       its exit status, how many firewall-cmd --reload it
+                       ran, and text its output must contain
+  UNDO <name> -> <status> <reloads> [<text>]    the same for its undo
+  ASSERT <shell>       run in the harness namespace; must exit 0
 
 EXPECT is ACCEPT, REJECT, REJECT:<kind>, DROP, NOTACCEPT, MIXED (count>1:
 at least one ACCEPT and one not), or "?" (record only). Accept vs
@@ -47,14 +54,15 @@ import sys
 
 META = {"ID", "DESC", "NOTE", "V1", "STRICT", "DOC", "DEFAULTZONE", "CONF", "LISTEN",
         "VERDICT", "LABEL"}
-ACTIONS = {"ZONE", "SETUP", "CSETUP", "HOLD"}
+ACTIONS = {"ZONE", "SETUP", "CSETUP", "HOLD", "PLAN", "APPLY", "UNDO", "ASSERT"}
+FIX_ACTS = ("APPLY", "UNDO", "ASSERT")
 KEYWORDS = META | ACTIONS | {"PROBE", "HELD"}
 
 
 def parse_case(path):
     c = {"id": None, "desc": "", "notes": [], "v1": False, "strict": False, "doc": None,
          "defaultzone": "FedoraWorkstation", "conf": [], "steps_meta": [], "listen": [],
-         "verdict": [], "label": [], "lines": [], "errors": []}
+         "verdict": [], "label": [], "lines": [], "errors": [], "acts": []}
     step, pending = 0, False
     with open(path, encoding="utf-8") as f:
         for n, raw in enumerate(f, 1):
@@ -96,6 +104,8 @@ def parse_case(path):
                 pending = False
             else:
                 pending = False
+                if kw in FIX_ACTS:
+                    c["acts"].append(line.strip())
     if c["id"] is None:
         c["errors"].append("no ID line")
     elif c["id"] + ".case" != os.path.basename(path):
@@ -145,6 +155,49 @@ def judge(exp, results, strict):
             msg = "expected %s, got %s(%s)" % (exp, cls, det)
             (hard if strict else soft).append(msg)
     return hard, soft
+
+
+def judge_act(line, rc, reloads, log):
+    """Problems with one APPLY, UNDO or ASSERT line's outcome."""
+    kw = line.split(" ", 1)[0]
+    if kw == "ASSERT":
+        return [] if rc == "0" else ["exit %s: %s" % (rc, log.strip()[-200:])]
+    exp = (expectation(line) or "").split(None, 2)
+    if len(exp) < 2:
+        return ["bad expectation (want: -> STATUS RELOADS [TEXT])"]
+    out = []
+    if rc != exp[0]:
+        out.append("exit %s, expected %s: %s" % (rc, exp[0], " / ".join(log.strip().splitlines()[-4:])[-300:]))
+    if reloads != exp[1]:
+        out.append("%s reload(s), expected %s" % (reloads, exp[1]))
+    if len(exp) == 3 and exp[2] not in log:
+        out.append("output lacks %r" % exp[2])
+    return out
+
+
+def judge_acts(c, work):
+    """(hard problems, records) for the case's APPLY, UNDO and ASSERT lines,
+    from WORK/actions.tsv, in order."""
+    hard, recs = [], []
+    try:
+        with open(os.path.join(work, "actions.tsv"), encoding="utf-8", errors="replace") as f:
+            rows = [ln.rstrip("\n").split("\t", 3) for ln in f if ln.strip()]
+    except OSError:
+        rows = []
+    for n, line in enumerate(c["acts"]):
+        if n >= len(rows) or len(rows[n]) != 4 or rows[n][3] != line:
+            hard.append("%s: did not run" % line[:80])
+            break
+        idx, rc, reloads, _l = rows[n]
+        try:
+            with open(os.path.join(work, "fix", "act%s.log" % idx), encoding="utf-8", errors="replace") as f:
+                log = f.read(200000)
+        except OSError:
+            log = ""
+        probs = judge_act(line, rc, reloads, log)
+        recs.append({"line": line, "exit": rc, "reloads": reloads, "problems": probs})
+        hard += ["%s: %s" % (line.split("->")[0].strip()[:80], p) for p in probs]
+    return hard, recs
 
 
 def load_json(path):
@@ -230,6 +283,10 @@ def cmd_case(casefile, work, outdir):
             hard += ["%s: %s" % (p.get("line", "?").split("->")[0].strip(), x) for x in h]
             soft += ["%s: %s" % (p.get("line", "?").split("->")[0].strip(), x) for x in s]
         steps.append({"step": k, "probes": probes})
+    acts = []
+    if c["acts"] and env_err is None:
+        h, acts = judge_acts(c, work)
+        hard += h
     versions = load_versions(outdir)
     case_doc = {k: c[k] for k in ("id", "desc", "notes", "v1", "strict", "doc", "defaultzone",
                                    "conf", "listen", "verdict", "label", "lines", "steps")}
@@ -251,8 +308,8 @@ def cmd_case(casefile, work, outdir):
     else:
         status = "FAIL" if hard else "PASS"
     with open(os.path.join(fx, "observed.json"), "w", encoding="utf-8") as f:
-        json.dump({"id": cid, "status": status, "hard": hard, "soft": soft, "steps": steps},
-                  f, indent=1, sort_keys=True)
+        json.dump({"id": cid, "status": status, "hard": hard, "soft": soft, "steps": steps,
+                   "actions": acts}, f, indent=1, sort_keys=True)
     row = [cid, status, str(len(hard)), str(len(soft)),
            " | ".join(hard + soft).replace("\t", " ").replace("\n", " ")[:600]]
     with open(os.path.join(outdir, "results.tsv"), "a", encoding="utf-8") as f:

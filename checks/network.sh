@@ -3246,6 +3246,215 @@ _port_close_risk() {
     echo "low|A program you start on this port later is only reachable from this PC until you open it again."
 }
 
+# ====================== THE BSC-BLOCK POLICY ======================
+# Ports are blocked by one firewalld policy of this tool's own, bsc-block
+# (design: firewall redesign plan, section 2): from ANY zone to HOST at
+# priority -32768, so before every zone and every other policy, target
+# CONTINUE. It holds one reject rich rule per blocked port and, before it,
+# a copy of the accept of each single device that already had access to
+# that port (it keeps that access). lib/fwreach.py checks, inside the
+# script, that the change may go ahead (gate), keeps the interface and
+# source bindings across the one reload (when the policy is created), and
+# checks afterwards that each port is closed and nothing else changed
+# (verify); otherwise the script takes back what it added.
+# The functions here only write the scripts (text); nothing here runs
+# firewall-cmd. They are not offered yet: fix_close_ports below still
+# blocks ports the 1.6 way.
+
+readonly _BSC_POLICY="bsc-block"
+# The strict form of a rule bsc-block may hold (lib/fwreach.py BSC_RULE_RE),
+# checked again before it is quoted into a root script.
+readonly _BSC_RULE_RE='^rule (priority="-(1|2)" )?(family="ipv[46]" )?(source (address="[0-9A-Fa-f.:/]+"|mac="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"|ipset="[A-Za-z0-9_.-]+") )?port port="[0-9]{1,5}" protocol="(tcp|udp)" (accept|reject)( limit value="[0-9]{1,9}/[smhd]"( burst=[0-9]{1,8})?)?$'
+
+# _bsc_rule_port RULE — "PORT/PROTO" of a bsc-block rule.
+_bsc_rule_port() {
+    local re=' port port="([0-9]{1,5})" protocol="(tcp|udp)" '
+    [[ "$1" =~ $re ]] || return 1
+    printf '%s/%s' "$((10#${BASH_REMATCH[1]}))" "${BASH_REMATCH[2]}"
+}
+
+# _bsc_rule_ok RULE — RULE is one bsc-block may hold: the copy of one
+# device's accept at priority -2 (an address with its family, a MAC or an
+# ipset), or the reject of a whole port (no family, source or limit) with
+# no priority or -1. Anything else (quotes, "$", a backslash, a line break,
+# a missing protocol, a network as the source) is refused.
+_bsc_rule_ok() {
+    local r="$1" pp a re='source address="([^"]*)"'
+    [[ "$r" =~ $_BSC_RULE_RE ]] || return 1
+    pp=$(_bsc_rule_port "$r") || return 1
+    (( ${pp%/*} >= 1 && ${pp%/*} <= 65535 )) || return 1
+    if [[ "$r" == *'" accept'* ]]; then
+        [[ "$r" == 'rule priority="-2" '* && "$r" == *' source '* ]] || return 1
+        if [[ "$r" =~ $re ]]; then
+            a="${BASH_REMATCH[1]}"
+            if [[ "$r" == *' family="ipv4" '* ]]; then
+                [[ "$a" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/32)?$ ]] || return 1
+            elif [[ "$r" == *' family="ipv6" '* ]]; then
+                [[ "$a" == *:* && "$a" =~ ^[0-9A-Fa-f:.]+(/128)?$ ]] || return 1
+            else
+                return 1
+            fi
+        fi
+        return 0
+    fi
+    [[ "$r" == 'rule port '*' reject' || "$r" == 'rule priority="-1" port '*' reject' ]]
+}
+
+# _bsc_reject_rule PORT/PROTO [KEEP] — the reject of a port; with KEEP (some
+# device keeps access to it) at priority -1, after the accept copies at -2.
+_bsc_reject_rule() {
+    local p="${1%/*}" proto="${1#*/}"
+    printf 'rule %sport port="%s" protocol="%s" reject' "$([[ -n "${2:-}" ]] && printf 'priority="-1" ')" "$p" "$proto"
+}
+
+# _bsc_rules_order RULE... — the rules checked and in the order they are
+# added (the accept copies first, so no device is cut off while they go
+# in), one per line; status 1 when any is refused, or the rules do not fit
+# together (a port with an accept copy needs its reject at priority -1;
+# each port has one reject).
+_bsc_rules_order() {
+    local r pp
+    local -a acc=() rej=()
+    local -A rejp=() keep=() seen=()
+    for r in "$@"; do
+        _bsc_rule_ok "$r" || return 1
+        [[ -z "${seen["$r"]:-}" ]] || continue
+        seen["$r"]=1
+        pp=$(_bsc_rule_port "$r")
+        if [[ "$r" == *'" accept'* ]]; then
+            acc+=("$r"); keep["$pp"]=1
+        else
+            [[ -z "${rejp["$pp"]:-}" ]] || return 1
+            rej+=("$r"); rejp["$pp"]="$r"
+        fi
+    done
+    [[ ${#rej[@]} -gt 0 ]] || return 1
+    for pp in "${!keep[@]}"; do
+        [[ "${rejp["$pp"]:-}" == 'rule priority="-1" '* ]] || return 1
+    done
+    printf '%s\n' "${acc[@]}" "${rej[@]}"
+}
+
+# _bsc_block_script SPEC IFACES CLOSED KNOWN_DNAT RULE... — the fix script
+# that blocks the ports CLOSED ("P/PROTO,...") with bsc-block (plan 2.2-2.4).
+# SPEC and IFACES are what lib/fwreach.py report is given (the listeners and
+# the LAN interfaces); KNOWN_DNAT ("P/PROTO<FROMPORT,...", may be empty) the
+# forwarded ports the plan leaves to manual steps; RULE... the rejects of
+# CLOSED (_bsc_reject_rule) and the accept copies of the devices that keep
+# access (the K records). The script decides again whether bsc-block
+# exists: if so, each rule is added now and to the saved settings, no
+# reload ("gate use"); if not, the policy is created in the saved settings
+# and the firewall reloaded once, with the bindings kept ("gate create").
+# Then "verify"; on any failure an EXIT trap takes back, in reverse order,
+# exactly what this run added (and a policy it created), and the script
+# exits 1. Status 1 (nothing printed) when any argument is refused.
+_bsc_block_script() {
+    local b_spec="$1" b_lan="$2" b_ports="$3" b_dnat="$4" r i n pp lib tmp args p="--policy=${_BSC_POLICY}" qr
+    shift 4
+    local -a rules=()
+    local -A cl=()
+    [[ "$b_spec" =~ ^[0-9A-Za-z.:*%_@,-]+$ && "$b_lan" =~ ^[A-Za-z0-9_.@:+,-]*$ ]] || return 1
+    [[ "$b_ports" =~ ^[0-9]{1,5}/(tcp|udp)(,[0-9]{1,5}/(tcp|udp))*$ ]] || return 1
+    local dre='^[0-9]{1,5}/(tcp|udp)[<][0-9]{1,5}(,[0-9]{1,5}/(tcp|udp)[<][0-9]{1,5})*$'
+    [[ -z "$b_dnat" || "$b_dnat" =~ $dre ]] || return 1
+    mapfile -t rules < <(_bsc_rules_order "$@" || echo '-')
+    [[ ${#rules[@]} -gt 0 && "${rules[-1]}" != - ]] || return 1
+    # The rejects are exactly the ports in CLOSED.
+    for pp in ${b_ports//,/ }; do cl["$((10#${pp%/*}))/${pp#*/}"]=0; done
+    for r in "${rules[@]}"; do
+        [[ "$r" == *' reject' ]] || continue
+        pp=$(_bsc_rule_port "$r")
+        [[ -n "${cl["$pp"]+x}" ]] || return 1
+        cl["$pp"]=1
+    done
+    for pp in "${!cl[@]}"; do [[ "${cl["$pp"]}" == 1 ]] || return 1; done
+    lib=$(_q "${SCRIPT_DIR}/lib/fwreach.py")
+    tmp=$(_q "${RUN_TMP}")
+    args="--listeners $(_q "$b_spec") --lan $(_q "$b_lan")"
+    n=${#rules[@]}
+    printf '%s\n' "_fwr() { timeout 60 python3 -I ${lib} \"\$@\"; }" \
+        "_bsc_new=0 _bsc_done=0"
+    for ((i = 1; i <= n; i++)); do printf '_bsc_t%d=0 _bsc_p%d=0\n' "$i" "$i"; done
+    printf '%s\n' "_bsc_before=\$(mktemp ${tmp}/bsc-before.XXXXXX)" \
+        "_bsc_bind=\$(mktemp ${tmp}/bsc-bind.XXXXXX)" \
+        "# On any failure: take back, newest first, what this run added." \
+        '_bsc_end() {' \
+        '    _bsc_rc=$?' \
+        '    if [ "$_bsc_done" != 1 ]; then'
+    for ((i = n; i >= 1; i--)); do
+        qr=$(_q "${rules[i - 1]}")
+        printf '        [ "$_bsc_t%d" = 0 ] || firewall-cmd %s --remove-rich-rule=%s || true\n' "$i" "$p" "$qr"
+        printf '        [ "$_bsc_p%d" = 0 ] || firewall-cmd --permanent %s --remove-rich-rule=%s || true\n' "$i" "$p" "$qr"
+    done
+    printf '%s\n' '        if [ "$_bsc_new" = 1 ]; then' \
+        "            firewall-cmd --permanent --delete-policy=${_BSC_POLICY} || true" \
+        "            echo $(_q "The new ${_BSC_POLICY} policy was taken out of the saved settings; its empty copy in the running firewall does nothing and goes away at the next reload or restart.") >&2" \
+        '        fi' \
+        "        echo $(_q "Nothing was blocked: what this change added was taken back.") >&2" \
+        '        [ "$_bsc_rc" -ne 0 ] || _bsc_rc=1' \
+        '    fi' \
+        '    rm -f -- "$_bsc_before" "$_bsc_bind"' \
+        '    exit "$_bsc_rc"' \
+        '}' \
+        'trap _bsc_end EXIT' \
+        "_fwr report ${args} --format json > \"\$_bsc_before\"" \
+        "if firewall-cmd --permanent --info-policy=${_BSC_POLICY} >/dev/null 2>&1; then" \
+        "    # ${_BSC_POLICY} exists: each rule now and in the saved settings, no reload." \
+        '    _fwr gate use || exit 1'
+    for ((i = 1; i <= n; i++)); do
+        qr=$(_q "${rules[i - 1]}")
+        printf '    firewall-cmd %s --query-rich-rule=%s >/dev/null 2>&1 || { _bsc_t%d=1; firewall-cmd %s --add-rich-rule=%s; }\n' "$p" "$qr" "$i" "$p" "$qr"
+        printf '    firewall-cmd --permanent %s --query-rich-rule=%s >/dev/null 2>&1 || { _bsc_p%d=1; firewall-cmd --permanent %s --add-rich-rule=%s; }\n' "$p" "$qr" "$i" "$p" "$qr"
+    done
+    printf '%s\n' 'else' \
+        "    # The first time: the policy is made in the saved settings, then the one reload." \
+        '    _fwr gate create || exit 1' \
+        '    _bsc_new=1' \
+        "    firewall-cmd --permanent --new-policy=${_BSC_POLICY}" \
+        "    firewall-cmd --permanent ${p} --set-description=$(_q "Ports blocked by Bazzite Security Check (undo with --undo)")" \
+        "    firewall-cmd --permanent ${p} --set-target=CONTINUE" \
+        "    firewall-cmd --permanent ${p} --set-priority=-32768" \
+        "    firewall-cmd --permanent ${p} --add-ingress-zone=ANY" \
+        "    firewall-cmd --permanent ${p} --add-egress-zone=HOST"
+    for ((i = 1; i <= n; i++)); do
+        printf '    _bsc_p%d=1; firewall-cmd --permanent %s --add-rich-rule=%s\n' "$i" "$p" "$(_q "${rules[i - 1]}")"
+    done
+    printf '%s\n' '    _fwr bindings save "$_bsc_bind"' \
+        "   $(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=1' "$i"; done)" \
+        '    firewall-cmd --reload' \
+        "    _fwr bindings restore \"\$_bsc_bind\" || { echo $(_q "Some interfaces or addresses were not bound to their zone again after the reload (see above): bind them by hand, or restart the firewall.") >&2; exit 1; }" \
+        'fi' \
+        "_fwr verify ${args} --closed $(_q "$b_ports") --before \"\$_bsc_before\" --policy ${_BSC_POLICY}$([[ -n "$b_dnat" ]] && printf ' --known-dnat %s' "$(_q "$b_dnat")") || { echo $(_q "The check after the change failed (see above).") >&2; exit 1; }" \
+        '_bsc_done=1'
+}
+
+# _bsc_undo_script RULE... — the undo of a _bsc_block_script with these
+# rules (plan 2.5): each rule taken out, newest first, now and from the
+# saved settings; then the policy is deleted from the saved settings once
+# it holds nothing. firewall-cmd only (it does not need lib/, so it still
+# works after the tool moves), and no reload: the empty policy left in
+# the running firewall does nothing and goes away at the next reload.
+_bsc_undo_script() {
+    local i n p="--policy=${_BSC_POLICY}" qr l
+    local -a rules=()
+    mapfile -t rules < <(_bsc_rules_order "$@" || echo '-')
+    [[ ${#rules[@]} -gt 0 && "${rules[-1]}" != - ]] || return 1
+    n=${#rules[@]}
+    printf '%s\n' "firewall-cmd --state >/dev/null 2>&1 || { echo $(_q "The firewall is not running: ${_BSC_POLICY} was not changed.") >&2; exit 1; }"
+    for ((i = n; i >= 1; i--)); do
+        qr=$(_q "${rules[i - 1]}")
+        printf 'firewall-cmd %s --remove-rich-rule=%s || true\n' "$p" "$qr"
+        printf 'firewall-cmd --permanent %s --remove-rich-rule=%s || true\n' "$p" "$qr"
+    done
+    printf 'if firewall-cmd --permanent --info-policy=%s >/dev/null 2>&1' "$_BSC_POLICY"
+    for l in rich-rules ports services protocols forward-ports; do
+        printf ' \\\n   && _bsc_l=$(firewall-cmd --permanent %s --list-%s) && [ -z "$_bsc_l" ]' "$p" "$l"
+    done
+    printf '%s\n' '; then' \
+        "    firewall-cmd --permanent --delete-policy=${_BSC_POLICY}" \
+        'fi'
+}
+
 # fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW[|KEY[|ADDRESSES]]"... — block ports in the
 # firewall, now and permanently: HOW "port" removes a port the zone opens by
 # itself, "reject" adds a rich rule that blocks it where the zone opens it

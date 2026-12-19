@@ -6327,6 +6327,82 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          dashboard-review-without-fixes expected-rows-built-once wide-zone-rich-accept-home-network-wide wide-zone-rich-service-range wide-zone-shut-by-deny-for-everyone-not-wide port-verdict-destination-limited-family-and-nobody port-verdict-destination-network-and-addresses firewall-zone-destination-deny-left-to-manual firewall-zone-all-left-nothing-applied firewall-deny-rules-named-by-zone unread-source-zone-listener-reachable fix-saved-settings-unread-left-to-manual fix-reject-saved-settings-unread-left-to-manual expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
     expect "$W/t6.out" "$m" "$m"
 done
+# The bsc-block fix scripts (plan section 2, phase 4): the text only, nothing
+# runs. No check offers this fix yet; tests/fw/test_fwfix.py runs the
+# scripts with stand-ins, the firewall harness against a real firewalld.
+(
+    # shellcheck source=../lib/common.sh
+    source "$HERE/../lib/common.sh"
+    # shellcheck source=../checks/network.sh
+    source "$HERE/../checks/network.sh"
+    SCRIPT_DIR=/opt/bsc-t6; RUN_TMP=/run/bsc-t6
+    bk='rule priority="-2" family="ipv4" source address="192.168.1.20" port port="3000" protocol="tcp" accept'
+    brk=$(_bsc_reject_rule 3000/tcp keep)
+    br40=$(_bsc_reject_rule 40000/udp)
+    bs=$(_bsc_block_script '1:tcp:*:3000,2:udp:*:40000' enp5s0 3000/tcp,40000/udp '' "$bk" "$brk" "$br40")
+    bu=$(_bsc_undo_script "$bk" "$brk" "$br40")
+    [[ "$brk" == 'rule priority="-1" port port="3000" protocol="tcp" reject' \
+       && "$br40" == 'rule port port="40000" protocol="udp" reject' ]] && echo "bsc-reject-rules"
+    [[ "$bs" == *$'\n    _fwr gate create || exit 1\n'* && "$bs" == *"--permanent --new-policy=bsc-block"* \
+       && "$bs" == *"--set-priority=-32768"* && "$bs" == *"--set-target=CONTINUE"* \
+       && "$bs" == *"--add-ingress-zone=ANY"* && "$bs" == *"--add-egress-zone=HOST"* ]] && echo "bsc-create-branch"
+    [[ "$bs" == *$'\n    _fwr gate use || exit 1\n'* \
+       && "$bs" == *"firewall-cmd --policy=bsc-block --query-rich-rule=$(_q "$br40") >/dev/null 2>&1 || { _bsc_t3=1; firewall-cmd --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* \
+       && "$bs" == *"firewall-cmd --permanent --policy=bsc-block --query-rich-rule=$(_q "$br40") >/dev/null 2>&1 || { _bsc_p3=1; firewall-cmd --permanent --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* ]] \
+        && echo "bsc-use-branch"
+    bka="--permanent --policy=bsc-block --add-rich-rule=$(_q "$bk")"
+    bra="--permanent --policy=bsc-block --add-rich-rule=$(_q "$brk")"
+    # In each branch (use, then create): the copy of the kept device first.
+    buse=${bs%%$'\nelse\n'*} bnew=${bs#*$'\nelse\n'}
+    [[ "$buse" == *"$bka"*"$bra"* && "$buse" != *"$bra"*"$bka"* \
+       && "$bnew" == *"$bka"*"$bra"* && "$bnew" != *"$bra"*"$bka"* ]] && echo "bsc-keeper-before-reject"
+    [[ "$bs" == *"_fwr verify --listeners 1:tcp:\\*:3000\\,2:udp:\\*:40000 --lan enp5s0 --closed 3000/tcp\\,40000/udp --before \"\$_bsc_before\" --policy bsc-block || "* ]] \
+        && echo "bsc-two-ports-verified"
+    # --reload only once, in the create branch, after gate create and bindings save.
+    bn=0 bseen=""
+    while IFS= read -r bl; do
+        case "$bl" in
+            else) bseen+=e ;;
+            *"_fwr gate create"*) bseen+=g ;;
+            *"_fwr bindings save"*) bseen+=s ;;
+            *--reload*) bn=$((bn + 1)); bseen+=r ;;
+            fi) bseen+=f ;;
+        esac
+    done <<< "$bs"
+    [[ $bn -eq 1 && "$bseen" == egsrf ]] && echo "bsc-reload-only-when-created"
+    [[ "$bu" != *fwreach* && "$bu" != *--reload* && "$bu" == *"--permanent --delete-policy=bsc-block"* \
+       && "$bu" == *"--remove-rich-rule=$(_q "$br40")"*"--remove-rich-rule=$(_q "$bk")"* ]] && echo "bsc-undo-firewall-cmd-only"
+    # Every call of the helper is python3 -I: in the script, and in checks/ and lib/.
+    bi=1
+    while IFS= read -r bl; do
+        [[ "$bl" != *fwreach.py* || "$bl" == *"python3 -I "* ]] || bi=0
+    done <<< "$bs"
+    while IFS= read -r bl; do
+        [[ "$bl" != *python3* || "$bl" == *"python3 -I"* ]] || bi=0
+    done < <(cat "$HERE"/../checks/*.sh "$HERE"/../lib/*.sh | grep -F fwreach)
+    [[ $bi -eq 1 && "$bs" == *"python3 -I /opt/bsc-t6/lib/fwreach.py"* ]] && echo "bsc-helper-python-I"
+    # The strict rule form: quotes, "$", backslashes, line breaks, no
+    # protocol, priority 0, a network as the kept device: refused.
+    bok=1
+    for br in 'rule port port="3000" protocol="tcp" reject"' 'rule port port="3$00" protocol="tcp" reject' \
+              'rule port port="30\00" protocol="tcp" reject' $'rule port port="3000" protocol="tcp" reject\n' \
+              $'rule port port="3000" protocol="tcp" reject\nrule port port="22" protocol="tcp" accept' \
+              'rule port port="3000" reject' 'rule priority="0" port port="3000" protocol="tcp" reject' \
+              'rule priority="-2" family="ipv4" source address="192.168.1.0/24" port port="3000" protocol="tcp" accept' \
+              'rule priority="-1" family="ipv4" source address="192.168.1.20" port port="3000" protocol="tcp" accept'; do
+        _bsc_rule_ok "$br" && bok=0
+    done
+    _bsc_rule_ok "$bk" && _bsc_rule_ok "$brk" && _bsc_rule_ok "$br40" || bok=0
+    [[ $bok -eq 1 ]] && echo "bsc-rule-form-strict"
+    # A device kept needs the reject after it (priority -1), not at 0.
+    _bsc_block_script '1:tcp:*:3000' enp5s0 3000/tcp '' "$bk" 'rule port port="3000" protocol="tcp" reject' > /dev/null \
+        || echo "bsc-keeper-needs-reject-at-1"
+) > "$W/t6bsc.out" 2>&1
+for m in bsc-reject-rules bsc-create-branch bsc-use-branch bsc-keeper-before-reject bsc-two-ports-verified \
+         bsc-reload-only-when-created bsc-undo-firewall-cmd-only bsc-helper-python-I bsc-rule-form-strict \
+         bsc-keeper-needs-reject-at-1; do
+    expect "$W/t6bsc.out" "$m" "$m"
+done
 # --install and the other actions that change the PC only after a "yes"
 # say so and stop when nobody can answer (no terminal, no desktop).
 mkdir -p "$W/unatt-state"; chmod 700 "$W/unatt-state"

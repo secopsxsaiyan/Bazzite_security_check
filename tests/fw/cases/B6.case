@@ -1,0 +1,19 @@
+ID B6
+DESC a forward-port 8080 -> 22 and ssh in public: the fix blocks 22 itself, the forwarded way stays (manual steps); verify passes with --known-dnat
+ZONE vh public
+SETUP firewall-cmd --permanent --zone=public --add-forward-port=port=8080:proto=tcp:toport=22 && firewall-cmd --reload
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+PROBE 198.18.0.2 tcp 8080 -> ACCEPT
+PROBE fd00:b5c::2 tcp 22 -> ACCEPT
+VERDICT 1 open
+PLAN b6 22/tcp
+APPLY b6 -> 0 1
+ASSERT [ "$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules)" = 'rule port port="22" protocol="tcp" reject' ]
+PROBE 198.18.0.2 tcp 22 -> REJECT
+PROBE 198.18.0.3 tcp 22 -> REJECT
+PROBE fd00:b5c::2 tcp 22 -> REJECT
+PROBE 198.18.0.2 tcp 8080 -> ACCEPT
+PROBE 198.18.0.3 tcp 8080 -> ACCEPT
+VERDICT 1 open
+LABEL 1 dnat from 8080/tcp zone public

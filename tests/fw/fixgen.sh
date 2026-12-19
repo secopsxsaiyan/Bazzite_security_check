@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# The exact fix and undo scripts of the bsc-block fix (plan section 2), for
+# the firewall harness (tests/fw/harness.sh: PLAN, APPLY and UNDO lines).
+#
+#   fixgen.sh block --listeners SPEC --lan IFACES --closed P/PROTO,...
+#                   --tmp DIR --script FILE --undo FILE [--report TSV]
+#
+# It plans as the tool will (plan phase 5): lib/fwreach.py report (TSV) for
+# SPEC, live, or the TSV file given with --report; the keepers (K records)
+# and forwarded ports (W dnat records) of the listeners on the ports to
+# close; one reject per port. The scripts come from checks/network.sh
+# (_bsc_block_script, _bsc_undo_script), written as the tool writes them:
+# FILE the fix as _run_change runs it, the undo as _undo_record keeps it.
+# It only writes text; running the scripts is the harness's part (CI only).
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+die() { echo "fixgen: $*" >&2; exit 2; }
+
+[[ ${1:-} == block ]] || die "usage: fixgen.sh block --listeners SPEC --lan IFACES --closed P/PROTO,... --tmp DIR --script FILE --undo FILE [--report TSV]"
+shift
+fg_spec='' fg_lan='' fg_closed='' fg_tmp='' fg_out_script='' fg_out_undo='' fg_report=''
+while [[ $# -gt 0 ]]; do
+    [[ $# -ge 2 ]] || die "missing value for $1"
+    case $1 in
+        --listeners) fg_spec=$2 ;;
+        --lan) fg_lan=$2 ;;
+        --closed) fg_closed=$2 ;;
+        --tmp) fg_tmp=$2 ;;
+        --script) fg_out_script=$2 ;;
+        --undo) fg_out_undo=$2 ;;
+        --report) fg_report=$2 ;;
+        *) die "unknown option $1" ;;
+    esac
+    shift 2
+done
+[[ -n $fg_spec && -n $fg_lan && -n $fg_closed && -n $fg_out_script && -n $fg_out_undo ]] || die "missing options"
+[[ $fg_tmp == /* && -d $fg_tmp ]] || die "--tmp must be an existing folder (absolute)"
+
+# shellcheck source=../../lib/common.sh
+source "$ROOT/lib/common.sh"
+# shellcheck source=../../lib/fixes.sh
+source "$ROOT/lib/fixes.sh"
+# shellcheck source=../../checks/network.sh
+source "$ROOT/checks/network.sh"
+# What the tool sets before a fix runs: where it is installed and its
+# private folder for this run.
+SCRIPT_DIR=$ROOT
+RUN_TMP=$fg_tmp
+
+# Listener id -> PORT/PROTO, and the ports to close.
+declare -A fg_port_of=() fg_want=()
+IFS=',' read -r -a fg_items <<< "$fg_spec"
+for fg_it in "${fg_items[@]}"; do
+    [[ $fg_it =~ ^([0-9]+):(tcp|udp):.*:([0-9]+)$ ]] || die "bad listener $fg_it"
+    fg_port_of["${BASH_REMATCH[1]}"]="$((10#${BASH_REMATCH[3]}))/${BASH_REMATCH[2]}"
+done
+fg_order=()
+IFS=',' read -r -a fg_items <<< "$fg_closed"
+for fg_it in "${fg_items[@]}"; do
+    [[ $fg_it =~ ^([0-9]{1,5})/(tcp|udp)$ ]] || die "bad port $fg_it"
+    fg_pp="$((10#${BASH_REMATCH[1]}))/${BASH_REMATCH[2]}"
+    [[ -n ${fg_want["$fg_pp"]:-} ]] || fg_order+=("$fg_pp")
+    fg_want["$fg_pp"]=1
+done
+
+if [[ -n $fg_report ]]; then
+    mapfile -t fg_recs < "$fg_report"
+else
+    mapfile -t fg_recs < <(timeout 60 python3 -I "$ROOT/lib/fwreach.py" report --listeners "$fg_spec" --lan "$fg_lan")
+fi
+
+declare -A fg_keep_of=() fg_seen=()
+fg_keepers=() fg_dnat=()
+for fg_line in "${fg_recs[@]}"; do
+    IFS=$'\t' read -r -a fg_f <<< "$fg_line"
+    case ${fg_f[0]:-} in
+        K)
+            fg_pp=${fg_port_of["${fg_f[1]}"]:-}
+            [[ -n $fg_pp && -n ${fg_want["$fg_pp"]:-} ]] || continue
+            [[ -z ${fg_seen["${fg_f[2]}"]:-} ]] || continue
+            fg_seen["${fg_f[2]}"]=1
+            fg_keepers+=("${fg_f[2]}")
+            fg_keep_of["$fg_pp"]=1 ;;
+        W)
+            fg_pp=${fg_port_of["${fg_f[1]}"]:-}
+            [[ -n $fg_pp && -n ${fg_want["$fg_pp"]:-} && ${fg_f[2]} == dnat ]] || continue
+            if [[ ${fg_f[-1]} =~ ^forwarded\ port\ ([0-9]{1,5})/(tcp|udp)$ ]]; then
+                fg_d="${fg_pp}<${BASH_REMATCH[1]}"
+                [[ " ${fg_dnat[*]} " == *" $fg_d "* ]] || fg_dnat+=("$fg_d")
+            fi ;;
+    esac
+done
+
+fg_rules=("${fg_keepers[@]}")
+for fg_pp in "${fg_order[@]}"; do
+    fg_rules+=("$(_bsc_reject_rule "$fg_pp" "${fg_keep_of["$fg_pp"]:-}")")
+done
+fg_dnat_list=$(IFS=,; printf '%s' "${fg_dnat[*]}")
+
+fg_script=$(_bsc_block_script "$fg_spec" "$fg_lan" "$fg_closed" "$fg_dnat_list" "${fg_rules[@]}") \
+    || die "the fix script was refused (rules: ${fg_rules[*]})"
+fg_undo=$(_bsc_undo_script "${fg_rules[@]}") || die "the undo script was refused"
+
+printf '%s\n' 'set -euo pipefail' 'umask 022' "_fix_note=$(_q "$fg_tmp/fix-note")" "$fg_script" > "$fg_out_script"
+{
+    printf '#!/usr/bin/env bash\n# TITLE: %s\n%s\nset -uo pipefail\n' "block ${fg_closed}" "$_UNDO_TRAP"
+    printf '%s\n' "$fg_undo"
+} > "$fg_out_undo"
+printf 'rule\t%s\n' "${fg_rules[@]}"
+[[ -z $fg_dnat_list ]] || printf 'known-dnat\t%s\n' "$fg_dnat_list"

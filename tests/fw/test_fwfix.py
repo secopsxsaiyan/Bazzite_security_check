@@ -1,0 +1,852 @@
+#!/usr/bin/python3 -I
+"""Unit tests for the bsc-block fix, plan phase 4: lib/fwreach.py gate,
+verify and bindings over the harness fixtures, and the fix and undo scripts
+checks/network.sh writes (_bsc_block_script, _bsc_undo_script), run with
+stand-ins for firewall-cmd and lib/fwreach.py. stdlib unittest and bash; no
+root, nothing live, no firewall touched.
+
+    python3 -I tests/fw/test_fwfix.py        (make test-fw-unit)
+"""
+
+import copy
+import gzip
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+FIXTURES = os.path.join(HERE, "fixtures")
+LIB = os.path.join(ROOT, "lib", "fwreach.py")
+
+
+def _load(name, path):
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fw = _load("fwreach", LIB)
+t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+
+SPEC = "1:tcp:*:22,2:tcp:*:2222,3:udp:*:40000"
+KEEP2 = 'rule priority="-2" family="ipv4" source address="198.18.0.2" port port="2222" protocol="tcp" accept'
+REJ2 = 'rule priority="-1" port port="2222" protocol="tcp" reject'
+
+
+def fx(case, leg="f45", step=1):
+    d = os.path.join(FIXTURES, leg, case)
+    return d if step == 1 else os.path.join(d, "step%d" % step)
+
+
+def gz(path):
+    with gzip.open(path, "rb") as f:
+        return json.loads(f.read())
+
+
+def fwstate(case, leg="f45", step=1):
+    return gz(os.path.join(fx(case, leg, step), "fwstate.json.gz"))
+
+
+def ruleset_doc(case, leg="f45", step=1):
+    return gz(os.path.join(fx(case, leg, step), "ruleset.json.gz"))
+
+
+def args(case, spec=SPEC, leg="f45", step=1):
+    d = fx(case, leg, step)
+    return {"listeners": spec, "lan": "vh", "ruleset-file": os.path.join(d, "ruleset.json.gz"),
+            "host-file": os.path.join(d, "host.json"), "sysctl-file": os.path.join(d, "sysctl.json"),
+            "fwstate-file": os.path.join(d, "fwstate.json.gz")}
+
+
+def before(case, spec=SPEC, **kw):
+    """What the fix script keeps from "report --format json" before it
+    changes anything, read back as JSON."""
+    doc = fw.build_report(args(case, spec, **kw), rich=False)
+    return json.loads(json.dumps(fw.report_json(doc)))
+
+
+def after(case, spec, closed, st=None, **kw):
+    a = args(case, spec, **kw)
+    a["listeners"] = fw.with_closed_ports(spec, closed)
+    doc = fw.build_report(a, rich=False)
+    if st is not None:
+        doc["fw"] = st
+    return doc
+
+
+def verify(bcase, acase, closed, spec=SPEC, known=(), policy=None, bkw=None, akw=None, st=None):
+    return fw.verify_check(before(bcase, spec, **(bkw or {})), after(acase, spec, closed, st, **(akw or {})),
+                           closed, known, policy)
+
+
+def sv(sig, value):
+    return {"type": sig, "data": value}
+
+
+def bsc_settings(rules=(), target="CONTINUE", priority=-32768, ingress=("ANY",), egress=("HOST",), **extra):
+    """getPolicySettings as busctl --json=short answers it."""
+    d = {"target": sv("s", target), "priority": sv("i", priority),
+         "ingress_zones": sv("as", list(ingress)), "egress_zones": sv("as", list(egress)),
+         "rich_rules": sv("as", list(rules)), "masquerade": sv("b", False), "disable": sv("b", False),
+         "description": sv("s", "Ports blocked by Bazzite Security Check (undo with --undo)"),
+         "short": sv("s", "")}
+    for k, v in extra.items():
+        d[k] = v
+    return {"type": "a{sv}", "data": [d]}
+
+
+def with_policy(doc, runtime=None, permanent=None, name="bsc-block"):
+    doc = copy.deepcopy(doc)
+    if runtime is not None:
+        doc["runtime"]["policies"][name] = runtime
+    if permanent is not None:
+        doc["permanent"]["policies"][name] = permanent
+    return doc
+
+
+def state(doc):
+    return fw.FwState.from_doc(doc)
+
+
+# --- the rules bsc-block may hold --------------------------------------------
+
+GOOD_RULES = [
+    'rule port port="3000" protocol="tcp" reject',
+    'rule priority="-1" port port="3000" protocol="udp" reject',
+    KEEP2,
+    'rule priority="-2" family="ipv4" source address="198.18.0.2/32" port port="22" protocol="tcp" accept',
+    'rule priority="-2" family="ipv6" source address="fd00:b5c::3" port port="2222" protocol="tcp" accept',
+    'rule priority="-2" family="ipv4" source mac="02:b5:c0:00:00:02" port port="2222" protocol="tcp" accept',
+    'rule priority="-2" source mac="02:B5:C0:00:00:02" port port="2222" protocol="tcp" accept',
+    'rule priority="-2" family="ipv4" source address="192.168.1.5" port port="22" protocol="tcp" accept limit value="1/s" burst=3',
+    'rule priority="-2" source ipset="keep-these" port port="22" protocol="tcp" accept',
+]
+BAD_RULES = [
+    'rule port port="3000" protocol="tcp" reject"',                 # a quote
+    'rule port port="3$00" protocol="tcp" reject',                  # a $
+    'rule port port="30\\00" protocol="tcp" reject',                # a backslash
+    'rule port port="3000" protocol="tcp" reject\n',                # a line break
+    'rule port port="3000" protocol="tcp" reject\nrule port port="22" protocol="tcp" accept',
+    'rule port port="3000" reject',                                 # no protocol
+    'rule port port="3000" protocol="sctp" reject',
+    'rule priority="0" port port="3000" protocol="tcp" reject',     # priority 0
+    'rule priority="-2" port port="3000" protocol="tcp" reject',    # a reject at the keepers' -2
+    'rule priority="-1" family="ipv4" source address="198.18.0.2" port port="2222" protocol="tcp" accept',
+    'rule priority="-2" family="ipv4" source address="198.18.0.0/24" port port="2222" protocol="tcp" accept',
+    'rule priority="-2" source address="198.18.0.2" port port="2222" protocol="tcp" accept',  # no family
+    'rule priority="-2" family="ipv4" source address="fd00::2" port port="2222" protocol="tcp" accept',
+    'rule priority="-2" port port="2222" protocol="tcp" accept',     # nobody in particular
+    'rule family="ipv4" port port="3000" protocol="tcp" reject',    # a reject for one family only
+    'rule source address="198.18.0.2" port port="3000" protocol="tcp" reject',
+    'rule port port="3000" protocol="tcp" reject limit value="1/s"',
+    'rule port port="0" protocol="tcp" reject',
+    'rule port port="70000" protocol="tcp" reject',
+    'rule port port="3000" protocol="tcp" drop',
+    ' rule port port="3000" protocol="tcp" reject',
+    '',
+]
+
+
+def bash(script, env=None, timeout=60):
+    e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
+    e.update(env or {})
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=e, timeout=timeout)
+
+
+SOURCE = 'source %s; source %s; ' % (os.path.join(ROOT, "lib", "common.sh"), os.path.join(ROOT, "checks", "network.sh"))
+
+
+def bash_rule_ok(rules):
+    """[True|False] of _bsc_rule_ok for each rule (passed through a file:
+    a rule may hold a line break)."""
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        json.dump(rules, f)
+        path = f.name
+    try:
+        script = SOURCE + '''
+mapfile -d '' -t rules < <(python3 -I -c 'import json,sys; sys.stdout.write("".join(r + "\\0" for r in json.load(open(sys.argv[1]))))' "$1")
+for r in "${rules[@]}"; do if _bsc_rule_ok "$r"; then echo y; else echo n; fi; done'''
+        p = subprocess.run(["bash", "-c", script, "bash", path], capture_output=True, text=True, timeout=60)
+    finally:
+        os.unlink(path)
+    return [x == "y" for x in p.stdout.split()]
+
+
+class Rules(unittest.TestCase):
+    def test_python(self):
+        for r in GOOD_RULES:
+            self.assertIsNotNone(fw.bsc_rule(r), r)
+        for r in BAD_RULES:
+            self.assertIsNone(fw.bsc_rule(r), r)
+
+    def test_bash_agrees(self):
+        self.assertEqual(bash_rule_ok(GOOD_RULES), [True] * len(GOOD_RULES))
+        self.assertEqual(bash_rule_ok(BAD_RULES), [False] * len(BAD_RULES))
+
+    def test_keepers_from_the_report_are_good_rules(self):
+        for case in ("S5c", "P4"):
+            for L, _r, _w, keep, _d in fw.build_report(args(case, ",".join(
+                    gz_case(case)["listen"])), rich=False)["listeners"]:
+                for k in keep:
+                    self.assertIsNotNone(fw.bsc_rule(k), k)
+
+    def test_shape(self):
+        ok = fw.answer(bsc_settings([KEEP2, REJ2]))
+        self.assertIsNone(fw.bsc_shape(ok))
+        self.assertIsNone(fw.bsc_shape(fw.answer(bsc_settings())))
+        for s, why in ((bsc_settings(target="ACCEPT"), "target"), (bsc_settings(priority=-100), "priority"),
+                       (bsc_settings(ingress=("public",)), "ANY to HOST"),
+                       (bsc_settings(egress=("HOST", "public")), "ANY to HOST"),
+                       (bsc_settings(ports=sv("a(ss)", [["22", "tcp"]])), "ports"),
+                       (bsc_settings(masquerade=sv("b", True)), "masquerade"),
+                       (bsc_settings(['rule port port="22" protocol="tcp" drop']), "a rule"),
+                       (bsc_settings(something_new=sv("s", "x")), "something_new")):
+            got = fw.bsc_shape(fw.answer(s))
+            self.assertIsNotNone(got)
+            self.assertIn(why, got)
+        self.assertIsNotNone(fw.bsc_shape(None))
+
+
+def gz_case(case, leg="f45"):
+    with open(os.path.join(fx(case, leg), "case.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+# --- gate --------------------------------------------------------------------
+
+class Gate(unittest.TestCase):
+    def gate(self, mode, doc, rs=None):
+        return fw.gate_check(mode, state(doc), rs if rs is not None else ruleset_doc("Z1"))
+
+    def test_create_on_a_clean_firewall(self):
+        for case, leg in (("Z1", "f45"), ("Z2", "f45"), ("P1", "f45"), ("S5a", "f45"), ("Z1", "f43")):
+            ok, why, _n = fw.gate_check("create", state(fwstate(case, leg)), ruleset_doc(case, leg))
+            self.assertTrue(ok, "%s/%s: %s" % (leg, case, why))
+
+    def test_create_refused_on_drift(self):
+        ok, why, _n = fw.gate_check("create", state(fwstate("G2")), ruleset_doc("G2"))
+        self.assertFalse(ok)
+        self.assertIn("differs from the saved settings: zone public: ports", why)
+        ok, _w, _n = fw.gate_check("create", state(fwstate("G2", step=2)), ruleset_doc("G2", step=2))
+        self.assertTrue(ok)
+
+    def test_runtime_bindings_do_not_stop_create(self):
+        doc = fwstate("Z1")
+        z = doc["runtime"]["zones"]["public"]["data"][0]
+        z["sources"] = sv("as", ["10.88.0.0/16"])
+        z["interfaces"] = sv("as", ["vh", "podman0"])
+        self.assertTrue(self.gate("create", doc)[0])
+
+    def test_not_offered(self):
+        doc = fwstate("Z1")
+        props = doc["runtime"]["properties"]["data"][0]
+        for version in ("1.3.4", "0.9.11", "", "next"):
+            d = copy.deepcopy(doc)
+            d["runtime"]["properties"]["data"][0]["version"] = sv("s", version)
+            ok, why, _n = self.gate("create", d)
+            self.assertFalse(ok, version)
+            self.assertIn("version" if version in ("", "next") else "older than 2.0", why)
+        d = copy.deepcopy(doc)
+        d["permanent"]["properties"]["data"][0]["FirewallBackend"] = sv("s", "iptables")
+        ok, why, _n = self.gate("create", d)
+        self.assertFalse(ok)
+        self.assertIn("iptables backend", why)
+        # firewalld stopped: busctl finds no owner.
+        d = {"format": 1, "runtime": {"properties": {"error": "no owner"}}, "permanent": {}}
+        ok, why, _n = self.gate("create", d)
+        self.assertEqual((ok, why), (False, "firewalld is not running"))
+        ok, why, _n = self.gate("create", {"runtime": {"properties": {"error": "busctl: timeout"}}})
+        self.assertFalse(ok)
+        self.assertIn("could not be read", why)
+        # A ruleset without firewalld's table (nftables off, or not loaded).
+        ok, why, _n = self.gate("create", doc, rs=t.input_chain([[t.DPORT22, t.ACCEPT]]))
+        self.assertEqual((ok, why), (False, "table inet firewalld is not in the ruleset"))
+        ok, why, _n = self.gate("create", doc, rs={})
+        self.assertFalse(ok)
+        self.assertTrue(props)
+
+    def test_create_and_use_pick_by_the_saved_policy(self):
+        good = bsc_settings([KEEP2, REJ2])
+        doc = with_policy(fwstate("Z1"), good, good)
+        ok, why, _n = self.gate("create", doc)
+        self.assertEqual((ok, why), (False, "policy bsc-block exists already"))
+        self.assertTrue(self.gate("use", doc)[0])
+        ok, why, _n = self.gate("use", fwstate("Z1"))
+        self.assertEqual((ok, why), (False, "policy bsc-block is not in the saved settings"))
+        ok, why, _n = self.gate("use", with_policy(fwstate("Z1"), permanent=good))
+        self.assertEqual((ok, why), (False, "policy bsc-block is not in the running firewall"))
+
+    def test_use_refuses_a_policy_changed_by_hand(self):
+        good = bsc_settings([REJ2])
+        for rt, pm, part in ((bsc_settings(target="ACCEPT"), bsc_settings(target="ACCEPT"), "its target is ACCEPT"),
+                             (good, bsc_settings(['rule port port="22" protocol="tcp" drop']), "saved"),
+                             (bsc_settings(services=sv("as", ["ssh"])), good, "it has services"),
+                             (good, bsc_settings([REJ2, KEEP2]), "differs between")):
+            ok, why, _n = self.gate("use", with_policy(fwstate("Z1"), rt, pm))
+            self.assertFalse(ok, part)
+            self.assertIn(part, why)
+            self.assertTrue("changed by hand" in why or "differs between" in why, why)
+
+    def test_the_empty_copy_an_undo_leaves(self):
+        # Undo deletes the saved policy and does not reload: the running
+        # firewall keeps an empty bsc-block until then. Creating it again
+        # replaces that copy, so it is not drift; a copy with rules is.
+        doc = with_policy(fwstate("Z1"), runtime=bsc_settings())
+        ok, why, _n = self.gate("create", doc)
+        self.assertTrue(ok, why)
+        doc = with_policy(fwstate("Z1"), runtime=bsc_settings([REJ2]))
+        ok, why, _n = self.gate("create", doc)
+        self.assertFalse(ok)
+        self.assertIn("policy bsc-block: only in the running firewall", why)
+        doc = with_policy(fwstate("Z1"), runtime=bsc_settings(target="ACCEPT"))
+        self.assertFalse(self.gate("create", doc)[0])
+
+    def test_same_priority_noted(self):
+        other = bsc_settings([], target="DROP")
+        doc = with_policy(with_policy(fwstate("Z1"), other, other, name="theirs"), None, None)
+        ok, _why, notes = self.gate("create", doc)
+        self.assertTrue(ok)
+        self.assertEqual(notes, ["policy theirs has the same priority (-32768) as bsc-block: its order is not defined"
+                                 .replace("its order", "their order")])
+
+    def test_cli(self):
+        d = tempfile.mkdtemp()
+        try:
+            st = os.path.join(d, "st.json")
+            with open(st, "w") as f:
+                json.dump(fwstate("G2"), f)
+            rs = os.path.join(fx("G2"), "ruleset.json.gz")
+            out = io.StringIO()
+            rc = fw.cmd_gate("create", {"fwstate-file": st, "ruleset-file": rs}, out=out)
+            self.assertEqual(rc, 1)
+            self.assertTrue(out.getvalue().startswith("refused\tthe running firewall differs"))
+            out = io.StringIO()
+            rc = fw.cmd_gate("create", {"fwstate-file": os.path.join(fx("Z1"), "fwstate.json.gz"),
+                                        "ruleset-file": os.path.join(fx("Z1"), "ruleset.json.gz")}, out=out)
+            self.assertEqual((rc, out.getvalue()), (0, "ok\tcreate\n"))
+            out = io.StringIO()
+            rc = fw.cmd_gate("use", {"fwstate-file": os.path.join(d, "missing"), "ruleset-file": rs}, out=out)
+            self.assertEqual(rc, 1)
+            self.assertIn("cannot read the firewall", out.getvalue())
+        finally:
+            shutil.rmtree(d)
+        for argv in (["gate"], ["gate", "delete"], ["gate", "create", "--policy", "a b"],
+                     ["gate", "create", "--listeners", "x"], ["bindings", "save"],
+                     ["bindings", "save", "relative"], ["bindings", "load", "/x"],
+                     ["verify", "--listeners", SPEC, "--lan", "vh", "--before", "/x"],
+                     ["verify", "--listeners", SPEC, "--lan", "vh", "--before", "/x", "--closed", "22"],
+                     ["verify", "--listeners", SPEC, "--lan", "vh", "--before", "/x", "--closed", "22/tcp",
+                      "--known-dnat", "22/tcp<0"]):
+            err = io.StringIO()
+            old, sys.stderr = sys.stderr, err
+            try:
+                self.assertEqual(fw.main(["fwreach.py"] + argv), 2, argv)
+            finally:
+                sys.stderr = old
+
+
+# --- verify ------------------------------------------------------------------
+
+class Verify(unittest.TestCase):
+    def test_closed_and_nothing_else_changed(self):
+        # G2: the runtime-only port is gone after the reload.
+        self.assertEqual(verify("G2", "G2", [(2222, "tcp")], spec="1:tcp:*:2222", akw={"step": 2}), (0, []))
+
+    def test_still_reachable(self):
+        code, lines = verify("G2", "G2", [(2222, "tcp")], spec="1:tcp:*:2222")
+        self.assertEqual(code, 3)
+        self.assertEqual(lines, ["2222/tcp is still reachable: ipv4 zone public port 2222/tcp; "
+                                 "ipv6 zone public port 2222/tcp"])
+
+    def test_collateral(self):
+        # Z2 -> Z1 (FedoraWorkstation -> public): 2222 is closed as asked,
+        # but 40000/udp closed too.
+        code, lines = verify("Z2", "Z1", [(2222, "tcp")])
+        self.assertEqual(code, 4)
+        self.assertEqual(lines, ["40000/udp (listener 3) changed: open before, closed now"])
+        code, lines = verify("Z2", "Z1", [(2222, "tcp"), (40000, "udp")])
+        self.assertEqual((code, lines), (0, []))
+        # Still reachable comes first.
+        self.assertEqual(verify("Z2", "Z2", [(2222, "tcp")])[0], 3)
+
+    def test_forwarded_port_known_or_not(self):
+        code, lines = verify("F1", "F1", [(22, "tcp")], spec="1:tcp:*:22")
+        self.assertEqual(code, 3)
+        self.assertIn("dnat from 8080/tcp zone public", lines[0])
+        self.assertEqual(verify("F1", "F1", [(22, "tcp")], spec="1:tcp:*:22", known={(22, "tcp", 8080)}), (0, []))
+        # Known for another port, or from another forwarded port: no.
+        self.assertEqual(verify("F1", "F1", [(22, "tcp")], spec="1:tcp:*:22", known={(22, "tcp", 9090)})[0], 3)
+
+    def test_kept_devices(self):
+        # P4: 198.18.0.2 (bound to home) is the only way in to 22; it was
+        # kept, so the port counts as closed to the rest.
+        b = before("P4", "1:tcp:*:22")
+        self.assertEqual(b["listeners"][0]["keepers"],
+                         ['rule priority="-2" family="ipv4" source address="198.18.0.2" port port="22" protocol="tcp" accept'])
+        self.assertEqual(verify("P4", "P4", [(22, "tcp")], spec="1:tcp:*:22"), (0, []))
+        # S5c: a MAC, both families.
+        self.assertEqual(verify("S5c", "S5c", [(2222, "tcp")], spec="1:tcp:*:2222"), (0, []))
+        # The kept device lost its access (F1: only the forwarded port is left).
+        code, lines = verify("P4", "F1", [(22, "tcp")], spec="1:tcp:*:22", known={(22, "tcp", 8080)})
+        self.assertEqual(code, 4)
+        self.assertEqual(lines, ['22/tcp: a device that had access lost it: rule priority="-2" family="ipv4" '
+                                 'source address="198.18.0.2" port port="22" protocol="tcp" accept'])
+        # A device that has access but was not kept: still reachable.
+        b = before("P4", "1:tcp:*:22")
+        b["listeners"][0]["keepers"] = []
+        code, _l = fw.verify_check(b, after("P4", "1:tcp:*:22", [(22, "tcp")]), [(22, "tcp")])
+        self.assertEqual(code, 3)
+
+    def test_unknown(self):
+        # G4: an xt match on IPv4 2222: for an IPv4-only listener it cannot
+        # tell whether the port is closed.
+        code, lines = verify("G4", "G4", [(2222, "tcp")], spec="1:tcp:0.0.0.0:2222")
+        self.assertEqual(code, 5)
+        self.assertIn("2222/tcp: cannot tell whether it is closed", lines[0])
+        # Nothing read before the change.
+        doc = after("G2", "1:tcp:*:2222", [(2222, "tcp")], step=2)
+        for b in (None, {}, {"engine": {"state": "unavailable"}}, []):
+            code, lines = fw.verify_check(b, doc, [(2222, "tcp")])
+            self.assertEqual(code, 5, b)
+            self.assertIn("the firewall was not read before the change", lines)
+        # Nothing read now.
+        doc = after("G2", "1:tcp:*:2222", [(2222, "tcp")], step=2)
+        doc["engine"], doc["reason"] = "unavailable", "nft: missing"
+        self.assertEqual(fw.verify_check(before("G2", "1:tcp:*:2222"), doc, [(2222, "tcp")])[0], 5)
+        # A listener missing from before: it cannot be compared.
+        code, lines = fw.verify_check(before("G2", "1:tcp:*:2222"),
+                                      after("G2", SPEC, [(2222, "tcp")], step=2), [(2222, "tcp")])
+        self.assertEqual(code, 5)
+
+    def test_port_without_a_listener(self):
+        self.assertEqual(fw.with_closed_ports("1:tcp:*:22", [(22, "tcp"), (5000, "tcp"), (5000, "udp")]),
+                         "1:tcp:*:22,900000000:tcp:*:5000,900000001:udp:*:5000")
+        self.assertEqual(fw.with_closed_ports("900000000:tcp:*:22", [(80, "tcp")]),
+                         "900000000:tcp:*:22,900000001:tcp:*:80")
+        self.assertEqual(verify("Z2", "Z1", [(5000, "tcp")], spec="1:tcp:*:22"), (0, []))
+        code, lines = verify("Z1", "Z2", [(5000, "tcp")], spec="1:tcp:*:22")
+        self.assertEqual(code, 3)
+        self.assertTrue(lines[0].startswith("5000/tcp is still reachable"))
+
+    def test_policy_saved_and_running(self):
+        good = bsc_settings([REJ2])
+        st = state(with_policy(fwstate("G2", step=2), good, good))
+        self.assertEqual(verify("G2", "G2", [(2222, "tcp")], spec="1:tcp:*:2222", akw={"step": 2},
+                                policy="bsc-block", st=st), (0, []))
+        code, lines = verify("G2", "G2", [(2222, "tcp")], spec="1:tcp:*:2222", akw={"step": 2},
+                             policy="bsc-block")
+        self.assertEqual(code, 6)
+        self.assertIn("not in both", lines[0])
+        st = state(with_policy(fwstate("G2", step=2), good, bsc_settings()))
+        code, lines = verify("G2", "G2", [(2222, "tcp")], spec="1:tcp:*:2222", akw={"step": 2},
+                             policy="bsc-block", st=st)
+        self.assertEqual(code, 6)
+        self.assertIn("differs between the running firewall and the saved settings: rich_rules", lines[0])
+
+    def test_signature_ignores_splits(self):
+        # A rule for another port that matches on the source first splits
+        # the regions of every listener; what lets 22 in is the same.
+        keep = [t.M(t.P("ip", "saddr"), "192.168.1.5"), t.M(t.P("tcp", "dport"), 3000), t.ACCEPT]
+        plain = t.input_chain([[t.DPORT22, t.ACCEPT]])
+        split = t.input_chain([keep, [t.DPORT22, t.ACCEPT]])
+        a, b = t.verdicts(plain)[0], t.verdicts(split)[0]
+        self.assertGreater(len(b["ways"]), len(a["ways"]))
+        self.assertEqual(fw.listener_sig(a), fw.listener_sig(b))
+        narrower = t.input_chain([[t.M(t.P("ip", "saddr"), "192.168.1.0/24"), t.DPORT22, t.ACCEPT]])
+        self.assertNotEqual(fw.listener_sig(a), fw.listener_sig(t.verdicts(narrower)[0]))
+
+    def test_parse(self):
+        self.assertEqual(fw.parse_closed("22/tcp,40000/udp,22/tcp"), [(22, "tcp"), (40000, "udp")])
+        self.assertEqual(fw.parse_known_dnat("22/tcp<8080,22/tcp<9090"), {(22, "tcp", 8080), (22, "tcp", 9090)})
+        self.assertEqual(fw.parse_known_dnat(""), set())
+        for bad in ("", "22", "22/sctp", "0/tcp", "65536/tcp", "22/tcp;x", " 22/tcp"):
+            self.assertRaises(ValueError, fw.parse_closed, bad)
+        for bad in ("22/tcp", "22/tcp<", "22/tcp<0", "22<8080"):
+            self.assertRaises(ValueError, fw.parse_known_dnat, bad)
+
+    def test_cli_files(self):
+        d = tempfile.mkdtemp()
+        try:
+            b = os.path.join(d, "before.json")
+            with open(b, "w") as f:
+                json.dump(before("G2", "1:tcp:*:2222"), f)
+            a = args("G2", "1:tcp:*:2222", step=2)
+            a.update({"closed": "2222/tcp", "before": b})
+            out = io.StringIO()
+            self.assertEqual(fw.cmd_verify(a, rich=False, out=out), 0)
+            self.assertEqual(out.getvalue(), "verify\tok\n")
+            a = args("G2", "1:tcp:*:2222")
+            a.update({"closed": "2222/tcp", "before": b})
+            out = io.StringIO()
+            self.assertEqual(fw.cmd_verify(a, rich=False, out=out), 3)
+            self.assertTrue(out.getvalue().endswith("verify\tfailed 3\n"))
+            a = args("G2", "1:tcp:*:2222", step=2)
+            a.update({"closed": "2222/tcp", "before": os.path.join(d, "missing")})
+            self.assertEqual(fw.cmd_verify(a, rich=False, out=io.StringIO()), 5)
+        finally:
+            shutil.rmtree(d)
+
+
+# --- bindings ----------------------------------------------------------------
+
+class FakeBus(object):
+    """getActiveZones from a dict that firewall-cmd --change-* changes."""
+
+    def __init__(self, zones, works=True):
+        self.zones, self.works, self.ran = copy.deepcopy(zones), works, []
+
+    def bus(self, path, iface, method, sig=None, *params):
+        if method != "getActiveZones":
+            return {"error": "not asked"}
+        data = dict((z, {"interfaces": sv("as", v["interfaces"]), "sources": sv("as", v["sources"])})
+                    for z, v in self.zones.items())
+        return {"type": "a{sa{sas}}", "data": [data]}
+
+    def run(self, argv):
+        self.ran.append(argv)
+        if not self.works:
+            return 1
+        z = argv[1][len("--zone="):]
+        kind, _sep, what = argv[2][2:].partition("=")
+        key = "interfaces" if kind == "change-interface" else "sources"
+        for v in self.zones.values():
+            if what in v[key]:
+                v[key].remove(what)
+        self.zones.setdefault(z, {"interfaces": [], "sources": []})[key].append(what)
+        return 0
+
+
+class Bindings(unittest.TestCase):
+    SAVED = {"public": {"interfaces": ["vh"], "sources": []},
+             "home": {"interfaces": [], "sources": ["198.18.0.3/32", "ipset:keep", "02:B5:C0:00:00:02"]},
+             "FedoraWorkstation": {"interfaces": [], "sources": []}}
+
+    def roundtrip(self, now, works=True):
+        d = tempfile.mkdtemp()
+        try:
+            f = os.path.join(d, "bind")
+            open(f, "w").close()
+            saver = FakeBus(self.SAVED)
+            self.assertEqual(fw.cmd_bindings("save", f, collector=saver, out=io.StringIO()), 0)
+            with open(f) as fh:
+                self.assertEqual(json.load(fh)["zones"], self.SAVED)
+            bus = FakeBus(now, works)
+            out = io.StringIO()
+            rc = fw.cmd_bindings("restore", f, collector=bus, run=bus.run, out=out)
+            return rc, bus, out.getvalue()
+        finally:
+            shutil.rmtree(d)
+
+    def test_nothing_lost(self):
+        rc, bus, out = self.roundtrip(self.SAVED)
+        self.assertEqual((rc, bus.ran, out), (0, [], ""))
+
+    def test_lost_on_reload_bound_again(self):
+        now = {"FedoraWorkstation": {"interfaces": [], "sources": []},
+               "home": {"interfaces": [], "sources": ["ipset:keep"]}}
+        rc, bus, out = self.roundtrip(now)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(bus.ran, [["firewall-cmd", "--zone=home", "--change-source=198.18.0.3/32"],
+                                   ["firewall-cmd", "--zone=home", "--change-source=02:B5:C0:00:00:02"],
+                                   ["firewall-cmd", "--zone=public", "--change-interface=vh"]])
+        self.assertIn("bound again: --zone=public --change-interface=vh", out)
+
+    def test_failure_is_said(self):
+        rc, _bus, out = self.roundtrip({}, works=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("bindings: --zone=public --change-interface=vh: firewall-cmd: exit 1", out)
+        self.assertIn("bindings: still not bound: --zone=public --change-interface=vh", out)
+
+    def test_odd_names_not_passed(self):
+        saved = {"pub lic": {"interfaces": ["vh"], "sources": []},
+                 "home": {"interfaces": ["-x", "a b"], "sources": ["--all", "10.0.0.0/8; x", "ipset:a b"]}}
+        cmds, probs = fw.restore_plan(saved, {})
+        self.assertEqual(cmds, [])
+        self.assertEqual(len(probs), 6)
+        self.assertTrue(fw.source_ok("fd00:b5c::/64") and fw.source_ok("10.0.0.5"))
+
+    def test_firewalld_not_answering(self):
+        class Dead(object):
+            def bus(self, *a):
+                return {"error": "no owner"}
+        out = io.StringIO()
+        self.assertEqual(fw.cmd_bindings("save", "/nonexistent/x", collector=Dead(), out=out), 1)
+        self.assertIn("firewalld cannot be asked: no owner", out.getvalue())
+
+    def test_save_never_writes_through_a_link(self):
+        d = tempfile.mkdtemp()
+        try:
+            target = os.path.join(d, "target")
+            with open(target, "w") as f:
+                f.write("keep")
+            os.symlink(target, os.path.join(d, "bind"))
+            with self.assertRaises(OSError):
+                fw.cmd_bindings("save", os.path.join(d, "bind"), collector=FakeBus(self.SAVED), out=io.StringIO())
+            with open(target) as f:
+                self.assertEqual(f.read(), "keep")
+        finally:
+            shutil.rmtree(d)
+
+
+# --- the scripts checks/network.sh writes ------------------------------------
+
+STUB_FWCMD = r'''#!/bin/bash
+printf 'firewall-cmd %s\n' "$*" >> "$STUB_LOG"
+case "$*" in
+    "--permanent --info-policy=bsc-block") exit "${STUB_EXISTS:-1}" ;;
+    *--query-rich-rule=*) exit "${STUB_QUERY:-1}" ;;
+    *--list-*) exit 0 ;;
+esac
+exit 0
+'''
+STUB_FWREACH = r'''import os, sys
+with open(os.environ["STUB_LOG"], "a") as f:
+    f.write("fwreach %s\n" % " ".join(sys.argv[1:]))
+mode = sys.argv[1]
+if mode == "report":
+    sys.stdout.write("{}\n")
+code = {"gate": "STUB_GATE", "verify": "STUB_VERIFY"}.get(mode)
+if sys.argv[1:3] == ["bindings", "restore"]:
+    code = "STUB_RESTORE"
+sys.exit(int(os.environ.get(code, "0")) if code else 0)
+'''
+
+
+class Scripts(unittest.TestCase):
+    """The text of the fix and undo scripts, and what they do when run with
+    stand-ins: firewall-cmd and lib/fwreach.py only log their arguments."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(cls.d, "bin"))
+        os.makedirs(os.path.join(cls.d, "lib"))
+        os.makedirs(os.path.join(cls.d, "tmp"))
+        with open(os.path.join(cls.d, "bin", "firewall-cmd"), "w") as f:
+            f.write(STUB_FWCMD)
+        os.chmod(os.path.join(cls.d, "bin", "firewall-cmd"), 0o755)
+        with open(os.path.join(cls.d, "lib", "fwreach.py"), "w") as f:
+            f.write(STUB_FWREACH)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.d)
+
+    def build(self, func, *argv):
+        script = SOURCE + 'SCRIPT_DIR=%s RUN_TMP=%s; %s "$@"' % (self.d, os.path.join(self.d, "tmp"), func)
+        p = subprocess.run(["bash", "-c", script, "bash"] + list(argv), capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout
+
+    def block(self, *rules, closed="2222/tcp", dnat="", spec=SPEC):
+        rc, out = self.build("_bsc_block_script", spec, "vh", closed, dnat, *rules)
+        self.assertEqual(rc, 0, rules)
+        return out
+
+    def run_fix(self, script, **env):
+        log = os.path.join(self.d, "log")
+        open(log, "w").close()
+        e = {"PATH": os.path.join(self.d, "bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+             "STUB_LOG": log, "LC_ALL": "C"}
+        e.update(dict((k, str(v)) for k, v in env.items()))
+        body = "set -euo pipefail\numask 022\n_fix_note=%s/note\n%s" % (self.d, script)
+        p = subprocess.run(["bash", "-c", body], capture_output=True, text=True, env=e, timeout=60)
+        with open(log) as f:
+            calls = [ln.rstrip("\n") for ln in f]
+        return p.returncode, calls, p.stderr
+
+    def test_create_text(self):
+        s = self.block(KEEP2, REJ2)
+        lines = s.splitlines()
+        self.assertEqual(sum(1 for x in lines if "--reload" in x), 1)
+        rl = [i for i, x in enumerate(lines) if x.strip() == "firewall-cmd --reload"][0]
+        gc = [i for i, x in enumerate(lines) if "_fwr gate create" in x][0]
+        bs = [i for i, x in enumerate(lines) if "_fwr bindings save" in x][0]
+        el = lines.index("else")
+        self.assertTrue(el < gc < bs < rl < lines.index("fi"))
+        for x in lines:
+            if "fwreach.py" in x:
+                self.assertIn("python3 -I ", x)
+        self.assertEqual(sum(1 for x in lines if "fwreach.py" in x), 1)     # only through _fwr
+        self.assertIn("--set-priority=-32768", s)
+        self.assertIn("--set-target=CONTINUE", s)
+        self.assertIn("--add-ingress-zone=ANY", s)
+        self.assertIn("--add-egress-zone=HOST", s)
+        # The keeper goes in before the reject.
+        k = s.index("--permanent --policy=bsc-block --add-rich-rule=" + fw_q(KEEP2))
+        r = s.index("--permanent --policy=bsc-block --add-rich-rule=" + fw_q(REJ2))
+        self.assertLess(k, r)
+
+    def test_two_ports_and_a_forward(self):
+        rej40 = 'rule port port="40000" protocol="udp" reject'
+        s = self.block('rule port port="22" protocol="tcp" reject', rej40, closed="22/tcp,40000/udp",
+                       dnat="22/tcp<8080")
+        self.assertIn("--closed 22/tcp\\,40000/udp", s)
+        self.assertIn("--known-dnat 22/tcp\\<8080", s)
+        self.assertIn("--policy bsc-block", s)
+
+    def test_refused_arguments(self):
+        cases = [("2222/tcp", "", [KEEP2, 'rule port port="2222" protocol="tcp" reject']),   # keeper, reject at 0
+                 ("2222/tcp", "", [KEEP2]),                                                   # no reject
+                 ("2222/tcp,22/tcp", "", [REJ2]),                                             # a port without its reject
+                 ("2222/tcp", "", [REJ2, 'rule port port="22" protocol="tcp" reject']),       # a reject not asked for
+                 ("2222/tcp", "", [REJ2, 'rule port port="2222" protocol="tcp" reject']),     # two rejects for a port
+                 ("2222/tcp", "x", [REJ2]),
+                 ("2222/tcp;x", "", [REJ2]),
+                 ("2222/tcp", "", [REJ2 + '"; touch /tmp/x; "'])]
+        for closed, dnat, rules in cases:
+            rc, out = self.build("_bsc_block_script", SPEC, "vh", closed, dnat, *rules)
+            self.assertEqual((rc, out), (1, ""), (closed, rules))
+        for spec, lan in (("1:tcp:*:22;id", "vh"), (SPEC, "vh x")):
+            rc, out = self.build("_bsc_block_script", spec, lan, "2222/tcp", "", REJ2)
+            self.assertEqual((rc, out), (1, ""))
+        rc, out = self.build("_bsc_undo_script", "rule port port=\"22\" protocol=\"tcp\" drop")
+        self.assertEqual((rc, out), (1, ""))
+
+    def test_undo_text(self):
+        rc, u = self.build("_bsc_undo_script", KEEP2, REJ2)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("fwreach", u)
+        self.assertNotIn("--reload", u)
+        self.assertLess(u.index("--remove-rich-rule=" + fw_q(REJ2)), u.index("--remove-rich-rule=" + fw_q(KEEP2)))
+        self.assertIn("--permanent --delete-policy=bsc-block", u)
+
+    def test_create_runs_in_order(self):
+        rc, calls, _e = self.run_fix(self.block(KEEP2, REJ2))
+        self.assertEqual(rc, 0)
+        self.assertTrue(calls[0].startswith("fwreach report --listeners " + SPEC + " --lan vh --format json"))
+        i = calls.index("fwreach gate create")
+        self.assertEqual(calls[i + 1], "firewall-cmd --permanent --new-policy=bsc-block")
+        save = [n for n, c in enumerate(calls) if c.startswith("fwreach bindings save ")][0]
+        self.assertEqual(calls[save + 1], "firewall-cmd --reload")
+        self.assertTrue(calls[save + 2].startswith("fwreach bindings restore "))
+        self.assertTrue(calls[-1].startswith("fwreach verify --listeners " + SPEC + " --lan vh --closed 2222/tcp --before "))
+        self.assertTrue(calls[-1].endswith(" --policy bsc-block"))
+        self.assertEqual(sum(1 for c in calls if c == "firewall-cmd --reload"), 1)
+        self.assertFalse(os.listdir(os.path.join(self.d, "tmp")))         # its temporary files are gone
+
+    def test_use_runs_without_reload(self):
+        rc, calls, _e = self.run_fix(self.block(KEEP2, REJ2), STUB_EXISTS=0)
+        self.assertEqual(rc, 0)
+        self.assertIn("fwreach gate use", calls)
+        self.assertNotIn("firewall-cmd --reload", calls)
+        adds = [c for c in calls if "--add-rich-rule=" in c]
+        self.assertEqual(adds, ["firewall-cmd --policy=bsc-block --add-rich-rule=" + KEEP2,
+                                "firewall-cmd --permanent --policy=bsc-block --add-rich-rule=" + KEEP2,
+                                "firewall-cmd --policy=bsc-block --add-rich-rule=" + REJ2,
+                                "firewall-cmd --permanent --policy=bsc-block --add-rich-rule=" + REJ2])
+        # Rules already there are not added again.
+        rc, calls, _e = self.run_fix(self.block(KEEP2, REJ2), STUB_EXISTS=0, STUB_QUERY=0)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in calls if "--add-rich-rule=" in c], [])
+
+    def test_gate_refused_changes_nothing(self):
+        for exists in (0, 1):
+            rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_EXISTS=exists, STUB_GATE=1)
+            self.assertEqual(rc, 1)
+            self.assertEqual([c for c in calls if c.startswith("firewall-cmd") and "info-policy" not in c], [])
+            self.assertIn("Nothing was blocked", err)
+
+    def test_verify_failure_rolls_back_create(self):
+        rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_VERIFY=3)
+        self.assertEqual(rc, 1)
+        v = [n for n, c in enumerate(calls) if c.startswith("fwreach verify")][0]
+        self.assertEqual(calls[v + 1:], [
+            "firewall-cmd --policy=bsc-block --remove-rich-rule=" + REJ2,
+            "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + REJ2,
+            "firewall-cmd --policy=bsc-block --remove-rich-rule=" + KEEP2,
+            "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + KEEP2,
+            "firewall-cmd --permanent --delete-policy=bsc-block"])
+        self.assertIn("empty copy in the running firewall", err)
+        self.assertIn("The check after the change failed", err)
+
+    def test_verify_failure_rolls_back_only_what_it_added(self):
+        # use: the runtime keeper was there already; only the rest goes.
+        script = self.block(KEEP2, REJ2)
+        rc, calls, _e = self.run_fix(script.replace(
+            "firewall-cmd --policy=bsc-block --query-rich-rule=" + fw_q(KEEP2), "true"),
+            STUB_EXISTS=0, STUB_VERIFY=4)
+        self.assertEqual(rc, 1)
+        v = [n for n, c in enumerate(calls) if c.startswith("fwreach verify")][0]
+        self.assertEqual(calls[v + 1:], [
+            "firewall-cmd --policy=bsc-block --remove-rich-rule=" + REJ2,
+            "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + REJ2,
+            "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + KEEP2])
+
+    def test_bindings_not_restored_rolls_back(self):
+        rc, calls, err = self.run_fix(self.block(REJ2.replace('priority="-1" ', "")), STUB_RESTORE=1)
+        self.assertEqual(rc, 1)
+        self.assertFalse(any(c.startswith("fwreach verify") for c in calls))
+        self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
+        self.assertIn("not bound to their zone again", err)
+
+    def test_undo_runs(self):
+        rc, u = self.build("_bsc_undo_script", KEEP2, REJ2)
+        rc, calls, _e = self.run_fix("set +e\n" + u, STUB_EXISTS=0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0], "firewall-cmd --state")
+        self.assertEqual(calls[1:5], ["firewall-cmd --policy=bsc-block --remove-rich-rule=" + REJ2,
+                                      "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + REJ2,
+                                      "firewall-cmd --policy=bsc-block --remove-rich-rule=" + KEEP2,
+                                      "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + KEEP2])
+        self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
+
+
+class Fixgen(unittest.TestCase):
+    """tests/fw/fixgen.sh (what the harness's PLAN runs) on a fixture's
+    report: keepers and forwarded ports of the ports to close."""
+
+    def plan(self, case, spec, closed):
+        d = tempfile.mkdtemp()
+        try:
+            rep = os.path.join(d, "report.tsv")
+            with open(rep, "w") as f:
+                f.write(fw.report_tsv(fw.build_report(args(case, spec), rich=False)))
+            p = subprocess.run(["bash", os.path.join(HERE, "fixgen.sh"), "block", "--listeners", spec,
+                                "--lan", "vh", "--closed", closed, "--tmp", d, "--script", os.path.join(d, "fix"),
+                                "--undo", os.path.join(d, "undo"), "--report", rep],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(os.path.join(d, "fix")) as f:
+                fix = f.read()
+            with open(os.path.join(d, "undo")) as f:
+                undo = f.read()
+            return p.stdout.splitlines(), fix, undo
+        finally:
+            shutil.rmtree(d)
+
+    def test_keeper(self):
+        out, fix, undo = self.plan("P4", "1:tcp:*:22", "22/tcp")
+        self.assertEqual(out, ['rule\trule priority="-2" family="ipv4" source address="198.18.0.2" port port="22" '
+                               'protocol="tcp" accept', 'rule\trule priority="-1" port port="22" protocol="tcp" reject'])
+        # As _run_change and _undo_record write them.
+        self.assertTrue(fix.startswith("set -euo pipefail\numask 022\n_fix_note="))
+        self.assertTrue(undo.startswith("#!/usr/bin/env bash\n# TITLE: block 22/tcp\ntrap "))
+        self.assertIn("\nset -uo pipefail\n", undo)
+
+    def test_forwarded_port(self):
+        out, fix, _u = self.plan("F1", "1:tcp:*:22", "22/tcp")
+        self.assertEqual(out, ['rule\trule port port="22" protocol="tcp" reject', "known-dnat\t22/tcp<8080"])
+        self.assertIn("--known-dnat 22/tcp\\<8080", fix)
+
+    def test_two_ports_nobody_kept(self):
+        out, _f, _u = self.plan("Z2", SPEC, "2222/tcp,40000/udp")
+        self.assertEqual(out, ['rule\trule port port="2222" protocol="tcp" reject',
+                               'rule\trule port port="40000" protocol="udp" reject'])
+
+
+def fw_q(s):
+    """bash printf %q of s, as _q writes it into the scripts."""
+    return subprocess.run(["bash", "-c", 'printf %q "$1"', "bash", s], capture_output=True, text=True).stdout
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

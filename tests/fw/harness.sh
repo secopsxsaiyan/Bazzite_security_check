@@ -25,6 +25,13 @@
 #                                     fd00:b5c::2/64 fd00:b5c::3/64 fe80::2/64
 #   listeners  tests/fw/srv.py, TCP+UDP, v4+v6, on 22 80 546 2222 3773
 #              5000 40000 (8080 and 9090 deliberately not)
+#
+# The bsc-block fix (plan phase 4, cases B*): PLAN writes the fix and undo
+# scripts with tests/fw/fixgen.sh from the live state; APPLY and UNDO run
+# them as the tool does, with firewall-cmd wrapped so its calls (and so its
+# reloads) are counted; ASSERT runs a check that must succeed. Each goes to
+# WORK/actions.tsv (index, exit status, reloads, the case line), judged by
+# check.py; their output to OUTDIR/fixtures/<ID>/fix/.
 set -euo pipefail
 
 MODE=${1:?usage: harness.sh all|v1 OUTDIR}
@@ -168,6 +175,15 @@ else
     die "no firewalld.conf in the image"
 fi
 [[ -f /usr/lib/firewalld/zones/FedoraWorkstation.xml ]] || die "the image has no FedoraWorkstation zone"
+# firewall-cmd as the fix scripts find it: every call is logged (APPLY and
+# UNDO count the reloads), then the real one runs.
+FWCMD_REAL=$(command -v firewall-cmd) || die "no firewall-cmd in the image"
+mkdir -p "$W/fwbin"
+{
+    printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$*" >> "${BSC_FWCMD_LOG:-/dev/null}"'
+    printf 'exec %q "$@"\n' "$FWCMD_REAL"
+} > "$W/fwbin/firewall-cmd"
+chmod 755 "$W/fwbin/firewall-cmd"
 FW_LOGOPT=()
 if grep -q -- '--log-target' < <(firewalld --help 2>&1); then
     FW_LOGOPT=(--log-target file)
@@ -220,7 +236,7 @@ keep_fixture() {  # keep_fixture STEPDIR FIXDIR
 }
 
 # Globals of the case being run.
-CID='' CW='' STEP=0 BATCH='' CASE_ERR='' CASE_SPEC=''
+CID='' CW='' STEP=0 BATCH='' CASE_ERR='' CASE_SPEC='' ACT=0
 
 case_error() {
     [[ -n $CASE_ERR ]] || { CASE_ERR=$1; printf '%s\n' "$1" > "$CW/error"; }
@@ -295,6 +311,41 @@ do_held() {  # do_held LINE
     stop_hold
 }
 
+do_plan() {  # do_plan NAME PORTS
+    local name=$1 ports=$2
+    [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { case_error "PLAN: bad name $name"; return; }
+    mkdir -p "$CW/fixtmp" "$CW/fix"
+    printf '+ PLAN %s %s\n' "$name" "$ports" >> "$CW/setup.log"
+    timeout 120 bash "$HERE/fixgen.sh" block --listeners "$CASE_SPEC" --lan vh --closed "$ports" \
+        --tmp "$CW/fixtmp" --script "$CW/fix/fix-$name.sh" --undo "$CW/fix/undo-$name.sh" \
+        >> "$CW/setup.log" 2>&1 \
+        || case_error "PLAN $name $ports failed: $(tail -n 2 "$CW/setup.log" | tr '\n' ' ')"
+}
+
+do_run() {  # do_run APPLY|UNDO NAME LINE: run a planned fix or its undo
+    local kind=$1 name=$2 line=$3 f rc=0 reloads
+    ACT=$((ACT + 1))
+    if [[ $kind == APPLY ]]; then f="$CW/fix/fix-$name.sh"; else f="$CW/fix/undo-$name.sh"; fi
+    if [[ ! $name =~ ^[A-Za-z0-9_-]+$ || ! -f $f ]]; then
+        case_error "$kind $name: no PLAN $name before it"
+        return
+    fi
+    : > "$W/fwcmd.log"
+    BSC_FWCMD_LOG="$W/fwcmd.log" PATH="$W/fwbin:$PATH" timeout 300 bash "$f" \
+        > "$CW/fix/act$ACT.log" 2>&1 < /dev/null || rc=$?
+    reloads=$(grep -cx -- '--reload' "$W/fwcmd.log" || true)
+    cp "$W/fwcmd.log" "$CW/fix/act$ACT.firewall-cmd"
+    printf '%s\t%s\t%s\t%s\n' "$ACT" "$rc" "${reloads:-0}" "$line" >> "$CW/actions.tsv"
+}
+
+do_assert() {  # do_assert LINE SHELL
+    local line=$1 rc=0
+    ACT=$((ACT + 1))
+    mkdir -p "$CW/fix"
+    timeout 120 bash -euo pipefail -c "$2" > "$CW/fix/act$ACT.log" 2>&1 < /dev/null || rc=$?
+    printf '%s\t%s\t-\t%s\n' "$ACT" "$rc" "$line" >> "$CW/actions.tsv"
+}
+
 start_fw() {  # start_fw ETCDIR LOG
     local i
     firewalld --nofork --nopid --system-config "$1" "${FW_LOGOPT[@]}" --log-file "$2" \
@@ -320,11 +371,12 @@ run_case() {  # run_case CASEFILE
     local -a confs=()
     CID=$(basename "$f" .case)
     CW="$W/cases/$CID"
-    STEP=0 CASE_ERR=''
+    STEP=0 CASE_ERR='' ACT=0
     CASE_SPEC=$(awk '$1 == "LISTEN" { print $2 }' "$f" | paste -sd, -)
     mkdir -p "$CW" "$OUT/fixtures/$CID"
     BATCH="$CW/batch"
     : > "$BATCH"
+    : > "$CW/actions.tsv"
 
     while IFS= read -r -u 3 raw || [[ -n $raw ]]; do
         line=$(trim "$raw")
@@ -390,6 +442,17 @@ run_case() {  # run_case CASEFILE
                 HELD)
                     flush_probes
                     do_held "$line" ;;
+                PLAN)
+                    flush_probes
+                    read -r k v <<< "$rest"
+                    do_plan "$k" "$v" ;;
+                APPLY|UNDO)
+                    flush_probes
+                    read -r k v <<< "$rest"
+                    do_run "$kw" "$k" "$line" ;;
+                ASSERT)
+                    flush_probes
+                    do_assert "$line" "$rest" ;;
                 *) ;;  # metadata: read by check.py
             esac
         done 3< "$f" < /dev/null
@@ -402,6 +465,10 @@ run_case() {  # run_case CASEFILE
     conntrack -F >/dev/null 2>&1 || true
     cp "$CW/setup.log" "$OUT/fixtures/$CID/setup.log" 2>/dev/null || true
     [[ -f $CW/firewalld.log ]] && cp "$CW/firewalld.log" "$OUT/fixtures/$CID/firewalld.log"
+    if [[ -d $CW/fix ]]; then
+        mkdir -p "$OUT/fixtures/$CID/fix"
+        cp "$CW/actions.tsv" "$CW"/fix/* "$OUT/fixtures/$CID/fix/" 2>/dev/null || true
+    fi
     python3 -I "$HERE/check.py" case "$f" "$CW" "$OUT" || true
 }
 

@@ -40,10 +40,14 @@ test-ui:
 # fixtures in tests/fw/fixtures/ offline and runs synthetic rulesets
 # (test_fwreach.py), then firewalld state, zones, drift, explanations and
 # the TSV output with nft, ip and busctl answered from the fixtures
-# (test_fwstate.py). Pure Python, no root, no network: fine on any machine.
+# (test_fwstate.py), then the bsc-block fix: gate, verify and bindings over
+# the fixtures, and the fix and undo scripts run with stand-ins for
+# firewall-cmd and the helper (test_fwfix.py). Python and bash, no root, no
+# network, no firewall touched: fine on any machine.
 test-fw-unit:
 	python3 -I tests/fw/test_fwreach.py
 	python3 -I tests/fw/test_fwstate.py
+	python3 -I tests/fw/test_fwfix.py
 
 # Firewall harness (tests/fw/, plan section 3): a private firewalld in a
 # throwaway privileged Fedora container, real packets over a veth pair, one
