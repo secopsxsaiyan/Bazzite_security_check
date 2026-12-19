@@ -1167,6 +1167,11 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # The fix, run for an account that is in the group already: no usermod, and no undo that would take it out.
     fix_clamd_group "$U" virusgroup 0
     [[ "$(cat "$W/clam-fix.sh")" != *usermod* && -z "$(tr -d '\n' < "$W/clam-fix.undo")" ]] && echo "group-undo-never-removes-a-membership-it-did-not-add"
+    # Only a ClamAV group and a plain account name: anything else builds no
+    # script at all.
+    rm -f "$W/clam-fix.sh"
+    ! fix_clamd_group "$U" wheel 0 && ! fix_clamd_group 'x;id' virusgroup 0 && ! fix_clamd_group 'Bad User' clamav 0 \
+        && ! fix_clamd_group "$U" virusgroup 'x' && [[ ! -e "$W/clam-fix.sh" ]] && echo "clamd-group-args-checked"
     eval "$ig"; REACH=1; FAKEGRP=""
     # Only an absolute socket path of plain characters is taken from scan.conf (it goes into pasted commands).
     cp "$CR/etc/clamd.d/scan.conf" "$W/scan.keep"
@@ -1605,7 +1610,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
          extra-sigs-damaged-block-left-alone keyed-lists-setting-off-is-a-note keyed-lists-none-is-a-finding keyed-lists-one-is-a-note keyed-lists-both-is-a-note keyed-lists-malwarepatrol-is-only-named keyed-lists-told-by-host helper-offered-without-clamav \
-         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-socket-plain-paths-only \
+         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-group-args-checked clamd-socket-plain-paths-only \
          helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual \
          clamd-running-not-enabled-offered clamd-runtime-only-not-set-up clamd-fix-needs-the-socket clamd-undo-line-level \
          helper-not-offered-with-a-bad-key helper-wrong-key-refused-before-download helper-expired-key-said-before-download helper-key-problem-told-at-check-time \
@@ -1626,6 +1631,17 @@ printf 'secret\n' > "$W/rootsecret"; chmod 600 "$W/rootsecret"
     _load_check_table
     detect_desktop_user
     RUN_ID="t6"; RUN_LOG="$W/t6.log"; STATE_DIR="$STATE"; CURRENT_FINDING=0
+    # firewall-cmd as the PC answers it when a fix reads a zone again: its
+    # --list-all from FW_LIVE (zone -> text), every other call fails. A
+    # stub of a test calls _fw_live for what it does not answer itself;
+    # _fw_live_now copies the zones the test set by hand.
+    declare -A FW_LIVE=()
+    _fw_live() {
+        local z="${1#--zone=}"
+        [[ "$1" == --zone=* && "${2:-}" == --list-all && -n "${FW_LIVE[$z]+x}" ]] || return 1
+        printf '%s\n' "${FW_LIVE[$z]}"
+    }
+    _fw_live_now() { local z; for z in "${!_FW_ZONE_ALL[@]}"; do FW_LIVE["$z"]="${_FW_ZONE_ALL[$z]}"; done; }
 
     # Files in a home folder are backed up and restored as their owner.
     f="$UH/t6.conf"
@@ -3634,9 +3650,11 @@ DOCKER
         # rule (runtime and permanent), and the undo takes them away again.
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == 8080/tcp ]] && echo "$1"; shift 3; done; }
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$KS/ports-fix.txt"; }
-        firewall-cmd() { case "$*" in *--query-rich-rule*) return 1 ;; *"--query-port=8000/tcp"*) return 0 ;; esac; return 1; }
-        # The zone as the fix checks it again: Fedora's range opens both.
-        _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n'; _FW_ZONE_OPEN=()
+        firewall-cmd() { case "$*" in *--query-rich-rule*) return 1 ;; *"--query-port=8000/tcp"*) return 0 ;; esac; _fw_live "$@"; }
+        # The zones as the fix reads them again: Fedora's range opens both;
+        # devzone opens 8000 by itself.
+        FW_LIVE["FedoraWorkstation"]=$'FedoraWorkstation (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n'
+        FW_LIVE["devzone"]=$'devzone (active)\n  target: default\n  ports: 8000/tcp\n  rich rules: \n'
         fix_close_ports "FedoraWorkstation|3000/tcp|node (pid 4000, unit dev.service)|reject" "FedoraWorkstation|8080/tcp|jellyfin (pid 5)|reject" "devzone|8000/tcp|nothing listening now|port"
         _expected_pending_commit
         r=$(printf '%q' 'rule port port="3000" protocol="tcp" reject')
@@ -4210,8 +4228,8 @@ DOCKER
         : > "$W/fams-rows"
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/fams-rows"; shift 3; done; }
         apply_change() { printf '%s\n' "$1" > "$W/fams-close.txt"; }
-        firewall-cmd() { case "$*" in *--query-port=3389/tcp*) return 0 ;; esac; return 1; }
-        CURRENT_FINDING=""
+        firewall-cmd() { case "$*" in *--query-port=3389/tcp*) return 0 ;; esac; _fw_live "$@"; }
+        CURRENT_FINDING=""; _fw_live_now
         fix_close_ports "FedoraServer|3389/tcp|krdpserver (pid 1)|port|3389/tcp /usr/bin/krdpserver" "FedoraWorkstation|3389/tcp|krdpserver (pid 1)|reject|3389/tcp /usr/bin/krdpserver" \
             "FedoraWorkstation|8765/tcp|python3 (pid 2)|reject|8765/tcp /usr/bin/python3"
         [[ "$(grep -c . "$W/fams-rows")" == 2 ]] && grep -q "^3389/tcp=krdpserver (pid 1) · zone 'FedoraServer', zone 'FedoraWorkstation' (blocked with a firewall rule" "$W/fams-rows" \
@@ -4222,8 +4240,8 @@ DOCKER
     )
 
     # A zone whose name has a space ("bad zone"): its line of
-    # --get-active-zones is read whole (not as the zone "bad"), and the
-    # wide-zone fix leaves it out: manual steps, said in the problem.
+    # --get-active-zones is read whole (not as the zone "bad") and kept,
+    # and the wide-zone fix leaves it out: manual steps, said in the problem.
     (
         _have() { [[ "$1" == firewall-cmd ]]; }; _fw_running() { return 0; }
         _fw_default_zone() { echo home2; }
@@ -4236,7 +4254,7 @@ DOCKER
         _FW_ZONE_ALL["home2"]=$'home2 (default, active)\n  target: default\n  interfaces: \n  sources: \n  services: mdns\n  ports: \n  protocols: \n  rich rules: \n'
         _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (active)\n  target: default\n  interfaces: wlp3s0\n  sources: \n  services: ssh\n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n'
         _fw_src_load
-        [[ ${#_FW_SRC[@]} -eq 0 ]] && echo "active-zone-name-read-whole"
+        [[ ${#_FW_SRC[@]} -eq 1 && "${_FW_SRC["bad zone"]:-}" == 10.0.0.5 && -z "${_FW_SRC["bad"]:-}" ]] && echo "active-zone-name-read-whole"
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         FINDINGS_FILE=""; CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
         [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" && -z "${F_FIX[0]}" && "${F_AFTER[0]}" == *"(manual)" \
@@ -4246,6 +4264,21 @@ DOCKER
         CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
         [[ "${F_FIX[0]:-}" == "fix_firewall_zone home2 FedoraWorkstation wlp3s0" && "${F_DETAIL[0]}" == *"The fix leaves zone(s) 'bad?zone' alone"* ]] \
             && echo "wide-zone-fix-leaves-odd-name"
+        # Only bound to addresses (a network: wide), no connection has it: it
+        # is reported with its name as shown, by hand (its step names it
+        # quoted), and no fix is offered.
+        _fw_zone_of() { echo home2; }; _lan_ifaces() { printf 'eth0\n'; }
+        firewall-cmd() { [[ "$*" == *--get-active-zones* ]] && printf 'bad zone\n  sources: 192.168.0.0/16\nhome2 (default)\n  interfaces: eth0\n'; return 0; }
+        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
+        _FW_ZONE_ALL["bad zone"]=$'bad zone (active)\n  target: default\n  interfaces: \n  sources: 192.168.0.0/16\n  services: \n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n'
+        _FW_ZONE_ALL["home2"]=$'home2 (default, active)\n  target: default\n  interfaces: eth0\n  sources: \n  services: mdns\n  ports: \n  protocols: \n  rich rules: \n'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && -z "${F_FIX[0]}" && "${F_AFTER[0]}" == *"(manual)" \
+           && "${F_DETAIL[0]}" == *"zone 'bad?zone' (for devices from 192.168.0.0/16) opens 1025-65535/tcp"* \
+           && "${F_DETAIL[0]}" == *"The fix leaves zone(s) 'bad?zone' alone"* \
+           && "${F_MANUAL[0]}" == *'firewall-cmd --permanent --zone=bad\ zone --remove-source=192.168.0.0/16'* ]] \
+            && echo "wide-source-zone-odd-name-reported-by-hand"
     )
 
     # A wide zone bound to addresses (192.168.0.0/16 to FedoraWorkstation,
@@ -4666,8 +4699,8 @@ DOCKER
         : > "$W/exp6-rows"
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/exp6-rows"; shift 3; done; }
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/exp6-fix.txt"; }
-        firewall-cmd() { return 1; }
-        CURRENT_FINDING=""
+        firewall-cmd() { _fw_live "$@"; }
+        CURRENT_FINDING=""; _fw_live_now
         fix_close_ports "LZ|9090/tcp|web (pid 3)|reject|9090/tcp /usr/bin/web" || true
         unset -f firewall-cmd
         acc=$(printf '%q' 'rule priority="-2" family="ipv4" source address="10.0.0.5" port port="9090" protocol="tcp" accept')
@@ -4718,31 +4751,63 @@ DOCKER
             && ! _rejectable_in_zone LZ5 3010 tcp && ! _rejectable_in_zone LZ5 3012 tcp && ! _rejectable_in_zone LZ5 3013 tcp \
             && _fw_limited_accepts LZ5 3011 tcp > /dev/null && _rejectable_in_zone LZ5 3011 tcp \
             && echo "limited-accept-not-copyable-left-to-manual"
-        # The fix checks again as the zone is now: a port that can no longer
-        # be blocked with a rule is left (said after the fix), the others are
-        # blocked; with none left to block, nothing is changed.
+        # The fix reads the zone again as the firewall has it now, not as the
+        # check saw it: the check fills the cache from firewall-cmd, then the
+        # rules change (the stub reads which answer from a state file). A port
+        # that became uncopyable (a new accept from ipset "lan+x") is left
+        # with its reason, a lone entry a range now covers too is left, a
+        # port a new reject closed is "already closed", and the rest is
+        # blocked; the note is written first. With nothing left to block,
+        # nothing is changed and the problem keeps the note.
         (
-            ui_checklist() { return 0; }
-            apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/exp6-fix5.txt"; }
-            firewall-cmd() { return 1; }
-            CHANGE_WARN=(); rm -f "$W/exp6-fix5.txt"
-            fix_close_ports "LZ5|3010/tcp|a (pid 4)|reject|3010/tcp /usr/bin/a" "LZ5|3011/tcp|b (pid 5)|reject|3011/tcp /usr/bin/b" > /dev/null 2>&1 || true
+            printf '%s\n' 'LZ7 (active)' '  target: default' '  ports: 1025-65535/tcp 3020/udp' '  rich rules: ' > "$W/exp6-lz7.check"
+            printf '%s\n' 'LZ7 (active)' '  target: default' '  ports: 1025-65535/tcp 1025-65535/udp 3020/udp' '  rich rules: ' \
+                $'\trule source ipset="lan+x" port port="3010" protocol="tcp" accept' $'\trule port port="3012" protocol="tcp" reject' > "$W/exp6-lz7.fix"
+            echo check > "$W/exp6-lz7.now"
+            firewall-cmd() {
+                case "$*" in
+                    "--zone=LZ7 --list-all") cat "$W/exp6-lz7.$(cat "$W/exp6-lz7.now")" ;;
+                    *"--info-ipset=lanx") printf 'lanx\n  type: hash:ip\n  options: family=inet\n  entries: 10.0.0.5\n' ;;
+                    *"--query-port=3020/udp") return 0 ;;
+                    *) return 1 ;;
+                esac
+            }
+            ui_checklist() { return 0; }; ui_msg() { :; }
+            apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/exp6-fix7.txt"; }
+            CHANGE_WARN=(); rm -f "$W/exp6-fix7.txt" "$W/exp6-fix7.note"
+            # The check, as check_listening_services asks it.
+            _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_IPSET_FEW=()
+            _rejectable_in_zone LZ7 3010 tcp && _rejectable_in_zone LZ7 3011 tcp && _rejectable_in_zone LZ7 3012 tcp \
+                && [[ "$(_closable_in_zone LZ7 3020 udp)" == "LZ7|3020/udp" && "${_FW_ZONE_ALL[LZ7]}" != *lan+x* ]] && echo check-ok > "$W/exp6-lz7.ok"
+            echo fix > "$W/exp6-lz7.now"
+            fix_close_ports "LZ7|3010/tcp|a (pid 4)|reject|3010/tcp /usr/bin/a" "LZ7|3011/tcp|b (pid 5)|reject|3011/tcp /usr/bin/b" \
+                "LZ7|3012/tcp|c (pid 6)|reject|3012/tcp /usr/bin/c" "LZ7|3020/udp|nothing listening now|port" > /dev/null 2>&1 || true
             r11=$(printf '%q' 'rule port port="3011" protocol="tcp" reject')
-            grep -qxF "firewall-cmd --permanent --zone=LZ5 --add-rich-rule=${r11}" "$W/exp6-fix5.txt" \
-                && ! grep -q '3010' <(sed '/^--$/,$d' "$W/exp6-fix5.txt" | grep '^firewall-cmd') \
-                && _fix_note="$W/exp6-fix5.note" bash -c "$(grep -F '_fix_note' "$W/exp6-fix5.txt")" \
-                && [[ "$(cat "$W/exp6-fix5.note")" == "Not blocked, left to manual steps: 3010/tcp (zone 'LZ5')."* ]] \
-                && [[ "${CHANGE_WARN[*]}" == *"left to manual steps|Not blocked, left to manual steps: 3010/tcp"* ]] \
-                && rm -f "$W/exp6-fix5.txt" \
-                && ! fix_close_ports "LZ5|3010/tcp|a (pid 4)|reject|3010/tcp /usr/bin/a" > /dev/null 2>&1 \
-                && [[ ! -e "$W/exp6-fix5.txt" ]] && echo "fix-rechecks-reject-leaves-uncopyable"
+            n7=""
+            [[ -s "$W/exp6-lz7.ok" && -s "$W/exp6-fix7.txt" ]] && head -n1 "$W/exp6-fix7.txt" > "$W/exp6-fix7.first" \
+                && _fix_note="$W/exp6-fix7.note" bash -c "$(cat "$W/exp6-fix7.first")" && n7=$(cat "$W/exp6-fix7.note")
+            grep -qxF "firewall-cmd --permanent --zone=LZ7 --add-rich-rule=${r11}" "$W/exp6-fix7.txt" \
+                && ! grep -q '3010\|3012\|3020' <(sed '/^--$/,$d' "$W/exp6-fix7.txt" | grep '^firewall-cmd') \
+                && [[ "$(cat "$W/exp6-fix7.first")" == *_fix_note* \
+                      && "$n7" == "Not blocked, left to manual steps: 3010/tcp (zone 'LZ7': an accept rule for some addresses cannot be copied before the block); 3020/udp (zone 'LZ7': it is open another way too now, such as a range of ports). The firewall rules changed since the check"* \
+                      && "$n7" == *" Already closed: 3012/tcp (zone 'LZ7')." \
+                      && "${CHANGE_WARN[*]}" == *"left to manual steps|Not blocked, left to manual steps: 3010/tcp"* ]] \
+                && echo "fix-rechecks-reject-leaves-uncopyable"
+            # Nothing left to block: no change, and the problem says why.
+            KS7="$W/exp6-state7"; rm -rf "$KS7"; mkdir -p "$KS7"; STATE_DIR="$KS7"; KEPT_FILE=""
+            F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_NOEXP=(); F_FIXNOTE=()
+            FINDINGS_FILE=""; CURRENT_CHECK=check_t7; finding medium "3 service(s) can be reached from your network" d m true; CURRENT_CHECK=""; CURRENT_FINDING=0
+            rm -f "$W/exp6-fix7.txt"
+            ! fix_close_ports "LZ7|3010/tcp|a (pid 4)|reject|3010/tcp /usr/bin/a" "LZ7|3012/tcp|c (pid 6)|reject|3012/tcp /usr/bin/c" > /dev/null 2>&1 \
+                && [[ ! -e "$W/exp6-fix7.txt" && "${F_FIXNOTE[0]}" == "Not blocked, left to manual steps: 3010/tcp (zone 'LZ7': an accept rule"*" Already closed: 3012/tcp (zone 'LZ7')." ]] \
+                && echo "fix-left-ports-noted-on-the-problem"
         )
         # A copy with a limit: the row says that rate now applies.
         (
             : > "$W/exp6-rows5"
             ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/exp6-rows5"; shift 3; done; }
             apply_change() { return 0; }
-            firewall-cmd() { return 1; }
+            firewall-cmd() { _fw_live "$@"; }; _fw_live_now
             fix_close_ports "LZ4|3001/tcp|c (pid 6)|reject|3001/tcp /usr/bin/c" > /dev/null 2>&1 || true
             grep -q "addresses your rules allow (10.0.0.8) keep access, at the rate your rules set" "$W/exp6-rows5" && echo "limited-copy-row-says-rate"
         )
@@ -4764,7 +4829,7 @@ DOCKER
         # port): a copy for 3000 before the reject; the undo removes both.
         ui_checklist() { return 0; }
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/exp6-fix2.txt"; }
-        firewall-cmd() { return 1; }
+        firewall-cmd() { _fw_live "$@"; }; _fw_live_now
         fix_close_ports "LZ2|3000/tcp|node (pid 4)|reject|3000/tcp /usr/bin/node" || true
         unset -f firewall-cmd
         q9=$(printf '%q' "$a9"); r3=$(printf '%q' 'rule priority="-1" port port="3000" protocol="tcp" reject')
@@ -5579,7 +5644,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
          source-rebind-failure-fails-the-step source-session-move-checked rebind-zone-named-once few-sources-ipset-read few-sources-ipset-options-and-wrapped-entries ipset-read-once-per-run media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-fix-moves-and-undo-restores source-zone-moved-is-fixed source-zone-session-only-moved-for-session source-zone-existing-zone-restored-by-undo source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once source-zone-netmask-and-bare-mac source-zone-verdicts only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
-         limited-accept-limit-kept port-element-attributes-any-order odd-zone-name-left-to-manual limited-accept-not-copyable-left-to-manual fix-rechecks-reject-leaves-uncopyable mac-source-must-be-a-mac limited-copy-row-says-rate active-zone-name-read-whole wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
+         limited-accept-limit-kept port-element-attributes-any-order odd-zone-name-left-to-manual limited-accept-not-copyable-left-to-manual fix-rechecks-reject-leaves-uncopyable fix-left-ports-noted-on-the-problem mac-source-must-be-a-mac limited-copy-row-says-rate active-zone-name-read-whole wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \

@@ -996,6 +996,10 @@ _in_group() {
 # the fix runs is left as it is, with no undo step.
 fix_clamd_group() {
     local u="$1" g="$2" in_etc="$3" script=""
+    # Only a ClamAV group, and a user name as useradd makes one (a saved
+    # fix line or a changed caller cannot pass anything else).
+    case "$g" in virusgroup|clamav|clamscan) ;; *) return 1 ;; esac
+    [[ "$u" =~ ^[a-z_][a-z0-9_-]*\$?$ && ${#u} -le 32 && "$in_etc" =~ ^[01]$ ]] || return 1
     if _in_group "$u" "$g"; then
         apply_change "echo $(_q "${u} is in the group ${g} already: nothing to change.")" "" \
             "${u} was in the group ${g} already, so nothing was changed. If ClamUI still cannot reach clamd, log out and in again."
