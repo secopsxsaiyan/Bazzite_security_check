@@ -998,7 +998,10 @@ _in_group() {
 # fix_clamd_group USER GROUP IN_ETC — let USER reach clamd's socket: add
 # USER to GROUP, which owns the socket's folder. On Fedora Atomic the
 # group is defined in /usr/lib/group only (IN_ETC 0), and usermod changes
-# /etc/group, so its line is copied there first. Undo takes USER out of
+# /etc/group, so its line is copied there first: written beside it with
+# the line added and put in its place (_root_replace, see
+# _with_root_file_fn), never written through, and not when /etc/group is a
+# link or a folder above it is open to other accounts. Undo takes USER out of
 # GROUP only when this fix adds it: a USER who is a member already when
 # the fix runs is left as it is, with no undo step.
 fix_clamd_group() {
@@ -1012,8 +1015,16 @@ fix_clamd_group() {
             "${u} was in the group ${g} already, so nothing was changed. If ClamUI still cannot reach clamd, log out and in again."
         return
     fi
-    [[ "$in_etc" -eq 1 ]] || script="grep -q $(_sq "^${g}:") /etc/group || getent group $(_q "$g") >> /etc/group"$'\n'
+    if [[ "$in_etc" -ne 1 ]]; then
+        script="if ! grep -q $(_sq "^${g}:") /etc/group; then
+_root_file_ok /etc/group || exit 1
+tmp=\$(mktemp /etc/group.XXXXXX) || exit 1
+{ awk 1 /etc/group && getent group $(_q "$g"); } > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }
+_root_replace \"\$tmp\" /etc/group || exit 1
+fi"$'\n'
+    fi
     script+="usermod -aG $(_q "$g") $(_q "$u")"
+    [[ "$in_etc" -eq 1 ]] || script=$(_with_root_file_fn "$script")
     apply_change "$script" "case \" \$(id -nG $(_q "$u") 2>/dev/null) \" in *$(_q " $g ")*) gpasswd -d $(_q "$u") $(_q "$g") || true ;; esac" \
         "${u} has to log out and in again (or restart the PC) before ClamUI can use clamd. Undo takes ${u} out of the group again (if it is still in it).$([[ $in_etc -eq 1 ]] || echo " The group's line copied to /etc/group stays (it is the system's own), and so does one usermod may add to /etc/gshadow.")"
 }

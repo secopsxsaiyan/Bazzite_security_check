@@ -63,20 +63,26 @@ All notable changes to this project are listed here. The format follows
   new zone, so addresses you blocked stay blocked (undo takes them away with
   the rest; rules from several zones are listed with the zone each came
   from). A zone with such a rule that cannot be copied safely (a log prefix
-  with a space, for example, or a rule that shuts every address out of
-  every port - no source, a whole family, or every address but some
-  (`source NOT address=...`) - which would block what you tick too) is
+  with a space, for example, or a rule that refuses every connection to
+  every port - no source, a whole family, every address but some
+  (`source NOT address=...`) or local addresses only (a destination,
+  also with an inverted source) - which would block what you tick too) is
   left as it is, with manual steps, and named in the problem and in the
-  fix. A rule that shuts out a remote network is copied like any other. A
-  rule for a port, service or protocol that covers something you tick, for
+  fix. A rule that shuts out a remote network is copied like any other,
+  and `source NOT address="0.0.0.0/0"` (any /0) shuts out nobody. A rule
+  for a port, service or protocol that covers something you tick, for
   everyone, a whole address family (also as `0.0.0.0/0.0.0.0`), every
-  address but some, or one local address only (a destination, no source)
-  - a port-22 reject with SSH ticked - is not copied, since it would block
-  what you chose to keep reachable; a warning names it. One that names its
-  sources (an address, a network, an ipset or a MAC address) is copied: it
-  still shuts out only those. So is one at a positive priority (firewalld
-  checks it after what the zone lets in) or with a limit. When every
-  zone is left that way, the fix changes nothing and says why.
+  address but some, or local addresses only (a destination, no source) - a
+  port-22 reject with SSH ticked - is not copied, since it would block
+  what you chose to keep reachable; a warning names it (and the local
+  address it was about). A limit does not change that: up to its rate the
+  rule still refuses the connections. One that names its sources (an
+  address, a network, an ipset or a MAC address) is copied: it still shuts
+  out only those; when they are a network rather than single devices (a
+  /24 is your whole home network), a warning says the ticked item stays
+  blocked for those addresses. One at a positive priority (firewalld checks
+  it after what the zone lets in) is copied too. When every zone is left
+  that way, the fix changes nothing and says why.
 - What a fix leaves to do by hand is kept with its problem in the report
   also when the fix failed or was skipped.
 - In the window, a problem's title and other text from the PC is spoken
@@ -146,7 +152,9 @@ All notable changes to this project are listed here. The format follows
   or by hand) stay. Another fix adds the desktop user to `virusgroup` when clamd's socket cannot
   be reached (an account in that group already that still cannot reach it
   is reported, without a fix; undo takes the account out of the group only
-  when the fix added it). On-access scanning, and why SELinux's
+  when the fix added it; on Fedora Atomic the group's line is first copied
+  from `/usr/lib/group` to `/etc/group`, written beside it and put in its
+  place, never through a link). On-access scanning, and why SELinux's
   `antivirus_can_scan_system` can stay off (ClamUI passes files with
   `--fdpass`/`--stream`), are only notes.
 - ClamUI's privileged helper (`clamui-privileged-helper`, for ClamUI's
@@ -256,6 +264,11 @@ All notable changes to this project are listed here. The format follows
   read as firewalld writes it (`source NOT address=...`), and a log prefix
   or a `source-port` or `forward-port` rule no longer looks like a rule for
   the port.
+  A reject or drop rule for one local address and no source closes a port
+  that listens on exactly that address; one that listens on every address
+  still counts as reachable (on the PC's other addresses). An accept for a
+  whole address family with a limit no longer keeps that family in past a
+  later reject or drop for it.
 - Zones bound to addresses ("sources", such as Fedora Server's for
   10.0.0.0/8) are taken into account: a port says who can reach it ("from
   10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer')", "only from

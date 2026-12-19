@@ -1081,6 +1081,21 @@ def sc_controls():
         yield P(0.1)
         seg = by_name("Fix: " + t12)
         check(seg is not None and seg.property("checked") is True, "check: a clicked segment is the chosen one")
+        # Clicking the chosen segment again keeps the choice and sends no
+        # new choice event (the pill's chosen signal, counted from here).
+        from PySide6.QtQml import QQmlExpression, qmlContext
+
+        def in_pill(src):
+            got_ = QQmlExpression(qmlContext(seg), seg, src).evaluate()
+            return got_[0] if isinstance(got_, tuple) else got_
+        in_pill('(pill.objectName = "", pill.chosen.connect(function (c) { pill.objectName += c + ";" }), true)')
+        click(seg, "Fix of the first problem, chosen already")
+        yield P(0.1)
+        seg = by_name("Fix: " + t12)
+        check(seg is not None and seg.property("checked") is True and in_pill("pill.choice") == "fix"
+              and in_pill("pill.objectName") == "",
+              "check: clicking the chosen segment keeps it chosen and sends no new choice (%r)"
+              % (in_pill("pill.objectName") if seg is not None else None))
         click(main_button(), "the main button")
 
     def check_pills_keys(rid):

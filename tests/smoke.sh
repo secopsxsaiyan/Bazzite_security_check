@@ -1181,6 +1181,19 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
           && _clamd_user_ok Jane.Doe && _clamd_user_ok 'jdoe$' && ! _clamd_user_ok .jane && ! _clamd_user_ok "$(printf 'a%.0s' {1..33})" \
           && DESKTOP_USER='Jane Doe' FAKEGRP=virusgroup REACH="" case_ && i=$(fi_ "ClamUI cannot reach clamd: Jane Doe is not in the group virusgroup") \
           && [[ $i -ne 99 && -z "${F_FIX[i]}" && "${F_MANUAL[i]}" == *"usermod -aG"* ]] ) && echo "clamd-group-dotted-name-and-odd-name-manual"
+    # The group's line is copied to /etc/group as other root files are
+    # written: never through a link or in a folder others can change, a
+    # copy beside it put in its place; a group in /etc/group already needs
+    # no copy.
+    ( _in_group() { return 1; }; rm -f "$W/clam-fix.sh"
+      fix_clamd_group jane.doe clamav 0 \
+          && grep -qx '_root_file_ok /etc/group || exit 1' "$W/clam-fix.sh" \
+          && grep -qx 'tmp=$(mktemp /etc/group.XXXXXX) || exit 1' "$W/clam-fix.sh" \
+          && grep -qx '_root_replace "$tmp" /etc/group || exit 1' "$W/clam-fix.sh" \
+          && grep -qx '_root_file_ok() {' "$W/clam-fix.sh" \
+          && ! grep -qF '>> /etc/group' "$W/clam-fix.sh" && [[ -z "$(bash -n "$W/clam-fix.sh" 2>&1)" ]] \
+          && fix_clamd_group jane.doe clamav 1 && ! grep -qF '/etc/group' "$W/clam-fix.sh" \
+          && grep -qx 'usermod -aG clamav jane.doe' "$W/clam-fix.sh" ) && echo "clamd-group-etc-group-written-safely"
     # Only an absolute socket path of plain characters is taken from scan.conf (it goes into pasted commands).
     cp "$CR/etc/clamd.d/scan.conf" "$W/scan.keep"
     printf 'LocalSocket /run/x$(id)\n' > "$CR/etc/clamd.d/scan.conf"; s1=$(_clamd_socket)
@@ -1639,7 +1652,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
          extra-sigs-damaged-block-left-alone keyed-lists-setting-off-is-a-note keyed-lists-none-is-a-finding keyed-lists-one-is-a-note keyed-lists-both-is-a-note keyed-lists-malwarepatrol-is-only-named keyed-lists-told-by-host helper-offered-without-clamav \
-         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-group-args-checked clamd-group-dotted-name-and-odd-name-manual clamd-socket-plain-paths-only \
+         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-group-args-checked clamd-group-dotted-name-and-odd-name-manual clamd-group-etc-group-written-safely clamd-socket-plain-paths-only \
          helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual \
          clamd-running-not-enabled-offered clamd-runtime-only-not-set-up clamd-fix-needs-the-socket clamd-undo-line-level \
          helper-not-offered-with-a-bad-key helper-wrong-key-refused-before-download helper-expired-key-said-before-download helper-key-problem-told-at-check-time \
@@ -2024,6 +2037,27 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
         && [[ "$(_fw_port_verdict dtest9 2000 tcp)" == open && "$(_fw_port_verdict dtest2 2000 tcp)" == closed \
               && "$(_fw_port_verdict dtest14 2000 tcp)" == "only 192.168.1.5" ]] \
         && echo "wide-zone-shut-by-deny-for-everyone-not-wide"
+    # A deny for a destination and no source closes the port only for a
+    # socket on exactly that address (never one on every address, nor for
+    # an inverted destination). An accept for a whole family with a limit
+    # does not keep that family in past a later deny for it; one with no
+    # limit does. "Not" a /0 network is nobody. Verdicts compare with their
+    # sources in any order.
+    _FW_ZONE_ALL["vtest1"]=$'vtest1\n  target: default\n  services: \n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n\trule destination address="192.168.1.5" reject'
+    _FW_ZONE_ALL["vtest2"]=$'vtest2\n  target: default\n  services: \n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n\trule destination NOT address="192.168.1.5" reject'
+    _FW_ZONE_ALL["vtest3"]=$'vtest3\n  target: default\n  services: \n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n\trule priority="-2" family="ipv4" accept limit value="5/m"\n\trule family="ipv4" reject\n\trule family="ipv6" reject'
+    _FW_ZONE_ALL["vtest4"]=$'vtest4\n  target: default\n  services: \n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n\trule priority="-2" family="ipv4" accept\n\trule family="ipv4" reject\n\trule family="ipv6" reject'
+    _FW_ZONE_ALL["vtest5"]=$'vtest5\n  target: default\n  services: \n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n\trule source NOT address="0.0.0.0/0" reject\n\trule family="ipv6" source NOT address="::/0" drop'
+    [[ "$(_fw_port_verdict vtest1 2000 tcp)" == open && "$(_fw_port_verdict vtest1 2000 tcp 192.168.1.5)" == closed \
+       && "$(_fw_port_verdict vtest1 2000 tcp ::ffff:192.168.1.5)" == closed && "$(_fw_port_verdict vtest1 2000 tcp 192.168.1.6)" == open \
+       && "$(_fw_port_verdict vtest1 2000 tcp 0.0.0.0)" == open && "$(_fw_port_verdict vtest1 2000 tcp ::)" == open \
+       && "$(_fw_port_verdict vtest2 2000 tcp 192.168.1.6)" == open \
+       && "$(_fw_port_verdict vtest3 2000 tcp)" == "only IPv4" && "$(_fw_port_verdict vtest4 2000 tcp)" == open \
+       && "$(_fw_port_verdict vtest5 2000 tcp)" == open && "$(_fw_zone_problem vtest5)" == "opens 1025-65535/tcp" ]] \
+       && [[ "$(_fw_verdict_key "only 10.0.0.9 10.0.0.5")" == "$(_fw_verdict_key "only 10.0.0.5 10.0.0.9")" \
+             && "$(_fw_verdict_key "only 10.0.0.5")" != "$(_fw_verdict_key "only 10.0.0.5 10.0.0.9")" \
+             && "$(_fw_verdict_key open)" == open ]] \
+       && echo "port-verdict-destination-limited-family-and-nobody"
     # A port entry is in 1-65535, a range low to high, without leading zeros.
     ! _fw_port_entry 99999/tcp && ! _fw_port_entry 0/tcp && ! _fw_port_entry 9000-8990/tcp && ! _fw_port_entry 65000-65536/udp \
         && ! _fw_port_entry 080/tcp && ! _fw_port_entry 80-090/tcp && ! _fw_port_entry 00080/tcp \
@@ -2063,23 +2097,34 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
             && ( _fw_service_ports() { echo 22/tcp; }; _fw_deny_covers 'rule service name="ssh+x" drop' "22/tcp" ) \
             && d1=1
         # Sources read as the port verdict reads them: every address but
-        # one, a whole family (a family alone, a 0.0.0.0 netmask) and one
-        # local address (a destination only) would block SSH for (almost)
-        # everyone: left out, said. A /24 names its sources: kept. One at a
-        # positive priority comes after the zone's services: copied.
-        _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (default, active)\n  target: default\n  services: ssh\n  ports: 1025-65535/tcp\n  rich rules: \n\trule family="ipv4" source NOT address="192.168.1.1" port port="22" protocol="tcp" reject\n\trule family="ipv6" port port="22" protocol="tcp" reject\n\trule family="ipv4" source address="0.0.0.0/0.0.0.0" port port="22" protocol="tcp" drop\n\trule family="ipv4" source address="192.168.7.0/24" port port="22" protocol="tcp" reject\n\trule family="ipv4" destination address="192.168.1.5" port port="22" protocol="tcp" reject\n\trule priority="5" port port="22" protocol="tcp" reject'
+        # one, a whole family (a family alone, a 0.0.0.0 netmask) and local
+        # addresses only (a destination, also inverted) would block SSH for
+        # (almost) everyone: left out, said with the local address. So is
+        # one with a limit: up to its rate it still refuses SSH. A single
+        # address names its sources: kept. A /24 does too, but it is the
+        # whole home network: kept, and said. "Not" a /0 network shuts out
+        # nobody: copied. One at a positive priority comes after the
+        # zone's services: copied.
+        _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (default, active)\n  target: default\n  services: ssh\n  ports: 1025-65535/tcp\n  rich rules: \n\trule family="ipv4" source NOT address="192.168.1.1" port port="22" protocol="tcp" reject\n\trule family="ipv6" port port="22" protocol="tcp" reject\n\trule family="ipv4" source address="0.0.0.0/0.0.0.0" port port="22" protocol="tcp" drop\n\trule family="ipv4" source address="192.168.7.0/24" port port="22" protocol="tcp" reject\n\trule family="ipv4" destination address="192.168.1.5" port port="22" protocol="tcp" reject\n\trule priority="5" port port="22" protocol="tcp" reject\n\trule family="ipv4" destination NOT address="192.168.1.5" port port="22" protocol="tcp" reject\n\trule family="ipv4" port port="22" protocol="tcp" reject limit value="5/m"\n\trule family="ipv4" source address="192.168.1.9" port port="22" protocol="tcp" reject\n\trule family="ipv4" source NOT address="0.0.0.0/0" port port="22" protocol="tcp" reject'
         unset '_FW_ZONE_OPEN[FedoraWorkstation]'
         CHANGE_WARN=(); CHANGE_AFTER=""; : > "$W/fw-deny.sh"
         fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
         [[ -n "${d1:-}" ]] \
             && grep -qxF "firewall-cmd --permanent --zone=bazzite-desktop --add-rich-rule=$(printf '%q' 'rule family="ipv4" source address="192.168.7.0/24" port port="22" protocol="tcp" reject')" "$W/fw-deny.sh" \
             && grep -qxF "firewall-cmd --permanent --zone=bazzite-desktop --add-rich-rule=$(printf '%q' 'rule priority="5" port port="22" protocol="tcp" reject')" "$W/fw-deny.sh" \
-            && [[ "$(grep -c -- '--zone=bazzite-desktop --add-rich-rule=' "$W/fw-deny.sh")" == 2 ]] \
+            && grep -qxF "firewall-cmd --permanent --zone=bazzite-desktop --add-rich-rule=$(printf '%q' 'rule family="ipv4" source address="192.168.1.9" port port="22" protocol="tcp" reject')" "$W/fw-deny.sh" \
+            && grep -qxF "firewall-cmd --permanent --zone=bazzite-desktop --add-rich-rule=$(printf '%q' 'rule family="ipv4" source NOT address="0.0.0.0/0" port port="22" protocol="tcp" reject')" "$W/fw-deny.sh" \
+            && [[ "$(grep -c -- '--zone=bazzite-desktop --add-rich-rule=' "$W/fw-deny.sh")" == 4 ]] \
             && grep -qF "rule family=\"ipv4\" source NOT address=\"192.168.1.1\" port port=\"22\" protocol=\"tcp\" reject (zone 'FedoraWorkstation'; ticked: SSH)" "$W/fw-deny-warn.txt" \
             && grep -qF "rule family=\"ipv6\" port port=\"22\" protocol=\"tcp\" reject (zone 'FedoraWorkstation'; ticked: SSH)" "$W/fw-deny-warn.txt" \
             && grep -qF "rule family=\"ipv4\" source address=\"0.0.0.0/0.0.0.0\" port port=\"22\" protocol=\"tcp\" drop (zone 'FedoraWorkstation'; ticked: SSH)" "$W/fw-deny-warn.txt" \
-            && grep -qF "rule family=\"ipv4\" destination address=\"192.168.1.5\" port port=\"22\" protocol=\"tcp\" reject (zone 'FedoraWorkstation'; ticked: SSH; it applied to one local address only)" "$W/fw-deny-warn.txt" \
-            && ! grep -qF '192.168.7.0/24' "$W/fw-deny-warn.txt" && ! grep -qF 'priority="5"' "$W/fw-deny-warn.txt" \
+            && grep -qF "rule family=\"ipv4\" destination address=\"192.168.1.5\" port port=\"22\" protocol=\"tcp\" reject (zone 'FedoraWorkstation'; ticked: SSH; it applied only to connections to 192.168.1.5)" "$W/fw-deny-warn.txt" \
+            && grep -qF "rule family=\"ipv4\" destination NOT address=\"192.168.1.5\" port port=\"22\" protocol=\"tcp\" reject (zone 'FedoraWorkstation'; ticked: SSH; it applied only to connections to all but 192.168.1.5)" "$W/fw-deny-warn.txt" \
+            && grep -qF "rule family=\"ipv4\" port port=\"22\" protocol=\"tcp\" reject limit value=\"5/m\" (zone 'FedoraWorkstation'; ticked: SSH)" "$W/fw-deny-warn.txt" \
+            && grep -qF "rules kept over ticked items|Copied to the zone 'bazzite-desktop' as they are, although they cover what you ticked: rule family=\"ipv4\" source address=\"192.168.7.0/24\" port port=\"22\" protocol=\"tcp\" reject (zone 'FedoraWorkstation'; ticked: SSH). " "$W/fw-deny-warn.txt" \
+            && [[ "$(grep -c '192.168.7.0/24' "$W/fw-deny-warn.txt")" == 1 ]] \
+            && ! grep -qF '192.168.1.9' "$W/fw-deny-warn.txt" && ! grep -qF 'NOT address="0.0.0.0/0"' "$W/fw-deny-warn.txt" \
+            && ! grep -qF 'priority="5"' "$W/fw-deny-warn.txt" \
             && echo "firewall-deny-rule-blocking-ticked-item-not-copied"
     )
     # Another zone the fix changes: the one with the rule is left, said.
@@ -2115,7 +2160,12 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
             && ! _fw_deny_catchall 'rule family="ipv4" source address="203.0.113.7" reject' && ! _fw_deny_catchall 'rule port port="22" protocol="tcp" reject' \
             && ! _fw_deny_catchall 'rule priority="5" drop' && ! _fw_deny_catchall 'rule icmp-type name="echo-request" reject' \
             && _fw_deny_catchall 'rule source NOT address="192.168.1.1" reject' \
-            && ! _fw_deny_catchall 'rule source NOT address="192.168.1.1" destination address="192.168.1.5" reject' \
+            && _fw_deny_catchall 'rule source NOT address="192.168.1.1" destination address="192.168.1.5" reject' \
+            && _fw_deny_catchall 'rule destination address="192.168.1.5" reject' \
+            && _fw_deny_catchall 'rule family="ipv4" destination address="192.168.1.5" drop' \
+            && ! _fw_deny_catchall 'rule source address="198.51.100.7" destination address="192.168.1.5" reject' \
+            && ! _fw_deny_catchall 'rule source NOT address="0.0.0.0/0" reject' && ! _fw_deny_catchall 'rule source NOT address="::/0" drop' \
+            && ! _fw_deny_catchall 'rule source NOT address="0.0.0.0/0.0.0.0" reject' \
             && d2=1
         # Every address but one shut out of every port is one too: the zone
         # is left to manual steps.
@@ -2126,6 +2176,21 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
         [[ -n "${d2:-}" && $rc3 -eq 1 && ! -e "$W/fw-deny-applied" ]] \
             && grep -qF "shut everyone out of every port (copied, they would block what you tick too): rule source NOT address=\"192.168.1.1\" reject (zone 'FedoraWorkstation')" "$W/fw-deny-msg.txt" \
             && echo "firewall-zone-all-left-nothing-applied"
+        # A reject for one local address and no source (or an inverted
+        # one) refuses every connection to it, SSH too: the zone is left to
+        # manual steps, no rule is copied and SSH is never said to be kept.
+        for dz in 'rule destination address="192.168.1.5" reject' 'rule source NOT address="10.0.0.1" destination address="192.168.1.5" reject'; do
+            rm -f "$W/fw-deny-msg.txt" "$W/fw-deny-applied"
+            _FW_ZONE_ALL["FedoraWorkstation"]="FedoraWorkstation (default, active)"$'\n  target: default\n  services: ssh\n  ports: 1025-65535/tcp\n  rich rules: \n\t'"${dz}"
+            unset '_FW_ZONE_OPEN[FedoraWorkstation]'
+            ( _unit_active() { [[ "$1" == sshd.service ]]; }
+              ui_checklist() { echo "ask" >> "$W/fw-deny-applied"; printf '%s\n' dhcpv6-client ssh; }
+              fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0 ); rc4=$?
+            if ! { [[ $rc4 -eq 1 && ! -e "$W/fw-deny-applied" ]] \
+                   && grep -qF "every port (copied, they would block what you tick too): ${dz} (zone 'FedoraWorkstation')" "$W/fw-deny-msg.txt" \
+                   && ! grep -qF 'SSH' "$W/fw-deny-msg.txt"; }; then dfail=1; fi
+        done
+        [[ -z "${dfail:-}" ]] && echo "firewall-zone-destination-deny-left-to-manual"
         apply_change() { printf '%s\n' "$CHANGE_AFTER" > "$W/fw-deny-after.txt"; return 1; }
         _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (default, active)\n  target: default\n  services: ssh\n  ports: 1025-65535/tcp\n  rich rules: \n\trule family="ipv4" source address="203.0.113.7" reject'
         unset '_FW_ZONE_OPEN[FedoraWorkstation]'
@@ -6115,7 +6180,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          container-image-names-cleaned inverted-source-uppercase-not rule-element-outside-quotes \
          negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied everyone-source-not-limited wide-source-is-everyone log-prefix-source-is-text listeners-two-programs-one-port \
          item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items expected-keys-suid-item-and-unrun-check expected-keys-all-for-a-new-file suid-root-file-starts-unticked \
-         dashboard-review-without-fixes expected-rows-built-once wide-zone-rich-accept-home-network-wide wide-zone-rich-service-range wide-zone-shut-by-deny-for-everyone-not-wide firewall-zone-all-left-nothing-applied firewall-deny-rules-named-by-zone unread-source-zone-listener-reachable fix-saved-settings-unread-left-to-manual fix-reject-saved-settings-unread-left-to-manual expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
+         dashboard-review-without-fixes expected-rows-built-once wide-zone-rich-accept-home-network-wide wide-zone-rich-service-range wide-zone-shut-by-deny-for-everyone-not-wide port-verdict-destination-limited-family-and-nobody firewall-zone-destination-deny-left-to-manual firewall-zone-all-left-nothing-applied firewall-deny-rules-named-by-zone unread-source-zone-listener-reachable fix-saved-settings-unread-left-to-manual fix-reject-saved-settings-unread-left-to-manual expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
     expect "$W/t6.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"
