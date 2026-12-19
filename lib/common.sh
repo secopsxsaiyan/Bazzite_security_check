@@ -142,8 +142,11 @@ out(r)' "$1"
 #   F_STATE          open | fixed | skipped | failed
 #   F_VERIFY         for applied fixes: verified | still | reboot | unchecked
 #   F_RECHECK        what the check found when it ran again after the fix
+#   F_NOEXP          1: it cannot be marked Expected (finding_no_expected)
+#   F_FIXNOTE        what a fix (worked or not) left to do by hand (its _fix_note),
+#                    shown with the finding's state in the report
 declare -ga F_SEV=() F_CHECK=() F_TITLE=() F_DETAIL=() F_MANUAL=() F_FIX=() F_STATE=()
-declare -ga F_NOW=() F_AFTER=() F_WARN=() F_VERIFY=() F_RECHECK=()
+declare -ga F_NOW=() F_AFTER=() F_WARN=() F_VERIFY=() F_RECHECK=() F_NOEXP=() F_FIXNOTE=()
 declare -gA CHECK_STATUS=() CHECK_FAILED=() CHECK_ERRORS=()
 declare -gA CHECK_SKIPPED=() CHECK_NA=() CHECK_NOTE=()
 CURRENT_CHECK=""
@@ -194,7 +197,8 @@ finding() {
     F_MANUAL+=("$manual")
     F_FIX+=("$fix")
     F_STATE+=("open")
-    F_NOW+=(""); F_AFTER+=(""); F_WARN+=(""); F_VERIFY+=(""); F_RECHECK+=(""); F_AFFECT+=(""); F_KEYX+=("")
+    F_FIXNOTE[${#F_SEV[@]} - 1]=""
+    F_NOW+=(""); F_AFTER+=(""); F_WARN+=(""); F_VERIFY+=(""); F_RECHECK+=(""); F_AFFECT+=(""); F_KEYX+=(""); F_NOEXP+=("")
     [[ "$sev" != "info" ]] && CHECK_FAILED["$id"]=1
     record_finding "$id" "$title" "$sev" "$detail"
     if [[ "${VERBOSE:-0}" -eq 1 ]]; then
@@ -315,7 +319,7 @@ _user_ini_get() {
 
 # _is_admin_user USER — USER may administer this PC (wheel or sudo group).
 _is_admin_user() {
-    id -nG "$1" 2>/dev/null | tr ' ' '\n' | grep -qxE 'wheel|sudo'
+    grep -qxE 'wheel|sudo' < <(id -nG "$1" 2>/dev/null | tr ' ' '\n')
 }
 
 # _mode PATH — octal permission bits of PATH (empty when it does not exist).
@@ -569,7 +573,7 @@ _root_source_encrypted() {
         echo "unknown"
         return 0
     fi
-    if lsblk -s -n -o TYPE -- "$src" 2>/dev/null | grep -qx 'crypt'; then
+    if grep -qx 'crypt' < <(lsblk -s -n -o TYPE -- "$src" 2>/dev/null); then
         echo "yes"
     elif lsblk -s -n -o TYPE -- "$src" >/dev/null 2>&1; then
         echo "no"

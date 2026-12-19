@@ -45,7 +45,7 @@ ui_front_stop
 # (Read from /proc: the CI image has no pgrep.)
 left=0
 for f in /proc/[0-9]*/cmdline; do
-    { tr '\0' ' ' < "$f" | grep -qF "$HERE/ui/e2e-front.py"; } 2>/dev/null && left=$((left + 1))
+    { grep -qF "$HERE/ui/e2e-front.py" < <(tr '\0' ' ' < "$f"); } 2>/dev/null && left=$((left + 1))
 done
 is "after the stop nothing of the front end is left" "$left" 0
 

@@ -355,6 +355,9 @@ certificates, anyone who can reach that port controls this PC as root." \
 the docker.service override) and restart Docker; use 'docker context' over SSH
 for remote access instead."
         finding_change "dockerd listens on TCP port ${api}" "Docker API on the local socket only (manual)"
+        local -a apis=()
+        IFS=, read -ra apis <<< "$api"
+        finding_keep_key "${apis[@]}"
         finding_affects \
             "docker!|Remote Docker contexts and tools that reach Docker over TCP stop working."
     fi
@@ -370,7 +373,7 @@ for remote access instead."
             [[ -n "$name" ]] || continue
             ndocker=$((ndocker + 1))
             if why=$({ _ctr_fixable docker "$name" > /dev/null; } 2>&1); then
-                pub+=("docker ${name}: ${hosts}"); ctr_fix+=("docker|${name}")
+                pub+=("docker ${name}: ${hosts}"); ctr_fix+=("docker|${name}|${hosts}")
             else
                 pub+=("docker ${name}: ${hosts} (manual: ${why:-cannot be recreated by the tool})")
             fi
@@ -381,7 +384,7 @@ for remote access instead."
         while IFS=$'\t' read -r name hosts ports; do
             [[ -n "$name" ]] || continue
             if why=$({ _ctr_fixable podman "$name" > /dev/null; } 2>&1); then
-                pub+=("podman (root) ${name}: ${hosts}"); ctr_fix+=("podman|${name}")
+                pub+=("podman (root) ${name}: ${hosts}"); ctr_fix+=("podman|${name}|${hosts}")
             else
                 pub+=("podman (root) ${name}: ${hosts} (manual: ${why:-cannot be recreated by the tool})")
             fi
@@ -413,6 +416,10 @@ or close the port in the firewall (see the firewall finding)."
         finding_affects \
             "containers!|Other devices can no longer reach these containers. A game server or media server in one stops working for other players and devices." \
             "game_server!|A game server running in one of these containers can no longer be joined from other PCs."
+        local r
+        local -a rkeys=()
+        for r in "${rootless[@]}"; do rkeys+=("$(_ctr_item_key "${r%%: *}" "${r#*: }")"); done
+        finding_keep_key "${rkeys[@]}"
     fi
     if [[ ${#pub[@]} -gt 0 ]]; then
         local daemon_ip="" want_ip=0
@@ -449,6 +456,12 @@ Make that the default for new Docker containers: set \"ip\": \"127.0.0.1\" in /e
         finding_affects \
             "containers!|Other devices can no longer reach these containers. A game server or media server in one stops working for other players and devices." \
             "game_server!|A game server running in one of these containers can no longer be joined from other PCs."
+        local pk
+        local -a pkeys=()
+        # A container with what it publishes: another port counts again.
+        local ph
+        for pk in "${pub[@]}"; do ph="${pk#*: }"; pkeys+=("$(_ctr_item_key "${pk%%: *}" "${ph%% (manual: *}")"); done
+        finding_keep_key "${pkeys[@]}"
     fi
     return 0
 }
@@ -460,12 +473,17 @@ fix_leave_group() {
 }
 
 # _docker_ip_script / _docker_ip_undo — set Docker's default publish
-# address to 127.0.0.1 in daemon.json (and put it back).
+# address to 127.0.0.1 in daemon.json (and put it back). The new file is
+# written beside it and put in its place (_root_replace, see
+# _with_root_file_fn): never written through a link.
 _docker_ip_script() {
     local f=/etc/docker/daemon.json
-    printf '%s\n' "mkdir -p /etc/docker" "$(_backup_cmd "$f")" \
-        "python3 -I -c 'import json, os; p = \"$f\"; d = json.load(open(p)) if os.path.exists(p) and os.path.getsize(p) else {}; d[\"ip\"] = \"127.0.0.1\"; open(p, \"w\").write(json.dumps(d, indent=2) + \"\\n\")'" \
-        "systemctl try-restart docker.service"
+    _with_root_file_fn "$(printf '%s\n' "mkdir -p /etc/docker" "$(_backup_cmd "$f")" \
+        "_root_file_ok ${f} || exit 1" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
+        "{ chmod 644 -- \"\$tmp\" && python3 -I -c 'import json, os, sys; p, t = sys.argv[1], sys.argv[2]; d = json.load(open(p)) if os.path.exists(p) and os.path.getsize(p) else {}; d[\"ip\"] = \"127.0.0.1\"; open(t, \"w\").write(json.dumps(d, indent=2) + \"\\n\")' ${f} \"\$tmp\"; } || { rm -f -- \"\$tmp\"; exit 1; }" \
+        "_root_replace \"\$tmp\" ${f} || exit 1")"
+    printf '\n%s\n' "systemctl try-restart docker.service"
 }
 # The undo only acts (and restarts Docker) when the fix got as far as
 # backing up daemon.json.
@@ -481,6 +499,10 @@ fix_docker_default_ip() {
         "New containers publish on 127.0.0.1 unless you ask for another address (-p 0.0.0.0:PORT:PORT)."
 }
 
+# _ctr_item_key WHO PUBLISHED — a container as an item of its finding:
+# "docker NAME" with what it publishes.
+_ctr_item_key() { printf '%s%s' "$1" "${2:+ (${2})}"; }
+
 # fix_containers_localhost WANT_DOCKER_IP ENGINE|NAME... — recreate the
 # containers the person picks so they publish on 127.0.0.1 only, and
 # optionally make 127.0.0.1 Docker's default.
@@ -494,9 +516,17 @@ fix_docker_default_ip() {
 #   run:     the old container is kept as NAME-before-fix; the undo puts it
 #            back only when that is the original container (same ID).
 fix_containers_localhost() {
-    local want_ip="$1" e engine name plan method f1 f2 f3 f4 f5 f6 f7 f8 f9 f10
+    local want_ip="$1" e engine name plan method f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 hosts
     shift
-    local -a items=() pick=()
+    local -a items=() pick=() quads=() args=()
+    local -A hosts_of=()
+    local i
+    # ENGINE|NAME, or ENGINE|NAME|PUBLISHED (what the item list keys it by).
+    for e in "$@"; do
+        IFS='|' read -r engine name hosts <<< "$e"
+        args+=("${engine}|${name}"); hosts_of["${engine}|${name}"]="$hosts"
+    done
+    set -- "${args[@]}"
     local -A plans=()
     for e in "$@"; do
         IFS='|' read -r engine name <<< "$e"
@@ -510,9 +540,20 @@ fix_containers_localhost() {
     done
     [[ "$want_ip" == 1 ]] && items=("docker-default" "$(ui_item "Make 127.0.0.1 the default for new Docker containers" "daemon.json gets \"ip\": \"127.0.0.1\"" medium "Docker restarts: running containers without a restart policy stop.")" on "${items[@]}")
     [[ ${#items[@]} -gt 0 ]] || return 1
-    mapfile -t pick < <(ui_checklist "Choose the containers to publish on this PC only.
-Each one is created again from the same image and settings, with
-127.0.0.1 in front of its ports. Leave out a container other devices need." "${items[@]}") || return 1
+    # A tick means Expected: the container stays reachable as it is.
+    for (( i = 0; i < ${#items[@]}; i += 3 )); do
+        e="${items[$i]}"
+        case "$e" in
+            docker-default) quads+=("$e" "Docker default address" "${items[$((i + 1))]}" off) ;;
+            docker\|*) quads+=("$e" "$(_ctr_item_key "docker ${e#*|}" "${hosts_of[$e]:-}")" "${items[$((i + 1))]}" off) ;;
+            *) quads+=("$e" "$(_ctr_item_key "podman (root) ${e#*|}" "${hosts_of[$e]:-}")" "${items[$((i + 1))]}" off) ;;
+        esac
+    done
+    UI_CHOOSE_TITLE="Which containers should other devices still reach?" UI_CHOOSE_OK="Publish the others on this PC only" \
+        expected_pick pick "Choose the containers other devices should still reach.
+The others are created again from the same image and settings, with
+127.0.0.1 in front of their ports.
+$(_expected_pick_text "is published on this PC only")" "${quads[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
 
     local pre="" dflt="" edits="" ups="" runs="" u_dflt="" u_files="" u_ups="" u_runs=""
@@ -568,7 +609,7 @@ Each one is created again from the same image and settings, with
             # not already as good as root through the docker group): root
             # starts whatever they say now. Say so before it is applied.
             if [[ "$f1" != root ]] \
-               && ! { [[ "$engine" == docker ]] && id -nG "$f1" 2>/dev/null | tr ' ' '\n' | grep -qx docker; }; then
+               && ! { [[ "$engine" == docker ]] && grep -qx docker < <(id -nG "$f1" 2>/dev/null | tr ' ' '\n'); }; then
                 otherfiles+=("${f8} (files of ${f1} in ${f2})")
             fi
         else
@@ -693,7 +734,7 @@ VPN such as Tailscale (ujust enable-tailscale) is the safer way to do that." \
         finding_affects \
             "sunshine!|Streaming from outside your home stops unless you use a VPN such as Tailscale. Streaming at home is not affected."
     fi
-    if ! _user_cat "$u" "$state" | grep -q '"username"'; then
+    if ! grep -q '"username"' < <(_user_cat "$u" "$state"); then
         finding medium "Sunshine has no admin login yet" \
 "Sunshine is running, but no admin user is set. Whoever opens its admin page
 first creates the login and can then pair devices and run commands." \

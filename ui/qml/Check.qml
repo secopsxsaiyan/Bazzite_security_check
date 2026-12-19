@@ -1,9 +1,12 @@
 // Security Check - one check, a page of the main window: what the check saw
 // and each finding as a card, with what the fix changes, what it affects on
-// Bazzite, its side effects and the manual steps. Every finding that can be
-// fixed has its own tick box, plus Select all.
-// finished({action: "fix", ids: [...]}) or {action: "back"} answers; the
-// root side keeps only ids it offered.
+// Bazzite, its side effects and the manual steps. Every problem that counts
+// (or was marked Expected) has a Fix | Expected | Ignore pill (ChoicePill);
+// one Apply saves the Expected marks and then offers the fixes. The same
+// page lists every problem of the check-up as "Review problems" (d.review;
+// each card then names its check).
+// finished({action: "apply", choices: {id: "fix"|"expected"|"ignore"|"none"}})
+// or {action: "back"} answers; the root side keeps only ids it offered.
 import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
@@ -20,39 +23,52 @@ Item {
 
     readonly property var d: input || ({})
     readonly property var findings: d.findings || []
+    // The problems with a Fix | Expected | Ignore pill.
+    readonly property var pills: findings.filter(function (f) { return f.pill === true })
     readonly property var fixable: findings.filter(function (f) { return f.fixable === true })
-    property var picked: ({})
-    readonly property int count: fixable.filter(function (f) { return picked[f.id] === true }).length
+    property var choices: ({})
+    // Problems marked Expected earlier whose "✓ Expected" was pressed.
+    property var openedIds: ({})
+    function count(what) { return pills.filter(function (f) { return choices[f.id] === what }).length }
+    readonly property int nFix: count("fix")
+    readonly property int nExpected: count("expected")
 
     Component.onCompleted: {
-        var p = {}
-        fixable.forEach(function (f) { p[f.id] = f.on === true })
-        picked = p
+        var c = {}
+        pills.forEach(function (f) {
+            var v = f.choice || "ignore"
+            if (v === "fix" && f.fixable !== true) v = "ignore"
+            c[f.id] = v
+        })
+        choices = c
     }
-    function toggle(id, v) { var p = Object.assign({}, picked); p[id] = v; picked = p }
-    function setAll(v) { var p = {}; fixable.forEach(function (f) { p[f.id] = v }); picked = p }
-    function fix() {
-        finished({ "action": "fix", "ids": fixable.filter(function (f) { return picked[f.id] === true }).map(function (f) { return f.id }) })
+    function choose(id, v) { var c = Object.assign({}, choices); c[id] = v; choices = c }
+    function openExpected(id) {
+        var o = Object.assign({}, openedIds); o[id] = true; openedIds = o
+        choose(id, "none")
+    }
+    function apply() {
+        var c = {}
+        pills.forEach(function (f) { c[f.id] = choices[f.id] || "ignore" })
+        finished({ "action": "apply", "choices": c })
     }
     function back() { finished({ "action": "back" }) }
-    // Enter is the main button: "Fix selected", which does nothing while
-    // nothing is ticked, or "Back" when nothing here can be fixed.
-    function primary() { if (fixable.length === 0) back(); else if (count > 0) fix() }
+    // Enter is the main button: Apply, or Back when nothing here can be chosen.
+    function primary() { if (pills.length === 0) back(); else apply() }
     // Esc goes back to the list of checks, it does not end the run.
     function dismiss() { back() }
-    // The main button, or while it cannot be used the first tick box (Space
-    // ticks it): not Back, where Enter would leave the page.
-    function initialFocus() {
-        if (mainButton.enabled) return mainButton
-        if (selectAll.visible) return selectAll
-        for (var n = 0; n < cards.count; n++)
-            if (cards.itemAt(n).canFix) return cards.itemAt(n).tickBox
-        return null
-    }
+    function initialFocus() { return mainButton }
 
     // Scroll so that an item that got keyboard focus is in view.
     function reveal(item) { Util.reveal(flick, item, Kirigami.Units.gridUnit) }
     readonly property Item scrollArea: flick
+    Connections {
+        target: page.Window.window
+        function onActiveFocusItemChanged() {
+            var f = page.Window.activeFocusItem
+            if (f && f.visualFocus === true && Util.within(f, flick.contentItem)) page.reveal(f)
+        }
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -116,18 +132,11 @@ Item {
                             opacity: Util.dimText
                             text: qsTr("Nothing to report.")
                         }
-                        QQC2.CheckBox {
-                            id: selectAll
-                            visible: page.fixable.length > 1
-                            text: qsTr("Select all %1 that can be fixed here").arg(page.fixable.length)
-                            // Some but not all ticked shows as a partial tick.
-                            checkState: page.count === 0 ? Qt.Unchecked : page.count === page.fixable.length ? Qt.Checked : Qt.PartiallyChecked
-                            nextCheckState: function () { return page.count === page.fixable.length ? Qt.Unchecked : Qt.Checked }
-                            // All of them, unless all are ticked already.
-                            onClicked: page.setAll(page.count !== page.fixable.length)
-                            onActiveFocusChanged: if (activeFocus && visualFocus) page.reveal(this)
-                            // The style shows no keyboard focus on a tick box.
-                            FocusRing { target: selectAll }
+                        QQC2.Label {
+                            Layout.fillWidth: true; wrapMode: Text.Wrap
+                            visible: page.pills.length > 0
+                            opacity: Util.dimText
+                            text: qsTr("For each problem choose Fix, Expected (this is how you want it: it no longer counts) or Ignore (for now). Nothing changes until you press Apply.")
                         }
                     }
 
@@ -137,10 +146,11 @@ Item {
                         delegate: Rectangle {
                             id: card
                             required property var modelData
-                            property alias tickBox: tick
+                            property alias choicePill: choicePill
                             readonly property var f: modelData
                             readonly property bool canFix: f.fixable === true
-                            readonly property bool on: canFix && page.picked[f.id] === true
+                            readonly property string choice: page.choices[f.id] || ""
+                            readonly property bool on: f.pill === true && choice === "fix"
                             readonly property color tint: Util.sevColor(Kirigami.Theme, f.sev)
                             property bool manualOpen: false
                             Layout.fillWidth: true
@@ -155,13 +165,9 @@ Item {
                             border.width: 1
                             border.color: on ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.highlightColor, 0.55)
                                              : Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.2)
-                            Accessible.role: Accessible.Grouping
-                            Accessible.name: Util.fill(qsTr("%1: %2"), [Util.sevName(f.sev), f.title || ""])
-
-                            // The tick box has no label of its own and the
-                            // style shows no keyboard focus on it: the ring
-                            // goes around the card it ticks.
-                            FocusRing { target: tick; cornerRadius: card.radius }
+                            // The card is not named itself: its title is its
+                            // one heading (below), said once and found with
+                            // heading navigation.
 
                             Rectangle {
                                 id: strip
@@ -180,41 +186,79 @@ Item {
                                 anchors.topMargin: Kirigami.Units.largeSpacing
                                 spacing: Kirigami.Units.largeSpacing
 
-                                // ---- tick box, title, severity ------------
+                                // ---- title, severity ----------------------
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: Kirigami.Units.smallSpacing
-                                    QQC2.CheckBox {
-                                        id: tick
-                                        visible: card.canFix
-                                        Layout.alignment: Qt.AlignTop
-                                        checked: card.on
-                                        onToggled: page.toggle(card.f.id, checked)
-                                        onActiveFocusChanged: if (activeFocus && visualFocus) page.reveal(card)
-                                        Accessible.name: qsTr("Fix: %1").arg(card.f.title || "")
-                                        QQC2.ToolTip.text: qsTr("Fix this one")
-                                        QQC2.ToolTip.visible: hovered
-                                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                                    }
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         spacing: 0
                                         QQC2.Label {
                                             Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
                                             font.weight: Font.DemiBold; text: card.f.title || ""
+                                            // The card's one heading: the title as it is shown
+                                            // (plain text, so spoken as it is, "<" and "&" too).
                                             Accessible.role: Accessible.Heading
-                                            // The title works as the tick box's label.
-                                            TapHandler { enabled: card.canFix; onTapped: page.toggle(card.f.id, !card.on) }
+                                            Accessible.name: text
                                         }
                                         QQC2.Label {
                                             Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
                                             visible: text !== ""
-                                            opacity: Util.dimLabel; text: card.f.status || ""
+                                            opacity: Util.dimLabel
+                                            text: [card.f.check || "", card.f.status || ""].filter(function (s) { return s !== "" }).join(" · ")
                                         }
                                     }
                                     StatusChip {
                                         Layout.alignment: Qt.AlignTop
                                         sev: card.f.sev || "info"
+                                    }
+                                }
+
+                                // ---- what changed since it was marked Expected
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    visible: !!card.f.changed
+                                    spacing: Kirigami.Units.smallSpacing
+                                    Kirigami.Icon {
+                                        Layout.alignment: Qt.AlignTop
+                                        source: "data-warning"
+                                        implicitWidth: Kirigami.Units.iconSizes.small; implicitHeight: implicitWidth
+                                        Accessible.ignored: true
+                                    }
+                                    QQC2.Label {
+                                        Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                                        text: card.f.changed || ""
+                                        color: Util.ink(Kirigami.Theme, Kirigami.Theme.neutralTextColor)
+                                    }
+                                }
+
+                                // ---- Fix | Expected | Ignore ---------------
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    visible: card.f.pill === true
+                                    spacing: Kirigami.Units.largeSpacing
+                                    ChoicePill {
+                                        id: choicePill
+                                        Layout.alignment: Qt.AlignTop
+                                        title: card.f.title || ""
+                                        choice: card.choice
+                                        canFix: card.canFix
+                                        collapsed: card.f.expected === true && page.openedIds[card.f.id] !== true
+                                        onChosen: function (c) { page.choose(card.f.id, c) }
+                                        onOpened: {
+                                            page.openExpected(card.f.id)
+                                            Qt.callLater(choicePill.focusFirst)
+                                        }
+                                    }
+                                    QQC2.Label {
+                                        Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                                        Layout.alignment: Qt.AlignVCenter
+                                        opacity: Util.dimText
+                                        visible: !choicePill.collapsed
+                                        text: card.choice === "fix" ? qsTr("Its fix is shown with its commands before it runs.")
+                                            : card.choice === "expected" ? qsTr("Saved as Expected: it no longer counts, unless it gets worse.")
+                                            : card.choice === "ignore" ? qsTr("Nothing now; it counts and comes back at the next check-up.")
+                                            : qsTr("Not chosen: Apply removes its Expected mark, and it counts again.")
                                     }
                                 }
 
@@ -267,16 +311,15 @@ Item {
         }
 
         FooterBar {
-            hint: page.fixable.length > 0
-                ? qsTr("Each selected fix is shown again with its exact commands, and runs only when you press Apply.")
+            hint: page.pills.length > 0
+                ? qsTr("%1 to fix, %2 Expected. Each fix is shown again with its exact commands, and runs only when you press Apply there.").arg(page.nFix).arg(page.nExpected)
                 : ""
-            // Back is the main button only when nothing can be fixed here.
-            QQC2.Button { visible: page.fixable.length > 0; text: qsTr("Back"); icon.name: "go-previous"; onClicked: page.back() }
+            // Back is the main button only when nothing can be chosen here.
+            QQC2.Button { visible: page.pills.length > 0; text: qsTr("Back"); icon.name: "go-previous"; onClicked: page.back() }
             PrimaryButton {
                 id: mainButton
-                text: page.fixable.length > 0 ? qsTr("Fix selected (%1)").arg(page.count) : qsTr("Back")
-                icon.name: page.fixable.length > 0 ? "tools-wizard" : "go-previous"
-                enabled: page.fixable.length === 0 || page.count > 0
+                text: page.pills.length > 0 ? qsTr("Apply") : qsTr("Back")
+                icon.name: page.pills.length > 0 ? "dialog-ok-apply" : "go-previous"
                 onClicked: page.primary()
             }
         }

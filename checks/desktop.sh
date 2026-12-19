@@ -131,9 +131,9 @@ check_secrets() {
                 local key_root=0
                 [[ "$(stat -c %u -- "$f" 2>/dev/null)" == 0 ]] && key_root=1
                 if [[ $key_root -eq 1 ]]; then
-                    _root_cat "$f" | head -c 4096 | grep -qE "$_PRIVKEY_RE" || continue
+                    grep -qE "$_PRIVKEY_RE" < <(_root_cat "$f" | head -c 4096) || continue
                 else
-                    _as_user "$u" timeout 5 head -c 4096 -- "$f" 2>/dev/null < /dev/null | grep -qE "$_PRIVKEY_RE" || continue
+                    grep -qE "$_PRIVKEY_RE" < <(_as_user "$u" timeout 5 head -c 4096 -- "$f" 2>/dev/null < /dev/null) || continue
                 fi
                 if _other_readable "$f"; then
                     perm_items+=("${u}|$(_mode "$f")|${f}")
@@ -194,6 +194,9 @@ $([[ $home_open -eq 1 ]] && echo "${u}'s home folder lets other accounts in, so 
 "chmod 600 FILE   (for each file above, as ${u})" \
                 fix_chmod_files "${perm_items[@]}"
             finding_change "${n} file(s) readable by other accounts (mode $(_join ', ' "${!modes[@]}"))" "mode 600: only ${u} can read them"
+            local -a pkeys=()
+            for item in "${perm_items[@]}"; do pkeys+=("${item##*|}"); done
+            finding_keep_key "${pkeys[@]}"
             unset modes
         fi
         perm_items=(); perm_lines=()
@@ -207,6 +210,7 @@ drive - can use the key (GitHub pushes, servers, ...)." \
 "ssh-keygen -p -f KEY   (adds a passphrase; KDE Wallet can remember it via ksshaskpass,
 so you only type it once per login)"
         finding_change "${#nopass[@]} key(s) without a passphrase" "passphrase set (ssh-keygen -p - manual)"
+        finding_keep_key "${nopass[@]}"
         finding_affects \
             "dev_tools|git, backup scripts and other tools using these keys ask for the passphrase (an SSH agent or KDE Wallet can remember it)."
     fi
@@ -227,7 +231,16 @@ others: keep them, but rotate the tokens if you ever suspect malware"
 # path swapped for a symlink cannot reach anyone else's files).
 fix_chmod_files() {
     local e u m p script="" undo=""
+    local -a list=() pick=()
     for e in "$@"; do
+        IFS='|' read -r u m p <<< "$e"
+        list+=("$e" "$p" "$(ui_item "$p" "mode ${m}, owner ${u}" low "Other accounts can no longer read it.")" off)
+    done
+    UI_CHOOSE_TITLE="Which files may other accounts still read?" UI_CHOOSE_OK="Make the others private" \
+        expected_pick pick "Which files may other accounts still read?
+$(_expected_pick_text "gets mode 600 (only its owner can read it)")" "${list[@]}" || return 1
+    [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
+    for e in "${pick[@]}"; do
         IFS='|' read -r u m p <<< "$e"
         script+="[ -L $(_q "$p") ] || runuser -u $(_q "$u") -- chmod 600 -- $(_q "$p")"$'\n'
         undo+="[ -L $(_q "$p") ] || runuser -u $(_q "$u") -- chmod $(_q "$m") -- $(_q "$p")"$'\n'

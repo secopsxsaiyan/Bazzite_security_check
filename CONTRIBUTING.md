@@ -23,6 +23,10 @@ This project is focused on Bazzite desktop and related Fedora Atomic images. Con
    - `make test-ui` if you changed the GUI (see below).
 4. If you add or change reporting output, check that it remains readable and safe to share.
 
+## Linting
+
+CI runs ShellCheck 0.12.0 (pinned in `.github/workflows/ci.yml`); use that version locally so its findings match. The tool runs with `set -o pipefail`, so do not pipe a command into `grep -q`: `grep -q` stops at the first match, the command can then be ended by SIGPIPE, and the pipeline fails at random. Write `grep -q PATTERN < <(cmd)` instead (or `grep -q PATTERN <<< "$var"` when the text is already in a variable). The smoke test fails on a `| grep -q` in `lib/`, `checks/` or `bazzite-sec-audit.sh`.
+
 ## Tests
 
 New functionality comes with tests. A change that adds a check, a fix, an option or a window, or that changes what one of them does, adds or updates tests in `tests/smoke.sh` (and, for the GUI, `tests/ui-offscreen.py`) in the same pull request. A bug fix adds a test that fails without the fix. Pull requests without them are not merged, unless the change cannot be tested there (documentation, CI configuration), and then the pull request says so.

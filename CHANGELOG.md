@@ -6,22 +6,89 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-17
+
 ### Added
 
+- Fix, Expected or Ignore for every problem. In the window, *Review problems*
+  (the dashboard's main button, which counts them; also there when no problem
+  has an automatic fix) and each check's page show three choices per problem
+  (a greyed-out Fix says why when pointed at). **Expected**
+  means "this is how I want it": the problem no longer lowers the score and is
+  not offered as a fix, but it stays in the results, marked Expected. It counts
+  again when it gets worse (more severe, or a new port or item), and then says
+  what changed. **Ignore** leaves it for this check-up. One Apply saves the
+  Expected marks and then shows the chosen fixes. Any problem can be marked
+  Expected, not only one whose fix would stop a feature you use.
+- Settings lists every Expected problem, also ones this check-up did not find,
+  each with a Remove button.
+- Reports have an "Expected (not counted)" section.
+- An open port shows the program behind it: name, process ID, and its
+  service, Flatpak app or container when that can be told.
+- A port inside a range the firewall zone opens (Fedora's 1025-65535) can now
+  be blocked: with a firewall rule for that port alone, now and after a
+  restart. Undo removes the rule. Before, such a port had manual steps only.
+  Addresses your own accept rules let in keep access: each such rule (also
+  one for every port, or one at priority -1) is added again for that port
+  before the reject, and undo removes those too. When a rule with a negative
+  priority lets the port in from everyone, from one address family (IPv4 or
+  IPv6, also written as a `0.0.0.0/0` or `::/0` source or a netmask written
+  out, `0.0.0.0/0.0.0.0`), from a network wider than an IPv4 /24
+  or an IPv6 /64 (`0.0.0.0/1`, `10.0.0.0/8`, `1.0.0.0/8`; none is copied as a
+  limited source either),
+  from every address but some (`source NOT ...`) or for a destination
+  only, a reject would change nothing for most devices, so the port has
+  manual steps. An accept with a limit is copied with that limit, so those
+  addresses keep access at the rate the rule sets (the reject now refuses
+  the rest). An accept that cannot be copied as it is (a limit that cannot
+  be read, a source or destination with other characters) leaves the port
+  to manual steps; the fix checks this again when it runs and says which
+  ports it left. A firewall zone whose name has characters other than
+  letters, digits, `_` and `-` is left to manual steps by the port fixes and
+  the zone fix, and named in the problem.
+- A firewall zone whose own target is "default" but that has a rich rule
+  accepting everyone (no source, one address family, or a wide network) on
+  every port, on a whole protocol, or on a wide range of ports (1025-65535)
+  is reported as a wide zone too.
+- The firewall zone fix copies the old zone's reject and drop rules to the
+  new zone, so addresses you blocked stay blocked (undo takes them away with
+  the rest). A zone with such a rule that cannot be copied safely (a log
+  prefix with a space, for example) is left as it is, with manual steps,
+  and named in the problem and in the fix.
+- What a fix leaves to do by hand is kept with its problem in the report
+  also when the fix failed or was skipped.
+- In the window, a problem's title and other text from the PC is spoken
+  exactly as it is shown, and each problem's title is a heading.
 - A "media server" use (`--use media`, and "Media server" in the wizard) for
   a PC that serves films and music to other devices. It is pre-selected when
   Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a system or user
-  service, when the Jellyfin or Emby Flatpak is installed, or when a Docker
-  or Podman container is made from their image (the image's own name, so
-  `jellyfin-web` does not count). With it, each server's own ports are
-  expected (only the server's process, not players such as Plexamp or
-  Kodi, and not other ports it opens), the firewall zone fix lists each
-  server found (firewalld's `jellyfin`, `plex` or `minidlna` service when
-  there is one, else the ports) and ticks it, and fixes that would close
-  their ports (1900/udp for DLNA included) start unticked. Without it, a
-  reachable media server is still reported, now named as one, with how to
-  mark it as expected. A container port published on a found server's
-  ports is named too. When a media server listens, a note says to keep it
+  service, when the Jellyfin or Emby Flatpak is installed, or when a running
+  Docker or Podman container with an ID the engine gave is made from their
+  image (a stopped container serves nothing and does not count; the image's own name, so
+  `jellyfin-web` does not count; image names are cut to plain characters
+  and 120 of them before they are shown). With it, each server's own ports
+  are expected (only a server found here, run by its own service, Flatpak
+  or container: a system service only in `system.slice`, a user service only
+  in the desktop user's `app.slice`, a Flatpak or a rootless container
+  of the desktop user, not of another account, and a container (a Docker or
+  Podman scope, or a Podman Quadlet's `--cgroups=split`) only when its ID is
+  that of a container found (a container without an ID is not found, and
+  none of its ports is opened); a program's name alone does
+  not count; not players such as
+  Plexamp or Kodi, and not other ports it opens), the firewall zone fix
+  lists each server found with the ports it opens (its own ports, not
+  firewalld's `plex` or `jellyfin` services, which open others too) and
+  ticks it, and fixes that would close the ports of a server found here
+  (1900/udp for DLNA included) start unticked. Port 8200 is named MiniDLNA
+  only when MiniDLNA is found (Vault and Duplicati use it too). Without the
+  use, a reachable media server is still reported, now named as one, with
+  how to mark it as expected. A container port published on the ports of a
+  server found in a container is named too, when its forwarder belongs to
+  that container (by the container ID in its or its parent's control group)
+  or, without an ID there, when only one media container found here uses
+  that port. Saved answers from an earlier
+  version do not turn the use on: the wizard offers it ticked, and the
+  check-up notes how to turn it on. When a media server listens, a note says to keep it
   updated, use passwords, leave remote access (Plex Remote Access, router
   port forwarding, UPnP) off unless it is needed, and names a server that
   runs as root.
@@ -32,17 +99,28 @@ All notable changes to this project are listed here. The format follows
   copy of the release key and the archive's checksum, unpacks only the
   tool's own folder into `~/bazzite-sec-audit` (never a `..` or a link),
   replaces only a copy it placed (a git clone there is moved aside), and
-  refuses to run as root. The old copy is renamed aside on the same file
+  refuses to run as root. A "latest" release older than the copy already in
+  `~/bazzite-sec-audit` or the app installed with `--install` is refused
+  (`--version X` installs it anyway). The old copy is renamed aside on the same file
   system and deleted only once the new one is in place; if that fails, it
-  is put back.
+  is put back. `--help` works also when the script is piped into bash.
+  The README leads with it pinned to a release's tag
+  (`…/v1.7.0/get.sh | bash -s -- --version 1.7.0`), the form to prefer: that
+  `get.sh` does not change with the `main` branch; the form that follows
+  `main` comes after.
   `make lint` and the smoke test check that its key equals `release-signers`.
 - ClamUI setup in the deep check. With the ClamUI Flatpak installed, the
   ClamAV packages are layered with `clamd` in one rpm-ostree step; after the
   restart a fix sets up `clamd@scan.service` for ClamUI (turns on only the
   first of the two `#LocalSocket` lines in `/etc/clamd.d/scan.conf`, adds
-  `NotifyClamd` to `/etc/freshclam.conf`, starts clamd only once the virus
-  definitions are there; until then the finding has manual steps only), and
-  another adds the desktop user to `virusgroup` when clamd's socket cannot
+  `NotifyClamd` to `/etc/freshclam.conf`, turns on and starts clamd only
+  once the virus definitions are there; until then the finding has manual
+  steps only). clamd counts as set up only when `clamd@scan.service` is
+  enabled (`systemctl is-enabled`): one that only runs now is offered the
+  fix to turn it on. The fix's undo is line by line: it puts the `#` back
+  in front of that one `LocalSocket` line and takes out only the
+  `NotifyClamd` lines it added, so later changes to those files (by ClamUI
+  or by hand) stay. Another fix adds the desktop user to `virusgroup` when clamd's socket cannot
   be reached (an account in that group already that still cannot reach it
   is reported, without a fix; undo takes the account out of the group only
   when the fix added it). On-access scanning, and why SELinux's
@@ -56,16 +134,37 @@ All notable changes to this project are listed here. The format follows
   ClamUI's pinned signing key, with no expired or revoked signature or key
   (`037273A518BE90BA6EA27B3CDEF2A3E473DE1E26`, shipped in
   `lib/keys/clamui-signing-key.asc`) and the RPM matches the release's
-  SHA256SUMS. A helper older than ClamUI is offered an update only when it
+  SHA256SUMS. Before anything is downloaded, the shipped key file's
+  fingerprint must be the pinned one and the key must not have expired or
+  been revoked; the fix says so plainly when it has, and the check then does
+  not offer it. A helper older than ClamUI is offered an update only when it
   was layered from a file, as the fix does; any other is only named in a
-  note (never a downgrade).
+  note (never a downgrade). The fix keeps a copy of the RPM it layers
+  (root's only, in `/var/lib/bazzite-sec-audit/clamui-helper`): the undo of
+  a later update layers that copy again; without one it only takes the new
+  helper out, and the fix says so. When the copy cannot be kept, nothing is
+  layered. Its SHA-256 is kept beside it, and the undo layers the copy only
+  while it still has that checksum. The copies that stay are the one just
+  layered, the one its undo puts back, and any an undo step not run yet
+  still names; the others are deleted.
 - Settings → Virus scanning → "Extra virus signatures (third-party, free,
   opt-in)", off by default (also in the kdialog and terminal settings). When
   on, the deep check offers to add Sanesecurity's and InterServer's free
   lists to `/etc/freshclam.conf` as one marked block; when off again, to take
   that block out and delete its files. They are opt-in because they have no
   formal licence (Sanesecurity: donation-ware; InterServer: none published)
-  and give more false alarms. Lists that need a key are never added.
+  and give more false alarms. Sanesecurity's come from its mirror
+  `mirror.seichter.de`. The lists are not signature-verified: freshclam
+  does not check where they come from, so the mirror and
+  `sigs.interserver.net` are trusted as they are; Settings, the README and
+  the fix say so. No ignore list is added: Sanesecurity's
+  `sigwhitelist.ign2` can switch detections off, so a block that still has
+  it counts as changed, and its fix takes it out and deletes its file (undo
+  lists it again but cannot bring the file back: the fix says that its
+  detections stay on until freshclam's next update downloads it). A block that differs from what this version writes
+  (edited by hand, or by an older version) is reported, and the fix writes
+  only the block again. When the lists are taken out, a running clamd
+  reloads so it drops them. Lists that need a key are never added.
 - The deep check notes signature lists that need your own key, told apart
   by host in `/etc/freshclam.conf`: with neither URLhaus nor SecuriteInfo
   there and "Extra virus signatures" on in Settings, an info finding with
@@ -78,17 +177,113 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- CI uploads its SARIF results with `github/codeql-action/upload-sarif`
+  4.39.7 (pinned by commit).
 - CI and the release workflow lint with ShellCheck 0.12.0, downloaded at a
   pinned SHA-256, instead of Ubuntu's 0.9.0. The newer version found five
   `grep -q` calls at the end of a pipe in the smoke test, which can fail at
   random under `pipefail` (the cause of an occasional
   `front-end-uninstall-status-wired` failure), and four unquoted associative
   array keys. They are fixed.
+- "Kept on purpose" is now "Expected". The marks are stored in
+  `/var/lib/bazzite-sec-audit/expected`; the old `kept` file is read and
+  replaced by it the first time the marks are saved, so nothing is lost.
+- Fixes that work on a list of items (open and unused firewall ports, the
+  firewall zone, Flatpak permissions, layered packages, kernel arguments,
+  kernel settings, containers, readable key files, SUID files, world-writable
+  files) now ask what is Expected: a ticked item stays as it is and is
+  remembered, everything else is fixed. What this PC uses starts ticked, but
+  a SUID file never does: outside the system image a backdoor that root's
+  account planted looks the same as a real helper, so only you mark one
+  Expected, and the list says that its button takes the bit from every file
+  left unticked. The list of every such problem, and why a few lists stay as they were, is in
+  `docs/expected.md`.
+- Unmarking a problem takes effect at once (before: from the next check-up).
+- A problem about several things (sudo rules, polkit rules, infected files,
+  suspicious autostart entries and their content, SSH keys without a
+  passphrase, removed base packages, firewall zones, firmware updates, missing
+  anti-cheat settings, home folder modes, ...) is Expected only for the things
+  it had when it was marked:
+  a new one counts again. Such a problem marked Expected with an earlier
+  version, which did not list its things, counts again with a note (which
+  ones were meant is not known): to tick the ones that are expected when its
+  fix lists them, else to mark it again if it is still expected. Numbers in names stay part of a problem
+  ('player1' is not 'player2'). Ports are Expected with the program on them,
+  containers with what they publish, SUID files as the file they were. Ports
+  you kept on purpose with an earlier version stay Expected for the program
+  that uses them at the first check-up. In the file, "%", commas, brackets
+  and control characters of an item are written as `%XX`, byte by byte and
+  the same in every language setting (accented letters stay as they are), so
+  two items never share a key; items saved the earlier way carry over check
+  by check: a check's entries are read as written once a check-up where it
+  ran has carried over or found again every item of it (an entry of a check
+  that did not run keeps its items the earlier way until that check runs).
+  A port kept with an earlier version, now used by two programs, is carried
+  over to neither, and the problem counts. Infected files that ClamAV
+  counted but did not list cannot be marked Expected: nothing tells them
+  from files found later, and the problem says so.
+- Firewall rules are read in the order firewalld applies them (rules with a
+  negative priority first, then reject rules, then what the zone allows, then
+  the rest): a port blocked by a reject rule is closed, one that a rule lets
+  in only from some addresses says so (a `0.0.0.0/0` or `::/0` source is a
+  whole address family, not "some addresses"), and a rule with a log, a limit or a
+  positive priority no longer counts as blocking. An inverted source is
+  read as firewalld writes it (`source NOT address=...`), and a log prefix
+  or a `source-port` or `forward-port` rule no longer looks like a rule for
+  the port.
+- Zones bound to addresses ("sources", such as Fedora Server's for
+  10.0.0.0/8) are taken into account: a port says who can reach it ("from
+  10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer')", "only from
+  10.10.69.141", "from addresses outside … only through a router"). A port
+  that no device on this PC's own network can reach freely is a low problem,
+  and so is a wide zone that only addresses behind a router get. The port
+  fix closes a port in each zone that lets everyone in, and the firewall
+  problem names the zone bound to addresses. A wide zone bound to addresses
+  (one that accepts everything, as `trusted`, or opens 1025-65535) is a
+  problem of its own, as severe as on a connection, named with its
+  addresses; the zone fix moves those addresses to the new zone (undo moves
+  them back), except for the zone `trusted`, an ipset or a MAC address,
+  which it names with the commands to move them by hand (the manual steps
+  say the same). Addresses bound only until the next reload are moved for
+  this session only, and undo takes them off the new zone and binds them
+  back the same way. When the only
+  wide zones are ones the fix leaves, it is not offered. A wide zone bound
+  only to single devices (an address, `/32` or `/128`, an ipset or a MAC
+  address; a netmask written out, as `/255.255.255.255`, is read as its
+  prefix) is an allowance made on purpose:
+  a low problem of its own, with manual steps only, unless a connection or
+  the default zone has that zone too (then the wide problem names those
+  addresses, once). A zone bound to a network, even a /24 (on a home LAN
+  every device, this PC's own network included), is the wide problem, with
+  the fix. Only a valid IPv4 or IPv6 address or network is moved;
+  a MAC address, which firewalld lists bare, is left and named. A zone named
+  `bazzite-desktop` from an earlier run is rebuilt by the fix, and undo puts
+  its file back as it was saved instead of deleting it (addresses bound to
+  it for this session only are bound to it again after the reload, by the
+  fix and by the undo, and the fix says so). Fixes run as root refuse to
+  back up, and their undo to write back, a file that is a symbolic link or
+  sits in a folder another account can change (one not owned by root, or
+  writable by its group or others, or a link); the undo replaces the file
+  instead of writing through it. A refused write-back no longer stops the
+  rest of the undo (a reload, addresses bound again): the undo goes on and
+  then reports that it failed.
+- A port that the firewall lets in only from a few addresses you named
+  (an accept rule for one address or a small network) is a note, not a
+  problem.
+- The port fix's list has one row per port, closed in every zone that lets
+  it in. After the fix, ports left as Expected count as fixed, and the
+  summary says which ports were blocked and which are Expected.
+- Remote desktop (KDE's, GNOME's, xrdp, RustDesk, AnyDesk) is a feature:
+  while it runs or is set to start, its port starts ticked as Expected, and
+  blocking it is marked high risk.
+- Ticks in an item list are saved only when the fix is applied (or when
+  everything is ticked).
+- Without the window, the dashboard's *Expected problems…* marks and unmarks
+  whole problems; the report page is unchanged.
 - The front end's helper script `ui/qml/util.js` is now the ECMAScript module
   `ui/qml/util.mjs`. Its `.pragma library` line is QML-only syntax, so
   CodeQL's JavaScript analysis failed on it and the file was never scanned.
   QML shares a module between its importers just as it shared the library.
-
 - Anti-cheat readiness (`check_anticheat_ready`) now checks and sets all four
   required Easy Anti-Cheat Linux v2 kernel arguments (`lockdown=integrity`,
   `iommu.passthrough=0`, `intel_iommu=on`, and
@@ -108,6 +303,129 @@ All notable changes to this project are listed here. The format follows
   owners are never told to enable Secure Boot); staged lockdown with Secure
   Boot off, unreadable `/proc/cmdline` or `rpm-ostree kargs`, and runtime
   mismatches withhold automatic fixes/reboots and avoid redundant no-op edits.
+
+### Fixed
+
+- An Expected (kept) problem was reported as "resolved" in every later
+  check-up.
+- A last line without a line break in the kept file was lost, a kept file that
+  was not root's was still read, and saving into a folder named `kept`
+  reported success.
+- Two programs listening on the same port were reported as one.
+- A firewall zone that could not be read was taken as one that opens
+  nothing, and kept that way for the rest of the check even once it could be
+  read. Now the firewall check says the zone could not be read and leaves it
+  out, and a listening port behind it counts as reachable.
+- A port outside 1-65535 (99999/tcp) or a range written high to low was
+  accepted as a port a zone may open.
+- The port fix could report a port as blocked while an entry it left to
+  manual steps still opened it; entries left are now checked against the
+  others again. It also leaves a port to manual steps when the saved
+  firewall settings would open it again at the next reload, counts a port as
+  "already closed" only when the saved settings keep it closed without every
+  entry the fix removes in that zone, and says when they let it in from
+  some addresses. Its note gives the reason for each port it left, instead
+  of always saying the rules changed since the check.
+- A media server whose container publishes only a wide range of ports was
+  left out of the zone fix's list without a word; the fix now says which
+  range it does not open.
+- The Markdown report escapes a finding's check and state line.
+- The window's screen-reader text for rich dialogs (`plain()` in
+  `ui/qml/util.mjs`) removes tags until none is left and decodes entities,
+  also decimal and hex ones (`&#60;`, `&#x3c;`), in one pass, so `&amp;lt;`
+  stays `&lt;` and `&amp;#60;` stays `&#60;`. CodeQL now scans the QML helpers as
+  JavaScript, and this was its finding.
+- Checks that piped a command into `grep -q` could fail at random and report,
+  for example, "No firewall"; they now read the command's output whole.
+- The deep check takes `DatabaseDirectory` from `/etc/freshclam.conf` only
+  when it is a real folder (not a link, no `..` in its path) owned by root or
+  `clamupdate`, that group and others cannot write, below folders that root
+  alone owns and can change (a shared folder such as `/tmp`, sticky or not,
+  does not count); otherwise ClamAV's default `/var/lib/clamav` is used, since
+  fixes delete files there as root. The extra-signature fixes check that
+  folder again right before they delete anything; when that check fails they
+  delete nothing and, instead of reporting the files deleted, say once the fix
+  is done that they were not deleted and must be deleted by hand. The rest of
+  the change stays made (the fix no longer ends with a failure, which offered
+  to roll it back and so turned the lists on again).
+- Backups and restores of root's files check every folder up to `/`, not only
+  the file's own: a folder of root's below one that others may write is
+  refused.
+- The ClamAV fixes and their undo steps (clamd's `scan.conf`, `NotifyClamd`,
+  the extra signatures, a failing extra source), the sudo rule fix, the LLMNR
+  fix, the SSH server fix, the automatic login fixes, the SELinux fixes, the
+  kernel settings fix, the repository setting fix and Docker's default address
+  fix (`daemon.json`) no longer write a configuration file in place:
+  they refuse a link in its place or a folder above it that another account
+  can change, checked again right before the write (and when the undo runs),
+  and replace the file (keeping its owner, mode and label).
+- An undo step of the ClamAV fixes that finds a file it may not change (a link
+  put there since) says so and fails, but still does the rest: the other
+  file, and restarting the services.
+- An undo that cannot delete a file of root's that the fix created fails.
+- Settings, the saved answers (`profile.conf`) and the last run's score are
+  saved through a new temporary file of their own, then moved into place.
+- clamd's fix counts the virus definitions only when they are regular files,
+  not links.
+- The manual steps for ClamUI's helper are as strict as the fix: HTTPS only,
+  exactly one helper file in the release, the key is ClamUI's (its
+  fingerprint, and no other key), a good signature by it, its line in the
+  release's `SHA256SUMS`, and the package's name and version, before they
+  install anything; they stop at the first step that fails.
+- Undoing ClamUI's helper quotes the package names it takes out; an older
+  helper copy is kept only when an undo step names that exact file.
+- A rollback inside a fix (visudo or sshd rejecting the change) says
+  "restored" only when the file was put back, and "NOT restored" otherwise;
+  an undo that cannot write back or delete a file in an account's home
+  fails.
+- When the firewall refuses to bind an address to a zone for this session
+  (bound again after a reload, or moved to the new zone), the fix or undo
+  says which one, names the zone as it is, and ends with a failure.
+- An ipset bound to a wide zone counts as "a few devices" only when it holds
+  single addresses or MAC addresses (`hash:ip`, `hash:mac`), without a
+  `netmask=` other than 32 or 128 and without a `timeout=`; one with a
+  network, of another type, or that cannot be read is the wide problem.
+  Entries listed over several lines are all read, also a MAC or IPv6
+  address at the start of a line. An ipset with no saved entries (empty, or
+  filled only while the firewall runs) is not a few devices, and the entries
+  the running firewall has count too.
+- A port that a rule accepts only from an ipset counts as limited to a few
+  addresses only when that ipset holds single addresses or MAC addresses as
+  above. One from an ipset of networks (`hash:net` with `192.168.0.0/16`, say)
+  is reported as reachable, and blocking a port no longer copies such an
+  accept rule before the block.
+- A container's port is matched to a media server by the host ports that
+  container publishes (Jellyfin with `-p 9000:8096` serves 9000), not by the
+  server's usual ports, so another container on 8096 is not taken for it.
+  The firewall zone fix lists and opens those published ports for a media
+  server in a running container too (its usual ports only when the engine
+  lists none), and the listening-services check names such a port as the
+  server's. A port published on a loopback address only
+  (`-p 127.0.0.1:8096:8096`) is not opened, and the list says so. A server
+  whose container publishes no port to other devices (and does not use the
+  host's network) is listed unticked ("publishes no ports"), instead of
+  opening its usual ports, which may be another program's. It always starts
+  unticked, even if it was ticked in an earlier run while its container
+  published ports, and a tick of it counts for that run only. Those usual
+  ports, when the old zone opens them or something listens on them, get
+  their own rows as any other open port. One on another container's network
+  is listed unticked the same way (its ports are not known), unless that
+  container uses the host's network; one on the host's network gets its
+  usual ports.
+- The firewall zone fix lists a media server in a container that is not
+  running now (stopped, or a Quadlet or restart-policy one not started yet)
+  unticked, with its ports, so it can be kept reachable by hand. A tick is
+  remembered under the server itself, so it carries over once the container
+  runs. Each container engine is asked once for that list. A paused,
+  stopping or being-removed container counts as not running (also where
+  running containers are looked for, which "ps" lists them with), and one
+  that publishes its ports on a loopback address only is left out.
+- Whether an ipset holds a few devices is read once per run.
+- A problem that cannot be marked Expected (it has no list of items) but was
+  marked before says that the old mark no longer applies, instead of
+  dropping it silently.
+- The screen-reader name of a problem's card in the window is its title as
+  plain text (tags removed, entities decoded).
 
 ## [1.6.0] - 2026-11-21
 
@@ -567,7 +885,8 @@ First release.
   a symlink in a user's folder. Changes to `sshd` and `sudoers` are
   validated and rolled back if they fail.
 
-[Unreleased]: https://github.com/secopsxsaiyan/Bazzite_security_check/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/secopsxsaiyan/Bazzite_security_check/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/secopsxsaiyan/Bazzite_security_check/releases/tag/v1.7.0
 [1.6.0]: https://github.com/secopsxsaiyan/Bazzite_security_check/releases/tag/v1.6.0
 [1.5.0]: https://github.com/secopsxsaiyan/Bazzite_security_check/releases/tag/v1.5.0
 [1.4.0]: https://github.com/secopsxsaiyan/Bazzite_security_check/releases/tag/v1.4.0

@@ -67,6 +67,7 @@
   "new": 1,
   "new_titles": "Flatpak app with full home access",
   "nfix": 5,
+  "nreview": 6,
   "undo": true,
   "keep": true,
   "kept": 1,
@@ -488,6 +489,7 @@
   "new_titles": "Sunshine opens ports on your router (UPnP)",
   "nfix": 5,
   "undo": true,
+  "nreview": 8,
   "keep": true,
   "kept": 0
  },
@@ -558,7 +560,7 @@
     "id": "12",
     "sev": "high",
     "title": "The firewall zone accepts connections from any device on the network",
-    "status": "Open",
+    "status": "Counts again",
     "now": "Zone: trusted (everything allowed)",
     "after": "Zone: public (only chosen services)",
     "after_label": "After the fix",
@@ -604,7 +606,10 @@
     ],
     "manual": "sudo firewall-cmd --set-default-zone=public\nsudo firewall-cmd --reload",
     "fixable": true,
-    "on": false
+    "pill": true,
+    "expected": false,
+    "choice": "ignore",
+    "changed": "Changed since you marked it Expected on 2026-11-01: it is HIGH now, and was marked Expected at MEDIUM."
    },
    {
     "id": "13",
@@ -619,13 +624,16 @@
     "warnings": [],
     "manual": "sudo firewall-cmd --permanent --remove-port=8080/tcp",
     "fixable": true,
-    "on": true
+    "pill": true,
+    "expected": false,
+    "choice": "fix",
+    "changed": ""
    },
    {
     "id": "14",
     "sev": "low",
     "title": "LLMNR name lookups are on",
-    "status": "Kept on purpose",
+    "status": "Expected since 2026-11-12 - not counted",
     "now": "LLMNR=yes",
     "after": "LLMNR=no",
     "after_label": "Goal",
@@ -634,9 +642,117 @@
     "warnings": [],
     "manual": "",
     "fixable": false,
-    "on": false
+    "pill": true,
+    "expected": true,
+    "choice": "expected",
+    "changed": ""
    }
   ]
+ },
+ "check-review": {
+  "id": "review",
+  "title": "Review problems",
+  "area": "",
+  "state": "bad",
+  "summary": "2 problem(s) count, 1 Expected · choose Fix, Expected or Ignore for each",
+  "notes": [],
+  "findings": [
+   {
+    "id": "12",
+    "sev": "high",
+    "title": "The firewall zone accepts connections from any device on the network",
+    "status": "Counts again",
+    "now": "Zone: trusted (everything allowed)",
+    "after": "Zone: public (only chosen services)",
+    "after_label": "After the fix",
+    "detail": "The default zone is 'trusted', so every service on this PC can be\nreached from any device on the same network.\n\n- at home this is usually fine\n- on other networks it is not",
+    "affects": [
+     {
+      "name": "Steam Remote Play and LAN game transfers",
+      "how": "stops it",
+      "where": "can't be told: Steam is installed",
+      "status": "unknown",
+      "mark": "!",
+      "stops": true,
+      "sentence": "Other devices can no longer find this PC for Remote Play until the ports are opened again."
+     },
+     {
+      "name": "KDE Connect",
+      "how": "stops it",
+      "where": "in use here: KDE Connect is installed",
+      "status": "in",
+      "mark": "!",
+      "stops": true,
+      "sentence": "Phones can no longer pair with this PC."
+     },
+     {
+      "name": "Finding printers and devices (mDNS)",
+      "how": "left as it is",
+      "where": "not in use here",
+      "status": "out",
+      "mark": "=",
+      "stops": false,
+      "sentence": "Port 5353 stays open."
+     }
+    ],
+    "warnings": [
+     {
+      "tag": "Feature",
+      "text": "Stops KDE Connect, which this PC uses."
+     },
+     {
+      "tag": "Reboot",
+      "text": "Takes effect after a restart."
+     }
+    ],
+    "manual": "sudo firewall-cmd --set-default-zone=public\nsudo firewall-cmd --reload",
+    "fixable": true,
+    "pill": true,
+    "expected": false,
+    "choice": "ignore",
+    "changed": "Changed since you marked it Expected on 2026-11-01: it is HIGH now, and was marked Expected at MEDIUM.",
+    "check": "Firewall"
+   },
+   {
+    "id": "13",
+    "sev": "medium",
+    "title": "3 ports are open that nothing listens on",
+    "status": "Open",
+    "now": "27036/tcp, 27037/tcp, 8080/tcp",
+    "after": "closed",
+    "after_label": "After the fix",
+    "detail": "Open ports that no program uses can be closed.",
+    "affects": [],
+    "warnings": [],
+    "manual": "sudo firewall-cmd --permanent --remove-port=8080/tcp",
+    "fixable": true,
+    "pill": true,
+    "expected": false,
+    "choice": "fix",
+    "changed": "",
+    "check": "Firewall"
+   },
+   {
+    "id": "14",
+    "sev": "low",
+    "title": "LLMNR name lookups are on",
+    "status": "Expected since 2026-11-12 - not counted",
+    "now": "LLMNR=yes",
+    "after": "LLMNR=no",
+    "after_label": "Goal",
+    "detail": "Windows PCs find this PC by name with LLMNR.",
+    "affects": [],
+    "warnings": [],
+    "manual": "",
+    "fixable": false,
+    "pill": true,
+    "expected": true,
+    "choice": "expected",
+    "changed": "",
+    "check": "Firewall"
+   }
+  ],
+  "review": true
  },
  "choose": {
   "title": "Choose the Flatpak permissions to remove",
@@ -679,6 +795,49 @@
     "on": false
    }
   ]
+ },
+ "choose-ports": {
+  "title": "Which ports should other devices still reach?",
+  "intro": "Choose the ports other devices on your network should still reach. Other devices can no longer connect to a blocked port; programs on this PC still can.\n\nA ticked item is Expected: it stays as it is and no longer counts. Every other item is blocked in the firewall.",
+  "ok": "Block the others",
+  "allow_none": true,
+  "note_nothing_yet": true,
+  "low_only": false,
+  "items": [
+   {
+    "tag": "FedoraWorkstation|8096/tcp",
+    "label": "8096/tcp",
+    "detail": "jellyfin (pid 2210, container jellyfin) · zone 'FedoraWorkstation' · blocked with a firewall rule (the zone opens it in a range) · usually Jellyfin",
+    "risk": "low",
+    "warn": "A program you start on this port later is only reachable from this PC until you open it again.",
+    "on": false
+   },
+   {
+    "tag": "FedoraWorkstation|3000/tcp",
+    "label": "3000/tcp",
+    "detail": "node (pid 4000, unit app-dev-server.service) · zone 'FedoraWorkstation' · blocked with a firewall rule (the zone opens it in a range) · usually a development web server",
+    "risk": "low",
+    "warn": "A program you start on this port later is only reachable from this PC until you open it again.",
+    "on": false
+   },
+   {
+    "tag": "FedoraWorkstation|27036/tcp",
+    "label": "27036/tcp",
+    "detail": "steam (pid 3000, Flatpak app com.valvesoftware.Steam) · zone 'FedoraWorkstation' · blocked with a firewall rule (the zone opens it in a range)",
+    "risk": "high",
+    "warn": "Closing it stops Steam Remote Play and LAN game transfers from other devices (in use here: you chose game streaming in the setup).",
+    "on": true
+   },
+   {
+    "tag": "home|8000/tcp",
+    "label": "8000/tcp",
+    "detail": "nothing listening now · zone 'home' · usually a development web server",
+    "risk": "low",
+    "warn": "A program you start on this port later is only reachable from this PC until you open it again.",
+    "on": false
+   }
+  ],
+  "keeps": true
  },
  "confirm": {
   "sev": "high",
@@ -901,10 +1060,28 @@
   "items": []
  },
  "settings": {
-  "version": "1.6.0",
+  "version": "1.7.0",
   "repo": "example-org/security-check",
   "theme": "system",
   "update_check": "1",
-  "extra_sigs": "0"
+  "extra_sigs": "0",
+  "expected": [
+   {
+    "id": "x0",
+    "title": "LLMNR name lookups are on",
+    "check": "Services reachable from the network",
+    "since": "2026-11-12",
+    "items": "",
+    "status": "Expected: it does not lower the score in this check-up."
+   },
+   {
+    "id": "x1",
+    "title": "… service(s) can be reached from your network",
+    "check": "Services reachable from the network",
+    "since": "2026-10-01",
+    "items": "22/tcp, 8096/tcp",
+    "status": "Not found in this check-up. It applies again if the problem comes back."
+   }
+  ]
  }
 }

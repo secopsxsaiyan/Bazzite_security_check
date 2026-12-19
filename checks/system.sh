@@ -199,6 +199,7 @@ release, but not as a permanent setting." \
                 fix_rebase "$stable" "$ref" "move back to the updating '${stable##*:}' channel"
             finding_change "tag '${tag}' (one fixed build, never updates)" "tag '${stable##*:}' (receives updates)" \
                 "$W_DOWNLOAD" "$W_REBOOT"
+            finding_keep_key "$tag"
         elif [[ "$tag" =~ ^(([a-z]+)-)?([0-9]{2})$ ]]; then
             # "42", or "stable-42": that channel, but only on Fedora 42.
             local fedora="${BASH_REMATCH[3]}" channel="${BASH_REMATCH[2]:-stable}"
@@ -207,6 +208,7 @@ release, but not as a permanent setting." \
 that release reaches its end of life." \
 "When you are ready: rpm-ostree rebase ${ref%:*}:${channel}"
             finding_change "tag '${tag}' (stays on Fedora ${fedora})" "tag '${channel}' (manual, when you are ready)"
+            finding_keep_key "$tag"
         fi
     fi
     return 0
@@ -264,9 +266,10 @@ Keep the ones you need; consider a Flatpak, Homebrew or Distrobox for the rest."
 "rpm-ostree uninstall PACKAGE ...   (then reboot)
 Alternatives: flatpak install, brew install, or distrobox create" \
             fix_layered_remove "${layered[@]}"
-        finding_change "layered: $(_join ', ' "${layered[@]}")" "the packages you tick are removed" \
+        finding_change "layered: $(_join ', ' "${layered[@]}")" "the packages not ticked as Expected are removed" \
             "$W_REBOOT" \
             "programs go away|Programs from removed packages are gone after the reboot. Install them as a Flatpak, with Homebrew or in a Distrobox if you still need them."
+        finding_keep_key "${layered[@]}"
     fi
     if (( removals + overrides > 0 )); then
         finding medium "${removals} removed and ${overrides} replaced base package(s)" \
@@ -276,11 +279,16 @@ leave dependencies broken." \
 "rpm-ostree status -v                 (shows the overrides)
 rpm-ostree override reset PACKAGE    (or --all), then reboot"
         finding_change "${removals} removed, ${overrides} replaced" "the image's own packages (manual)"
+        local -a bkeys=()
+        mapfile -t bkeys < <(_deploy '["removed " + str(x) for x in (b.get("requested-base-removals") or [])] + ["replaced " + str(x) for x in (b.get("requested-base-local-replacements") or [])] + ["replaced " + str(x) for x in (b.get("base-remote-replacements") or {})]')
+        finding_keep_key "${bkeys[@]}" "${removals} removed, ${overrides} replaced"
     fi
     return 0
 }
 
-# fix_layered_remove PACKAGE... — let the user pick layered packages to remove.
+# fix_layered_remove PACKAGE... — remove the layered packages that are not
+# ticked as Expected (drivers, services that run and Security Check's own
+# window start ticked, as do packages marked Expected before).
 fix_layered_remove() {
     local -a items=() pick=()
     local p
@@ -306,10 +314,11 @@ fix_layered_remove() {
             steam*|sunshine*|tailscale*|*virt*|qemu*|docker*|podman*) risk=high; warn="Removing it stops the service or app it provides (games, streaming, VPN, VMs or containers)." ;;
         esac
         [[ -n "$running" ]] && { risk=high; warn="Running now: ${running% }. ${warn}"; }
-        items+=("$p" "$(ui_item "$p" "${sum:-layered on the system image}" "$risk" "$warn")" off)
+        items+=("$p" "$p" "$(ui_item "$p" "${sum:-layered on the system image}" "$risk" "$warn")" "$([[ $risk == high ]] && echo on || echo off)")
     done
-    mapfile -t pick < <(ui_checklist "Which layered packages do you want to remove?
-Leave a package unticked to keep it. Removal takes effect after a reboot." "${items[@]}") || return 1
+    UI_CHOOSE_TITLE="Which layered packages do you keep?" UI_CHOOSE_OK="Remove the others" \
+        expected_pick pick "Which layered packages do you keep?
+$(_expected_pick_text "is removed (after a reboot)")" "${items[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
     local q=""
     for p in "${pick[@]}"; do q+=" $(_q "$p")"; done
@@ -388,13 +397,18 @@ still verified, but the metadata can be tampered with on the way." \
 # fix_repo_setting FILE SECTION KEY VALUE — set KEY=VALUE inside [SECTION]
 # (whether the repository names a key is shown as a warning by the check).
 fix_repo_setting() {
-    local file="$1" sec="$2" key="$3" val="$4" esec script
+    local file="$1" sec="$2" key="$3" val="$4" esec script qf
     esec=$(printf '%s' "$sec" | sed 's/[][\.*^$/]/\\&/g')
+    qf=$(_q "$file")
     script="$(_backup_cmd "$file")"$'\n'
     # The section name comes from the repository file: quoted as one word,
-    # so nothing in it can run as a command.
-    script+="sed -i $(_q "/^\\[${esec}\\]/,/^\\[/ s/^[[:space:]]*${key}[[:space:]]*=.*/${key}=${val}/") -- $(_q "$file")"
-    apply_change "$script" "$(_restore_cmd "$file")"
+    # so nothing in it can run as a command. The edited copy is written
+    # beside the file and put in its place (_root_replace, see
+    # _with_root_file_fn): never written through a link.
+    script+="_root_file_ok ${qf} || exit 1"$'\n'"tmp=\$(mktemp ${qf}.XXXXXX)"$'\n'
+    script+="sed $(_q "/^\\[${esec}\\]/,/^\\[/ s/^[[:space:]]*${key}[[:space:]]*=.*/${key}=${val}/") -- ${qf} > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }"$'\n'
+    script+="_root_replace \"\$tmp\" ${qf} || exit 1"
+    apply_change "$(_with_root_file_fn "$script")" "$(_restore_cmd "$file")"
 }
 
 # ====================== FIRMWARE ======================
@@ -421,6 +435,11 @@ Firmware updates (UEFI/BIOS, SSD, docks, peripherals) often close security holes
 such as UEFI boot-kit or CPU microcode issues." \
 "Open Discover → Updates, or run: fwupdmgr refresh && fwupdmgr update"
         finding_change "updates available: $(paste -sd ',' <<< "$names" | sed 's/,/, /g')" "installed from Discover (manual)"
+        # Each device with its version and the newest release: another
+        # device or a newer release counts again.
+        local -a fkeys=()
+        mapfile -t fkeys < <(_pyjson '[str(x.get("Name", "?")) + " " + str(x.get("Version", "?")) + " to " + str((x.get("Releases") or [{}])[0].get("Version", "?")) for x in d.get("Devices", []) if x.get("Releases")]' <<< "$out" 2>/dev/null || true)
+        finding_keep_key "${fkeys[@]}"
     fi
     return 0
 }

@@ -21,7 +21,7 @@ Section {
             Layout.fillWidth: true
             spacing: Kirigami.Units.smallSpacing
             Accessible.role: Accessible.ListItem
-            Accessible.name: Util.fill(qsTr("%1: %2 (%3). %4"), [modelData.name, modelData.how, modelData.where, modelData.sentence])
+            Accessible.name: Util.fill(qsTr("%1: %2 (%3). %4"), [modelData.name || "", modelData.how || "", modelData.where || "", modelData.sentence || ""])
             Kirigami.Icon {
                 source: row.inUse ? "dialog-warning" : row.modelData.mark === "+" ? "dialog-ok-apply" : "dialog-information"
                 implicitWidth: Kirigami.Units.iconSizes.small; implicitHeight: implicitWidth

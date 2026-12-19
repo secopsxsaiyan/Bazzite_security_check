@@ -120,6 +120,7 @@ All in `ui/qml/`, used by their bare name.
 | `PageHeader` | The band at the top: icon, optional small line, title, subtitle; items placed inside go in a row under the subtitle. |
 | `FooterBar` | The bar at the bottom: `leading` buttons on the left, a short hint (two lines at most; on a line of its own above the buttons when it has no room between them), the page's buttons on the right. |
 | `PrimaryButton` | The one main button of a page, filled with a deep shade of the highlight colour; `destructive: true` for a dangerous action. |
+| `ChoicePill` | What to do with one problem on the check and review pages: Fix, Expected or Ignore, one of them chosen. Fix is switched off when there is no automatic fix. A problem marked Expected in an earlier check-up shows only "✓ Expected" until it is pressed. Each segment is called "Fix: title" (and so on) for a screen reader; Space chooses, Left and Right move and choose, and the pill is one stop for Tab. |
 | `StatusChip` | A small rounded label: `sev` for a finding's severity, `risk` for the risk of a change, or your own text and tint. The tint colours the fill and the frame, the words are in the text colour; `quiet` leaves the fill out. |
 | `Notice` | A message in a tinted box with an icon: `kind` (info, positive, warning, error), a `title` in bold and a `text`, both plain text. |
 | `Section` | A titled block of content. |

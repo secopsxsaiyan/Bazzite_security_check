@@ -130,6 +130,7 @@ systemctl reboot" \
             "$([[ -n $img ]] && echo "may come back|These arguments come from the system image, so an update may add them again.")"
         finding_affects \
             "performance|Some games may run a few percent slower with the protections on. You can undo this if one does."
+        finding_keep_key "${found[@]}"
     fi
 
     local f v
@@ -149,10 +150,17 @@ that a protection is not available for this CPU." \
     return 0
 }
 
-# fix_kargs_delete ARG... — remove kernel arguments (applies after a reboot).
+# fix_kargs_delete ARG... — remove the kernel arguments not ticked as
+# Expected (applies after a reboot).
 fix_kargs_delete() {
     local del="" add="" a
-    for a in "$@"; do
+    local -a list=() pick=()
+    for a in "$@"; do list+=("$a" "$a" "$(ui_item "$a" "" medium "Some games may run a few percent slower without it.")" off); done
+    UI_CHOOSE_TITLE="Which kernel arguments do you keep?" UI_CHOOSE_OK="Remove the others" \
+        expected_pick pick "Which kernel arguments that turn CPU protections off do you keep?
+$(_expected_pick_text "is removed (after a reboot)")" "${list[@]}" || return 1
+    [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
+    for a in "${pick[@]}"; do
         del+=" --delete-if-present=$(_q "$a")"
         add+=" --append-if-missing=$(_q "$a")"
     done
@@ -761,6 +769,8 @@ check_anticheat_ready() {
 $(printf -- '- %s\n' "${what[@]}")
 ${why}" \
 "$manual" "${fixargs[@]}"
+    # What is missing: something else missing counts again.
+    finding_keep_key "${what[@]}"
 
     # F_WARN is only rendered by the dashboard/reports when an automatic fix is
     # offered (manual-only findings carry their warnings in F_DETAIL/F_MANUAL).
@@ -966,10 +976,21 @@ Then relabel: sudo fixfiles -F onboot && systemctl reboot"
     return 0
 }
 
+# _selinux_enforcing_cmd — shell lines that set SELINUX=enforcing in
+# /etc/selinux/config: the edited copy is written beside it and put in its
+# place (_root_replace, see _with_root_file_fn), never written through.
+_selinux_enforcing_cmd() {
+    local f=/etc/selinux/config
+    printf '%s\n' "_root_file_ok ${f} || exit 1" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
+        "sed 's/^SELINUX=.*/SELINUX=enforcing/' -- ${f} > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }" \
+        "_root_replace \"\$tmp\" ${f} || exit 1"
+}
+
 fix_selinux_config() {
     local f=/etc/selinux/config
-    apply_change "$(_backup_cmd "$f")
-sed -i 's/^SELINUX=.*/SELINUX=enforcing/' $f" "$(_restore_cmd "$f")"
+    apply_change "$(_with_root_file_fn "$(_backup_cmd "$f")
+$(_selinux_enforcing_cmd)")" "$(_restore_cmd "$f")"
 }
 
 # fix_selinux_enforce [karg] DENIALS — switch to enforcing now and for good.
@@ -977,7 +998,7 @@ fix_selinux_enforce() {
     local karg="$1" denials="${2:-0}" f=/etc/selinux/config script undo note=""
     script="setenforce 1
 $(_backup_cmd "$f")
-sed -i 's/^SELINUX=.*/SELINUX=enforcing/' $f"
+$(_selinux_enforcing_cmd)"
     undo="setenforce 0
 $(_restore_cmd "$f")"
     if [[ "$karg" == "karg" ]]; then
@@ -987,7 +1008,7 @@ $(_restore_cmd "$f")"
     if [[ "${denials:-0}" -gt 0 ]]; then
         note="If something stops working after this, undo it and look at: journalctl -b | grep 'avc:  denied'"
     fi
-    apply_change "$script" "$undo" "$note"
+    apply_change "$(_with_root_file_fn "$script")" "$undo" "$note"
 }
 
 # ====================== SYSCTL ======================
@@ -1077,22 +1098,38 @@ switched them off." \
 "Put the default values in ${_SYSCTL_DROPIN} and run: sudo sysctl --system" \
             fix_sysctl "${keys[@]}"
         finding_change "$(_join ', ' "${now[@]}")" "$(_join ', ' "${after[@]}")" \
-            "$([[ ${#srcs[@]} -gt 0 ]] && echo "overrides a file|This overrides what $(_join ', ' "${srcs[@]}") sets. If you changed that on purpose, skip this fix.")"
+            "$([[ ${#srcs[@]} -gt 0 ]] && echo "overrides a file|This overrides what $(_join ', ' "${srcs[@]}") sets. If you changed that on purpose, tick it as Expected in the fix.")"
+        finding_keep_key "${keys[@]}"
     fi
     return 0
 }
 
 fix_sysctl() {
     local key body="" existing=""
+    local -a list=() pick=()
+    for key in "$@"; do
+        [[ -n "${_SYSCTL_FIXVAL[$key]:-}" ]] || continue
+        list+=("$key" "$key" "$(ui_item "$key" "set to ${_SYSCTL_FIXVAL[$key]}" low "")" off)
+    done
+    UI_CHOOSE_TITLE="Which kernel settings do you keep as they are?" UI_CHOOSE_OK="Restore the others" \
+        expected_pick pick "Which kernel settings do you keep as they are?
+$(_expected_pick_text "gets its default value back")" "${list[@]}" || return 1
+    [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
+    set -- "${pick[@]}"
     existing=$(grep -vE "^[[:space:]]*($(_join '|' "${@//./[.]}"))[[:space:]]*=" "$(_r "$_SYSCTL_DROPIN")" 2>/dev/null || true)
     [[ -n "$existing" ]] || existing="# Written by bazzite-sec-audit: restores default kernel protections."
     body="$existing"
     for key in "$@"; do body+=$'\n'"${key} = ${_SYSCTL_FIXVAL[$key]}"; done
     # The file's earlier lines are kept: written as one quoted word, so
     # nothing in them can end up as a command.
-    apply_change "$(_backup_cmd "$_SYSCTL_DROPIN")
-printf '%s\n' $(_q "$body") > ${_SYSCTL_DROPIN}
-sysctl -p ${_SYSCTL_DROPIN}" \
+    # Written beside it and put in its place (_root_replace), readable by
+    # all as sysctl files are.
+    apply_change "$(_with_root_file_fn "$(_backup_cmd "$_SYSCTL_DROPIN")
+_root_file_ok ${_SYSCTL_DROPIN} || exit 1
+tmp=\$(mktemp ${_SYSCTL_DROPIN}.XXXXXX)
+{ chmod 644 -- \"\$tmp\" && printf '%s\n' $(_q "$body") > \"\$tmp\"; } || { rm -f -- \"\$tmp\"; exit 1; }
+_root_replace \"\$tmp\" ${_SYSCTL_DROPIN} || exit 1
+sysctl -p ${_SYSCTL_DROPIN}")" \
         "$(_restore_cmd "$_SYSCTL_DROPIN")
 sysctl --system" \
         "${_SYSCTL_DROPIN} is read last, so its values win over the other sysctl files."

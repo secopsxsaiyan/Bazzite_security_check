@@ -7,6 +7,7 @@ FIX_MODE="confirm"           # confirm | report
 REPORT_DIR=""
 _SET_USE=0; _SET_DEEP=0; _SET_FIX=0; _SET_REPORT_DIR=0
 declare -gA DETECTED=()      # why a use case was pre-selected
+MEDIA_UNASKED=0              # saved answers from before the media use: it stays off until chosen
 
 # ====================== DETECTION ======================
 _sunshine_enabled() {
@@ -23,20 +24,165 @@ _flatpak_installed() {
     [[ -n "$DESKTOP_USER" ]] && _as_desktop_user flatpak info --user "$1" >/dev/null 2>&1
 }
 
-# _ctr_images — the image of every container, running or stopped: root's
+# _ctr_images — the image of every running container (a stopped one
+# serves nothing, so it neither turns the media use on nor opens ports): root's
 # Docker (when it runs) and Podman, and the desktop user's Podman. Each
 # Podman is asked only when it has been used (its storage exists, or its
-# socket or service is on): asking creates that storage.
+# socket or service is on): asking creates that storage. The names come
+# from the user's own store and end up in root's dialogs and reports: only
+# A-Z a-z 0-9 . _ / : @ - are kept (anything else becomes "_"), and at
+# most 120 characters. Each line is "IMAGE<TAB>ID<TAB>PORTS<TAB>NET<TAB>LO",
+# the container's ID (12 to 64 hex digits) left out when the engine did not
+# give one; PORTS, NET and LO only with an ID, when the engine listed the
+# ports. PORTS: the host ports it publishes to other devices, as
+# "9000/tcp 7359/udp" ("-" for none), whatever port they lead to inside
+# it; a port published only on a loopback address (127.0.0.0/8, ::1:
+# "-p 127.0.0.1:8096:8096") is not one of them, but is in LO ("-" for
+# none). NET is "host" when the container uses the host's network (its
+# ports are then the host's own, and none is listed as published),
+# "other" when it uses another container's network (its ports are that
+# one's, not known here) unless that one uses the host's (then "host"),
+# else "-": asked with one "inspect" of all of an engine's containers. A
+# container is running when its State is not one of created, exited,
+# dead, paused, stopping, removing and the like (those are "stopped"):
+# "ps" lists a paused one too, and it is left out. With -a, every
+# container (stopped ones too), each engine asked once ("ps" only, NET is
+# "-"): each line starts with "running" or "stopped" and a tab.
 _ctr_images() {
+    local f='{{.State}} {{.Image}} {{.ID}} @@{{.Ports}}' st=0 all=""
+    if [[ "${1:-}" == -a ]]; then all=-a; st=1; fi
     {
-        _have docker && _unit_active docker.service && timeout 10 docker ps -a --format '{{.Image}}' 2>/dev/null
+        _have docker && _unit_active docker.service && _ctr_ps "$f" "$all" timeout 10 docker
         if _have podman; then
             if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
-                timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+                _ctr_ps "$f" "$all" timeout 10 podman
             fi
-            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps -a --format '{{.Image}}' 2>/dev/null
+            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _ctr_ps "$f" "$all" _as_desktop_user timeout 10 podman
         fi
-    } | sort -u || true
+    } | LC_ALL=C awk -v st="$st" '{
+            # The network mode first (from _ctr_ps), then the state.
+            net = $1; if (net != "host" && net != "other") net = "-"
+            sub(/^[ \t]*[^ \t]+[ \t]*/, "")
+            # The state: without -a, a container that is not running is left out.
+            state = ($1 ~ /^(created|exited|dead|configured|stopped|initialized|paused|stopping|removing)$/) ? "stopped" : "running"
+            sub(/^[ \t]*[^ \t]+[ \t]*/, "")
+            if (st == 0 && state == "stopped") next
+            # The published ports ("0.0.0.0:9000->8096/tcp, [::]:9000->8096/tcp,
+            # 127.0.0.1:8920->8920/tcp") come after " @@": their host side,
+            # as PORT/PROTO; one on a loopback address only apart.
+            ports = ""; lo = ""; has = 0; k = index($0, " @@")
+            if (k > 0) {
+                has = 1; raw = substr($0, k + 3); $0 = substr($0, 1, k - 1)
+                n = split(raw, it, ",")
+                for (j = 1; j <= n; j++) {
+                    e = it[j]; gsub(/[ \t]/, "", e)
+                    if (e !~ /->/) continue
+                    h = e; sub(/->.*/, "", h)
+                    a = ""; if (h ~ /:/) { a = h; sub(/:[^:]*$/, "", a); gsub(/\[|\]/, "", a) }
+                    sub(/.*:/, "", h)
+                    pr = e; sub(/.*\//, "", pr)
+                    if (h !~ /^[0-9]+(-[0-9]+)?$/ || pr !~ /^(tcp|udp|sctp)$/) continue
+                    if (a ~ /^127\./ || a == "::1" || a ~ /^::ffff:127\./) {
+                        if (index(" " lo " ", " " h "/" pr " ") == 0) lo = lo (lo == "" ? "" : " ") h "/" pr
+                    } else if (index(" " ports " ", " " h "/" pr " ") == 0) ports = ports (ports == "" ? "" : " ") h "/" pr
+                }
+                # Published on another address too: other devices reach it.
+                m = split(lo, lp, " "); lo = ""
+                for (j = 1; j <= m; j++) if (index(" " ports " ", " " lp[j] " ") == 0) lo = lo (lo == "" ? "" : " ") lp[j]
+            }
+            # The trailing hex ID is split off before the name is cleaned
+            # (cleaning would not change it, but the name must not take it
+            # with it), and an image name has no spaces: the last field
+            # is the ID, everything before it the image.
+            id = ""
+            if (NF > 1 && $NF ~ /^[0-9a-f]+$/ && length($NF) >= 12 && length($NF) <= 64) { id = $NF; sub(/[ \t]+[^ \t]+[ \t]*$/, "") }
+            gsub(/[^A-Za-z0-9._\/:@-]/, "_")
+            print (st == 1 ? state "\t" : "") substr($0, 1, 120) (id == "" ? "" : "\t" id (has ? "\t" (ports == "" ? "-" : ports) "\t" net "\t" (lo == "" ? "-" : lo) : ""))
+        }' | LC_ALL=C sort -u || true
+}
+
+# _ctr_ps FORMAT ALL ENGINE... — one engine's "ps" lines (FORMAT; every
+# container with ALL "-a"), each with the container's network mode in
+# front: "host" when it uses the host's network, "other" when it uses
+# another container's ("container:ID"; "host" when that one, listed too,
+# uses the host's), else "-". Without -a the modes come from one "inspect"
+# of all the containers listed (none per container); with -a they are not
+# asked ("-"). ENGINE is the command that runs the engine (with timeout,
+# and as the desktop user for theirs).
+_ctr_ps() {
+    local f="$1" out line id mode tgt
+    local -a psall=() ids=()
+    local -A net=()
+    [[ "$2" == -a ]] && psall=(-a)
+    shift 2
+    out=$("$@" ps "${psall[@]}" --format "$f" 2>/dev/null) || true
+    [[ -n "$out" ]] || return 0
+    if [[ ${#psall[@]} -eq 0 ]]; then
+        while IFS= read -r line; do
+            line="${line%% @@*}"; id="${line##* }"
+            [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] && ids+=("$id")
+        done <<< "$out"
+        if [[ ${#ids[@]} -gt 0 ]]; then
+            while read -r id mode _; do
+                [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] && net["${id:0:12}"]="$mode"
+            done < <("$@" inspect --format '{{.Id}} {{.HostConfig.NetworkMode}}' "${ids[@]}" 2>/dev/null || true)
+        fi
+    fi
+    while IFS= read -r line; do
+        id="${line%% @@*}"; id="${id##* }"
+        mode="-"
+        if [[ "$id" =~ ^[0-9a-f]{12,64}$ ]]; then
+            mode="${net[${id:0:12}]:--}"
+            # Another container's network: that one's mode, one level.
+            if [[ "$mode" == container:* ]]; then
+                tgt="${mode#container:}"
+                if [[ "$tgt" =~ ^[0-9a-f]{12,64}$ && "${net[${tgt:0:12}]:-}" == host ]]; then mode=host; else mode=other; fi
+            fi
+            [[ "$mode" == host || "$mode" == other ]] || mode="-"
+        fi
+        printf '%s %s\n' "$mode" "$line"
+    done <<< "$out"
+}
+
+# _img_media_key IMAGE — "KEY<TAB>Name" of the media server IMAGE is made
+# from (see _img_named); status 1 for any other image.
+_img_media_key() {
+    if   _img_named "$1" jellyfin;        then printf 'jellyfin\tJellyfin\n'
+    elif _img_named "$1" pms-docker plex; then printf 'plex\tPlex\n'
+    elif _img_named "$1" embyserver emby; then printf 'emby\tEmby\n'
+    elif _img_named "$1" navidrome;       then printf 'navidrome\tNavidrome\n'
+    elif _img_named "$1" minidlna;        then printf 'minidlna\tMiniDLNA\n'
+    else return 1
+    fi
+}
+
+# _ctr_stopped_media — the media servers that are in a container that is
+# not running now (stopped, or not started yet: a Quadlet or restart-policy
+# container) and not found running here in another way (_media_servers),
+# one per line as "KEY<TAB>IMAGE<TAB>PORTS" (the host ports it publishes
+# when the engine lists them, as in _ctr_images; else empty). Such a
+# container serves nothing now, so
+# its ports are not opened by themselves; the firewall zone fix lists them
+# unticked, so they can be kept reachable by hand. One that publishes its
+# ports on a loopback address only is left out: no other device would
+# reach it when it runs.
+_ctr_stopped_media() {
+    local state img cid rest key name
+    local -A seen=()
+    while IFS=$'\t' read -r key rest; do [[ -n "$key" ]] && seen["$key"]=1; done < <(_media_servers)
+    # One "ps -a" per engine; its state column says which are not running.
+    local clo
+    while IFS=$'\t' read -r state img cid rest _ clo; do
+        [[ "$state" == stopped && "$cid" =~ ^[0-9a-f]{12,64}$ ]] || continue
+        # Published only on a loopback address: no other device reaches
+        # it when it runs, so there is nothing to keep reachable.
+        [[ "$rest" == - && -n "$clo" && "$clo" != - ]] && continue
+        IFS=$'\t' read -r key name < <(_img_media_key "$img") || continue
+        [[ -n "$key" && -z "${seen[$key]:-}" ]] || continue
+        seen["$key"]=1
+        [[ "$rest" =~ ^[0-9a-z/\ -]+$ && "$rest" != - ]] || rest=""
+        printf '%s\t%s\t%s\n' "$key" "$img" "$rest"
+    done < <(_ctr_images -a)
 }
 
 # _user_podman_used — the desktop user has used Podman: their container
@@ -62,41 +208,66 @@ _img_named() {
 }
 
 # _media_servers — the media servers set up on this PC, one per line:
-# "KEY<TAB>why" (KEY jellyfin, plex, emby, navidrome or minidlna). Looked up
-# once per run: a system or user service (running or set to start), a
-# Flatpak, or a container made from the server's image.
+# "KEY<TAB>why<TAB>HOW" (KEY jellyfin, plex, emby, navidrome or minidlna;
+# HOW how it was found, space-separated: "unit:NAME.service" for a system
+# service, "uunit:NAME.service" for one of the desktop user's,
+# "flatpak:APP", "ctr" for a running container made from the server's
+# image, with "cid:ID" for each such container's ID and "cport:ID:PORTS"
+# for the host ports it publishes to other devices, when known; then
+# "clo:ID:PORTS" for those it publishes on a loopback address only, and
+# "cnet:ID:host" when it uses the host's network, "cnet:ID:other" when it
+# uses another container's, so its ports are not known). A container counts
+# only with its ID: without one nothing could be matched to it, so it is
+# not found (and none of its ports is opened). Looked up once per run: a
+# service (running or set to start), a Flatpak, or a running container.
+# "why" is the first way it was found.
 _MEDIA_FOUND=""; _MEDIA_LOOKED=0
 _media_servers() {
     if [[ "$_MEDIA_LOOKED" -eq 0 ]]; then
-        local -A seen=()
-        local out="" e key unit name app img
+        local -A why=() how=()
+        local -a order=()
+        local out="" e key unit name app img cid cports w h
         for e in jellyfin:jellyfin:Jellyfin plex:plexmediaserver:Plex emby:emby-server:Emby \
                  navidrome:navidrome:Navidrome minidlna:minidlna:MiniDLNA; do
             IFS=: read -r key unit name <<< "$e"
+            w=""; h=""
             if _unit_active "${unit}.service" || [[ "$(_unit_state "${unit}.service")" == enabled ]]; then
-                out+="${key}"$'\t'"${name} is set up as a service (${unit}.service)"$'\n'; seen["$key"]=1
-            elif [[ -n "$DESKTOP_USER" ]] && { _user_unit_active "$DESKTOP_USER" "${unit}.service" \
-                     || [[ "$(_user_unit_state "$DESKTOP_USER" "${unit}.service")" == enabled ]]; }; then
-                out+="${key}"$'\t'"${name} is set up as a service of ${DESKTOP_USER}"$'\n'; seen["$key"]=1
+                w="${name} is set up as a service (${unit}.service)"; h="unit:${unit}.service"
             fi
+            if [[ -n "$DESKTOP_USER" ]] && { _user_unit_active "$DESKTOP_USER" "${unit}.service" \
+                     || [[ "$(_user_unit_state "$DESKTOP_USER" "${unit}.service")" == enabled ]]; }; then
+                [[ -n "$w" ]] || w="${name} is set up as a service of ${DESKTOP_USER}"
+                h+="${h:+ }uunit:${unit}.service"
+            fi
+            [[ -n "$w" ]] || continue
+            order+=("$key"); why["$key"]="$w"; how["$key"]="$h"
         done
         for e in jellyfin:org.jellyfin.JellyfinServer:Jellyfin emby:media.emby.EmbyServer:Emby; do
             IFS=: read -r key app name <<< "$e"
-            [[ -z "${seen["$key"]:-}" ]] && _flatpak_installed "$app" || continue
-            out+="${key}"$'\t'"${name} is installed (Flatpak)"$'\n'; seen["$key"]=1
+            _flatpak_installed "$app" || continue
+            [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} is installed (Flatpak)"; }
+            how["$key"]+="${how["$key"]:+ }flatpak:${app}"
         done
-        while IFS= read -r img; do
+        while IFS=$'\t' read -r img cid cports cnet clo; do
             [[ -n "$img" ]] || continue
-            key=""
-            if   _img_named "$img" jellyfin;          then key=jellyfin; name=Jellyfin
-            elif _img_named "$img" pms-docker plex;   then key=plex; name=Plex
-            elif _img_named "$img" embyserver emby;   then key=emby; name=Emby
-            elif _img_named "$img" navidrome;         then key=navidrome; name=Navidrome
-            elif _img_named "$img" minidlna;          then key=minidlna; name=MiniDLNA
-            fi
-            [[ -n "$key" && -z "${seen["$key"]:-}" ]] || continue
-            out+="${key}"$'\t'"${name} runs in a container (${img//$'\t'/ })"$'\n'; seen["$key"]=1
+            key=""; name=""
+            IFS=$'\t' read -r key name < <(_img_media_key "$img") || true
+            # Its processes are matched only by the container's ID: a
+            # container without one is not taken for the server.
+            [[ -n "$key" && "$cid" =~ ^[0-9a-f]{12,64}$ ]] || continue
+            [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} runs in a container (${img//[[:cntrl:]]/ })"; }
+            [[ " ${how["$key"]:-} " == *" ctr "* ]] || how["$key"]+="${how["$key"]:+ }ctr"
+            how["$key"]+=" cid:${cid}"
+            # The host ports it publishes, when the engine listed them
+            # ("cport:ID:9000/tcp,7359/udp"; "-" for none).
+            [[ "$cports" =~ ^(-|[0-9a-z/ -]+)$ ]] && how["$key"]+=" cport:${cid}:${cports// /,}"
+            # Those it publishes on a loopback address only ("clo:ID:..."),
+            # and whether it uses the host's network ("cnet:ID:host") or
+            # another container's ("cnet:ID:other").
+            [[ "$clo" =~ ^([0-9a-z/ -]+)$ && "$clo" != - ]] && how["$key"]+=" clo:${cid}:${clo// /,}"
+            [[ "$cnet" == host || "$cnet" == other ]] && how["$key"]+=" cnet:${cid}:${cnet}"
         done < <(_ctr_images)
+        for key in "${order[@]}"; do out+="${key}"$'\t'"${why[$key]}"$'\t'"${how[$key]:-}"$'\n'; done
         _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1
     fi
     printf '%s' "$_MEDIA_FOUND"
@@ -136,7 +307,8 @@ detect_usecases() {
     # Looked up here, not in a subshell, so the answer is kept for the run.
     _media_servers > /dev/null
     s="${_MEDIA_FOUND%%$'\n'*}"
-    [[ -n "$s" ]] && DETECTED[media]="${s#*$'\t'}"
+    s="${s#*$'\t'}"
+    [[ -n "$s" ]] && DETECTED[media]="${s%%$'\t'*}"
     if [[ "$IS_PORTABLE_HW" -eq 1 ]]; then
         DETECTED[portable]="this PC reports itself as a ${CHASSIS}"
     fi
@@ -157,10 +329,11 @@ _profile_file() { printf '%s/profile.conf' "$STATE_DIR"; }
 # load_profile — answers from the last wizard run (only known keys and
 # well-formed values are taken; the file is root's).
 load_profile() {
-    local f key val
+    local f key val media=0
     f=$(_profile_file)
     [[ -f "$f" && ! -L "$f" && "$(_owner "$f")" == "root" ]] || return 0
     while IFS='=' read -r key val; do
+        [[ "$key" == USE_MEDIA && "$val" =~ ^[01]$ ]] && media=1
         case "$key" in
             USE_GAMING|USE_STREAMING|USE_DEV|USE_SSH|USE_SHARING|USE_MEDIA|USE_PORTABLE)
                 [[ "$_SET_USE" -eq 0 && "$val" =~ ^[01]$ ]] && printf -v "$key" '%s' "$val" ;;
@@ -172,18 +345,40 @@ load_profile() {
                 [[ "$_SET_REPORT_DIR" -eq 0 && "$val" == /* && "$val" != *$'\n'* ]] && REPORT_DIR="$val" ;;
         esac
     done < "$f"
+    # Saved before the media use existed: a media server found here does
+    # not turn it on by itself. The wizard offers it ticked; a check-up
+    # without the wizard keeps it off and says how to turn it on.
+    if [[ "$_SET_USE" -eq 0 && $media -eq 0 ]]; then
+        USE_MEDIA=0; MEDIA_UNASKED=1
+    fi
     HAVE_PROFILE=1
 }
 
+# _media_preselect — the wizard starts with the media use ticked: it is
+# on, or it was never asked and a media server was found.
+_media_preselect() {
+    [[ "$USE_MEDIA" -eq 1 ]] || { [[ "$MEDIA_UNASKED" -eq 1 && -n "${DETECTED[media]:-}" ]]; }
+}
+
+# save_profile — the answers, written to a new file of its own next to
+# the profile (mktemp: a file or link already there under a fixed name is
+# never written through) and then put in place (mv -T: never into a
+# folder of that name), as save_settings.
 save_profile() {
-    local f
+    local f tmp
+    MEDIA_UNASKED=0
     f=$(_profile_file)
     mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
-    {
+    tmp=$(mktemp "${f}.XXXXXX") || return 1
+    if {
         printf 'USE_GAMING=%s\nUSE_STREAMING=%s\nUSE_DEV=%s\nUSE_SSH=%s\nUSE_SHARING=%s\nUSE_MEDIA=%s\nUSE_PORTABLE=%s\n' \
             "$USE_GAMING" "$USE_STREAMING" "$USE_DEV" "$USE_SSH" "$USE_SHARING" "$USE_MEDIA" "$USE_PORTABLE"
         printf 'DEEP=%s\nFIX_MODE=%s\nREPORT_DIR=%s\n' "$DEEP" "$FIX_MODE" "$REPORT_DIR"
-    } > "$f.tmp" && mv -f "$f.tmp" "$f"
+    } > "$tmp" && mv -fT -- "$tmp" "$f"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
 }
 
 # _default_report_dir — ~/Documents/bazzite-security-check for the desktop
@@ -244,12 +439,18 @@ load_last_run() {
 }
 
 # save_last_run — remember this run's score, when it ran every standard
-# check (a run limited with --check/--skip is not comparable).
+# check (a run limited with --check/--skip is not comparable). Written
+# the way save_profile writes the profile.
 save_last_run() {
     [[ ${#RUN_ONLY[@]} -eq 0 && ${#SKIP_CHECKS[@]} -eq 0 ]] || return 0
-    local f
+    local f tmp
     f=$(_last_run_file)
-    printf 'RUN_ID=%s\nSCORE=%s\nGRADE=%s\n' "$RUN_ID" "$SCORE_NOW" "$GRADE_NOW" > "$f.tmp" && mv -f "$f.tmp" "$f"
+    tmp=$(mktemp "${f}.XXXXXX") || return 1
+    if printf 'RUN_ID=%s\nSCORE=%s\nGRADE=%s\n' "$RUN_ID" "$SCORE_NOW" "$GRADE_NOW" > "$tmp" && mv -fT -- "$tmp" "$f"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
 }
 
 # _run_date RUN_ID — "2026-11-04 05:31".
@@ -332,7 +533,7 @@ _wiz_usecases() {
         dev       "Software development — containers, local dev servers$(_hint dev)"            "$(_onoff "$USE_DEV")" \
         ssh       "Logging in from other devices over SSH$(_hint ssh)"                           "$(_onoff "$USE_SSH")" \
         sharing   "Sharing files at home — Samba, Syncthing, KDE Connect$(_hint sharing)"       "$(_onoff "$USE_SHARING")" \
-        media     "Running a media server for other devices — Jellyfin, Plex, Emby, Navidrome, MiniDLNA$(_hint media)" "$(_onoff "$USE_MEDIA")" \
+        media     "Running a media server for other devices — Jellyfin, Plex, Emby, Navidrome, MiniDLNA$(_hint media)" "$(_media_preselect && echo on || echo off)" \
         portable  "A laptop or handheld that leaves the house$(_hint portable)"                 "$(_onoff "$USE_PORTABLE")") \
         || _wcancel
     USE_GAMING=0; USE_STREAMING=0; USE_DEV=0; USE_SSH=0; USE_SHARING=0; USE_MEDIA=0; USE_PORTABLE=0
@@ -398,7 +599,7 @@ _wizard_input() {
     done
     [[ "$USE_GAMING" -eq 1 ]] && use+=(gaming); [[ "$USE_STREAMING" -eq 1 ]] && use+=(streaming)
     [[ "$USE_DEV" -eq 1 ]] && use+=(dev); [[ "$USE_SSH" -eq 1 ]] && use+=(ssh)
-    [[ "$USE_SHARING" -eq 1 ]] && use+=(sharing); [[ "$USE_MEDIA" -eq 1 ]] && use+=(media)
+    [[ "$USE_SHARING" -eq 1 ]] && use+=(sharing); _media_preselect && use+=(media)
     [[ "$USE_PORTABLE" -eq 1 ]] && use+=(portable)
     local disk="${DISK_ENCRYPTED:-unknown}" last=""
     [[ -n "$LAST_RUN_ID" ]] && last="$(_run_date "$LAST_RUN_ID") · ${LAST_SCORE}/100 (grade ${LAST_GRADE})"
