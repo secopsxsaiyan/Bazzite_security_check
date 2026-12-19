@@ -902,7 +902,7 @@ _kept_itemless_old() {
 _fix_lists_items() {
     local fn="${F_FIX[$1]:-}"
     fn="${fn%% *}"
-    [[ -n "$fn" ]] && declare -f "$fn" 2>/dev/null | grep -q 'expected_pick '
+    [[ -n "$fn" ]] && grep -q 'expected_pick ' < <(declare -f "$fn" 2>/dev/null)
 }
 
 # _kept_unapply — every Expected finding back to the state it had.

@@ -1175,7 +1175,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     mkdir -p "$STATE_DIR/backups/$RUN_ID/f0$(dirname "$SC")"
     cfix() { : > "$W/clam-fix.log"; PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$1" > "$W/clam-fix.out" 2>&1; }
     fix_clamd_setup 1 1 1 disabled 0 "$DB2" /run/clamd.scan/clamd.sock
-    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g; s|/etc/clamd.d|$W|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 1 && -z "$(cat "$W/clam-fix.log")" ]] && cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" && grep -q "Nothing was changed" "$W/clam-fix.out" && echo "clamd-fix-waits-for-definitions"
     echo x > "$DB2/main.cvd"; echo x > "$DB2/daily.cld"
@@ -1198,7 +1198,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # Turning the socket on needs the socket's path (for the undo).
     fix_clamd_setup 1 1 1 disabled 0 "$DB2"; [[ $? -eq 3 ]] && echo "clamd-fix-needs-the-socket"
     fix_clamd_setup 1 1 1 disabled 0 "$DB2" /run/clamd.scan/clamd.sock
-    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g; s|/etc/clamd.d|$W|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     # Run twice: nothing is added the second time.
     cfix "$W/clam-fix.sh"; cp "$SC" "$SC.after"; cp "$FC2" "$FC2.after"; cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 0 && "$(grep -c '^LocalSocket' "$SC")" -eq 1 && "$(grep -c '^NotifyClamd' "$FC2")" -eq 1 ]] && cmp -s "$SC" "$SC.after" && cmp -s "$FC2" "$FC2.after" && echo "clamd-fix-twice-changes-nothing"
@@ -3359,7 +3359,7 @@ PODMAN
         ( reset_findings; : > "$KS/expected"; kept_load; IS_OSTREE=1; CURRENT_CHECK=check_layered_packages
           RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[],"requested-base-removals":["firefox"],"requested-base-local-replacements":["mesa-dri-drivers-25.1"]}]}'
           check_layered_packages; CHECK_STATUS=(["check_layered_packages"]=fail); kept_apply; expected_change add 0
-          grep -E $'^check_layered_packages\t' "$KS/expected" | grep -F 'removed firefox' | grep -qF 'replaced mesa-dri-drivers-25.1' ) && n=$((n + 1))
+          grep -qF 'replaced mesa-dri-drivers-25.1' < <(grep -E $'^check_layered_packages\t' "$KS/expected" | grep -F 'removed firefox') ) && n=$((n + 1))
         [[ $n -eq 6 ]] && echo "expected-multi-thing-findings-keyed"
         # One of them run for real: a polkit rule marked Expected is the file
         # with what is in it; changed, it counts again.
