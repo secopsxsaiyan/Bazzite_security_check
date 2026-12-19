@@ -536,15 +536,28 @@ fix_firewall_zone() {
     # Media servers found here: their own ports, listed as they are opened
     # (firewalld's services of the same name open other ports too); for one
     # in a running container, the host ports it publishes (_media_open_ports).
-    local mkey mwhy mhow mports
+    # A port its container publishes on a loopback address only is not
+    # opened (only this PC reaches it), and said. A server only in
+    # containers that publish no port to other devices (and do not use
+    # the host's network) is listed unticked, with its usual ports.
+    local mkey mwhy mhow mports mst mlo mlab
     local -A mitem_ports=()
     while IFS=$'\t' read -r mkey mwhy mhow; do
         [[ -n "$mkey" ]] || continue
+        mst=0
         # shellcheck disable=SC2086
-        mports=$(_media_open_ports "$mkey" $mhow)
+        mports=$(_media_open_ports "$mkey" $mhow) || mst=$?
+        # shellcheck disable=SC2086
+        mlo=$(_media_lo_ports "$mkey" $mhow)
         [[ -n "$mports" ]] || continue
         mitem_ports["$mkey"]="$mports"
-        items+=("$mkey" "$(_media_name "$mkey") media server (ports ${mports// /, })" "$(_onoff "$USE_MEDIA")")
+        mlab=""; [[ -n "$mlo" ]] && mlab="; ${mlo// /, } published only on this PC (a loopback address), not opened"
+        if [[ $mst -eq 2 ]]; then
+            items+=("$mkey" "$(_media_name "$mkey") media server: its container publishes no ports to other devices${mlab} - tick it only if other devices should reach it on its usual ports (${mports// /, }), which may be another program's" off)
+            short["$mkey"]="$(_media_name "$mkey") (container publishes no ports)"
+        else
+            items+=("$mkey" "$(_media_name "$mkey") media server (ports ${mports// /, }${mlab})" "$(_onoff "$USE_MEDIA")")
+        fi
     done < <(_media_servers)
     # A media server in a container that is not running now (stopped, or a
     # Quadlet or restart-policy one not started yet) serves nothing now, so
@@ -863,27 +876,54 @@ _media_proc() {
 
 # _media_open_ports KEY HOW... — the ports the firewall zone fix opens for
 # the media server KEY found here, HOW as in _media_servers: a running
-# container's host ports it publishes ("cport:ID:9000/tcp": "-p 9000:8096"
-# serves 9000, not 8096); the server's usual ports (_fw_item_ports) for a
-# service or a Flatpak, and for a container the engine listed no published
-# ports for (as for a stopped one, _ctr_stopped_media). Space-separated.
+# container's host ports it publishes to other devices ("cport:ID:9000/tcp":
+# "-p 9000:8096" serves 9000, not 8096; one published on a loopback
+# address only is not one, see _media_lo_ports); the server's usual ports
+# (_fw_item_ports) for a service or a Flatpak, and for a container that
+# uses the host's network ("cnet:ID:host": its ports are the host's own).
+# Space-separated. A server found only in containers that publish no port
+# to other devices (none, or only on a loopback address) and do not use the
+# host's network opens nothing by itself: its usual ports are printed for
+# a tick by hand, with status 2 (they may well be another program's).
 _media_open_ports() {
-    local key="$1" h g cx cpub hostp="" usual=0 p res=""
+    local key="$1" h g cx cpub chost hostp="" usual=0 bare=0 p res="" rc=0
     local -A seen=()
     shift
     for h in "$@"; do
         case "$h" in
             unit:*|uunit:*|flatpak:*) usual=1 ;;
             cid:*)
-                cx="${h#cid:}"; cpub=""
-                for g in "$@"; do [[ "$g" == "cport:${cx}:"* ]] && cpub="${g#"cport:${cx}:"}"; done
-                if [[ -n "$cpub" && "$cpub" != - ]]; then hostp+=" ${cpub//,/ }"; else usual=1; fi ;;
+                cx="${h#cid:}"; cpub=""; chost=0
+                for g in "$@"; do
+                    [[ "$g" == "cport:${cx}:"* ]] && cpub="${g#"cport:${cx}:"}"
+                    [[ "$g" == "cnet:${cx}:host" ]] && chost=1
+                done
+                if [[ -n "$cpub" && "$cpub" != - ]]; then hostp+=" ${cpub//,/ }"
+                elif (( chost )); then usual=1
+                else bare=1; fi ;;
         esac
     done
+    if [[ $usual -eq 0 && -z "$hostp" && $bare -eq 1 ]]; then rc=2; fi
     if [[ $usual -eq 1 || -z "$hostp" ]]; then hostp+=" $(_fw_item_ports "$key")"; fi
     for p in $hostp; do
         [[ -z "${seen[$p]:-}" ]] || continue
         seen["$p"]=1; res+="${res:+ }${p}"
+    done
+    printf '%s' "$res"
+    return "$rc"
+}
+
+# _media_lo_ports KEY HOW... — the ports the media server KEY's running
+# containers publish on a loopback address only ("clo:ID:8096/tcp", as
+# "-p 127.0.0.1:8096:8096"): only this PC reaches them, so the zone fix does
+# not open them. Space-separated, each once.
+_media_lo_ports() {
+    local h p res=""
+    shift
+    for h in "$@"; do
+        [[ "$h" == clo:* ]] || continue
+        h="${h#clo:}"; h="${h#*:}"
+        for p in ${h//,/ }; do [[ " $res " == *" $p "* ]] || res+="${res:+ }${p}"; done
     done
     printf '%s' "$res"
 }
@@ -1179,15 +1219,18 @@ _listener_reach() {
 # _narrow_sources SOURCE... — every SOURCE is a single address or a small
 # network (an IPv4 /24 or narrower, an IPv6 /64 or narrower; a dotted
 # netmask such as "/255.255.255.0" read as its prefix), a MAC address (as
-# "mac:..." of a rule, or bare as a zone lists it) or an ipset: the person
-# allowed these on purpose. A whole address family, a "not ...", a
-# destination, or anything that is not a valid address is not narrow.
+# "mac:..." of a rule, or bare as a zone lists it) or an ipset of single
+# devices (_fw_ipset_few): the person allowed these on purpose. An ipset
+# that holds networks (hash:net, 192.168.0.0/16, even 0.0.0.0/0) or cannot
+# be read, a whole address family, a "not ...", a destination, or anything
+# that is not a valid address is not narrow.
 _narrow_sources() {
     local s cidr n
     [[ $# -gt 0 ]] || return 1
     for s in "$@"; do
         case "$s" in
-            mac:*|ipset:*) continue ;;
+            mac:*) continue ;;
+            ipset:*) _fw_ipset_few "${s#ipset:}" || return 1; continue ;;
             not:*|destination|IPv4|IPv6) return 1 ;;
         esac
         _fw_src_mac "$s" && continue
@@ -1220,31 +1263,45 @@ _few_sources() {
     return 0
 }
 
-# _fw_ipset_few NAME — the ipset NAME (as saved) holds single devices only:
-# its type is hash:ip or hash:mac, and every entry is one address (no
-# prefix, or /32 or /128) or one MAC address. Any other type (hash:net, a
-# range, ...), an entry that is a network, an ipset that cannot be read, a
-# netmask= option other than 32 or 128 (each entry then stands for a
-# network) or a timeout= option (its entries are added for a while, not
-# saved: nothing here says who they are) is not. The entries may go on over
-# the lines after "entries:", up to the next "key:" field.
+# _fw_ipset_few NAME — the ipset NAME holds single devices only, as saved
+# and as the firewall runs now (entries added at run time count too): its
+# type is hash:ip or hash:mac, and every entry of both lists is one address
+# (no prefix, or /32 or /128) or one MAC address. Any other type (hash:net,
+# a range, ...), an entry that is a network, an ipset that cannot be read
+# (saved or running), a netmask= option other than 32 or 128 (each entry
+# then stands for a network) or a timeout= option (its entries are added
+# for a while, not saved: nothing here says who they are) is not, nor is
+# one with no saved entry (empty, or filled only at run time). The entries
+# may go on over the lines after "entries:", up to the next field: only the
+# fields firewall-cmd --info-ipset writes (type, options, entries; summary
+# and description with -v) start one, so a wrapped MAC or IPv6 entry
+# ("aa:bb:...", "ab::/16") is an entry.
 _fw_ipset_few() {
-    local info line key="" val type="" isopts="" ents="" o e cidr
+    local info rt line key val type="" t isopts="" ents="" saved="" o e cidr pass
     info=$(firewall-cmd --permanent --info-ipset="$1" 2>/dev/null) || return 1
-    while IFS= read -r line; do
-        if [[ "$line" =~ ^[[:space:]]*([a-z][a-z-]*):([[:space:]]+(.*))?$ ]]; then
-            key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[3]}"
-            [[ "$key" == type && -z "$type" ]] && type="${val//[[:space:]]/}"
-        else
-            # The name on the first line, or a field going on over lines.
-            val="$line"
-        fi
-        case "$key" in
-            options) isopts+=" ${val}" ;;
-            entries) ents+=" ${val}" ;;
-        esac
-    done <<< "$info"
-    [[ "$type" == hash:ip || "$type" == hash:mac ]] || return 1
+    rt=$(firewall-cmd --info-ipset="$1" 2>/dev/null) || return 1
+    for pass in saved running; do
+        key=""; t=""
+        [[ "$pass" == running ]] && info="$rt"
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*(type|options|entries|summary|description):([[:space:]]+(.*))?$ ]]; then
+                key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[3]}"
+                [[ "$key" == type && -z "$t" ]] && t="${val//[[:space:]]/}"
+            else
+                # The name on the first line, or a field going on over lines.
+                val="$line"
+            fi
+            case "$key" in
+                options) isopts+=" ${val}" ;;
+                entries) ents+=" ${val}" ;;
+            esac
+        done <<< "$info"
+        [[ "$t" == hash:ip || "$t" == hash:mac ]] || return 1
+        [[ -z "$type" || "$t" == "$type" ]] || return 1
+        type="$t"
+        [[ "$pass" == saved ]] && saved="$ents"
+    done
+    [[ -n "${saved//[[:space:]]/}" ]] || return 1
     for o in $isopts; do
         case "$o" in
             netmask=*) [[ "${o#netmask=}" == 32 || "${o#netmask=}" == 128 ]] || return 1 ;;
@@ -1663,8 +1720,9 @@ _reject_zones() {
 # priority -1 or 0), so the reject would change nothing for most devices.
 # A network wider than _narrow_sources allows (wider than an IPv4 /24 or an
 # IPv6 /64: "0.0.0.0/1", the private "10.0.0.0/8", the public "1.0.0.0/8")
-# counts as everyone too. Only an accept from a real, narrow source (an
-# address or small network, an ipset or a MAC address) is harmless: it
+# counts as everyone too, as does an ipset that holds networks. Only an
+# accept from a real, narrow source (an address or small network, an ipset
+# of single devices or a MAC address) is harmless: it
 # keeps those sources' access, or is copied before the reject
 # (_fw_limited_accepts).
 _rejectable_in_zone() {
@@ -1708,10 +1766,11 @@ _rule_priority() {
 # protocol alone, at priority -2. A rule for every port (no port, service
 # or protocol: "source address=... accept") counts too; its copy is for
 # this port alone. Only rules limited to a real source - an address or
-# small network (_narrow_sources), an ipset or a MAC address - count: one
-# limited only to a family, a destination, "not ..." or a network wider
-# than _narrow_sources allows ("0.0.0.0/1", the private "10.0.0.0/8", the
-# public "1.0.0.0/8") is not an allowance of some sources.
+# small network (_narrow_sources), an ipset of single devices or a MAC
+# address - count: one limited only to a family, a destination, "not ...",
+# a network wider than _narrow_sources allows ("0.0.0.0/1", the private
+# "10.0.0.0/8", the public "1.0.0.0/8") or an ipset that holds networks is
+# not an allowance of some sources.
 _fw_limited_accepts() {
     local r pr fam src dst
     while IFS= read -r r; do
@@ -2338,7 +2397,7 @@ fix_ssh_dropin() {
     restore="$(_restore_cmd "$_SSH_DROPIN" | tr '\n' ';')"
     script+="sshd -t || { ${restore} $(_rollback_said "sshd -t rejected the change") exit 1; }"$'\n'
     # An earlier file in sshd_config.d can set the same directive first, and
-    # then this sedx-in changes nothing: check what sshd will really use.
+    # then this SSH drop-in changes nothing: check what sshd will really use.
     script+="eff=\$(sshd -T 2>/dev/null) || eff=''"$'\n'
     script+="[ -n \"\$eff\" ] || { ${restore} $(_rollback_said "could not read the effective SSH configuration (sshd -T failed)") exit 1; }"$'\n'
     for line in "$@"; do

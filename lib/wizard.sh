@@ -31,47 +31,63 @@ _flatpak_installed() {
 # socket or service is on): asking creates that storage. The names come
 # from the user's own store and end up in root's dialogs and reports: only
 # A-Z a-z 0-9 . _ / : @ - are kept (anything else becomes "_"), and at
-# most 120 characters. Each line is "IMAGE<TAB>ID<TAB>PORTS", the
-# container's ID (12 to 64 hex digits) left out when the engine did not
-# give one; PORTS (only with an ID, when the engine listed them) the host
-# ports it publishes, as "9000/tcp 7359/udp" ("-" for none), whatever
-# port they lead to inside it. With -a, every container (stopped ones
-# too), each engine asked once: each line starts with "running" or
-# "stopped" and a tab (stopped: created, exited, dead and the like, as the
-# engine's State says; anything else is as "ps" without -a lists it).
+# most 120 characters. Each line is "IMAGE<TAB>ID<TAB>PORTS<TAB>NET<TAB>LO",
+# the container's ID (12 to 64 hex digits) left out when the engine did not
+# give one; PORTS, NET and LO only with an ID, when the engine listed the
+# ports. PORTS: the host ports it publishes to other devices, as
+# "9000/tcp 7359/udp" ("-" for none), whatever port they lead to inside
+# it; a port published only on a loopback address (127.0.0.0/8, ::1:
+# "-p 127.0.0.1:8096:8096") is not one of them, but is in LO ("-" for
+# none). NET is "host" when the container uses the host's network (its
+# ports are then the host's own, and none is listed as published), else
+# "-": asked with one "inspect" of all of an engine's containers. With -a,
+# every container (stopped ones too), each engine asked once ("ps" only,
+# NET is "-"): each line starts with "running" or "stopped" and a tab
+# (stopped: created, exited, dead, paused, stopping, removing and the like,
+# as the engine's State says; anything else is as "ps" without -a lists
+# it).
 _ctr_images() {
-    local f='{{.Image}} {{.ID}} @@{{.Ports}}' st=0
-    local -a all=()
-    if [[ "${1:-}" == -a ]]; then all=(-a); f="{{.State}} ${f}"; st=1; fi
+    local f='{{.Image}} {{.ID}} @@{{.Ports}}' st=0 all=""
+    if [[ "${1:-}" == -a ]]; then all=-a; f="{{.State}} ${f}"; st=1; fi
     {
-        _have docker && _unit_active docker.service && timeout 10 docker ps "${all[@]}" --format "$f" 2>/dev/null
+        _have docker && _unit_active docker.service && _ctr_ps "$f" "$all" timeout 10 docker
         if _have podman; then
             if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
-                timeout 10 podman ps "${all[@]}" --format "$f" 2>/dev/null
+                _ctr_ps "$f" "$all" timeout 10 podman
             fi
-            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps "${all[@]}" --format "$f" 2>/dev/null
+            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _ctr_ps "$f" "$all" _as_desktop_user timeout 10 podman
         fi
     } | LC_ALL=C awk -v st="$st" '{
-            # With -a: the state first.
+            # The network mode first (from _ctr_ps), then with -a the state.
+            net = $1; if (net != "host") net = "-"
+            sub(/^[ \t]*[^ \t]+[ \t]*/, "")
             state = ""
             if (st == 1) {
-                state = ($1 ~ /^(created|exited|dead|configured|stopped|initialized)$/) ? "stopped" : "running"
+                state = ($1 ~ /^(created|exited|dead|configured|stopped|initialized|paused|stopping|removing)$/) ? "stopped" : "running"
                 sub(/^[ \t]*[^ \t]+[ \t]*/, "")
             }
-            # The published ports ("0.0.0.0:9000->8096/tcp, [::]:9000->8096/tcp")
-            # come after " @@": their host side only, as PORT/PROTO.
-            ports = ""; has = 0; k = index($0, " @@")
+            # The published ports ("0.0.0.0:9000->8096/tcp, [::]:9000->8096/tcp,
+            # 127.0.0.1:8920->8920/tcp") come after " @@": their host side,
+            # as PORT/PROTO; one on a loopback address only apart.
+            ports = ""; lo = ""; has = 0; k = index($0, " @@")
             if (k > 0) {
                 has = 1; raw = substr($0, k + 3); $0 = substr($0, 1, k - 1)
                 n = split(raw, it, ",")
                 for (j = 1; j <= n; j++) {
                     e = it[j]; gsub(/[ \t]/, "", e)
                     if (e !~ /->/) continue
-                    h = e; sub(/->.*/, "", h); sub(/.*:/, "", h)
+                    h = e; sub(/->.*/, "", h)
+                    a = ""; if (h ~ /:/) { a = h; sub(/:[^:]*$/, "", a); gsub(/\[|\]/, "", a) }
+                    sub(/.*:/, "", h)
                     pr = e; sub(/.*\//, "", pr)
                     if (h !~ /^[0-9]+(-[0-9]+)?$/ || pr !~ /^(tcp|udp|sctp)$/) continue
-                    if (index(" " ports " ", " " h "/" pr " ") == 0) ports = ports (ports == "" ? "" : " ") h "/" pr
+                    if (a ~ /^127\./ || a == "::1" || a ~ /^::ffff:127\./) {
+                        if (index(" " lo " ", " " h "/" pr " ") == 0) lo = lo (lo == "" ? "" : " ") h "/" pr
+                    } else if (index(" " ports " ", " " h "/" pr " ") == 0) ports = ports (ports == "" ? "" : " ") h "/" pr
                 }
+                # Published on another address too: other devices reach it.
+                m = split(lo, lp, " "); lo = ""
+                for (j = 1; j <= m; j++) if (index(" " ports " ", " " lp[j] " ") == 0) lo = lo (lo == "" ? "" : " ") lp[j]
             }
             # The trailing hex ID is split off before the name is cleaned
             # (cleaning would not change it, but the name must not take it
@@ -80,8 +96,40 @@ _ctr_images() {
             id = ""
             if (NF > 1 && $NF ~ /^[0-9a-f]+$/ && length($NF) >= 12 && length($NF) <= 64) { id = $NF; sub(/[ \t]+[^ \t]+[ \t]*$/, "") }
             gsub(/[^A-Za-z0-9._\/:@-]/, "_")
-            print (st == 1 ? state "\t" : "") substr($0, 1, 120) (id == "" ? "" : "\t" id (has ? "\t" (ports == "" ? "-" : ports) : ""))
+            print (st == 1 ? state "\t" : "") substr($0, 1, 120) (id == "" ? "" : "\t" id (has ? "\t" (ports == "" ? "-" : ports) "\t" net "\t" (lo == "" ? "-" : lo) : ""))
         }' | LC_ALL=C sort -u || true
+}
+
+# _ctr_ps FORMAT ALL ENGINE... — one engine's "ps" lines (FORMAT; every
+# container with ALL "-a"), each with the container's network mode in
+# front: "host" when it uses the host's network, else "-". Without -a the
+# modes come from one "inspect" of all the containers listed (none per
+# container); with -a they are not asked ("-"). ENGINE is the command
+# that runs the engine (with timeout, and as the desktop user for theirs).
+_ctr_ps() {
+    local f="$1" out line id mode
+    local -a psall=() ids=()
+    local -A net=()
+    [[ "$2" == -a ]] && psall=(-a)
+    shift 2
+    out=$("$@" ps "${psall[@]}" --format "$f" 2>/dev/null) || true
+    [[ -n "$out" ]] || return 0
+    if [[ ${#psall[@]} -eq 0 ]]; then
+        while IFS= read -r line; do
+            line="${line%% @@*}"; id="${line##* }"
+            [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] && ids+=("$id")
+        done <<< "$out"
+        if [[ ${#ids[@]} -gt 0 ]]; then
+            while read -r id mode _; do
+                [[ "$id" =~ ^[0-9a-f]{12,64}$ && "$mode" == host ]] && net["${id:0:12}"]=host
+            done < <("$@" inspect --format '{{.Id}} {{.HostConfig.NetworkMode}}' "${ids[@]}" 2>/dev/null || true)
+        fi
+    fi
+    while IFS= read -r line; do
+        id="${line%% @@*}"; id="${id##* }"
+        mode="-"; [[ "$id" =~ ^[0-9a-f]{12,64}$ && -n "${net[${id:0:12}]:-}" ]] && mode=host
+        printf '%s %s\n' "$mode" "$line"
+    done <<< "$out"
 }
 
 # _img_media_key IMAGE — "KEY<TAB>Name" of the media server IMAGE is made
@@ -103,14 +151,20 @@ _img_media_key() {
 # when the engine lists them, as in _ctr_images; else empty). Such a
 # container serves nothing now, so
 # its ports are not opened by themselves; the firewall zone fix lists them
-# unticked, so they can be kept reachable by hand.
+# unticked, so they can be kept reachable by hand. One that publishes its
+# ports on a loopback address only is left out: no other device would
+# reach it when it runs.
 _ctr_stopped_media() {
     local state img cid rest key name
     local -A seen=()
     while IFS=$'\t' read -r key rest; do [[ -n "$key" ]] && seen["$key"]=1; done < <(_media_servers)
     # One "ps -a" per engine; its state column says which are not running.
-    while IFS=$'\t' read -r state img cid rest; do
+    local clo
+    while IFS=$'\t' read -r state img cid rest _ clo; do
         [[ "$state" == stopped && "$cid" =~ ^[0-9a-f]{12,64}$ ]] || continue
+        # Published only on a loopback address: no other device reaches
+        # it when it runs, so there is nothing to keep reachable.
+        [[ "$rest" == - && -n "$clo" && "$clo" != - ]] && continue
         IFS=$'\t' read -r key name < <(_img_media_key "$img") || continue
         [[ -n "$key" && -z "${seen[$key]:-}" ]] || continue
         seen["$key"]=1
@@ -147,7 +201,9 @@ _img_named() {
 # service, "uunit:NAME.service" for one of the desktop user's,
 # "flatpak:APP", "ctr" for a running container made from the server's
 # image, with "cid:ID" for each such container's ID and "cport:ID:PORTS"
-# for the host ports it publishes, when known). A container counts
+# for the host ports it publishes to other devices, when known; then
+# "clo:ID:PORTS" for those it publishes on a loopback address only, and
+# "cnet:ID:host" when it uses the host's network). A container counts
 # only with its ID: without one nothing could be matched to it, so it is
 # not found (and none of its ports is opened). Looked up once per run: a
 # service (running or set to start), a Flatpak, or a running container.
@@ -179,7 +235,7 @@ _media_servers() {
             [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} is installed (Flatpak)"; }
             how["$key"]+="${how["$key"]:+ }flatpak:${app}"
         done
-        while IFS=$'\t' read -r img cid cports; do
+        while IFS=$'\t' read -r img cid cports cnet clo; do
             [[ -n "$img" ]] || continue
             key=""; name=""
             IFS=$'\t' read -r key name < <(_img_media_key "$img") || true
@@ -192,6 +248,10 @@ _media_servers() {
             # The host ports it publishes, when the engine listed them
             # ("cport:ID:9000/tcp,7359/udp"; "-" for none).
             [[ "$cports" =~ ^(-|[0-9a-z/ -]+)$ ]] && how["$key"]+=" cport:${cid}:${cports// /,}"
+            # Those it publishes on a loopback address only ("clo:ID:..."),
+            # and whether it uses the host's network ("cnet:ID:host").
+            [[ "$clo" =~ ^([0-9a-z/ -]+)$ && "$clo" != - ]] && how["$key"]+=" clo:${cid}:${clo// /,}"
+            [[ "$cnet" == host ]] && how["$key"]+=" cnet:${cid}:host"
         done < <(_ctr_images)
         for key in "${order[@]}"; do out+="${key}"$'\t'"${why[$key]}"$'\t'"${how[$key]:-}"$'\n'; done
         _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1

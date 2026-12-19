@@ -976,10 +976,21 @@ Then relabel: sudo fixfiles -F onboot && systemctl reboot"
     return 0
 }
 
+# _selinux_enforcing_cmd — shell lines that set SELINUX=enforcing in
+# /etc/selinux/config: the edited copy is written beside it and put in its
+# place (_root_replace, see _with_root_file_fn), never written through.
+_selinux_enforcing_cmd() {
+    local f=/etc/selinux/config
+    printf '%s\n' "_root_file_ok ${f} || exit 1" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
+        "sed 's/^SELINUX=.*/SELINUX=enforcing/' -- ${f} > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }" \
+        "_root_replace \"\$tmp\" ${f} || exit 1"
+}
+
 fix_selinux_config() {
     local f=/etc/selinux/config
-    apply_change "$(_backup_cmd "$f")
-sed -i 's/^SELINUX=.*/SELINUX=enforcing/' $f" "$(_restore_cmd "$f")"
+    apply_change "$(_with_root_file_fn "$(_backup_cmd "$f")
+$(_selinux_enforcing_cmd)")" "$(_restore_cmd "$f")"
 }
 
 # fix_selinux_enforce [karg] DENIALS — switch to enforcing now and for good.
@@ -987,7 +998,7 @@ fix_selinux_enforce() {
     local karg="$1" denials="${2:-0}" f=/etc/selinux/config script undo note=""
     script="setenforce 1
 $(_backup_cmd "$f")
-sed -i 's/^SELINUX=.*/SELINUX=enforcing/' $f"
+$(_selinux_enforcing_cmd)"
     undo="setenforce 0
 $(_restore_cmd "$f")"
     if [[ "$karg" == "karg" ]]; then
@@ -997,7 +1008,7 @@ $(_restore_cmd "$f")"
     if [[ "${denials:-0}" -gt 0 ]]; then
         note="If something stops working after this, undo it and look at: journalctl -b | grep 'avc:  denied'"
     fi
-    apply_change "$script" "$undo" "$note"
+    apply_change "$(_with_root_file_fn "$script")" "$undo" "$note"
 }
 
 # ====================== SYSCTL ======================
@@ -1111,9 +1122,14 @@ $(_expected_pick_text "gets its default value back")" "${list[@]}" || return 1
     for key in "$@"; do body+=$'\n'"${key} = ${_SYSCTL_FIXVAL[$key]}"; done
     # The file's earlier lines are kept: written as one quoted word, so
     # nothing in them can end up as a command.
-    apply_change "$(_backup_cmd "$_SYSCTL_DROPIN")
-printf '%s\n' $(_q "$body") > ${_SYSCTL_DROPIN}
-sysctl -p ${_SYSCTL_DROPIN}" \
+    # Written beside it and put in its place (_root_replace), readable by
+    # all as sysctl files are.
+    apply_change "$(_with_root_file_fn "$(_backup_cmd "$_SYSCTL_DROPIN")
+_root_file_ok ${_SYSCTL_DROPIN} || exit 1
+tmp=\$(mktemp ${_SYSCTL_DROPIN}.XXXXXX)
+{ chmod 644 -- \"\$tmp\" && printf '%s\n' $(_q "$body") > \"\$tmp\"; } || { rm -f -- \"\$tmp\"; exit 1; }
+_root_replace \"\$tmp\" ${_SYSCTL_DROPIN} || exit 1
+sysctl -p ${_SYSCTL_DROPIN}")" \
         "$(_restore_cmd "$_SYSCTL_DROPIN")
 sysctl --system" \
         "${_SYSCTL_DROPIN} is read last, so its values win over the other sysctl files."

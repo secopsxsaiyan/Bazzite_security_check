@@ -290,30 +290,41 @@ change it with Bazzite's own setting instead." ;;
     return 0
 }
 
-# fix_autologin_off FILE — comment out the User= line in FILE.
+# fix_autologin_off FILE — comment out the User= line in FILE. The edited
+# copy is written beside the file and put in its place (_root_replace, as
+# in fix_sudo_line).
 fix_autologin_off() {
-    local file="$1" key="User" script
+    local file="$1" key="User" script qf
     [[ "$file" == /etc/gdm/* ]] && key="AutomaticLoginEnable"
+    qf=$(_q "$file")
     script=$(cat <<EOF
 $(_backup_cmd "$file")
-sed -i 's/^[[:space:]]*${key}[[:space:]]*=/# disabled by bazzite-sec-audit: &/' -- $(_q "$file")
+_root_file_ok ${qf} || exit 1
+tmp=\$(mktemp ${qf}.XXXXXX)
+sed 's/^[[:space:]]*${key}[[:space:]]*=/# disabled by bazzite-sec-audit: &/' -- ${qf} > "\$tmp" || { rm -f -- "\$tmp"; exit 1; }
+_root_replace "\$tmp" ${qf} || exit 1
 EOF
 )
-    apply_change "$script" "$(_restore_cmd "$file")"
+    apply_change "$(_with_root_file_fn "$script")" "$(_restore_cmd "$file")"
 }
 
 # fix_autologin_override — the setting comes from /usr (read-only): override
-# it with an empty user in /etc.
+# it with an empty user in /etc (written beside it and put in its place,
+# as in fix_sudo_line; readable by all, as the other files there).
 fix_autologin_override() {
     local f=/etc/sddm.conf.d/zz-bazzite-sec-audit.conf
-    local script
+    local script qf
+    qf=$(_q "$f")
     script=$(cat <<EOF
 mkdir -p -- /etc/sddm.conf.d
 $(_backup_cmd "$f")
-printf '%s\n' '[Autologin]' 'User=' > $(_q "$f")
+_root_file_ok ${qf} || exit 1
+tmp=\$(mktemp ${qf}.XXXXXX)
+{ chmod 644 -- "\$tmp" && printf '%s\n' '[Autologin]' 'User=' > "\$tmp"; } || { rm -f -- "\$tmp"; exit 1; }
+_root_replace "\$tmp" ${qf} || exit 1
 EOF
 )
-    apply_change "$script" "$(_restore_cmd "$f")" \
+    apply_change "$(_with_root_file_fn "$script")" "$(_restore_cmd "$f")" \
         "The setting comes from the read-only image, so it is overridden in /etc instead of edited."
 }
 

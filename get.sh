@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Get Bazzite Security Check without git, and start it.
 #
+# Pinned to a release (get.sh of that release's tag, and that release):
+#
+#   curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --version 1.7.0
+#   curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --version 1.7.0 --install
+#
+# Latest (get.sh as the main branch holds it, and the latest release):
+#
 #   curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash -s -- --install
 #

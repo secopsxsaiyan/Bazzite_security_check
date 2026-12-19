@@ -970,8 +970,10 @@ _root_replace \"\$tmp\" ${c} || exit 1"
         [[ "$active" -eq 1 ]] || undo+="${undo:+$'\n'}systemctl stop ${u}"
     fi
     [[ "$notify" -eq 1 ]] && script+=$'\n'"systemctl try-restart clamav-freshclam.service || echo \"clamav-freshclam.service did not restart; it reads the file when it next starts.\""
-    [[ "$edit" -eq 1 ]] && undo+="${undo:+$'\n'}$(_clamd_socket_off "$sock")"
-    [[ "$notify" -eq 1 ]] && undo+="${undo:+$'\n'}$(_clamd_notify_del)"$'\n'"systemctl try-restart clamav-freshclam.service || true"
+    # In the undo a refused file (a link put there since) is said and
+    # fails the step, but the other file and the restarts still go ahead.
+    [[ "$edit" -eq 1 ]] && undo+="${undo:+$'\n'}$(_undo_block "$(_clamd_socket_off "$sock")")"
+    [[ "$notify" -eq 1 ]] && undo+="${undo:+$'\n'}$(_undo_block "$(_clamd_notify_del)")"$'\n'"systemctl try-restart clamav-freshclam.service || true"
     [[ "$start" -eq 1 && "$active" -eq 1 ]] && undo+=$'\n'"systemctl try-restart ${u} || true"
     if [[ "$edit" -eq 1 || "$notify" -eq 1 ]]; then
         script=$(_with_root_file_fn "$script"); undo=$(_with_root_file_fn "$undo")
@@ -1583,7 +1585,7 @@ readonly _CLAMAV_EXTRA_TRUST="Unlike ClamAV's own definitions, these lists are n
 # Undo takes exactly that block out again.
 fix_clamav_extra_on() {
     apply_change "$(_with_root_file_fn "$(_clamav_extra_add "$@")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
-        "$(_with_root_file_fn "$(_clamav_extra_del)"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
+        "$(_with_root_file_fn "$(_undo_block "$(_clamav_extra_del)")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
         "freshclam downloads them with ClamAV's own definitions, from its next update on. They are free, but not ClamAV's: Sanesecurity's lists are donation-ware without a formal licence, and InterServer publishes no licence. ${_CLAMAV_EXTRA_TRUST} They catch more phishing, scams and known malware files, and can give more false alarms. To take them out again: turn them off in Settings and run the deep check."
 }
 
@@ -1639,7 +1641,7 @@ fix_clamav_extra_rewrite() {
     fi
     [[ -z "$rms" ]] || reload+=$'\n'"${_CLAMAV_DB_KEPT}"
     apply_change "$(_with_root_file_fn "$(_clamav_extra_replace "${now[@]}")${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}${reload}")" \
-        "$(_with_root_file_fn "$(_clamav_extra_replace "${was[@]}")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
+        "$(_with_root_file_fn "$(_undo_block "$(_clamav_extra_replace "${was[@]}")")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
         "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has are deleted from ${db} (checked right before: if another account can change that folder they are not, and the fix stops and says so); undo lists them again, and freshclam downloads them at its next update (until then their detections stay on)." || true) ${_CLAMAV_EXTRA_TRUST}"
 }
 
@@ -1665,7 +1667,7 @@ fix_clamav_extra_off() {
         rm_note=" The lists' files in ${db} are deleted only if root alone can change that folder (checked right before); otherwise they are not, and the fix stops and says so."
     fi
     apply_change "$(_with_root_file_fn "$(_clamav_extra_del)${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}"$'\n'"${_CLAMAV_EXTRA_RELOAD}${kept_check}")" \
-        "$(_with_root_file_fn "$(_clamav_extra_add "$@")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
+        "$(_with_root_file_fn "$(_undo_block "$(_clamav_extra_add "$@")")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
         "ClamAV's own definitions stay.${rm_note} A running clamd (ClamUI's) reloads its definitions, so it drops the lists at once. Undo lists the extra sources again; freshclam downloads them at its next update."
 }
 

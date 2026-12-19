@@ -314,10 +314,16 @@ All notable changes to this project are listed here. The format follows
   refused.
 - The ClamAV fixes and their undo steps (clamd's `scan.conf`, `NotifyClamd`,
   the extra signatures, a failing extra source), the sudo rule fix, the LLMNR
-  fix and the SSH server fix no longer write a configuration file in place:
+  fix, the SSH server fix, the automatic login fixes, the SELinux fixes, the
+  kernel settings fix, the repository setting fix and Docker's default address
+  fix (`daemon.json`) no longer write a configuration file in place:
   they refuse a link in its place or a folder above it that another account
   can change, checked again right before the write (and when the undo runs),
   and replace the file (keeping its owner, mode and label).
+- An undo step of the ClamAV fixes that finds a file it may not change (a link
+  put there since) says so and fails, but still does the rest: the other
+  file, and restarting the services.
+- An undo that cannot delete a file of root's that the fix created fails.
 - Settings are saved through a new temporary file of their own, then moved
   into place.
 - clamd's fix counts the virus definitions only when they are regular files,
@@ -340,19 +346,34 @@ All notable changes to this project are listed here. The format follows
   single addresses or MAC addresses (`hash:ip`, `hash:mac`), without a
   `netmask=` other than 32 or 128 and without a `timeout=`; one with a
   network, of another type, or that cannot be read is the wide problem.
-  Entries listed over several lines are all read.
+  Entries listed over several lines are all read, also a MAC or IPv6
+  address at the start of a line. An ipset with no saved entries (empty, or
+  filled only while the firewall runs) is not a few devices, and the entries
+  the running firewall has count too.
+- A port that a rule accepts only from an ipset counts as limited to a few
+  addresses only when that ipset holds single addresses or MAC addresses as
+  above. One from an ipset of networks (`hash:net` with `192.168.0.0/16`, say)
+  is reported as reachable, and blocking a port no longer copies such an
+  accept rule before the block.
 - A container's port is matched to a media server by the host ports that
   container publishes (Jellyfin with `-p 9000:8096` serves 9000), not by the
   server's usual ports, so another container on 8096 is not taken for it.
   The firewall zone fix lists and opens those published ports for a media
   server in a running container too (its usual ports only when the engine
   lists none), and the listening-services check names such a port as the
-  server's.
+  server's. A port published on a loopback address only
+  (`-p 127.0.0.1:8096:8096`) is not opened, and the list says so. A server
+  whose container publishes no port to other devices (and does not use the
+  host's network) is listed unticked ("publishes no ports"), instead of
+  opening its usual ports, which may be another program's; one on the host's
+  network gets its usual ports.
 - The firewall zone fix lists a media server in a container that is not
   running now (stopped, or a Quadlet or restart-policy one not started yet)
   unticked, with its ports, so it can be kept reachable by hand. A tick is
   remembered under the server itself, so it carries over once the container
-  runs. Each container engine is asked once for that list.
+  runs. Each container engine is asked once for that list. A paused,
+  stopping or being-removed container counts as not running, and one that
+  publishes its ports on a loopback address only is left out.
 - A problem that cannot be marked Expected (it has no list of items) but was
   marked before says that the old mark no longer applies, instead of
   dropping it silently.

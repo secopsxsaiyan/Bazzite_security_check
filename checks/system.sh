@@ -397,13 +397,18 @@ still verified, but the metadata can be tampered with on the way." \
 # fix_repo_setting FILE SECTION KEY VALUE — set KEY=VALUE inside [SECTION]
 # (whether the repository names a key is shown as a warning by the check).
 fix_repo_setting() {
-    local file="$1" sec="$2" key="$3" val="$4" esec script
+    local file="$1" sec="$2" key="$3" val="$4" esec script qf
     esec=$(printf '%s' "$sec" | sed 's/[][\.*^$/]/\\&/g')
+    qf=$(_q "$file")
     script="$(_backup_cmd "$file")"$'\n'
     # The section name comes from the repository file: quoted as one word,
-    # so nothing in it can run as a command.
-    script+="sed -i $(_q "/^\\[${esec}\\]/,/^\\[/ s/^[[:space:]]*${key}[[:space:]]*=.*/${key}=${val}/") -- $(_q "$file")"
-    apply_change "$script" "$(_restore_cmd "$file")"
+    # so nothing in it can run as a command. The edited copy is written
+    # beside the file and put in its place (_root_replace, see
+    # _with_root_file_fn): never written through a link.
+    script+="_root_file_ok ${qf} || exit 1"$'\n'"tmp=\$(mktemp ${qf}.XXXXXX)"$'\n'
+    script+="sed $(_q "/^\\[${esec}\\]/,/^\\[/ s/^[[:space:]]*${key}[[:space:]]*=.*/${key}=${val}/") -- ${qf} > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }"$'\n'
+    script+="_root_replace \"\$tmp\" ${qf} || exit 1"
+    apply_change "$(_with_root_file_fn "$script")" "$(_restore_cmd "$file")"
 }
 
 # ====================== FIRMWARE ======================

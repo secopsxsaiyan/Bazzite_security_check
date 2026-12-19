@@ -473,12 +473,17 @@ fix_leave_group() {
 }
 
 # _docker_ip_script / _docker_ip_undo — set Docker's default publish
-# address to 127.0.0.1 in daemon.json (and put it back).
+# address to 127.0.0.1 in daemon.json (and put it back). The new file is
+# written beside it and put in its place (_root_replace, see
+# _with_root_file_fn): never written through a link.
 _docker_ip_script() {
     local f=/etc/docker/daemon.json
-    printf '%s\n' "mkdir -p /etc/docker" "$(_backup_cmd "$f")" \
-        "python3 -I -c 'import json, os; p = \"$f\"; d = json.load(open(p)) if os.path.exists(p) and os.path.getsize(p) else {}; d[\"ip\"] = \"127.0.0.1\"; open(p, \"w\").write(json.dumps(d, indent=2) + \"\\n\")'" \
-        "systemctl try-restart docker.service"
+    _with_root_file_fn "$(printf '%s\n' "mkdir -p /etc/docker" "$(_backup_cmd "$f")" \
+        "_root_file_ok ${f} || exit 1" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
+        "{ chmod 644 -- \"\$tmp\" && python3 -I -c 'import json, os, sys; p, t = sys.argv[1], sys.argv[2]; d = json.load(open(p)) if os.path.exists(p) and os.path.getsize(p) else {}; d[\"ip\"] = \"127.0.0.1\"; open(t, \"w\").write(json.dumps(d, indent=2) + \"\\n\")' ${f} \"\$tmp\"; } || { rm -f -- \"\$tmp\"; exit 1; }" \
+        "_root_replace \"\$tmp\" ${f} || exit 1")"
+    printf '\n%s\n' "systemctl try-restart docker.service"
 }
 # The undo only acts (and restarts Docker) when the fix got as far as
 # backing up daemon.json.

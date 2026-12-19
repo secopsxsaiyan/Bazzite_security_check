@@ -173,6 +173,15 @@ _with_root_file_fn() {
     printf 'changes() {\n%s\n}\n%s\nchanges' "$1" "$_ROOT_FILE_FN"
 }
 
+# _undo_block LINES — LINES (a file edit of _ROOT_FILE_FN lines, whose
+# refusals "exit") as one part of an undo step: run in a subshell, so a
+# refused or failed edit sets _undo_fail and the rest of the undo (another
+# file, a restart) still runs; the step fails at its end (_UNDO_TRAP). Fix
+# scripts use the lines as they are: there a refusal stops the fix.
+_undo_block() {
+    printf '(\n%s\n) || _undo_fail=1\n' "$1"
+}
+
 # _UNDO_TRAP — the first line of every undo step: a file restore refused
 # on the way (_restore_cmd sets _undo_fail and goes on, so the rest of the
 # step - a reload, addresses bound again - still runs) fails the step at
@@ -220,7 +229,7 @@ _restore_cmd() {
         printf 'if [ -e %s ]; then runuser -u %s -- tee -- %s < %s > /dev/null || _undo_fail=1; elif [ -e %s.absent ]; then runuser -u %s -- rm -f -- %s || _undo_fail=1; fi\n' \
             "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")"
     else
-        printf 'if [ -L %s ] || [ -L %s ]; then echo %s >&2; _undo_fail=1; elif ! %s; then echo %s >&2; _undo_fail=1; elif [ -e %s ]; then cp -aT --no-dereference --remove-destination -- %s %s || _undo_fail=1; elif [ -e %s.absent ]; then rm -f -- %s; fi\n' \
+        printf 'if [ -L %s ] || [ -L %s ]; then echo %s >&2; _undo_fail=1; elif ! %s; then echo %s >&2; _undo_fail=1; elif [ -e %s ]; then cp -aT --no-dereference --remove-destination -- %s %s || _undo_fail=1; elif [ -e %s.absent ]; then rm -f -- %s || _undo_fail=1; fi\n' \
             "$(_q "$b")" "$(_q "$f")" "$(_q "${f} or its backup is a symbolic link: not restored")" \
             "$(_root_dir_check "$(dirname -- "$f")")" "$(_q "$(dirname -- "$f") can be changed by another account (or is a link): ${f} not restored")" \
             "$(_q "$b")" "$(_q "$b")" "$(_q "$f")" "$(_q "$b")" "$(_q "$f")"
