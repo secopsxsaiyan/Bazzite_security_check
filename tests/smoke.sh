@@ -3256,10 +3256,9 @@ PODMAN
             ozi=-1
             for ozk in "${!F_TITLE[@]}"; do [[ "${F_TITLE[ozk]}" == "The firewall opens 2 port(s) that nothing uses" ]] && ozi=$ozk; done
             [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
-               && "${F_DETAIL[0]}" == *"The fix leaves zone(s) 'bad zone' alone"* && "${F_AFFECT[0]}" == "media~|"* \
+               && "${F_DETAIL[0]}" == *"The fix leaves zone(s) 'bad?zone' alone"* && "${F_AFFECT[0]}" == "media~|"* \
                && $ozi -gt 0 && "${F_FIX[ozi]}" == *"5001/tcp"* && "${F_FIX[ozi]}" != *bad* && "${F_DETAIL[ozi]}" == *"close those ports by hand"* ]] \
                 && echo "odd-zone-name-left-to-manual"
-            [[ -n "${F_TITLE[0]:-}" ]] && printf 'oz diag: ozi=%s titles=[%s] fix0=[%s] det0=[%s] aff0=[%s] fixo=[%s] deto=[%s]\n' "$ozi" "$(IFS='|'; echo "${F_TITLE[*]}")" "${F_FIX[0]:-}" "$(tr '\n' '~' <<< "${F_DETAIL[0]:-}" | cut -c300-1200)" "${F_AFFECT[0]:-}" "${F_FIX[ozi]:-}" "$(tr '\n' '~' <<< "${F_DETAIL[ozi]:-}" | cut -c250-900)"
         )
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
         _proc_owner() { echo "$U"; }
@@ -5507,7 +5506,6 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          dashboard-review-without-fixes expected-rows-built-once expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
     expect "$W/t6.out" "$m" "$m"
 done
-grep -h ' diag: ' "$W/t6.out" | cut -c1-1500 || true
 # --install and the other actions that change the PC only after a "yes"
 # say so and stop when nobody can answer (no terminal, no desktop).
 mkdir -p "$W/unatt-state"; chmod 700 "$W/unatt-state"
