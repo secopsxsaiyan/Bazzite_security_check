@@ -31,7 +31,9 @@ Case-file keywords (one per line; "#" starts a comment line):
   LISTEN <id>:<proto>:<addr>:<port>   a listener for the evaluator
   VERDICT <id> <verdict> [ratelimited]  the evaluator's verdict for it,
                                       checked against this step's fixture
-  LABEL <id> <text>                   metadata (phase 3)
+  LABEL <id> <text>                   what lets it in (or, when closed, what
+                                      keeps it out): its words, in order,
+                                      must be in one of the report's labels
 
 EXPECT is ACCEPT, REJECT, REJECT:<kind>, DROP, NOTACCEPT, MIXED (count>1:
 at least one ACCEPT and one not), or "?" (record only). Accept vs

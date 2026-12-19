@@ -79,7 +79,7 @@ class FixtureReplay(unittest.TestCase):
         self.assertGreaterEqual(len(fixture_cases()), 60)
 
     def test_every_case_agrees(self):
-        total = {"probes": 0, "decided": 0, "verdicts": 0}
+        total = {"probes": 0, "decided": 0, "verdicts": 0, "labels": 0}
         slow = (0.0, "")
         for leg, cid, d in fixture_cases():
             with self.subTest(case="%s/%s" % (leg, cid)):
@@ -90,12 +90,13 @@ class FixtureReplay(unittest.TestCase):
                 if st["slowest"] > slow[0]:
                     slow = (st["slowest"], "%s/%s" % (leg, cid))
                 self.assertLess(st["slowest"], FIXTURE_LIMIT)
-        sys.stderr.write("\n  fixtures: %d probes judged (%d decided), %d verdicts; "
+        sys.stderr.write("\n  fixtures: %d probes judged (%d decided), %d verdicts, %d labels; "
                          "slowest step %.0f ms (%s)\n"
-                         % (total["probes"], total["decided"], total["verdicts"],
+                         % (total["probes"], total["decided"], total["verdicts"], total["labels"],
                             slow[0] * 1000, slow[1]))
         self.assertGreater(total["probes"], 300)
         self.assertGreater(total["verdicts"], 80)
+        self.assertGreaterEqual(total["labels"], 30)
 
     def test_g4_ipv4_is_unknown(self):
         d = os.path.join(FIXTURES, "f45", "G4")
@@ -332,7 +333,8 @@ class Malformed(unittest.TestCase):
 
     def test_bad_listener_specs(self):
         for spec in ("x:tcp:*:22", "1:sctp:*:22", "1:tcp:*:0", "1:tcp:*:65536", "1:tcp:1.2.3.4;rm:22",
-                     "1:tcp:*:22\n2:tcp:*:23", "1:tcp:zz::zz:22", ",".join(["1:tcp:*:22"] * 513)):
+                     "1:tcp:*:22\n2:tcp:*:23", "1:tcp:zz::zz:22", ",".join(["1:tcp:*:22"] * 513),
+                     "1:tcp:fe80::g:22", "1:tcp:localhost:22", "1:tcp:abc.example:22"):
             with self.subTest(spec=spec[:40]):
                 with self.assertRaises(ValueError):
                     fw.parse_listeners(spec)
@@ -479,8 +481,12 @@ class Output(unittest.TestCase):
         self.assertEqual(len(fw.clean("x" * 1000)), 300)
 
     def run_cli(self, *args):
-        p = subprocess.run([sys.executable, "-I", LIB, "report"] + list(args),
-                           capture_output=True, text=True, timeout=60)
+        # PATH is an empty folder: without --ruleset-file the helper collects
+        # live, and here it must find no nft, ip or busctl to run.
+        with tempfile.TemporaryDirectory() as empty:
+            p = subprocess.run([sys.executable, "-I", LIB, "report"] + list(args),
+                               capture_output=True, text=True, timeout=60,
+                               env={"PATH": empty, "LC_ALL": "C"})
         return p.returncode, p.stdout, p.stderr
 
     def test_cli_report_tsv(self):
@@ -521,7 +527,7 @@ class Output(unittest.TestCase):
         self.assertEqual(rc, 0)
         lines = out.splitlines()
         self.assertEqual(lines[0].split("\t")[:3], ["S", "engine", "unavailable"])
-        self.assertEqual(lines[1], "L\t1\tunknown\t0")
+        self.assertIn("L\t1\tunknown\t0", lines)
 
     def test_cli_no_ruleset_file(self):
         rc, out, _err = self.run_cli("--listeners", "1:tcp:*:22", "--lan", "eth0")
@@ -543,7 +549,8 @@ class Output(unittest.TestCase):
     def test_main_prints_engine_line_first(self):
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = fw.cmd_report({"listeners": "1:tcp:*:22", "lan": "eth0"})
+            rc = fw.cmd_report({"listeners": "1:tcp:*:22", "lan": "eth0"},
+                               collector=fw.Collector(run=lambda argv, cap, t: ("missing", b"", "")))
         self.assertEqual(rc, 0)
         self.assertTrue(buf.getvalue().startswith("S\tengine\t"))
 

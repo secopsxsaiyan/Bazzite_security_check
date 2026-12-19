@@ -37,10 +37,13 @@ test-ui:
 	bash tests/ui-e2e.sh
 
 # Firewall evaluator (lib/fwreach.py) unit tests: replays the harness
-# fixtures in tests/fw/fixtures/ offline and runs synthetic rulesets. Pure
-# Python, no root, no network: fine on any machine.
+# fixtures in tests/fw/fixtures/ offline and runs synthetic rulesets
+# (test_fwreach.py), then firewalld state, zones, drift, explanations and
+# the TSV output with nft, ip and busctl answered from the fixtures
+# (test_fwstate.py). Pure Python, no root, no network: fine on any machine.
 test-fw-unit:
 	python3 -I tests/fw/test_fwreach.py
+	python3 -I tests/fw/test_fwstate.py
 
 # Firewall harness (tests/fw/, plan section 3): a private firewalld in a
 # throwaway privileged Fedora container, real packets over a veth pair, one

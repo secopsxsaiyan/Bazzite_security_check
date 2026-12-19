@@ -12,8 +12,12 @@ not match", and anything decided on such a branch is only "maybe". So the
 answer for a listener is never "closed" when it could be reachable.
 
 Run it as root with ``python3 -I`` (it is one file because -I keeps the
-script's folder off sys.path). This version reads its input from files
-(plan phase 2); live collection comes later.
+script's folder off sys.path). Without --ruleset-file it collects live,
+read-only: ``nft -j list ruleset``, ``ip -j addr show`` and firewalld's
+D-Bus API through ``busctl --system --json=short --auto-start=no``, each
+found on PATH, run without a shell, with a reduced environment, a timeout
+and a cap on its output. With --ruleset-file it reads only the files named
+(tests and the harness; the tool never passes them).
 
     fwreach.py report --listeners SPEC --lan IFACES [--format tsv|json]
                       [--ruleset-file F] [--host-file F] [--sysctl-file F]
@@ -25,12 +29,38 @@ script's folder off sys.path). This version reads its input from files
   F       a file; gzip-compressed files are read too
   --mask  evaluate as if these rules were absent: TABLE:CHAIN:HANDLE, where
           TABLE is "family/name" or just "name"
+  --fwstate-file  firewalld's state as tests/fw/dumpstate.py writes it
 
-TSV output, one record per line, tab-separated:
+TSV output, one record per line, tab-separated, every field cleaned (tab,
+CR, LF and anything outside printable ASCII become "?", 300 characters at
+most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
 
-  S  engine  nft|unavailable  <reason>
+  S  engine     nft|unavailable  <reason>
+  S  firewalld  running|stopped|unread  <version>  <backend>  <default-zone>
+  Z  <zone>  <flags>  <target>  <ifaces>  <sources>  <single:0|1>
+     <wide-entries>  <wide-rich>  <services>  <ports>
+  D  <what differs between runtime and saved settings>
   L  <id>  open|limited|closed|unknown  <ratelimited:0|1>
+  W  <id>  zone|policy|table|dnat|target|unknown  <name>  <iface>
+     <ipv4|ipv6>  <sources>  <what>
+  K  <id>  <rich rule that keeps a single device's access>
   N  <note>
+
+  Z    the default zone and every active zone. flags: default, active,
+       unread, oddname. single: bound only to sources that are each one
+       device (a /24 or /64 is the whole network). wide-entries: port
+       entries of 1000 ports or more, spelled and ordered as 1.6 read them
+       from --list-all, kept when the evaluator finds a way in through the
+       zone on the low, middle or high port (or cannot tell). wide-rich:
+       the same for accept rich rules from everyone or a network ("all":
+       every port). Lists are space-separated.
+  D    one item each, such as "zone public: ports". Interfaces and sources
+       bound at run time are not counted.
+  W    each way in for the L before it: what let it in (from the chain and
+       firewalld's settings; a label only, the verdict never depends on
+       it), from where ("any", "any except ...", addresses, "mac ...").
+  K    for each single device that has access now, its accept as a rich
+       rule at priority -2, for the bsc-block policy (plan section 2).
 
   open     some accepted region is wider than a single device, or the port
            is reached through a forwarded port (DNAT)
@@ -39,8 +69,10 @@ TSV output, one record per line, tab-separated:
   unknown  nothing certain wider than a single device, but some branch
            may accept (an expression it cannot evaluate, a bound hit)
 
-JSON output (--format json) carries the same verdicts plus, for each way
-in, the region and the accepting rules (family, table, chain, handle).
+JSON output (--format json) carries the same plus, for each way in, the
+region and the accepting rules (family, table, chain, handle), a label per
+way ("ipv4 198.18.0.2/32 zone home service ssh") and, for what was denied,
+the label of what denied it.
 
 Bounds (each makes the listeners affected "unknown", never "closed"): 16 MiB
 of input, 100 000 rules, 1 000 000 set elements, jump depth 64, 20 000
@@ -56,8 +88,12 @@ import gzip
 import io
 import ipaddress
 import json
+import os
 import re
+import selectors
+import shutil
 import signal
+import subprocess
 import sys
 import time
 
@@ -68,6 +104,7 @@ MAX_DEPTH = 64
 MAX_FRAGMENTS = 20000
 MAX_BRANCHES = 4096
 TIME_BUDGET = 20.0
+ALARM = 55                # whole run (collection, evaluation, output); bash gives 60
 MAX_LISTENERS = 512
 MAX_SPEC = 64 * 1024
 FIELD_MAX = 300
@@ -477,7 +514,7 @@ class Branch(object):
     """One packet region: concrete fields plus symbolic saddr, sport and mac."""
     __slots__ = ("fam", "iif", "daddr", "l4", "dport", "odport", "saddr", "sport", "mac",
                  "mark", "dnat", "nat_done", "unc", "src_dev", "mac_dev", "rl", "trail",
-                 "pre_ct", "why")
+                 "pre_ct", "why", "npre")
 
     def copy(self):
         b = Branch()
@@ -494,6 +531,7 @@ def new_branch(fam, iif, daddr, l4, dport, saddr=None, sport=None, mac=None):
     b.mac = mac if mac is not None else IS([MAC_FULL])
     b.mark, b.dnat, b.nat_done, b.unc = 0, False, False, False
     b.src_dev, b.mac_dev, b.rl, b.trail, b.pre_ct, b.why = False, False, False, (), False, None
+    b.npre = 0              # how many trail entries came before routing
     return b
 
 
@@ -1070,6 +1108,8 @@ class Evaluator(object):
             if b.fam == 6 and b.daddr == 1:
                 fin.append((b, "deny"))
                 continue
+            b = b.copy()
+            b.npre = len(b.trail)
             routed.append(b)
         active = routed
         for c in self.inp:
@@ -1101,7 +1141,9 @@ class Listener(object):
     __slots__ = ("id", "proto", "addr", "port", "fams", "bind", "scope")
 
 
-SPEC_RE = re.compile(r"^([0-9]{1,9}):(tcp|udp):([0-9A-Fa-f.:*a-z]+(%[A-Za-z0-9_.@-]{1,15})?):([0-9]{1,5})$")
+# An address is hex digits, "." and ":" (or "*"); a %scope (an interface
+# name) may follow it.
+SPEC_RE = re.compile(r"^([0-9]{1,9}):(tcp|udp):([0-9A-Fa-f.:*]+(%[A-Za-z0-9_.@-]{1,15})?):([0-9]{1,5})$")
 
 
 def parse_listeners(spec):
@@ -1226,9 +1268,12 @@ def iv_text(s, fam, limit=16):
 
 
 def evaluate_listener(ev, L, lan):
-    """{"verdict", "ratelimited", "reason", "ways"} for one listener."""
+    """{"verdict", "ratelimited", "reason", "ways", "unknowns", "denies"} for
+    one listener: ways are the accepting branches; unknowns (family, iif,
+    rule ref) where a branch ended in something it cannot evaluate; denies
+    (family, rule ref) of certain drops and rejects (for explanations)."""
     ev.reset()
-    ways, maybe, reasons = [], False, []
+    ways, maybe, reasons, unknowns, denies = [], False, [], [], []
     srcs, nat_unsure = dnat_sources(ev, L.port, L.proto)
     if nat_unsure:
         maybe = True
@@ -1241,6 +1286,14 @@ def evaluate_listener(ev, L, lan):
                     for b, outcome in ev.pipeline(start):
                         if outcome == "unknown":
                             maybe = True
+                            k = (b.fam, b.iif, b.why)
+                            if k not in unknowns and len(unknowns) < 64:
+                                unknowns.append(k)
+                            continue
+                        if outcome == "deny" and not b.unc:
+                            k = (b.fam, b.why)
+                            if k not in denies and len(denies) < 64:
+                                denies.append(k)
                             continue
                         if outcome != "accept" or b.dport != L.port:
                             continue
@@ -1260,7 +1313,8 @@ def evaluate_listener(ev, L, lan):
     else:
         verdict = "closed"
     rl = bool(certain) and all(b.rl for b in certain)
-    return {"verdict": verdict, "ratelimited": rl, "reason": "; ".join(reasons), "ways": ways}
+    return {"verdict": verdict, "ratelimited": rl, "reason": "; ".join(reasons), "ways": ways,
+            "unknowns": unknowns, "denies": denies}
 
 
 def way_json(b):
@@ -1296,6 +1350,1091 @@ def report(rs, host, listeners, lan, clock=time.monotonic, deadline=None):
             res = dict(res, verdict="unknown", reason=rs.unsure[0])
         out.append((L, res))
     return out
+
+
+# --- live collection ---------------------------------------------------------
+#
+# Three read-only commands, found on PATH (so tests can stub them), run with
+# an argv list (no shell), a reduced environment, a timeout each and a cap
+# on what is read: `nft -j list ruleset`, `ip -j addr show` and
+# `busctl --system --json=short --auto-start=no call ...` (firewalld's
+# D-Bus API; --auto-start=no so asking never starts a stopped firewalld).
+
+CMD_TIMEOUT = 10.0
+COLLECT_BUDGET = 25.0
+ERR_CAP = 4096
+BUS_CAP = 4 * 1024 * 1024
+MAX_BUS_CALLS = 3000
+MAX_NAMES = 256
+FWD_BUS = "org.fedoraproject.FirewallD1"
+FWD_ROOT = "/org/fedoraproject/FirewallD1"
+FWD_CONF = FWD_ROOT + "/config"
+
+
+def child_env():
+    env = {"PATH": os.environ.get("PATH") or "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    bus = os.environ.get("DBUS_SYSTEM_BUS_ADDRESS")
+    if bus:
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = bus
+    return env
+
+
+def run_capped(argv, cap=MAX_INPUT, timeout=CMD_TIMEOUT):
+    """(status, stdout bytes, stderr text) of one read-only command. status is
+    the exit code, or "missing", "error", "timeout" or "cap" (more than cap
+    bytes on stdout; the command is killed)."""
+    env = child_env()
+    exe = shutil.which(argv[0], path=env["PATH"])
+    if exe is None:
+        return "missing", b"", ""
+    try:
+        p = subprocess.Popen([exe] + list(argv[1:]), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=env, close_fds=True)
+    except (OSError, ValueError):
+        return "error", b"", ""
+    out, err, n, ne, status = [], [], 0, 0, None
+    end = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(p.stdout, selectors.EVENT_READ, "o")
+        sel.register(p.stderr, selectors.EVENT_READ, "e")
+        while sel.get_map() and status is None:
+            left = end - time.monotonic()
+            if left <= 0:
+                status = "timeout"
+                break
+            for key, _ev in sel.select(left):
+                chunk = os.read(key.fileobj.fileno(), 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                elif key.data == "o":
+                    n += len(chunk)
+                    if n > cap:
+                        status = "cap"
+                        break
+                    out.append(chunk)
+                elif ne < ERR_CAP:
+                    err.append(chunk[:ERR_CAP - ne])
+                    ne += len(chunk)
+    except BaseException:       # the time budget's alarm: leave no child behind
+        p.kill()
+        status = "error"
+        raise
+    finally:
+        sel.close()
+        if status is not None:
+            p.kill()
+        try:
+            rc = p.wait(timeout=max(0.5, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = p.wait()
+            status = status or "timeout"
+        p.stdout.close()
+        p.stderr.close()
+    return (rc if status is None else status), b"".join(out), \
+        b"".join(err).decode("utf-8", "replace")
+
+
+def busctl_error(status, err):
+    if status == "missing":
+        return "busctl not found"
+    if isinstance(status, str):
+        return "busctl: %s" % status
+    if re.search(r"ServiceUnknown|NameHasNoOwner|not provided by any|not activatable", err):
+        return "no owner"
+    return "busctl: exit %d: %s" % (status, (err.strip().splitlines() or [""])[0][:160])
+
+
+class Collector(object):
+    """Runs the read-only commands within one overall time budget."""
+
+    def __init__(self, run=run_capped, clock=time.monotonic, budget=COLLECT_BUDGET):
+        self.run, self.clock = run, clock
+        self.end = clock() + budget
+        self.calls = 0
+
+    def cmd(self, argv, cap=MAX_INPUT):
+        left = self.end - self.clock()
+        if left <= 0:
+            return "timeout", b"", ""
+        return self.run(argv, cap, min(CMD_TIMEOUT, left))
+
+    def bus(self, path, iface, method, sig=None, *params):
+        """The parsed busctl answer, or {"error": reason}."""
+        self.calls += 1
+        if self.calls > MAX_BUS_CALLS:
+            return {"error": "too many D-Bus calls"}
+        argv = ["busctl", "--system", "--json=short", "--auto-start=no", "--timeout=5",
+                "call", FWD_BUS, path, iface, method]
+        if sig:
+            argv += [sig] + [str(x) for x in params]
+        st, out, err = self.cmd(argv, BUS_CAP)
+        if st != 0:
+            return {"error": busctl_error(st, err)}
+        try:
+            return json.loads(out)
+        except (ValueError, RecursionError):
+            return {"error": "busctl: bad JSON"}
+
+
+def bus_names(ans):
+    d = answer(ans)
+    if not isinstance(d, list):
+        return []
+    # A name is passed to busctl as an argument: one starting with "-"
+    # could read as an option, so it is not asked about (it stays unread).
+    return [n for n in d if isinstance(n, str) and 0 < len(n) <= 256 and not n.startswith("-")][:MAX_NAMES]
+
+
+def referenced_services(answers):
+    found = set()
+    for a in answers:
+        d = answer(a)
+        if isinstance(d, dict):
+            found.update(strs(d.get("services")))
+    return found
+
+
+def fetch_services(todo, get):
+    out, todo = {}, sorted(n for n in todo if not n.startswith("-"))
+    while todo and len(out) < MAX_NAMES:
+        n = todo.pop()
+        if n in out:
+            continue
+        out[n] = get(n)
+        d = answer(out[n])
+        if isinstance(d, dict):
+            todo.extend(i for i in strs(d.get("includes")) if i not in out and not i.startswith("-"))
+    return out
+
+
+def collect_fwstate(c):
+    """firewalld's runtime and permanent state over D-Bus, in the shape
+    tests/fw/dumpstate.py writes (fwstate.json), without the oracle."""
+    R, C, IF = FWD_ROOT, FWD_CONF, FWD_BUS
+    rt = {"properties": c.bus(R, "org.freedesktop.DBus.Properties", "GetAll", "s", IF)}
+    doc = {"format": 1, "runtime": rt, "permanent": {}}
+    if "error" in rt["properties"]:
+        return doc
+    rt["default_zone"] = c.bus(R, IF, "getDefaultZone")
+    rt["log_denied"] = c.bus(R, IF, "getLogDenied")
+    rt["active_zones"] = c.bus(R, IF + ".zone", "getActiveZones")
+    rt["direct"] = {"rules": c.bus(R, IF + ".direct", "getAllRules"),
+                    "passthroughs": c.bus(R, IF + ".direct", "getAllPassthroughs"),
+                    "chains": c.bus(R, IF + ".direct", "getAllChains")}
+    rt["zones"] = dict((z, c.bus(R, IF + ".zone", "getZoneSettings2", "s", z))
+                       for z in bus_names(c.bus(R, IF + ".zone", "getZones")))
+    rt["policies"] = dict((p, c.bus(R, IF + ".policy", "getPolicySettings", "s", p))
+                          for p in bus_names(c.bus(R, IF + ".policy", "getPolicies")))
+    rt["ipsets"] = dict((i, {"settings": c.bus(R, IF + ".ipset", "getIPSetSettings", "s", i),
+                             "entries": c.bus(R, IF + ".ipset", "getEntries", "s", i)})
+                        for i in bus_names(c.bus(R, IF + ".ipset", "getIPSets")))
+    rt["services"] = fetch_services(
+        referenced_services(list(rt["zones"].values()) + list(rt["policies"].values())),
+        lambda n: c.bus(R, IF, "getServiceSettings2", "s", n))
+    pm = doc["permanent"]
+    pm["properties"] = c.bus(C, "org.freedesktop.DBus.Properties", "GetAll", "s", IF + ".config")
+    pm["direct"] = c.bus(C, IF + ".config.direct", "getSettings")
+
+    def one(getter, sub, settings, n):
+        obj = answer(c.bus(C, IF + ".config", getter, "s", n))
+        if not isinstance(obj, str) or not re.match(r"^/org/fedoraproject/FirewallD1/config/[A-Za-z0-9_/]+$", obj):
+            return {"error": "no object path"}
+        return c.bus(obj, IF + ".config." + sub, settings)
+
+    for kind, lister, getter, sub, settings in (
+            ("zones", "getZoneNames", "getZoneByName", "zone", "getSettings2"),
+            ("policies", "getPolicyNames", "getPolicyByName", "policy", "getSettings"),
+            ("ipsets", "getIPSetNames", "getIPSetByName", "ipset", "getSettings")):
+        pm[kind] = dict((n, one(getter, sub, settings, n))
+                        for n in bus_names(c.bus(C, IF + ".config", lister)))
+    pm["services"] = fetch_services(
+        referenced_services(list(pm["zones"].values()) + list(pm["policies"].values())),
+        lambda n: one("getServiceByName", "service", "getSettings2", n))
+    return doc
+
+
+# --- firewalld state ---------------------------------------------------------
+
+SIG_RE = re.compile(r"^[a-z{}()]{1,64}$")
+
+
+def unwrap(v, depth=0):
+    """busctl --json=short values without their {"type", "data"} wrappers."""
+    if depth > 32:
+        raise BadInput("D-Bus answer nested too deeply")
+    if isinstance(v, dict) and set(v) == {"type", "data"} and isinstance(v["type"], str) \
+            and SIG_RE.match(v["type"]):
+        return unwrap(v["data"], depth + 1)
+    if isinstance(v, dict):
+        return dict((k, unwrap(x, depth + 1)) for k, x in v.items())
+    if isinstance(v, list):
+        return [unwrap(x, depth + 1) for x in v]
+    return v
+
+
+def answer(a):
+    """The first value of a busctl answer, unwrapped; None for an error."""
+    if not isinstance(a, dict) or "error" in a or not isinstance(a.get("type"), str):
+        return None
+    d = a.get("data")
+    if not isinstance(d, list) or not d:
+        return None
+    try:
+        return unwrap(d[0])
+    except BadInput:
+        return None
+
+
+def strs(v):
+    return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def pairs(v):
+    """[[a, b], ...] of strings (ports, source ports) from a settings value."""
+    out = []
+    for e in v if isinstance(v, list) else []:
+        if isinstance(e, list) and len(e) == 2 and all(isinstance(x, str) for x in e):
+            out.append((e[0], e[1]))
+    return out
+
+
+def rich_rules(s):
+    """A zone's (rules_str) or a policy's (rich_rules) rich rules."""
+    return strs(s.get("rules_str")) or strs(s.get("rich_rules"))
+
+
+def ipset_info(settings, entries=None):
+    """{"type", "options", "entries"} from an ipset settings tuple
+    (version, short, description, type, options, entries); None if unreadable."""
+    if not isinstance(settings, list) or len(settings) < 6:
+        return None
+    opts = settings[4] if isinstance(settings[4], dict) else {}
+    ents = strs(entries) if isinstance(entries, list) else strs(settings[5])
+    return {"type": settings[3] if isinstance(settings[3], str) else "",
+            "options": dict((str(k), str(v)) for k, v in opts.items()), "entries": ents}
+
+
+class FwState(object):
+    """What firewalld says, runtime and permanent (saved)."""
+
+    def __init__(self):
+        self.state, self.reason, self.version, self.backend = "unread", "", "", ""
+        self.default_zone = self.p_default_zone = None
+        self.log_denied = self.p_log_denied = None
+        self.active = {}
+        self.zones, self.pzones, self.policies, self.ppolicies = {}, {}, {}, {}
+        self.ipsets, self.pipsets, self.services, self.pservices = {}, {}, {}, {}
+        self.direct = self.pdirect = None
+
+    @classmethod
+    def unread(cls, reason, state="unread"):
+        st = cls()
+        st.state, st.reason = state, reason
+        return st
+
+    @classmethod
+    def from_doc(cls, doc):
+        st = cls()
+        if not isinstance(doc, dict) or not isinstance(doc.get("runtime"), dict):
+            return cls.unread("not a firewalld state document")
+        rt = doc["runtime"]
+        pm = doc.get("permanent") if isinstance(doc.get("permanent"), dict) else {}
+        props = answer(rt.get("properties"))
+        if not isinstance(props, dict):
+            err = rt.get("properties", {}).get("error") if isinstance(rt.get("properties"), dict) else None
+            if err == "no owner":
+                return cls.unread("firewalld is not running", "stopped")
+            return cls.unread(str(err or "no answer from firewalld"))
+        state = props.get("state")
+        st.state = "running" if state == "RUNNING" else "unread"
+        if st.state != "running":
+            st.reason = "firewalld state is %s" % (state if isinstance(state, str) else "?")
+        st.version = props.get("version") if isinstance(props.get("version"), str) else ""
+        pprops = answer(pm.get("properties"))
+        pprops = pprops if isinstance(pprops, dict) else {}
+        for k in ("FirewallBackend", "DefaultZone", "LogDenied"):
+            if not isinstance(pprops.get(k), str):
+                pprops[k] = None
+        st.backend = pprops["FirewallBackend"] or ""
+        st.p_default_zone, st.p_log_denied = pprops["DefaultZone"], pprops["LogDenied"]
+        dz, ld = answer(rt.get("default_zone")), answer(rt.get("log_denied"))
+        st.default_zone = dz if isinstance(dz, str) else None
+        st.log_denied = ld if isinstance(ld, str) else None
+        act = answer(rt.get("active_zones"))
+        if isinstance(act, dict):
+            for z, a in list(act.items())[:MAX_NAMES]:
+                if isinstance(a, dict):
+                    st.active[z] = {"interfaces": strs(a.get("interfaces")),
+                                    "sources": strs(a.get("sources"))}
+        for src, dst in ((rt.get("zones"), st.zones), (pm.get("zones"), st.pzones),
+                         (rt.get("policies"), st.policies), (pm.get("policies"), st.ppolicies),
+                         (rt.get("services"), st.services), (pm.get("services"), st.pservices)):
+            if isinstance(src, dict):
+                for n, a in list(src.items())[:MAX_NAMES]:
+                    s = answer(a)
+                    dst[n] = s if isinstance(s, dict) else None
+        if isinstance(rt.get("ipsets"), dict):
+            for n, a in list(rt["ipsets"].items())[:MAX_NAMES]:
+                a = a if isinstance(a, dict) else {}
+                st.ipsets[n] = ipset_info(answer(a.get("settings")), answer(a.get("entries")))
+        if isinstance(pm.get("ipsets"), dict):
+            for n, a in list(pm["ipsets"].items())[:MAX_NAMES]:
+                st.pipsets[n] = ipset_info(answer(a))
+        d = rt.get("direct") if isinstance(rt.get("direct"), dict) else {}
+        parts = [answer(d.get(k)) for k in ("chains", "rules", "passthroughs")]
+        st.direct = parts if all(isinstance(x, list) for x in parts) else None
+        pd = answer(pm.get("direct"))
+        st.pdirect = pd if isinstance(pd, list) and len(pd) == 3 else None
+        return st
+
+    def zone(self, z):
+        return self.zones.get(z)
+
+    def settings_of(self, kind, name):
+        return (self.zones if kind in ("zone", "target") else self.policies).get(name)
+
+
+# --- single devices ----------------------------------------------------------
+
+def addr_single(s):
+    """True when a source is one device: an address with no prefix, /32 or
+    /128 (or a dotted netmask of all ones), or a MAC address."""
+    if not isinstance(s, str):
+        return False
+    if mac_int(s) is not None:
+        return True
+    a, sep, p = s.partition("/")
+    try:
+        ip = ipaddress.ip_address(a)
+    except ValueError:
+        return False
+    if not sep:
+        return True
+    bits = 32 if ip.version == 4 else 128
+    if p.isdigit():
+        return int(p) == bits
+    if ip.version == 4:
+        try:
+            return int(ipaddress.IPv4Address(p)) == 0xffffffff
+        except ValueError:
+            return False
+    return False
+
+
+def ipset_single(st, name):
+    """The ipset holds single devices only, saved and as it runs now: type
+    hash:ip or hash:mac in both, no timeout, no netmask other than 32/128,
+    some saved entry, and every entry (saved and running) one device."""
+    rt, pm = st.ipsets.get(name), st.pipsets.get(name)
+    if not rt or not pm or rt["type"] != pm["type"] or rt["type"] not in ("hash:ip", "hash:mac"):
+        return False
+    for x in (rt, pm):
+        if "timeout" in x["options"]:
+            return False
+        if x["options"].get("netmask", "32") not in ("32", "128"):
+            return False
+    if not pm["entries"]:
+        return False
+    return all(addr_single(e) for e in rt["entries"] + pm["entries"])
+
+
+def source_single(st, s):
+    if isinstance(s, str) and s.startswith("ipset:"):
+        return ipset_single(st, s[6:])
+    return addr_single(s)
+
+
+def sources_single(st, srcs):
+    """Every source is one device (a /24 or /64 is the whole network)."""
+    return bool(srcs) and all(source_single(st, s) for s in srcs)
+
+
+# --- rich rules (a small reader; firewall.core.rich is optional) ------------
+
+RICH_TOK = re.compile(r'\s*(NOT|[A-Za-z][A-Za-z0-9_-]*)(?:=(?:"([^"]*)"|([^\s"]+)))?')
+RICH_SECTIONS = ("rule", "source", "destination", "service", "port", "protocol", "icmp-block",
+                 "icmp-type", "masquerade", "forward-port", "source-port", "log", "nflog",
+                 "audit", "accept", "reject", "drop", "mark", "limit", "tcp-mss-clamp")
+RICH_ELEMENTS = ("service", "port", "protocol", "icmp-block", "icmp-type", "masquerade",
+                 "forward-port", "source-port", "tcp-mss-clamp")
+RICH_ACTIONS = ("accept", "reject", "drop", "mark")
+
+
+def rich_parse(text):
+    """[(section, {attr: value})] of a rich rule, or None if it cannot be read."""
+    if not isinstance(text, str) or len(text) > 4096:
+        return None
+    out, pos = [], 0
+    while text[pos:].strip():
+        m = RICH_TOK.match(text, pos)
+        if not m or m.end() == pos:
+            return None
+        pos = m.end()
+        key = m.group(1)
+        val = m.group(2) if m.group(2) is not None else m.group(3)
+        if key == "NOT":
+            if not out:
+                return None
+            out[-1][1]["NOT"] = True
+        elif val is None:
+            if key not in RICH_SECTIONS:
+                return None
+            out.append((key, {}))
+        else:
+            if not out:
+                return None
+            out[-1][1][key] = val
+    if not out or out[0][0] != "rule":
+        return None
+    return out
+
+
+def rich_get(parsed, names):
+    for k, a in parsed:
+        if k in names:
+            return k, a
+    return None, None
+
+
+def rich_action(parsed):
+    act, lim = None, None
+    for i, (k, _a) in enumerate(parsed):
+        if k in RICH_ACTIONS:
+            act = k
+            if i + 1 < len(parsed) and parsed[i + 1][0] == "limit":
+                lim = parsed[i + 1][1]
+    return act, lim
+
+
+# --- zones -------------------------------------------------------------------
+
+ZNAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+WIDE_PROTOS = ("tcp", "udp", "sctp", "dccp")
+SYNTH_IF = "bsc-unbound0"     # an interface no zone is bound to
+
+
+def zname(n):
+    """A zone or policy name for output: raw when ^[A-Za-z0-9_-]+$, else
+    every other character as "?"."""
+    if not isinstance(n, str) or not n:
+        return "?"
+    return clean("".join(ch if re.match(r"[A-Za-z0-9_-]", ch) else "?" for ch in n))
+
+
+def port_text(p):
+    return "%s/%s" % p
+
+
+def zone_open(st, s):
+    """Every port entry the zone opens, the way 1.6's _fw_zone_open spelled
+    them: its own ports (as saved), each service's ports (services sorted, as
+    --list-all prints them), then "1-65535/P" for each whole protocol
+    (sorted). "ALL" for target ACCEPT."""
+    if s.get("target") == "ACCEPT":
+        return "ALL"
+    out = [port_text(p) for p in pairs(s.get("ports"))]
+    for name in sorted(strs(s.get("services"))):
+        svc = st.services.get(name) or {}
+        out += [port_text(p) for p in pairs(svc.get("ports"))]
+    for p in sorted(strs(s.get("protocols"))):
+        if p in WIDE_PROTOS:
+            out.append("1-65535/" + p)
+    return out
+
+
+def wide_ranges(entries):
+    """The port ranges of 1000 ports or more (1.6's _wide_ranges)."""
+    out = []
+    for e in entries if isinstance(entries, list) else []:
+        rng = e.rpartition("/")[0]
+        lo, sep, hi = rng.partition("-")
+        if sep and lo.isdigit() and hi.isdigit() and int(hi) - int(lo) + 1 >= 1000:
+            out.append(e)
+    return out
+
+
+def rich_wide(st, s):
+    """Ranges a rich rule of the zone accepts from everyone or a network
+    ("all" for every port), in rule order."""
+    out = []
+    for text in rich_rules(s):
+        r = rich_parse(text)
+        if r is None:
+            continue
+        act, _lim = rich_action(r)
+        if act != "accept":
+            continue
+        _k, src = rich_get(r, ("source",))
+        if src and not src.get("NOT"):
+            one = src.get("address") or src.get("mac")
+            if one is not None and addr_single(one):
+                continue
+            if src.get("ipset") is not None and ipset_single(st, src["ipset"]):
+                continue
+        el, a = rich_get(r, RICH_ELEMENTS)
+        if el is None:
+            cands = ["all"]
+        elif el == "port":
+            cands = wide_ranges(["%s/%s" % (a.get("port"), a.get("protocol"))])
+        elif el == "service":
+            cands = wide_ranges([port_text(p) for p in pairs((st.services.get(a.get("name")) or {}).get("ports"))])
+        elif el == "protocol" and a.get("value") in WIDE_PROTOS:
+            cands = ["1-65535/" + a["value"]]
+        else:
+            cands = []
+        for c in cands:
+            if c not in out:
+                out.append(c)
+    return out
+
+
+def zone_eval_ifaces(st, z, lan):
+    """Interfaces whose new connections can get zone z."""
+    act = st.active.get(z) or {}
+    ifs = [i for i in act.get("interfaces", []) if IFACE_RE.match(i)]
+    if act.get("sources") or z == st.default_zone:
+        bound = set(i for a in st.active.values() for i in a.get("interfaces", []))
+        ifs += [i for i in lan if i not in bound and i not in ifs]
+    return ifs or [SYNTH_IF]
+
+
+def synth_listener(proto, port):
+    L = Listener()
+    L.id, L.proto, L.addr, L.port, L.fams, L.bind, L.scope = "z", proto, "*", port, (4, 6), None, None
+    return L
+
+
+def entry_ports(entry):
+    """[(proto, port)] to try for a wide entry: low, middle and high port."""
+    if entry == "all":
+        return [(p, x) for p in ("tcp", "udp") for x in (1, 32768, 65535)]
+    rng, _s, proto = entry.rpartition("/")
+    lo, _s, hi = rng.partition("-")
+    if proto not in ("tcp", "udp") or not lo.isdigit() or not hi.isdigit():
+        return []
+    lo, hi = int(lo), int(hi)
+    return [(proto, x) for x in sorted(set((lo, (lo + hi) // 2, hi))) if 0 < x < 65536]
+
+
+def confirm_entry(ev, ex, z, entry, ifs):
+    """True when the evaluator finds a way in through zone z on the low,
+    middle or high port of entry, or cannot tell (fail safe)."""
+    tries = entry_ports(entry)
+    if not tries:
+        return True
+    for proto, port in tries:
+        res = evaluate_listener(ev, synth_listener(proto, port), ifs)
+        if res["unknowns"]:
+            return True
+        for b in res["ways"]:
+            o = ex.decider_owner(b)
+            if o[0] in ("zone", "target") and o[1] == z:
+                return True
+    return False
+
+
+def zone_records(st, ev, ex, lan, notes):
+    """[dict] for the default zone and every active zone (the Z records)."""
+    out = []
+    names = set(st.active)
+    if st.default_zone:
+        names.add(st.default_zone)
+    for z in sorted(names):
+        s = st.zone(z)
+        flags = []
+        if z == st.default_zone:
+            flags.append("default")
+        if z in st.active:
+            flags.append("active")
+        if not isinstance(s, dict):
+            flags.append("unread")
+        if not ZNAME_RE.match(z):
+            flags.append("oddname")
+        act = st.active.get(z) or {}
+        rec = {"zone": z, "flags": flags, "target": "", "ifaces": act.get("interfaces", []),
+               "sources": act.get("sources", []), "single": False, "wide": [], "wide_rich": [],
+               "services": [], "ports": [], "confirmed": False}
+        out.append(rec)
+        if not isinstance(s, dict):
+            continue
+        srcs = strs(s.get("sources")) or rec["sources"]
+        rec.update(target=s.get("target") if isinstance(s.get("target"), str) else "",
+                   ifaces=strs(s.get("interfaces")) or rec["ifaces"], sources=srcs,
+                   single=sources_single(st, srcs),
+                   services=sorted(strs(s.get("services"))),
+                   ports=[port_text(p) for p in pairs(s.get("ports"))])
+        opened = zone_open(st, s)
+        wide = [] if opened == "ALL" else wide_ranges(opened)
+        wrich = rich_wide(st, s)
+        if ev is not None and (wide or wrich):
+            ifs = zone_eval_ifaces(st, z, lan)
+            try:
+                wide = [e for e in wide if confirm_entry(ev, ex, z, e, ifs)]
+                wrich = [e for e in wrich if confirm_entry(ev, ex, z, e, ifs)]
+                rec["confirmed"] = True
+            except (Budget, RecursionError):
+                notes.append("zone %s: the wide ranges were not confirmed (time or size bound)" % zname(z))
+        rec["wide"], rec["wide_rich"] = wide, wrich
+    return out
+
+
+# --- drift between runtime and saved settings --------------------------------
+
+DRIFT_SKIP = ("interfaces", "sources")
+
+
+def _norm(v):
+    """Comparable form: empty values alike, list order ignored."""
+    if v in (None, "", 0, False, [], {}):
+        return None
+    if isinstance(v, list):
+        return sorted(json.dumps(_norm(x), sort_keys=True) for x in v)
+    if isinstance(v, dict):
+        return dict((k, _norm(x)) for k, x in v.items() if _norm(x) is not None)
+    return v
+
+
+def _diff_keys(a, b, skip=()):
+    keys = sorted((set(a) | set(b)) - set(skip))
+    return [k for k in keys if _norm(a.get(k)) != _norm(b.get(k))]
+
+
+def drift(st):
+    """[(what, keys)] where the running firewall differs from the saved
+    settings. Interfaces and sources bound at run time (NetworkManager,
+    Podman, libvirt) are left out."""
+    out = []
+    if st.state != "running":
+        return out
+    if st.p_default_zone is not None and st.default_zone != st.p_default_zone:
+        out.append(("default zone", []))
+    if st.p_log_denied is not None and st.log_denied is not None and st.log_denied != st.p_log_denied:
+        out.append(("LogDenied", []))
+    for kind, rt, pm, skip in (("zone", st.zones, st.pzones, DRIFT_SKIP),
+                               ("policy", st.policies, st.ppolicies, ()),
+                               ("service", st.services, st.pservices, ())):
+        for n in sorted(set(rt) | set(pm)):
+            what = "%s %s" % (kind, zname(n))
+            if kind == "service" and (n not in rt or n not in pm):
+                continue    # only referenced services are read, per view
+            if n not in pm:
+                out.append((what, ["only in the running firewall"]))
+            elif n not in rt:
+                out.append((what, ["only in the saved settings"]))
+            elif rt[n] is None or pm[n] is None:
+                out.append((what, ["could not be read"]))
+            else:
+                keys = _diff_keys(rt[n], pm[n], skip)
+                if keys:
+                    out.append((what, keys))
+    for n in sorted(set(st.ipsets) | set(st.pipsets)):
+        what = "ipset %s" % zname(n)
+        a, b = st.ipsets.get(n), st.pipsets.get(n)
+        if n not in st.pipsets:
+            out.append((what, ["only in the running firewall"]))
+        elif n not in st.ipsets:
+            out.append((what, ["only in the saved settings"]))
+        elif a is None or b is None:
+            out.append((what, ["could not be read"]))
+        else:
+            keys = _diff_keys(a, b)
+            if keys:
+                out.append((what, keys))
+    if st.direct is not None and st.pdirect is not None:
+        keys = [k for k, x, y in zip(("chains", "rules", "passthroughs"), st.direct, st.pdirect)
+                if _norm(x) != _norm(y)]
+        if keys:
+            out.append(("direct", keys))
+    elif st.direct is not None or st.pdirect is not None:
+        out.append(("direct", ["could not be read"]))
+    return out
+
+
+KEY_NAMES = {"rules_str": "rich rules", "rich_rules": "rich rules"}
+
+
+def drift_text(item):
+    what, keys = item
+    keys = [KEY_NAMES.get(k, k.replace("_", " ")) for k in keys]
+    return "%s: %s" % (what, ", ".join(keys)) if keys else what
+
+
+# --- explanations (deciding rule to words) -----------------------------------
+
+CHAIN_RE = re.compile(r"^(filter_IN|nat_PRE|mangle_PRE)_(.+)$")
+CHAIN_SUFFIXES = ("_allow", "_deny", "_pre", "_post", "_log", "_to_HOST", "_dispatch")
+FULL_SPORT = IS([PORT_FULL])
+
+
+def load_rich():
+    try:
+        from firewall.core.rich import Rich_Rule   # optional, for canonical rule text
+        return Rich_Rule
+    except Exception:  # not installed, or a version that does not import
+        return None
+
+
+def decider(b):
+    """The rule that let the branch in at the input hook (firewalld's own
+    when it has one), or None when every chain fell through."""
+    inp = b.trail[b.npre:]
+    own = [r for r in inp if r[1] == "firewalld"]
+    if own:
+        return own[-1]
+    return inp[-1] if inp else None
+
+
+def rule_facts(rule):
+    """What a rule matches on: dport text, l4 proto, sport text, saddr, daddr."""
+    f = {"dport": None, "proto": None, "sport": None, "saddr": False, "daddr": False,
+         "jump": False, "limit": None}
+    for e in rule.expr if rule is not None else []:
+        k, v = next(iter(e.items()))
+        if k in ("jump", "goto"):
+            f["jump"] = True
+        elif k == "limit" and isinstance(v, dict):
+            f["limit"] = v
+        if k != "match" or not isinstance(v, dict) or v.get("op", "==") not in ("==", "in"):
+            continue
+        left, right = v.get("left"), v.get("right")
+        if not isinstance(left, dict) or len(left) != 1:
+            continue
+        lk, lv = next(iter(left.items()))
+        if lk == "payload" and isinstance(lv, dict):
+            proto, fld = lv.get("protocol"), lv.get("field")
+            if fld == "saddr" and proto in ("ip", "ip6", "ether"):
+                f["saddr"] = True
+            elif fld == "daddr" and proto in ("ip", "ip6"):
+                f["daddr"] = True
+            elif fld in ("dport", "sport") and proto in ("tcp", "udp", "th", "sctp", "dccp"):
+                t = port_value(right)
+                if t is not None:
+                    f[fld] = t
+                if proto != "th":
+                    f["proto"] = proto
+        elif lk == "meta" and isinstance(lv, dict) and lv.get("key") == "l4proto":
+            n = norm_name(right, "l4proto") if not isinstance(right, dict) else None
+            if n:
+                f["proto"] = n
+    return f
+
+
+def port_value(v):
+    """"22" or "1025-65535" for a single port or a range, else None."""
+    if num(v) is not None:
+        return str(num(v))
+    if isinstance(v, dict) and isinstance(v.get("range"), list) and len(v["range"]) == 2:
+        a, b = num(v["range"][0]), num(v["range"][1])
+        if a is not None and b is not None:
+            return "%d-%d" % (a, b)
+    return None
+
+
+class Explainer(object):
+    """Names what let a way in (or kept it out): the chain gives the owner
+    (a best-effort label; verdicts never depend on it), firewalld's settings
+    give the element."""
+
+    def __init__(self, rs, st, rich=None):
+        self.rs, self.st = rs, st if st is not None else FwState.unread("none")
+        self.Rich = rich
+        self.rules = {}
+        if rs is not None:
+            for c in rs.chains.values():
+                for r in c.rules:
+                    self.rules[r.ref()] = r
+        self.zones = set(self.st.zones) | set(self.st.active) | set(self.st.pzones)
+        if self.st.default_zone:
+            self.zones.add(self.st.default_zone)
+        self.policies = set(self.st.policies) | set(self.st.ppolicies)
+
+    def owner(self, ref):
+        """(kind, name, part): kind zone|policy|table|firewalld."""
+        if ref is None:
+            return ("unknown", "", "")
+        fam, table, chain = ref[0], ref[1], ref[2]
+        if table != "firewalld":
+            return ("table", "%s %s" % (fam, table), "")
+        m = CHAIN_RE.match(chain)
+        if not m:
+            return ("firewalld", chain, "")
+        rest, kind, known = m.group(2), "zone", self.zones
+        if rest.startswith("policy_"):
+            rest, kind, known = rest[7:], "policy", self.policies
+        if rest in known:
+            return (kind, rest, "")
+        for suf in CHAIN_SUFFIXES:
+            if rest.endswith(suf) and rest[:-len(suf)] in known:
+                return (kind, rest[:-len(suf)], suf)
+        for suf in CHAIN_SUFFIXES:
+            if rest.endswith(suf):
+                return (kind, rest[:-len(suf)], suf)
+        return (kind, rest, "")
+
+    def decider_owner(self, b):
+        ref = decider(b)
+        o = self.owner(ref)
+        if o[0] in ("zone", "policy") and o[2] in ("", "_to_HOST") and ref is not None \
+                and not rule_facts(self.rules.get(ref)).get("jump"):
+            return ("target", o[1], o[2]) if o[0] == "zone" else o
+        return o
+
+    @staticmethod
+    def owner_text(o):
+        kind, name = o[0], o[1]
+        if kind in ("zone", "policy"):
+            return "%s %s" % (kind, zname(name))
+        if kind == "target":
+            return "target of zone %s" % zname(name)
+        if kind == "table":
+            return "table %s" % clean(name)
+        if kind == "firewalld":
+            return "table inet firewalld"
+        return "unknown"
+
+    def service_with(self, port, proto, names, svcs, depth=0):
+        """(service, through) whose ports include port/proto, or None."""
+        for n in sorted(names):
+            s = svcs.get(n) or {}
+            if (port, proto) in pairs(s.get("ports")):
+                return n, None
+        if depth < 8:
+            for n in sorted(names):
+                inc = strs((svcs.get(n) or {}).get("includes"))
+                got = self.service_with(port, proto, inc, svcs, depth + 1) if inc else None
+                if got:
+                    return n, got[0]
+        return None
+
+    def element(self, o, rule):
+        """(element words, is_rich) for an accepting rule of zone or policy o."""
+        s = self.st.settings_of(o[0], o[1])
+        f = rule_facts(rule)
+        if o[2] in ("_pre", "_post", "_deny", "_log"):
+            return "rich rule", True
+        if not isinstance(s, dict):
+            return "", False
+        if f["saddr"]:
+            return "rich rule", True
+        if f["dport"] is not None and f["proto"]:
+            p = (f["dport"], f["proto"])
+            if p in pairs(s.get("ports")):
+                return ("port range %s/%s" if "-" in p[0] else "port %s/%s") % p, False
+            got = self.service_with(p[0], p[1], strs(s.get("services")), self.st.services)
+            if got:
+                if got[1]:
+                    return "service %s (through %s)" % (clean(got[0]), clean(got[1])), False
+                return "service %s" % clean(got[0]), False
+            return "rich rule", True
+        if f["sport"] is not None and f["proto"]:
+            if (f["sport"], f["proto"]) in pairs(s.get("source_ports")):
+                return "source port %s/%s" % (f["sport"], f["proto"]), False
+            return "rich rule", True
+        if f["proto"]:
+            if f["proto"] in strs(s.get("protocols")):
+                return "protocol %s" % f["proto"], False
+            return "rich rule protocol %s" % f["proto"], True
+        return "rich rule", True
+
+    def canonical(self, o, rule, action):
+        """The one rich rule of o that fits the nft rule, in firewalld's
+        canonical form, when firewall.core.rich is there; else None."""
+        if self.Rich is None:
+            return None
+        s = self.st.settings_of(o[0], o[1])
+        if not isinstance(s, dict):
+            return None
+        f = rule_facts(rule)
+        found = []
+        for text in rich_rules(s)[:256]:
+            try:
+                r = self.Rich(rule_str=text)
+                act = type(r.action).__name__.replace("Rich_", "").lower() if r.action else None
+                el = r.element
+                if act != action or bool(r.source) != f["saddr"]:
+                    continue
+                en = type(el).__name__ if el is not None else None
+                if f["dport"] is not None:
+                    if en != "Rich_Port" or str(el.port) != f["dport"] or el.protocol != f["proto"]:
+                        continue
+                elif f["proto"] and f["sport"] is None:
+                    if en != "Rich_Protocol" or el.value != f["proto"]:
+                        continue
+                found.append(str(r))
+            except Exception:  # a rule the library cannot read is skipped
+                continue
+        return found[0] if len(found) == 1 else None
+
+    def way(self, b, L):
+        """{"kind", "name", "what", "core", "rule"} for one accepting branch;
+        core is the label without family and sources."""
+        if b.dnat and b.odport != L.port:
+            nat = [r for r in b.trail[:b.npre]
+                   if any("dnat" in e or "redirect" in e for e in getattr(self.rules.get(r), "expr", []))]
+            o = self.owner(nat[-1] if nat else None)
+            fp = "%d/%s" % (b.odport, L.proto)
+            return {"kind": "dnat", "name": self.owner_text(o), "what": "forwarded port " + fp,
+                    "core": "dnat from %s %s" % (fp, self.owner_text(o)), "rule": None}
+        ref = decider(b)
+        if ref is None:
+            return {"kind": "table", "name": "-", "what": "no rule (every chain lets it through)",
+                    "core": "no rule", "rule": None}
+        o = self.decider_owner(b)
+        rule = self.rules.get(ref)
+        quals, words, canon = [], "", None
+        if o[0] == "target":
+            s = self.st.zone(o[1])
+            t = s.get("target") if isinstance(s, dict) and isinstance(s.get("target"), str) else ""
+            what = ("target %s" % clean(t)) if t else "target"
+            kind, name, core = "target", zname(o[1]), self.owner_text(o)
+        elif o[0] in ("zone", "policy"):
+            words, rich = self.element(o, rule)
+            if rich:
+                canon = self.canonical(o, rule, "accept")
+                if rule_facts(rule)["daddr"]:
+                    quals.append("(to %s)" % ip_str(b.daddr, b.fam))
+            kind, name, what = o[0], zname(o[1]), words
+            core = self.owner_text(o) + (" " + words if words else "")
+        else:
+            kind, name = "table", (clean(o[1]) if o[0] == "table" else "inet firewalld")
+            what = "chain %s" % clean(ref[2]) if o[0] == "firewalld" else "a rule there"
+            core = self.owner_text(o)
+        if b.sport != FULL_SPORT:
+            quals.append("(only from source port %s)" % iv_text(b.sport, "port"))
+        if quals:
+            core += " " + " ".join(quals)
+            what = (what + " " if what else "") + " ".join(quals)
+        if canon:
+            what += ": " + canon
+        return {"kind": kind, "name": name, "what": what, "core": core, "rule": canon}
+
+    def deny_label(self, fam, ref):
+        if ref is None:
+            return "ipv%d unknown" % fam
+        o = self.owner(ref[:3])
+        if ref[3] == "policy":
+            return "ipv%d %s (chain policy)" % (fam, self.owner_text(o))
+        rule = self.rules.get(ref)
+        if o[0] in ("zone", "policy"):
+            if o[2] in ("", "_to_HOST") and not rule_facts(rule)["jump"]:
+                return "ipv%d %s" % (fam, self.owner_text(("target", o[1], "")) if o[0] == "zone"
+                                     else self.owner_text(o) + " target")
+            if o[2] in ("_pre", "_post", "_deny", "_allow"):
+                return "ipv%d %s rich rule" % (fam, self.owner_text(o))
+        return "ipv%d %s" % (fam, self.owner_text(o))
+
+    def unknown_name(self, ref):
+        return self.owner_text(self.owner(ref[:3] if ref else None))
+
+
+def sources_text(fam, saddr, mac, mac_dev):
+    """(text, narrow): "any", "any except ...", the addresses, or "mac ..."."""
+    if mac_dev:
+        return "mac " + iv_text(mac, "mac"), True
+    full = IS([FULL[fam]])
+    if saddr == full:
+        return "any", False
+    comp = full.sub(saddr)
+    if comp.size() < saddr.size():
+        return "any except " + iv_text(comp, fam), False
+    return iv_text(saddr, fam), True
+
+
+def way_records(ex, L, res):
+    """W records for one listener: ways grouped by what let them in, with
+    their source regions joined."""
+    groups, order = {}, []
+    for b in res.get("ways") or []:
+        e = ex.way(b, L)
+        key = (e["kind"], e["name"], b.iif, b.fam, e["what"], b.mac_dev, not b.unc)
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"e": e, "saddr": b.saddr, "mac": b.mac, "single": bool(b.src_dev or b.mac_dev)}
+            order.append(key)
+            continue
+        g["saddr"] = IS.of(list(g["saddr"].iv) + list(b.saddr.iv))
+        g["mac"] = IS.of(list(g["mac"].iv) + list(b.mac.iv))
+        g["single"] = g["single"] and bool(b.src_dev or b.mac_dev)
+    out = []
+    for key in order[:64]:
+        g = groups[key]
+        kind, name, iif, fam, what, mac_dev, certain = key
+        src, narrow = sources_text(fam, g["saddr"], g["mac"], mac_dev)
+        label = "ipv%d %s%s" % (fam, (src + " ") if narrow else "", g["e"]["core"])
+        out.append({"kind": kind, "name": name, "iface": iif, "family": "ipv%d" % fam,
+                    "sources": src, "single": g["single"], "certain": certain,
+                    "what": what if certain else (what + " (maybe)").strip(),
+                    "label": label, "rule": g["e"]["rule"]})
+    for fam, iif, ref in (res.get("unknowns") or [])[:16]:
+        name = ex.unknown_name(ref)
+        out.append({"kind": "unknown", "name": name, "iface": iif, "family": "ipv%d" % fam,
+                    "sources": "any", "single": False, "certain": False,
+                    "what": "a rule it cannot evaluate", "label": "ipv%d unknown %s" % (fam, name),
+                    "rule": None})
+    return out
+
+
+# --- keepers (single devices that keep access when a port is blocked) --------
+
+KEEP_RE = re.compile(r'^rule priority="-(1|2)" (family="ipv[46]" )?(source (address="[0-9A-Fa-f.:/]+"'
+                     r'|mac="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"|ipset="[A-Za-z0-9_.-]+") )?'
+                     r'port port="[0-9]{1,5}" protocol="(tcp|udp)" (accept|reject)'
+                     r'( limit value="[0-9]{1,9}/[smhd]"( burst=[0-9]{1,8})?)?\Z')
+LIMIT_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d"}
+
+
+def limit_text(rule):
+    """' limit value="N/u" [burst=B]' from an nft limit statement, or None."""
+    lim = rule_facts(rule)["limit"]
+    if not isinstance(lim, dict) or lim.get("inv") or lim.get("rate_unit", "packets") != "packets":
+        return None
+    rate, per, burst = num(lim.get("rate")), LIMIT_UNITS.get(lim.get("per")), lim.get("burst")
+    if rate is None or per is None or not 0 < rate < 10 ** 9:
+        return None
+    out = ' limit value="%d/%s"' % (rate, per)
+    if num(burst) and 0 < num(burst) < 10 ** 8:
+        out += " burst=%d" % num(burst)
+    return out
+
+
+def keepers(ex, L, res, notes):
+    """Rich rules that keep each single device's access to L when bsc-block
+    rejects the port: copies of its accept at priority -2."""
+    out = []
+
+    def note(text):
+        if text not in notes:
+            notes.append(text)
+
+    for b in res.get("ways") or []:
+        if b.unc or (b.dnat and b.odport != L.port) or not (b.src_dev or b.mac_dev):
+            continue
+        if b.sport != FULL_SPORT:
+            note("listener %s: a device allowed only from some source ports is not copied" % L.id)
+            continue
+        lim = ""
+        if b.rl:
+            lim = limit_text(ex.rules.get(decider(b)))
+            if lim is None:
+                note("listener %s: a device's rate-limited access could not be copied" % L.id)
+                continue
+        if b.mac_dev:
+            vals = [("mac", mac_str(x)) for lo, hi in b.mac.iv for x in range(lo, min(hi, lo + 64) + 1)]
+        else:
+            vals = [("address", ip_str(x, b.fam)) for lo, hi in b.saddr.iv
+                    for x in range(lo, min(hi, lo + 64) + 1)]
+        if len(vals) > 64:
+            note("listener %s: too many single devices to copy" % L.id)
+            continue
+        for k, v in vals:
+            r = 'rule priority="-2" family="ipv%d" source %s="%s" port port="%d" protocol="%s" accept%s' \
+                % (b.fam, k, v, L.port, L.proto, lim)
+            if KEEP_RE.match(r) and r not in out:
+                out.append(r)
+    return out[:64]
 
 
 # --- input and output --------------------------------------------------------
@@ -1346,63 +2485,156 @@ def read_route_localnet(lan):
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.@:+-]{1,15}$")
 
 
-def cmd_report(args):
-    fmt = args.get("format", "tsv")
-    notes, engine, reason = [], "nft", ""
-    lan = [x for x in (args.get("lan") or "").split(",") if x]
-    bad_if = [x for x in lan if not IFACE_RE.match(x)]
-    lan = [x for x in lan if IFACE_RE.match(x)]
-    if bad_if:
-        notes.append("ignored %d LAN interface name(s) with odd characters" % len(bad_if))
-    try:
-        listeners = parse_listeners(args.get("listeners") or "")
-    except ValueError as e:
-        sys.stderr.write("fwreach: %s\n" % e)
-        return 2
+def _status_text(name, status):
+    return "%s: %s" % (name, status if isinstance(status, str) else "exit %d" % status)
+
+
+def load_inputs(args, lan, mask, collector):
+    """(Ruleset, Host, FwState, engine reason or ""). Live when no
+    --ruleset-file is given; otherwise only the files named are read."""
     rs = host = None
+    reason = ""
+    live = not args.get("ruleset-file")
     try:
-        mask = parse_mask(args.get("mask") or "")
-    except ValueError as e:
-        sys.stderr.write("fwreach: %s\n" % e)
-        return 2
-    try:
-        if not args.get("ruleset-file"):
-            raise BadInput("live collection is not available in this version")
-        rs = load_ruleset(parse_json_bytes(read_capped(args["ruleset-file"])), mask)
-        if not args.get("host-file"):
-            raise BadInput("no host addresses")
-        sysctl = None
         if args.get("sysctl-file"):
             sysctl = parse_json_bytes(read_capped(args["sysctl-file"], 1024 * 1024))
         else:
             sysctl = read_route_localnet(lan)
-        host = Host.from_json(parse_json_bytes(read_capped(args["host-file"])), sysctl)
+        if live:
+            status, out, _e = collector.cmd(["nft", "-j", "list", "ruleset"])
+            if status != 0:
+                raise BadInput(_status_text("nft", status))
+            rs = load_ruleset(parse_json_bytes(out), mask)
+            status, out, _e = collector.cmd(["ip", "-j", "addr", "show"], BUS_CAP)
+            if status != 0:
+                raise BadInput(_status_text("ip", status))
+            host = Host.from_json(parse_json_bytes(out), sysctl)
+        else:
+            rs = load_ruleset(parse_json_bytes(read_capped(args["ruleset-file"])), mask)
+            if not args.get("host-file"):
+                raise BadInput("no host addresses")
+            host = Host.from_json(parse_json_bytes(read_capped(args["host-file"])), sysctl)
     except (BadInput, OSError) as e:
-        engine, reason = "unavailable", str(e) if isinstance(e, BadInput) else "cannot read input"
+        rs, reason = None, str(e) if isinstance(e, BadInput) else "cannot read input"
     except Exception as e:  # never raise out of report
-        engine, reason = "unavailable", "internal error: %s" % type(e).__name__
-    if engine == "nft":
-        results = report(rs, host, listeners, lan)
+        rs, reason = None, "internal error: %s" % type(e).__name__
+    try:
+        if live:
+            st = FwState.from_doc(collect_fwstate(collector))
+        elif args.get("fwstate-file"):
+            st = FwState.from_doc(parse_json_bytes(read_capped(args["fwstate-file"])))
+        else:
+            st = FwState.unread("no firewalld state was given")
+    except (BadInput, OSError) as e:
+        st = FwState.unread(str(e) if isinstance(e, BadInput) else "cannot read the firewalld state")
+    except Exception as e:  # never raise out of report
+        st = FwState.unread("internal error: %s" % type(e).__name__)
+    return rs, host, st, reason
+
+
+def build_report(args, collector=None, rich=None, clock=time.monotonic):
+    """Everything report prints, as a dict; never raises for bad input.
+    rich: firewall.core.rich.Rich_Rule, None to look it up, False for none."""
+    notes = []
+    lan = [x for x in (args.get("lan") or "").split(",") if x]
+    bad_if = [x for x in lan if not IFACE_RE.match(x)]
+    # Loopback is always allowed and is not another device: never a LAN.
+    lan = [x for x in lan if IFACE_RE.match(x) and x != "lo"]
+    if bad_if:
+        notes.append("ignored %d LAN interface name(s) with odd characters" % len(bad_if))
+    listeners = parse_listeners(args.get("listeners") or "")       # ValueError: usage
+    mask = parse_mask(args.get("mask") or "")                       # ValueError: usage
+    rs, host, st, reason = load_inputs(args, lan, mask, collector or Collector(clock=clock))
+    engine = "nft" if rs is not None else "unavailable"
+    if rich is None:
+        rich = load_rich()
+    ex = Explainer(rs, st, rich or None)
+    deadline = clock() + TIME_BUDGET
+    if rs is not None:
+        results = report(rs, host, listeners, lan, clock=clock, deadline=deadline)
         notes.extend(rs.notes)
         reason = "; ".join(rs.unsure[:3])
     else:
         results = [(L, {"verdict": "unknown", "ratelimited": False, "reason": reason, "ways": []})
                    for L in listeners]
-    if fmt == "json":
-        doc = {"engine": {"state": engine, "reason": reason},
-               "listeners": [{"id": L.id, "proto": L.proto, "addr": L.addr, "port": L.port,
-                              "verdict": r["verdict"], "ratelimited": r["ratelimited"],
-                              "reason": r["reason"], "ways": [way_json(b) for b in r["ways"][:256]]}
-                             for L, r in results],
-               "notes": notes}
-        sys.stdout.write(json.dumps(doc, indent=1, sort_keys=True) + "\n")
-        return 0
-    lines = ["\t".join(["S", "engine", engine, clean(reason)])]
+    if st.state != "running":
+        notes.append("firewalld: %s" % (st.reason or st.state))
+    elif st.backend and st.backend != "nftables":
+        notes.append("firewalld uses the %s backend; set FirewallBackend=nftables for exact results"
+                     % clean(st.backend))
+    zones, dr = [], []
+    if st.state == "running":
+        try:
+            ev = Evaluator(rs, host, clock=clock, deadline=deadline) if rs is not None else None
+            zones = zone_records(st, ev, ex, lan, notes)
+        except Exception as e:  # never raise out of report
+            notes.append("zones: internal error: %s" % type(e).__name__)
+        dr = drift(st)
+    out = []
     for L, r in results:
+        try:
+            ways = way_records(ex, L, r) if rs is not None else []
+            keep = keepers(ex, L, r, notes) if rs is not None else []
+            denied = sorted(set(ex.deny_label(f, ref) for f, ref in r.get("denies") or []))
+        except Exception as e:  # never raise out of report
+            notes.append("listener %s: explanations failed: %s" % (L.id, type(e).__name__))
+            ways, keep, denied = [], [], []
+        out.append((L, r, ways, keep, denied))
+    return {"engine": engine, "reason": reason, "fw": st, "zones": zones, "drift": dr,
+            "listeners": out, "notes": notes}
+
+
+def report_json(doc):
+    st = doc["fw"]
+    return {"engine": {"state": doc["engine"], "reason": doc["reason"]},
+            "firewalld": {"state": st.state, "reason": st.reason, "version": st.version,
+                          "backend": st.backend, "default_zone": st.default_zone},
+            "zones": doc["zones"], "drift": [drift_text(d) for d in doc["drift"]],
+            "listeners": [{"id": L.id, "proto": L.proto, "addr": L.addr, "port": L.port,
+                           "verdict": r["verdict"], "ratelimited": r["ratelimited"],
+                           "reason": r["reason"], "ways": [way_json(b) for b in r["ways"][:256]],
+                           "explain": ways, "keepers": keep, "denied_by": denied}
+                          for L, r, ways, keep, denied in doc["listeners"]],
+            "notes": doc["notes"]}
+
+
+def report_tsv(doc):
+    """The line protocol bash reads (one record per line, tab-separated,
+    every field cleaned)."""
+    st = doc["fw"]
+    lines = ["\t".join(["S", "engine", doc["engine"], clean(doc["reason"])]),
+             "\t".join(["S", "firewalld", st.state, clean(st.version), clean(st.backend),
+                        zname(st.default_zone) if st.default_zone else ""])]
+    for z in doc["zones"]:
+        lines.append("\t".join(["Z", zname(z["zone"]), ",".join(z["flags"]), clean(z["target"]),
+                                clean(" ".join(z["ifaces"])), clean(" ".join(z["sources"])),
+                                "1" if z["single"] else "0", clean(" ".join(z["wide"])),
+                                clean(" ".join(z["wide_rich"])), clean(" ".join(z["services"])),
+                                clean(" ".join(z["ports"]))]))
+    for d in doc["drift"]:
+        lines.append("\t".join(["D", clean(drift_text(d))]))
+    for L, r, ways, keep, _denied in doc["listeners"]:
         lines.append("\t".join(["L", L.id, r["verdict"], "1" if r["ratelimited"] else "0"]))
-    for n in notes:
+        for w in ways:
+            lines.append("\t".join(["W", L.id, w["kind"], clean(w["name"]), clean(w["iface"]),
+                                    w["family"], clean(w["sources"]), clean(w["what"])]))
+        for k in keep:
+            lines.append("\t".join(["K", L.id, clean(k)]))
+    for n in doc["notes"]:
         lines.append("\t".join(["N", clean(n)]))
-    sys.stdout.write("\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_report(args, collector=None, rich=None):
+    try:
+        doc = build_report(args, collector, rich)
+    except ValueError as e:
+        sys.stderr.write("fwreach: %s\n" % e)
+        return 2
+    if args.get("format", "tsv") == "json":
+        sys.stdout.write(json.dumps(report_json(doc), indent=1, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(report_tsv(doc))
     return 0
 
 
@@ -1442,7 +2674,7 @@ def main(argv):
         return 2
     if hasattr(signal, "SIGALRM"):
         signal.signal(signal.SIGALRM, _alarm)
-        signal.alarm(int(TIME_BUDGET) + 5)
+        signal.alarm(ALARM)
     try:
         return cmd_report(args)
     except Budget:

@@ -60,9 +60,12 @@ unshare -n bash -euo pipefail -c preflight > "$OUT/preflight.log" 2>&1 \
 # The evaluator's unit tests (plan section 3.5), on the committed fixtures,
 # with this image's Python. check.py also replays each fresh case through
 # lib/fwreach.py (the differential step).
-if [[ -f $HERE/test_fwreach.py ]]; then
-    python3 -I "$HERE/test_fwreach.py"
-fi
+# test_fwstate.py runs its firewall.core.rich test here (python3-firewall).
+for t in test_fwreach.py test_fwstate.py; do
+    if [[ -f $HERE/$t ]]; then
+        python3 -I "$HERE/$t"
+    fi
+done
 
 export BSC_FW_SANDBOX=1
 exec unshare -nm --propagation private bash "$HERE/harness.sh" "$MODE" "$OUT"

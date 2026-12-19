@@ -16,6 +16,13 @@ packet, with the source port the probe used, must include what was
 observed: accept vs not-accept. A probe the evaluator cannot decide (a
 branch through something it cannot evaluate, or a rate limit) allows
 either. Every VERDICT line must equal the evaluator's listener verdict.
+
+Every LABEL line (phase 3) must name what let the listener in, or for a
+closed listener what kept it out: its words, in order, must appear in one
+of the report's labels ("ipv6 198.18.0.2/32 zone home service ssh" has
+"zone home service ssh"). That needs the step's fwstate.json.gz. When the
+harness also ran the helper live in the sandbox (live.json in the step
+folder), its verdicts and labels must equal the offline ones.
 """
 
 import gzip
@@ -96,20 +103,22 @@ def replay(fw, fixdir, timer=None):
     stats: probes judged, probes decided, verdicts checked, slowest step (s)."""
     case = load_json(os.path.join(fixdir, "case.json"))
     obs = load_json(os.path.join(fixdir, "observed.json"))
-    problems, stats = [], {"probes": 0, "decided": 0, "verdicts": 0, "slowest": 0.0}
+    problems, stats = [], {"probes": 0, "decided": 0, "verdicts": 0, "labels": 0, "slowest": 0.0}
     steps = {}
     for s in obs.get("steps") or []:
         if isinstance(s, dict) and isinstance(s.get("step"), int):
             steps[s["step"]] = s
     listeners = fw.parse_listeners(",".join(case.get("listen") or []))
-    by_step = {}
+    by_step, by_label = {}, {}
     for v in case.get("verdict") or []:
         by_step.setdefault(v["step"], []).append(v["text"])
-    for k in sorted(set(steps) | set(by_step)):
+    for v in case.get("label") or []:
+        by_label.setdefault(v["step"], []).append(v["text"])
+    for k in sorted(set(steps) | set(by_step) | set(by_label)):
         d = step_dir(fixdir, k)
         if not os.path.exists(os.path.join(d, "ruleset.json.gz")):
-            if by_step.get(k):
-                problems.append("step %d: no fixture for its VERDICT lines" % k)
+            if by_step.get(k) or by_label.get(k):
+                problems.append("step %d: no fixture for its VERDICT or LABEL lines" % k)
             continue
         t0 = timer() if timer else 0.0
         rs, host = load_step(fw, d)
@@ -144,6 +153,65 @@ def replay(fw, fixdir, timer=None):
                                     % (k, text, r["verdict"],
                                        " ratelimited" if r["ratelimited"] else "",
                                        (" (%s)" % r["reason"]) if r["reason"] else ""))
+        labels = by_label.get(k)
+        live = os.path.join(d, "live.json")
+        if labels or os.path.exists(live):
+            doc = offline_doc(fw, d, case)
+            if labels:
+                problems += check_labels(k, doc, labels)
+                stats["labels"] += len(labels)
+            if os.path.exists(live):
+                problems += compare_live(k, doc, load_json(live))
         if timer:
             stats["slowest"] = max(stats["slowest"], timer() - t0)
     return problems, stats
+
+
+def offline_doc(fw, d, case):
+    """report --format json for one step, from its fixture files."""
+    args = {"listeners": ",".join(case.get("listen") or []), "lan": ",".join(LAN),
+            "ruleset-file": os.path.join(d, "ruleset.json.gz"),
+            "host-file": os.path.join(d, "host.json")}
+    for opt, name in (("sysctl-file", "sysctl.json"), ("fwstate-file", "fwstate.json.gz")):
+        if os.path.exists(os.path.join(d, name)):
+            args[opt] = os.path.join(d, name)
+    return fw.report_json(fw.build_report(args, rich=False))
+
+
+def subsequence(want, have):
+    it = iter(have)
+    return all(w in it for w in want)
+
+
+def check_labels(k, doc, labels):
+    out = []
+    by_id = dict((x["id"], x) for x in doc["listeners"])
+    for text in labels:
+        lid, _sep, want = text.partition(" ")
+        x = by_id.get(lid)
+        if x is None:
+            out.append("step %d: LABEL %s: no such listener" % (k, text))
+            continue
+        have = [w["label"] for w in x["explain"]] + x["denied_by"]
+        if not any(subsequence(want.split(), h.split()) for h in have):
+            out.append("step %d: LABEL %s: the report says %s"
+                       % (k, text, "; ".join(have[:6]) or "nothing"))
+    return out
+
+
+def compare_live(k, offline, live):
+    """The helper run live in the sandbox must say what it says offline."""
+    def key(doc):
+        return dict((x["id"], (x["verdict"], x["ratelimited"],
+                               sorted(w["label"] for w in x.get("explain") or [])))
+                    for x in doc.get("listeners") or [])
+    out = []
+    if (live.get("engine") or {}).get("state") != "nft":
+        return ["step %d: live mode: engine %s" % (k, json.dumps(live.get("engine"))[:200])]
+    a, b = key(offline), key(live)
+    for lid in sorted(set(a) | set(b)):
+        if a.get(lid) != b.get(lid):
+            out.append("step %d: listener %s: offline %s, live %s" % (k, lid, a.get(lid), b.get(lid)))
+    if sorted(offline.get("drift") or []) != sorted(live.get("drift") or []):
+        out.append("step %d: drift offline %s, live %s" % (k, offline.get("drift"), live.get("drift")))
+    return out

@@ -189,6 +189,13 @@ dump_state() {  # dump_state DIR
     local d=$1 dev
     nft -j list ruleset > "$d/ruleset.json" 2> "$d/nft.err" || true
     timeout 60 python3 -I "$HERE/dumpstate.py" "$d/fwstate.json" 2> "$d/dumpstate.err" || true
+    # Live mode (plan phase 3): the helper itself, reading nft, ip and
+    # firewalld's D-Bus here; replay.py compares it with the offline report
+    # from the files just written.
+    if [[ -n $CASE_SPEC ]]; then
+        timeout 60 python3 -I "$HERE/../../lib/fwreach.py" report --listeners "$CASE_SPEC" \
+            --lan vh --format json > "$d/live.json" 2> "$d/live.err" || true
+    fi
     ip -j addr show > "$d/host.json"
     {
         printf '{'
@@ -208,10 +215,12 @@ keep_fixture() {  # keep_fixture STEPDIR FIXDIR
     gzip -n -c "$s/ruleset.json" > "$f/ruleset.json.gz" 2>/dev/null || true
     [[ -f $s/fwstate.json ]] && gzip -n -c "$s/fwstate.json" > "$f/fwstate.json.gz"
     cp "$s/host.json" "$s/sysctl.json" "$f/"
+    [[ -s $s/live.json ]] && cp "$s/live.json" "$f/"
+    return 0
 }
 
 # Globals of the case being run.
-CID='' CW='' STEP=0 BATCH='' CASE_ERR=''
+CID='' CW='' STEP=0 BATCH='' CASE_ERR='' CASE_SPEC=''
 
 case_error() {
     [[ -n $CASE_ERR ]] || { CASE_ERR=$1; printf '%s\n' "$1" > "$CW/error"; }
@@ -312,6 +321,7 @@ run_case() {  # run_case CASEFILE
     CID=$(basename "$f" .case)
     CW="$W/cases/$CID"
     STEP=0 CASE_ERR=''
+    CASE_SPEC=$(awk '$1 == "LISTEN" { print $2 }' "$f" | paste -sd, -)
     mkdir -p "$CW" "$OUT/fixtures/$CID"
     BATCH="$CW/batch"
     : > "$BATCH"
