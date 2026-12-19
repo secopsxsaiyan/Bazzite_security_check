@@ -1016,12 +1016,15 @@ fix_clamd_group() {
         return
     fi
     if [[ "$in_etc" -ne 1 ]]; then
-        script="if ! grep -q $(_sq "^${g}:") /etc/group; then
-_root_file_ok /etc/group || exit 1
-tmp=\$(mktemp /etc/group.XXXXXX) || exit 1
-{ awk 1 /etc/group && getent group $(_q "$g"); } > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }
-_root_replace \"\$tmp\" /etc/group || exit 1
-fi"$'\n'
+        local gpat gq
+        gpat=$(_sq "^${g}:"); gq=$(_q "$g")
+        script=$(printf '%s\n' \
+            "if ! grep -q ${gpat} /etc/group; then" \
+            '_root_file_ok /etc/group || exit 1' \
+            'tmp=$(mktemp /etc/group.XXXXXX) || exit 1' \
+            "{ awk 1 /etc/group && getent group ${gq}; } > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }" \
+            '_root_replace "$tmp" /etc/group || exit 1' \
+            'fi')$'\n'
     fi
     script+="usermod -aG $(_q "$g") $(_q "$u")"
     [[ "$in_etc" -eq 1 ]] || script=$(_with_root_file_fn "$script")
