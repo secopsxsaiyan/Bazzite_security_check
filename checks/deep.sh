@@ -862,18 +862,24 @@ readonly _W_CLAMD_MEMORY="uses memory|clamd keeps all the virus definitions in m
 # "off PATH" for the first one with a # in front (Fedora's scan.conf has
 # that line twice: only the first is turned on, or clamd would see the
 # option twice). Nothing when there is neither, or the path is not an
-# absolute one of plain characters (it goes into commands people paste).
+# absolute one of plain characters (it goes into commands people paste;
+# _clamd_sock_ok).
 readonly _CLAMD_SOCK_RE='^/[0-9A-Za-z._@+/-]+$'
+# _clamd_sock_ok PATH — PATH is an absolute path of plain characters, with
+# no "." or ".." part and no "//" (it names the place it seems to).
+_clamd_sock_ok() {
+    [[ "$1" =~ $_CLAMD_SOCK_RE && "$1/" != *"/./"* && "$1/" != *"/../"* && "$1/" != *"//"* ]]
+}
 _clamd_socket() {
     local f p
     f=$(_r "$_CLAMD_CONF")
     p=$(sed -n 's/^[[:space:]]*LocalSocket[[:space:]]\{1,\}\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' "$f" 2>/dev/null | tail -n 1)
     if [[ -n "$p" ]]; then
-        [[ "$p" =~ $_CLAMD_SOCK_RE ]] && printf 'live %s' "$p"
+        _clamd_sock_ok "$p" && printf 'live %s' "$p"
         return 0
     fi
     p=$(sed -n 's/^#[[:space:]]*LocalSocket[[:space:]]\{1,\}\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' "$f" 2>/dev/null | head -n 1)
-    [[ "$p" =~ $_CLAMD_SOCK_RE ]] && printf 'off %s' "$p"
+    _clamd_sock_ok "$p" && printf 'off %s' "$p"
     return 0
 }
 
@@ -943,7 +949,7 @@ _clamd_socket_off() {
 fix_clamd_setup() {
     local edit="$1" notify="$2" start="$3" state="$4" active="$5" db="$6" sock="${7:-}"
     local c="$_CLAMD_CONF" u="$_CLAMD_UNIT" script undo="" plan
-    if [[ "$edit" -eq 1 ]] && ! [[ "$sock" =~ $_CLAMD_SOCK_RE ]]; then return 3; fi
+    if [[ "$edit" -eq 1 ]] && ! _clamd_sock_ok "$sock"; then return 3; fi
     plan=$(_freshclam_plan "$state")
     script=$(_clamd_defs_guard "$db")
     if [[ "$edit" -eq 1 ]]; then
@@ -999,7 +1005,7 @@ fix_clamd_group() {
     # Only a ClamAV group, and a user name as useradd makes one (a saved
     # fix line or a changed caller cannot pass anything else).
     case "$g" in virusgroup|clamav|clamscan) ;; *) return 1 ;; esac
-    [[ "$u" =~ ^[a-z_][a-z0-9_-]*\$?$ && ${#u} -le 32 && "$in_etc" =~ ^[01]$ ]] || return 1
+    _clamd_user_ok "$u" && [[ "$in_etc" =~ ^[01]$ ]] || return 1
     if _in_group "$u" "$g"; then
         apply_change "echo $(_q "${u} is in the group ${g} already: nothing to change.")" "" \
             "${u} was in the group ${g} already, so nothing was changed. If ClamUI still cannot reach clamd, log out and in again."
@@ -1011,11 +1017,20 @@ fix_clamd_group() {
         "${u} has to log out and in again (or restart the PC) before ClamUI can use clamd. Undo takes ${u} out of the group again (if it is still in it).$([[ $in_etc -eq 1 ]] || echo " The group's line copied to /etc/group stays (it is the system's own), and so does one usermod may add to /etc/gshadow.")"
 }
 
+# _clamd_user_ok NAME — NAME is an account name as useradd makes one (with
+# --badname too: capitals, a dot as in "jane.doe"), at most 32 characters,
+# so it can be passed to usermod.
+_clamd_user_ok() {
+    [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9._-]*\$?$ && ${#1} -le 32 ]]
+}
+
 # _clamd_reach_check SOCKET — the desktop user (who runs ClamUI) can open
 # clamd's socket. Fedora keeps it in a folder only clamd's group may
 # enter; the fix adds the user to that group (only a ClamAV group). A user
 # in that group already who still cannot open it has another cause (the
-# socket's or the folder's own permissions): reported, never a usermod.
+# socket's or the folder's own permissions): reported, never a usermod. An
+# account name the fix does not pass to usermod (_clamd_user_ok) gets the
+# manual steps only.
 _clamd_reach_check() {
     local sock="$1" u="${DESKTOP_USER:-}" dir grp in_etc=0
     [[ -n "$u" ]] || return 0
@@ -1041,6 +1056,8 @@ ls -ld $(_sq "$dir") $(_sq "$sock")
         return 0
     fi
     grep -q "^${grp}:" "$(_r /etc/group)" 2>/dev/null && in_etc=1
+    local -a gfix=()
+    _clamd_user_ok "$u" && gfix=(fix_clamd_group "$u" "$grp" "$in_etc")
     finding info "ClamUI cannot reach clamd: ${u} is not in the group ${grp}" \
 "clamd runs, but its socket ${sock} is in a folder (${dir}) that only the
 group ${grp} may open. ClamUI runs as ${u}, so it cannot reach clamd and
@@ -1048,7 +1065,7 @@ scans with clamscan instead, which loads all the virus definitions again
 for every scan." \
 "$([[ $in_etc -eq 1 ]] || echo "# On Fedora Atomic the group is only in /usr/lib/group: copy it to /etc/group first."$'\n'"grep -q $(_sq "^${grp}:") /etc/group || getent group $(_sq "$grp") | sudo tee -a /etc/group"$'\n')sudo usermod -aG $(_sq "$grp") $(_sq "$u")
 # Then log out and in again." \
-        fix_clamd_group "$u" "$grp" "$in_etc"
+        "${gfix[@]}"
     finding_change "${u} cannot open ${sock}" "${u} in the group ${grp} (from the next login)" \
         "log in again|${u} has to log out and in again (or restart the PC) before it takes effect."
 }
@@ -1225,8 +1242,9 @@ for x in pick:
 
 # _clamui_helper_manual VERSION ARCH [OLD] — the manual steps, as strict as
 # the fix: HTTPS only; the one helper file of the release for ARCH (none,
-# or more than one, stops); the key is ClamUI's (the pinned fingerprint,
-# and no other key); a good signature by it (gpg's "[GNUPG:]" status
+# or more than one, stops); the key is the one that comes with Security
+# Check (_CLAMUI_KEY, downloaded only when that file is missing), and it
+# is ClamUI's (the pinned fingerprint, and no other key); a good signature by it (gpg's "[GNUPG:]" status
 # lines); its line in the release's SHA256SUMS; the package's name and
 # version; then install - each step only when the one before it was good
 # (they run in a subshell that stops at the first that is not).
@@ -1247,8 +1265,8 @@ _clamui_helper_manual() {
         "rpm=\$(get ${_CLAMUI_API}/v${v} | grep -oE '\"name\": *\"${pkg}-${v//./\\.}-[0-9]+\\.${a}\\.rpm\"' | sed 's/.*\"\\(.*\\)\"\$/\\1/' | sort -u)" \
         "[ \"\$(printf '%s\\n' \"\$rpm\" | grep -c .)\" = 1 ] || stop \"ClamUI's release ${v} has no single helper file for ${a}\"" \
         "get -o \"\$rpm\" \"${base}/\$rpm\" && get -o \"\$rpm.asc\" \"${base}/\$rpm.asc\" && get -o SHA256SUMS ${base}/SHA256SUMS || stop \"A download failed\"" \
-        "get -o key.asc https://raw.githubusercontent.com/linx-systems/clamui/master/signing-key.asc || stop \"The key's download failed\"" \
-        "# (or the key that comes with Security Check: cp $(_q "$_CLAMUI_KEY") key.asc)" \
+        "# ClamUI's key as it comes with Security Check; downloaded from ClamUI only when that file is not there:" \
+        "if [ -r $(_q "$_CLAMUI_KEY") ]; then cp -- $(_q "$_CLAMUI_KEY") key.asc; else get -o key.asc https://raw.githubusercontent.com/linx-systems/clamui/master/signing-key.asc; fi || stop \"ClamUI's key could not be copied or downloaded\"" \
         "mkdir -m 700 gnupg && gpg --batch --homedir gnupg --import key.asc 2> /dev/null || stop \"key.asc could not be read\"" \
         "# Only ClamUI's key, ${fpr}, and nothing else:" \
         "[ \"\$(gpg --batch --homedir gnupg --with-colons --fingerprint | awk -F: '\$1 == \"pub\" { p = 1; next } p && \$1 == \"fpr\" { printf \"%s \", \$10; p = 0 }')\" = '${fpr} ' ] || stop \"key.asc is not ClamUI's signing key (${fpr})\"" \

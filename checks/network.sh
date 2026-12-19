@@ -64,10 +64,36 @@ _fw_zone_field() {
 
 # _fw_zone_load ZONE — read ZONE once into the caches (its --list-all and
 # the ports it opens). Call it directly, not in $(...): a subshell's cache
-# is lost when it ends.
+# is lost when it ends. Status 1, with nothing cached, when firewall-cmd
+# fails: a failed read is not kept as an empty zone (that would read as
+# "opens nothing"); the next call asks again.
 _fw_zone_load() {
-    [[ -n "${_FW_ZONE_ALL[$1]+x}" ]] || _FW_ZONE_ALL["$1"]=$(firewall-cmd --zone="$1" --list-all 2>/dev/null || true)
+    local zall
+    if [[ -z "${_FW_ZONE_ALL[$1]+x}" ]]; then
+        zall=$(firewall-cmd --zone="$1" --list-all 2>/dev/null) || return 1
+        _FW_ZONE_ALL["$1"]="$zall"
+    fi
     _fw_zone_open "$1" > /dev/null
+}
+
+# _fw_perm_verdict ZONE PORT PROTO [ENTRY] — _fw_port_verdict as ZONE's
+# saved (permanent) settings have it, without the port ENTRY when one is
+# given: what the next reload brings back. "unread" when they cannot be
+# read. Run it in $(...): it fills the caches of that subshell only.
+_fw_perm_verdict() {
+    local pall
+    if ! pall=$(firewall-cmd --permanent --zone="$1" --list-all 2>/dev/null) || [[ -z "$pall" ]]; then
+        echo unread; return 0
+    fi
+    if [[ -n "${4:-}" ]]; then
+        pall=$(awk -v e="$4" '{ line = $0; sub(/^[ \t]+/, "", line) }
+            index(line, "ports:") == 1 { n = split(line, w, /[ \t]+/); out = ""
+                for (i = 1; i <= n; i++) if (w[i] != e && w[i] != "") out = out (out == "" ? "" : " ") w[i]
+                print "  " out; next }
+            { print }' <<< "$pall")
+    fi
+    _FW_ZONE_ALL["$1"]="$pall"; unset "_FW_ZONE_OPEN[$1]"
+    _fw_port_verdict "$1" "$2" "$3"
 }
 
 declare -gA _FW_SVC_PORTS=()
@@ -568,8 +594,11 @@ fix_firewall_zone() {
     # the host's network), or that use another container's network (its
     # ports not known), is listed unticked, with its usual ports: always,
     # whatever was ticked before (XP_FRESH), as they may be another
-    # program's.
-    local mkey mwhy mhow mports mst mlo mlab
+    # program's. Of the ports a running container publishes, only the
+    # server's usual ones start ticked (with the media use): the others (a
+    # 22/tcp, a remapped 9000/tcp) are listed in an unticked row of their
+    # own, the same way, and a wide range (1025-65535/tcp) is never opened.
+    local mkey mwhy mhow mports mst mlo mlab mp musual mother mwide okey olab
     local -a mhowa=()
     local -A mitem_ports=() mnoports=()
     while IFS=$'\t' read -r mkey mwhy mhow; do
@@ -579,19 +608,42 @@ fix_firewall_zone() {
         mports=$(_media_open_ports "$mkey" "${mhowa[@]}") || mst=$?
         mlo=$(_media_lo_ports "$mkey" "${mhowa[@]}")
         [[ -n "$mports" ]] || continue
-        mitem_ports["$mkey"]="$mports"
         mlab=""; [[ -n "$mlo" ]] && mlab="; ${mlo// /, } published only on this PC (a loopback address), not opened"
         if [[ $mst -eq 2 ]]; then
+            mitem_ports["$mkey"]="$mports"
             items+=("$mkey" "$(_media_name "$mkey") media server: its container publishes no ports to other devices${mlab} - tick it only if other devices should reach it on its usual ports (${mports// /, }), which may be another program's" off)
             short["$mkey"]="$(_media_name "$mkey") (container publishes no ports)"
             mnoports["$mkey"]=1
+            continue
         elif [[ $mst -eq 3 ]]; then
+            mitem_ports["$mkey"]="$mports"
             items+=("$mkey" "$(_media_name "$mkey") media server: its container uses another container's network, so the ports it uses are not known${mlab} - tick it only if other devices should reach it on its usual ports (${mports// /, }), which may be another program's" off)
             short["$mkey"]="$(_media_name "$mkey") (ports not known)"
             mnoports["$mkey"]=1
-        else
-            items+=("$mkey" "$(_media_name "$mkey") media server (ports ${mports// /, }${mlab})" "$(_onoff "$USE_MEDIA")")
+            continue
         fi
+        musual=""; mother=""; mwide=""
+        for mp in $mports; do
+            if [[ -n "$(_wide_ranges "$mp")" ]]; then mwide+="${mwide:+ }${mp}"
+            elif _media_usual_port "$mkey" "$mp"; then musual+="${musual:+ }${mp}"
+            else mother+="${mother:+ }${mp}"; fi
+        done
+        [[ -n "$mwide" ]] && mlab+="; ${mwide// /, } published too, a range too wide to open here (open it by hand if needed)"
+        olab="$mlab"
+        if [[ -n "$musual" ]]; then
+            mitem_ports["$mkey"]="$musual"
+            items+=("$mkey" "$(_media_name "$mkey") media server (ports ${musual// /, }${mlab})" "$(_onoff "$USE_MEDIA")")
+            olab=""
+        fi
+        # Published by the container, not the server's usual ports: a row
+        # of their own, unticked, this run's choice only (as above). With
+        # no usual port, it is the server's own row.
+        [[ -n "$mother" ]] || continue
+        okey="other:${mkey}"; [[ -n "$musual" ]] || okey="$mkey"
+        mitem_ports["$okey"]="$mother"
+        items+=("$okey" "$(_media_name "$mkey") media server: ports ${mother// /, } published by its container, not the server's usual ports${olab} - tick only if other devices should reach it on them" off)
+        short["$okey"]="$(_media_name "$mkey") (${mother// /, }, not its usual ports)"
+        mnoports["$okey"]=1
     done < <(_media_servers)
     # A media server in a container that is not running now (stopped, or a
     # Quadlet or restart-policy one not started yet) serves nothing now, so
@@ -703,7 +755,7 @@ Pre-selected from what is installed, how you said you use the PC and what you
 ticked before. What you tick is remembered as Expected." "${quads[@]}" || return 1
 
     local -a add=() kept=() dropped=() missing=() add_new=()
-    local t n_add
+    local t n_add n_ok
     local -A picked=() unpicked=() added=()
     for t in "${todo[@]}"; do [[ -n "$t" ]] && unpicked["$t"]=1; done
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
@@ -721,7 +773,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
                 if _fw_has_service steam-streaming; then add+=("--add-service=steam-streaming" "--add-port=27040/tcp")
                 else for p in $(_fw_item_ports steam); do add+=("--add-port=${p}"); done; fi ;;
             sunshine|localsend) for p in $(_fw_item_ports "$t"); do add+=("--add-port=${p}"); done ;;
-            jellyfin|plex|emby|navidrome|minidlna|stopped:*)
+            jellyfin|plex|emby|navidrome|minidlna|stopped:*|other:*)
                 for p in ${mitem_ports[$t]:-}; do add+=("--add-port=${p}"); done ;;
             port:*) add+=("--add-port=${t#port:}") ;;
             svc:*) add+=("--add-service=${t#svc:}") ;;
@@ -730,11 +782,24 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         # A port ticked twice (a media server's usual port, and the same
         # port's own row) is added once. Only the same entry counts: ranges
         # that overlap but differ ("8000-8100/tcp" and "8080/tcp") are both
-        # added, which firewalld accepts.
+        # added, which firewalld accepts. A port that is not a port entry the
+        # zone may open by itself (_fw_port_entry: no wide range) or a
+        # service name with other characters is never written to the root
+        # script.
         if (( ${#add[@]} > n_add )); then
             add_new=("${add[@]:n_add}")
             add=("${add[@]:0:n_add}")
-            for p in "${add_new[@]}"; do [[ -n "${added[$p]:-}" ]] || { added["$p"]=1; add+=("$p"); }; done
+            n_ok=0
+            for p in "${add_new[@]}"; do
+                case "$p" in
+                    --add-port=*) _fw_port_entry "${p#--add-port=}" || continue ;;
+                    --add-service=*) [[ "${p#--add-service=}" =~ ^[A-Za-z0-9_.+-]+$ ]] || continue ;;
+                    *) continue ;;
+                esac
+                n_ok=$((n_ok + 1))
+                [[ -n "${added[$p]:-}" ]] || { added["$p"]=1; add+=("$p"); }
+            done
+            (( n_ok > 0 )) || { missing+=("${short[$t]:-$t}"); continue; }
             (( ${#add[@]} > n_add )) || { kept+=("${short[$t]:-$t}"); continue; }
         fi
         # firewalld may have no predefined service for a ticked item.
@@ -971,6 +1036,19 @@ _media_open_ports() {
     done
     printf '%s' "$res"
     return "$rc"
+}
+
+# _media_usual_port KEY PORT/PROTO — PORT/PROTO (a port or a range) is one
+# of the media server KEY's usual ports (_fw_item_ports): one entry of
+# those covers all of it.
+_media_usual_port() {
+    local e r lo hi proto="${2##*/}"
+    r="${2%/*}"; lo="${r%-*}"; hi="${r#*-}"
+    [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] || return 1
+    for e in $(_fw_item_ports "$1"); do
+        _ports_cover "$e" "$lo" "$proto" && _ports_cover "$e" "$hi" "$proto" && return 0
+    done
+    return 1
 }
 
 # _media_lo_ports KEY HOW... — the ports the media server KEY's running
@@ -1898,7 +1976,8 @@ _rejectable_in_zone() {
     local z="$1" port="$2" proto="$3" e p r hit=0
     _RJ_WHY="the firewall rules changed since the check"
     [[ "$z" =~ ^[A-Za-z0-9_-]+$ && "$port" =~ ^[0-9]+$ && "$proto" =~ ^(tcp|udp)$ ]] || return 1
-    _fw_zone_load "$z"
+    _RJ_WHY="could not read the zone"
+    _fw_zone_load "$z" || return 1
     _RJ_WHY="not open to other devices any more"
     [[ "$(_fw_port_verdict "$z" "$port" "$proto")" == open ]] || return 1
     while IFS= read -r r; do
@@ -2045,7 +2124,7 @@ _rule_at_priority() {
 _closable_in_zone() {
     local z="$1" port="$2" proto="$3" e
     local -a mine=()
-    _fw_zone_load "$z"
+    _fw_zone_load "$z" || return 1
     for e in $(_fw_zone_field "$z" ports); do
         _ports_cover "$e" "$port" "$proto" || continue
         _fw_port_entry "$e" || return 1
@@ -2076,7 +2155,7 @@ _stale_port_entries() {
         z=$(_fw_zone_of "$ifc")
         [[ -n "$z" && -z "${zseen[$z]:-}" ]] || continue
         zseen["$z"]=1
-        _fw_zone_load "$z"
+        _fw_zone_load "$z" || continue
         for e in $(_fw_zone_field "$z" ports); do
             _fw_port_entry "$e" || continue
             [[ "$e" =~ ^([0-9]+)(-[0-9]+)?/([a-z]+)$ ]] || continue
@@ -2424,13 +2503,31 @@ fix_close_ports() {
         [[ -n "${what_of[$e]:-}" ]] || what_of["$e"]="$what"
         [[ -n "${key_of[$e]:-}" ]] || key_of["$e"]="${key:-$e}"
     done
+    # Each zone is read again as the firewall has it now, not as the check
+    # saw it (the caches are dropped for it; ipsets and source zones too):
+    # the rules may have changed since. Once, before the rows, so the rows
+    # and the fix go by the same rules. A zone that cannot be read now is
+    # left to manual steps.
+    local -A zread=() zbad=()
+    _FW_IPSET_FEW=(); _FW_SRC_DONE=0
+    for e in "${order[@]}"; do
+        for t in ${zones_of[$e]}; do
+            z="${t%%:*}"
+            [[ -z "${zread[$z]:-}" ]] || continue
+            zread["$z"]=1
+            unset "_FW_ZONE_ALL[$z]" "_FW_ZONE_OPEN[$z]"
+            if ! _fw_zone_load "$z" || [[ -z "${_FW_ZONE_ALL[$z]:-}" ]]; then zbad["$z"]=1; fi
+        done
+    done
     for e in "${order[@]}"; do
         IFS='|' read -r risk warn <<< "$(_port_close_risk "$e")"
         zl=""
         local keepers="" klim=0 la
         for t in ${zones_of[$e]}; do
             zl+="${zl:+, }zone '${t%%:*}'$([[ ${t##*:} == reject ]] && printf ' (blocked with a firewall rule: it opens it in a range)')"
-            if [[ "${t##*:}" == reject ]]; then
+            if [[ -n "${zbad[${t%%:*}]:-}" ]]; then
+                zl+=" (could not read the zone: left to manual steps)"
+            elif [[ "${t##*:}" == reject ]]; then
                 la=$(_fw_limited_accepts "${t%%:*}" "${e%/*}" "${e#*/}") || true
                 keepers+="${keepers:+ }$(cut -f1 <<< "$la" | paste -sd' ' -)"
                 # A copy with a limit: that rate now really applies (the
@@ -2452,36 +2549,60 @@ still can.
 $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
     # Everything ticked: nothing to block (the ticks are saved).
     [[ ${#todo[@]} -gt 0 ]] || return 1
-    # Each port to block, once per zone it is closed in.
+    # Each port to block, once per zone it is closed in, with the port
+    # checked again: the one the program listens on (the KEY starts with
+    # it), else the entry's first port. The port entries this run removes.
     local -a pairs=()
+    local -A rmset=()
+    local lp lproto
     for e in "${todo[@]}"; do
-        for t in ${zones_of[$e]:-}; do pairs+=("${t%%:*}|${e}|${t##*:}"); done
+        lp="${key_of[$e]%% *}"; lproto="${lp#*/}"; lp="${lp%%/*}"
+        [[ "$lp" =~ ^[0-9]+$ ]] && _ports_cover "$e" "$lp" "$lproto" || lp="${e%%[-/]*}"
+        for t in ${zones_of[$e]:-}; do
+            pairs+=("${t%%:*}|${e}|${t##*:}|${lp}")
+            [[ "${t##*:}" == port ]] && rmset["${t%%:*}|${e}"]=1
+        done
     done
 
-    local script="" undo="" perm rt qz qe rule qr ents lo
+    local script="" undo="" perm rt qz qe rule qr ents ent v pv ok
     local -a closed=() lmanual=() already=()
-    local -A zread=()
-    # Each zone is read again as the firewall has it now, not as the check
-    # saw it (the caches are dropped for it; ipsets and source zones too):
-    # the rules may have changed since.
-    _FW_IPSET_FEW=(); _FW_SRC_DONE=0
     for t in "${pairs[@]}"; do
-        IFS='|' read -r z e how <<< "$t"
+        IFS='|' read -r z e how lp <<< "$t"
         qz=$(_q "$z"); qe=$(_q "$e")
-        if [[ -z "${zread[$z]:-}" ]]; then
-            zread["$z"]=1
-            unset "_FW_ZONE_ALL[$z]" "_FW_ZONE_OPEN[$z]"
-            _fw_zone_load "$z"
+        if [[ -n "${zbad[$z]:-}" ]]; then
+            lmanual+=("${e} (zone '${z}': could not read the zone)")
+            continue
+        fi
+        v=$(_fw_port_verdict "$z" "$lp" "${e#*/}")
+        # Closed now: "already closed" only when the saved settings keep it
+        # closed too (the next reload brings those back). A port entry left
+        # only in the saved settings is removed there, when that closes it.
+        if [[ "$v" == closed ]]; then
+            perm=0
+            [[ "$how" == port ]] && firewall-cmd --permanent --zone="$z" --query-port="$e" >/dev/null 2>&1 && perm=1
+            pv=$(_fw_perm_verdict "$z" "$lp" "${e#*/}" "$( (( perm )) && printf '%s' "$e")")
+            if [[ "$pv" == closed && $perm -eq 1 ]]; then
+                script+="firewall-cmd --permanent --zone=${qz} --remove-port=${qe}"$'\n'
+                undo+="firewall-cmd --permanent --zone=${qz} --add-port=${qe}"$'\n'
+                closed+=("${e} (zone '${z}', in the saved settings)")
+            elif [[ "$pv" == closed ]]; then
+                already+=("${e} (zone '${z}')")
+            elif [[ "$pv" == unread ]]; then
+                lmanual+=("${e} (zone '${z}': closed now, but its saved settings could not be read)")
+            else
+                lmanual+=("${e} (zone '${z}': closed only until the next reload; the saved settings open it)")
+            fi
+            continue
         fi
         if [[ "$how" == reject ]]; then
-            # Checked again now, as the zone is: not open any more (nothing
-            # to block), or no longer blockable with a rule (an accept of
-            # some sources that cannot be copied before the reject, which
-            # would cut them off; an accept from everyone that comes first;
-            # no range opens it any more). Then the port is left to manual
-            # steps, with the reason.
-            if [[ "$(_fw_port_verdict "$z" "${e%/*}" "${e#*/}")" != open ]]; then
-                already+=("${e} (zone '${z}')")
+            # Checked again now, as the zone is: let in only from some
+            # addresses by a rule (left as it is, by hand), or no longer
+            # blockable with a rule (an accept of some sources that cannot
+            # be copied before the reject, which would cut them off; an
+            # accept from everyone that comes first; no range opens it any
+            # more). Then the port is left to manual steps, with the reason.
+            if [[ "$v" != open ]]; then
+                lmanual+=("${e} (zone '${z}': let in only from ${v#only } by a rule now)")
                 continue
             fi
             if ! _rejectable_in_zone "$z" "${e%/*}" "${e#*/}"; then
@@ -2515,31 +2636,36 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
         perm=0; rt=0
         firewall-cmd --permanent --zone="$z" --query-port="$e" >/dev/null 2>&1 && perm=1
         firewall-cmd --zone="$z" --query-port="$e" >/dev/null 2>&1 && rt=1
-        # The entry's first port, checked again as the zone is now.
-        lo="${e%%[-/]*}"
         if [[ $rt -eq 1 ]]; then
-            # Removing the entry must still close the port: not when the
-            # zone now opens it another way too (a range such as
-            # 1025-65535/tcp, a service, an accept rule).
-            ents=$(_closable_in_zone "$z" "$lo" "${e#*/}") || ents=""
-            if [[ $'\n'"${ents}"$'\n' != *$'\n'"${z}|${e}"$'\n'* ]]; then
+            # Removing the entries must still close the port it was
+            # chosen for: not when the zone now opens it another way too (a
+            # range such as 1025-65535/tcp, a service, an accept rule), nor
+            # when another entry that opens it is not removed in this run.
+            ents=$(_closable_in_zone "$z" "$lp" "${e#*/}") || ents=""
+            ok=0
+            [[ $'\n'"${ents}"$'\n' == *$'\n'"${z}|${e}"$'\n'* ]] && ok=1
+            while IFS= read -r ent; do
+                [[ -z "$ent" || -n "${rmset[$ent]:-}" ]] || ok=0
+            done <<< "$ents"
+            if [[ $ok -eq 0 ]]; then
                 lmanual+=("${e} (zone '${z}': it is open another way too now, such as a range of ports)")
                 continue
             fi
             script+="firewall-cmd --zone=${qz} --remove-port=${qe}"$'\n'
             undo+="firewall-cmd --zone=${qz} --add-port=${qe}"$'\n'
         elif [[ $perm -eq 0 ]]; then
-            # The entry is gone: closed already, or open some other way.
-            if [[ "$(_fw_port_verdict "$z" "$lo" "${e#*/}")" == open ]]; then
-                lmanual+=("${e} (zone '${z}': the firewall rules changed since the check)")
-            else
-                already+=("${e} (zone '${z}')")
-            fi
+            # The entry is gone, and the port is open some other way.
+            lmanual+=("${e} (zone '${z}': the firewall rules changed since the check)")
             continue
         fi
         if [[ $perm -eq 1 ]]; then
             script+="firewall-cmd --permanent --zone=${qz} --remove-port=${qe}"$'\n'
             undo+="firewall-cmd --permanent --zone=${qz} --add-port=${qe}"$'\n'
+            # Only the saved entry: the port is open now another way.
+            if [[ $rt -eq 0 ]]; then
+                lmanual+=("${e} (zone '${z}': it is open another way now; only the saved entry was removed)")
+                continue
+            fi
         fi
         closed+=("${e} (zone '${z}')")
     done
