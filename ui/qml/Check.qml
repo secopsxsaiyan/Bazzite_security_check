@@ -166,7 +166,7 @@ Item {
                             border.color: on ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.highlightColor, 0.55)
                                              : Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.2)
                             Accessible.role: Accessible.Grouping
-                            Accessible.name: Util.fill(qsTr("%1: %2"), [Util.sevName(f.sev), f.title || ""])
+                            Accessible.name: Util.fill(qsTr("%1: %2"), [Util.sevName(f.sev), Util.plain(f.title || "")])
 
                             Rectangle {
                                 id: strip

@@ -42,8 +42,9 @@ All notable changes to this project are listed here. The format follows
 - A "media server" use (`--use media`, and "Media server" in the wizard) for
   a PC that serves films and music to other devices. It is pre-selected when
   Jellyfin, Plex, Emby, Navidrome or MiniDLNA runs as a system or user
-  service, when the Jellyfin or Emby Flatpak is installed, or when a Docker
-  or Podman container is made from their image (the image's own name, so
+  service, when the Jellyfin or Emby Flatpak is installed, or when a running
+  Docker or Podman container with an ID the engine gave is made from their
+  image (a stopped container serves nothing and does not count; the image's own name, so
   `jellyfin-web` does not count; image names are cut to plain characters
   and 120 of them before they are shown). With it, each server's own ports
   are expected (only a server found here, run by its own service, Flatpak
@@ -51,8 +52,8 @@ All notable changes to this project are listed here. The format follows
   in the desktop user's `app.slice`, a Flatpak or a rootless container
   of the desktop user, not of another account, and a container (a Docker or
   Podman scope, or a Podman Quadlet's `--cgroups=split`) only when its ID is
-  that of a container found (a container found without its ID matches no
-  process); a program's name alone does
+  that of a container found (a container without an ID is not found, and
+  none of its ports is opened); a program's name alone does
   not count; not players such as
   Plexamp or Kodi, and not other ports it opens), the firewall zone fix
   lists each server found with the ports it opens (its own ports, not
@@ -62,7 +63,10 @@ All notable changes to this project are listed here. The format follows
   only when MiniDLNA is found (Vault and Duplicati use it too). Without the
   use, a reachable media server is still reported, now named as one, with
   how to mark it as expected. A container port published on the ports of a
-  server found in a container is named too. Saved answers from an earlier
+  server found in a container is named too, when its forwarder belongs to
+  that container (by the container ID in its or its parent's control group)
+  or, without an ID there, when only one media container found here uses
+  that port. Saved answers from an earlier
   version do not turn the use on: the wizard offers it ticked, and the
   check-up notes how to turn it on. When a media server listens, a note says to keep it
   updated, use passwords, leave remote access (Plex Remote Access, router
@@ -80,8 +84,10 @@ All notable changes to this project are listed here. The format follows
   (`--version X` installs it anyway). The old copy is renamed aside on the same file
   system and deleted only once the new one is in place; if that fails, it
   is put back. `--help` works also when the script is piped into bash.
-  The README shows it also pinned to a release's tag (`…/v1.7.0/get.sh`),
-  the form to prefer: that `get.sh` does not change with the `main` branch.
+  The README leads with it pinned to a release's tag
+  (`…/v1.7.0/get.sh | bash -s -- --version 1.7.0`), the form to prefer: that
+  `get.sh` does not change with the `main` branch; the form that follows
+  `main` comes after.
   `make lint` and the smoke test check that its key equals `release-signers`.
 - ClamUI setup in the deep check. With the ClamUI Flatpak installed, the
   ClamAV packages are layered with `clamd` in one rpm-ostree step; after the
@@ -118,8 +124,9 @@ All notable changes to this project are listed here. The format follows
   a later update layers that copy again; without one it only takes the new
   helper out, and the fix says so. When the copy cannot be kept, nothing is
   layered. Its SHA-256 is kept beside it, and the undo layers the copy only
-  while it still has that checksum. Only two copies stay: the one just
-  layered and the one its undo puts back.
+  while it still has that checksum. The copies that stay are the one just
+  layered, the one its undo puts back, and any an undo step not run yet
+  still names; the others are deleted.
 - Settings → Virus scanning → "Extra virus signatures (third-party, free,
   opt-in)", off by default (also in the kdialog and terminal settings). When
   on, the deep check offers to add Sanesecurity's and InterServer's free
@@ -132,7 +139,9 @@ All notable changes to this project are listed here. The format follows
   `sigs.interserver.net` are trusted as they are; Settings, the README and
   the fix say so. No ignore list is added: Sanesecurity's
   `sigwhitelist.ign2` can switch detections off, so a block that still has
-  it counts as changed, and its fix takes it out and deletes its file. A block that differs from what this version writes
+  it counts as changed, and its fix takes it out and deletes its file (undo
+  lists it again but cannot bring the file back: the fix says that its
+  detections stay on until freshclam's next update downloads it). A block that differs from what this version writes
   (edited by hand, or by an older version) is reported, and the fix writes
   only the block again. When the lists are taken out, a running clamd
   reloads so it drops them. Lists that need a key are never added.
@@ -176,8 +185,9 @@ All notable changes to this project are listed here. The format follows
   anti-cheat settings, home folder modes, ...) is Expected only for the things
   it had when it was marked:
   a new one counts again. Such a problem marked Expected with an earlier
-  version, which did not list its things, counts again with a note to tick
-  the ones that are expected (which ones were meant is not known). Numbers in names stay part of a problem
+  version, which did not list its things, counts again with a note (which
+  ones were meant is not known): to tick the ones that are expected when its
+  fix lists them, else to mark it again if it is still expected. Numbers in names stay part of a problem
   ('player1' is not 'player2'). Ports are Expected with the program on them,
   containers with what they publish, SUID files as the file they were. Ports
   you kept on purpose with an earlier version stay Expected for the program
@@ -190,9 +200,8 @@ All notable changes to this project are listed here. The format follows
   that did not run keeps its items the earlier way until that check runs).
   A port kept with an earlier version, now used by two programs, is carried
   over to neither, and the problem counts. Infected files that ClamAV
-  counted but did not list stay Expected only while the scan reports exactly
-  the same (the scan's times and dates, and the definitions' version, aside):
-  any other change in its report counts again.
+  counted but did not list cannot be marked Expected: nothing tells them
+  from files found later, and the problem says so.
 - Firewall rules are read in the order firewalld applies them (rules with a
   negative priority first, then reject rules, then what the zone allows, then
   the rest): a port blocked by a reject rule is closed, one that a rule lets
@@ -219,18 +228,25 @@ All notable changes to this project are listed here. The format follows
   this session only, and undo takes them off the new zone and binds them
   back the same way. When the only
   wide zones are ones the fix leaves, it is not offered. A wide zone bound
-  only to a few addresses or a small network (an address, a /24, an IPv6
-  /64, an ipset or a MAC address; a netmask written out, as
-  `/255.255.255.0`, is read as its prefix) is an allowance made on purpose:
+  only to single devices (an address, `/32` or `/128`, an ipset or a MAC
+  address; a netmask written out, as `/255.255.255.255`, is read as its
+  prefix) is an allowance made on purpose:
   a low problem of its own, with manual steps only, unless a connection or
   the default zone has that zone too (then the wide problem names those
-  addresses, once). Only a valid IPv4 or IPv6 address or network is moved;
+  addresses, once). A zone bound to a network, even a /24 (on a home LAN
+  every device, this PC's own network included), is the wide problem, with
+  the fix. Only a valid IPv4 or IPv6 address or network is moved;
   a MAC address, which firewalld lists bare, is left and named. A zone named
   `bazzite-desktop` from an earlier run is rebuilt by the fix, and undo puts
   its file back as it was saved instead of deleting it (addresses bound to
-  it for this session only are not kept, and the fix says so). The fix
-  refuses to back up, and the undo to write back, a file that is a symbolic
-  link.
+  it for this session only are bound to it again after the reload, by the
+  fix and by the undo, and the fix says so). Fixes run as root refuse to
+  back up, and their undo to write back, a file that is a symbolic link or
+  sits in a folder another account can change (one not owned by root, or
+  writable by its group or others, or a link); the undo replaces the file
+  instead of writing through it. A refused write-back no longer stops the
+  rest of the undo (a reload, addresses bound again): the undo goes on and
+  then reports that it failed.
 - A port that the firewall lets in only from a few addresses you named
   (an accept rule for one address or a small network) is a note, not a
   problem.
@@ -284,6 +300,12 @@ All notable changes to this project are listed here. The format follows
   JavaScript, and this was its finding.
 - Checks that piped a command into `grep -q` could fail at random and report,
   for example, "No firewall"; they now read the command's output whole.
+- The deep check takes `DatabaseDirectory` from `/etc/freshclam.conf` only
+  when it is a real folder (not a link, no `..` in its path) owned by root or
+  `clamupdate`; otherwise ClamAV's default `/var/lib/clamav` is used, since
+  fixes delete files there as root.
+- The screen-reader name of a problem's card in the window is its title as
+  plain text (tags removed, entities decoded).
 
 ## [1.6.0] - 2026-11-21
 

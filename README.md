@@ -51,28 +51,32 @@ It is a desktop-friendly counterpart to [ubuntu-sec-audit](https://github.com/se
 ## Use it
 
 Paste one of these into a terminal (Konsole), as yourself, not as root.
+They are pinned to a release: `get.sh` is the one of that release's tag, and
+it fetches that release. For 1.7.0 (put the newest tag from the
+[releases](https://github.com/secopsxsaiyan/Bazzite_security_check/releases)
+in its place, in both spots):
 
 Run a check-up once (nothing is installed):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --version 1.7.0
 ```
 
 Install it as an app, then start it from the application menu:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash -s -- --install
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --version 1.7.0 --install
 ```
 
-Prefer the same commands pinned to a release: then `get.sh` is the one of
-that release's tag, not whatever the `main` branch holds when you run it.
-For 1.7.0 (put the newest tag from the
-[releases](https://github.com/secopsxsaiyan/Bazzite_security_check/releases)
-in its place):
+`get.sh` then verifies the release's signature and checksum before it
+unpacks anything (see below).
+
+Latest (follows `main`: `get.sh` is whatever the `main` branch holds when
+you run it, and it takes the latest release):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash
-curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --install
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash -s -- --install
 ```
 
 All of them download the latest release (or the one named with `--version`)

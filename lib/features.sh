@@ -72,6 +72,15 @@ finding_keep_key() {
     return 0
 }
 
+# finding_no_expected — the finding just added cannot be marked Expected:
+# nothing it reports tells one occurrence from the next (no item to key it
+# on), so marking it would hide any later one too.
+finding_no_expected() {
+    local i=$(( ${#F_SEV[@]} - 1 ))
+    (( i >= 0 )) && F_NOEXP[i]=1
+    return 0
+}
+
 # _steam_installed — Steam (native, Bazzite's, or the Flatpak) is installed.
 _steam_installed() {
     _have steam || _have bazzite-steam || _flatpak_installed com.valvesoftware.Steam
@@ -855,6 +864,7 @@ kept_apply() {
     for i in "${!F_SEV[@]}"; do
         F_EXP_NOTE[i]=""
         [[ "${F_STATE[$i]}" =~ ^(open|skipped|failed)$ && "${F_SEV[$i]}" != "info" && "${F_VERIFY[$i]:-}" != "gone" ]] || continue
+        [[ -z "${F_NOEXP[$i]:-}" ]] || continue
         if _kept_match "$i" >/dev/null; then
             IFS=$'\t' read -r v d p f <<< "$(_kept_view "$i")"
             F_EXP_PREV[i]="${F_STATE[$i]}"
@@ -863,7 +873,11 @@ kept_apply() {
         elif [[ -n "$(_kept_related "$i")" ]]; then
             F_EXP_NOTE[i]=$(_kept_changed_text "$i")
         elif _kept_itemless_old "$i" > /dev/null; then
-            F_EXP_NOTE[i]="Marked Expected in an earlier version, which did not list its items: tick the ones that are expected."
+            if _fix_lists_items "$i"; then
+                F_EXP_NOTE[i]="Marked Expected in an earlier version, which did not list its items: tick the ones that are expected."
+            else
+                F_EXP_NOTE[i]="Marked Expected in an earlier version; mark it again if it is still expected."
+            fi
         fi
     done
     _kept_recount
@@ -881,6 +895,14 @@ _kept_itemless_old() {
     elif [[ "$leg" != "$base" && -n "${KEPT[$leg]+x}" ]]; then printf '%s' "$leg"
     else return 1
     fi
+}
+
+# _fix_lists_items I — finding I's fix shows a list where items are ticked
+# as Expected (its function calls expected_pick).
+_fix_lists_items() {
+    local fn="${F_FIX[$1]:-}"
+    fn="${fn%% *}"
+    [[ -n "$fn" ]] && declare -f "$fn" 2>/dev/null | grep -q 'expected_pick '
 }
 
 # _kept_unapply — every Expected finding back to the state it had.
@@ -915,8 +937,9 @@ _kept_recount() {
 }
 
 # _expectable I — finding I can be marked Expected (or is): it counts now,
-# or it is Expected.
+# or it is Expected. Never one that refuses it (finding_no_expected).
 _expectable() {
+    [[ -z "${F_NOEXP[$1]:-}" ]] || return 1
     [[ "${F_STATE[$1]}" == expected ]] && return 0
     [[ "${F_STATE[$1]}" =~ ^(open|skipped|failed)$ && "${F_SEV[$1]}" != "info" && "${F_VERIFY[$1]:-}" != "gone" ]]
 }
@@ -990,6 +1013,7 @@ expected_change() {
     for i in "$@"; do
         case "$i" in add|drop) mode="$i"; continue ;; esac
         [[ "$i" =~ ^[0-9]+$ && -n "${F_CHECK[$i]:-}" ]] || continue
+        [[ "$mode" == add && -n "${F_NOEXP[$i]:-}" ]] && continue
         while IFS=$'\t' read -r kind k; do [[ -n "$k" ]] && dropk["$k"]=1; done < <(_kept_related "$i")
         # An entry of an earlier version without items: replaced by the
         # items marked now (or gone with them).

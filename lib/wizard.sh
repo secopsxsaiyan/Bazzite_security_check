@@ -24,7 +24,8 @@ _flatpak_installed() {
     [[ -n "$DESKTOP_USER" ]] && _as_desktop_user flatpak info --user "$1" >/dev/null 2>&1
 }
 
-# _ctr_images — the image of every container, running or stopped: root's
+# _ctr_images — the image of every running container (a stopped one
+# serves nothing, so it neither turns the media use on nor opens ports): root's
 # Docker (when it runs) and Podman, and the desktop user's Podman. Each
 # Podman is asked only when it has been used (its storage exists, or its
 # socket or service is on): asking creates that storage. The names come
@@ -35,12 +36,12 @@ _flatpak_installed() {
 _ctr_images() {
     local f='{{.Image}} {{.ID}}'
     {
-        _have docker && _unit_active docker.service && timeout 10 docker ps -a --format "$f" 2>/dev/null
+        _have docker && _unit_active docker.service && timeout 10 docker ps --format "$f" 2>/dev/null
         if _have podman; then
             if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
-                timeout 10 podman ps -a --format "$f" 2>/dev/null
+                timeout 10 podman ps --format "$f" 2>/dev/null
             fi
-            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps -a --format "$f" 2>/dev/null
+            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _as_desktop_user timeout 10 podman ps --format "$f" 2>/dev/null
         fi
     } | LC_ALL=C awk '{
             # The trailing hex ID is split off before the name is cleaned
@@ -80,10 +81,12 @@ _img_named() {
 # "KEY<TAB>why<TAB>HOW" (KEY jellyfin, plex, emby, navidrome or minidlna;
 # HOW how it was found, space-separated: "unit:NAME.service" for a system
 # service, "uunit:NAME.service" for one of the desktop user's,
-# "flatpak:APP", "ctr" for a container made from the server's image, with
-# "cid:ID" for each such container's ID; "ctr" only when an ID was found:
-# a container without one is found, but no process is matched to it). Looked up once per run: a service (running or set to
-# start), a Flatpak, or a container. "why" is the first way it was found.
+# "flatpak:APP", "ctr" for a running container made from the server's
+# image, with "cid:ID" for each such container's ID). A container counts
+# only with its ID: without one nothing could be matched to it, so it is
+# not found (and none of its ports is opened). Looked up once per run: a
+# service (running or set to start), a Flatpak, or a running container.
+# "why" is the first way it was found.
 _MEDIA_FOUND=""; _MEDIA_LOOKED=0
 _media_servers() {
     if [[ "$_MEDIA_LOOKED" -eq 0 ]]; then
@@ -120,16 +123,14 @@ _media_servers() {
             elif _img_named "$img" navidrome;         then key=navidrome; name=Navidrome
             elif _img_named "$img" minidlna;          then key=minidlna; name=MiniDLNA
             fi
-            [[ -n "$key" ]] || continue
+            # Its processes are matched only by the container's ID: a
+            # container without one is not taken for the server.
+            [[ -n "$key" && "$cid" =~ ^[0-9a-f]{12,64}$ ]] || continue
             [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} runs in a container (${img//[[:cntrl:]]/ })"; }
-            # Its processes are matched only by the container's ID: without
-            # one, it is found but no process is taken for it.
-            if [[ "$cid" =~ ^[0-9a-f]{12,64}$ ]]; then
-                [[ " ${how["$key"]:-} " == *" ctr "* ]] || how["$key"]+="${how["$key"]:+ }ctr"
-                how["$key"]+=" cid:${cid}"
-            fi
+            [[ " ${how["$key"]:-} " == *" ctr "* ]] || how["$key"]+="${how["$key"]:+ }ctr"
+            how["$key"]+=" cid:${cid}"
         done < <(_ctr_images)
-        for key in "${order[@]}"; do out+="${key}"$'\t'"${why[$key]}"$'\t'"${how[$key]}"$'\n'; done
+        for key in "${order[@]}"; do out+="${key}"$'\t'"${why[$key]}"$'\t'"${how[$key]:-}"$'\n'; done
         _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1
     fi
     printf '%s' "$_MEDIA_FOUND"

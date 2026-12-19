@@ -234,18 +234,6 @@ _suspicious_exec() {
 # an Expected item, so a file that changes counts again.
 _content_hash() { head -c 1048576 | sha256sum | cut -c1-16; }
 
-# _clamav_report_hash — 32 hex of a SHA-256 of a whole clamscan report on
-# stdin, without the summary lines that change on every run or with every
-# definitions update (Time, Start/End Date, Data scanned/read, Known
-# viruses, Engine version). What it found and counted (Scanned files,
-# Infected files, the lines before the summary) stays in: another report
-# is another hash.
-_clamav_report_hash() {
-    awk '/^-+ SCAN SUMMARY -+$/ { s = 1 }
-         s && /^(Time|Start Date|End Date|Data scanned|Data read|Known viruses|Engine version):/ { next }
-         { print }' | sha256sum | cut -c1-32
-}
-
 check_deep_autostart() {
     local u h f exec_line entry
     local -a all=() bad=() badk=()
@@ -454,13 +442,22 @@ readonly -a _CLAMAV_EXTRA_RETIRED=(
 )
 
 # _clamav_db_dir — where freshclam keeps the virus definitions
-# (DatabaseDirectory in /etc/freshclam.conf, else ClamAV's default).
+# (DatabaseDirectory in /etc/freshclam.conf, else ClamAV's default). Fixes
+# delete files there as root, so a directory given there counts only when
+# it is a real directory (not a link) owned by root or clamupdate, with no
+# ".." in its path; otherwise ClamAV's default is used.
 _clamav_db_dir() {
-    local d
+    local d o
     d=$(sed -n 's/^[[:space:]]*DatabaseDirectory[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' "$(_r /etc/freshclam.conf)" 2>/dev/null | tail -n 1)
     [[ "$d" == \"*\" ]] && d="${d:1:${#d}-2}"
-    [[ "$d" == /* && "$d" != *$'\n'* ]] || d=/var/lib/clamav
-    printf '%s' "${d%/}"
+    d="${d%/}"
+    if [[ "$d" == /?* && "$d" != *$'\n'* && "${d}/" != *"/../"* && -d "$(_r "$d")" && ! -L "$(_r "$d")" ]]; then
+        o=$(_owner "$(_r "$d")")
+        [[ "$o" == root || "$o" == clamupdate ]] || d=/var/lib/clamav
+    else
+        d=/var/lib/clamav
+    fi
+    printf '%s' "$d"
 }
 
 # _clamav_defs_age DIR — days since the daily definitions in DIR were last
@@ -1269,12 +1266,15 @@ if install -d -m 700 @KEEP@ && install -m 600 "$d/$rpm" @KEEP@/"$rpm" \
    && [ "$(sha256sum -- @KEEP@/"$rpm" | cut -d' ' -f1)" = "$got" ] \
    && (umask 077 && printf '%s\n' "$got" > @KEEP@/"$rpm.sha256"); then :; else echo "Could not keep a copy of $rpm, so undoing a later update could not put this version back. Nothing was installed."; exit 1; fi
 @INSTALL@ "$d/$rpm" || exit 1
-# Only two copies are needed: this one, and the one this fix's undo puts
-# back (@KEPTNAME@); older ones go.
+# The copies still needed stay: this one, the one this fix's undo puts
+# back (@KEPTNAME@), and any an undo step not run yet names (an earlier
+# update's undo); the others go.
 for f in @KEEP@/*.rpm; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     b=${f##*/}
-    if [ "$b" != "$rpm" ] && [ "$b" != @KEPTNAME@ ]; then rm -f -- "$f" "$f.sha256"; fi
+    if [ "$b" = "$rpm" ] || [ "$b" = @KEPTNAME@ ]; then continue; fi
+    if grep -qsF -- "$b" @UNDOS@/*/[0-9][0-9]-undo.sh; then continue; fi
+    rm -f -- "$f" "$f.sha256"
 done
 EOS
 
@@ -1334,7 +1334,8 @@ EOS
 # so nothing is layered - also when the copy below cannot be kept. A copy of the file it layers is kept in
 # STATE_DIR/clamui-helper (with its SHA-256 beside it, NAME.rpm.sha256);
 # when OLD's copy is there, the undo puts OLD back if the copy still has
-# that checksum. Older copies than these two are deleted.
+# that checksum. Other copies are deleted, unless an undo step not run yet
+# names one.
 fix_clamui_helper() {
     local v="$1" a="$2" old="${3:-}" script undo inst="rpm-ostree install" keep="${STATE_DIR}/clamui-helper" kept="" back
     [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,3}$ && "$a" =~ ^(x86_64|aarch64)$ ]] || return 3
@@ -1349,6 +1350,7 @@ fix_clamui_helper() {
     script="${script//@INSTALL@/"$inst"}"
     script="${script//@KEEP@/"$(_q "$keep")"}"
     script="${script//@KEPTNAME@/"$(_q "${kept##*/}")"}"
+    script="${script//@UNDOS@/"$(_q "${STATE_DIR}/undo")"}"
     undo="# Only when this fix layered it."$'\n'"$_CLAMUI_HELPER_UNDO"
     undo="${undo//@KEPT@/"$(_q "$kept")"}"
     undo="${undo//@OLD@/"$(_q "$old")"}"
@@ -1540,9 +1542,12 @@ _clamav_extra_retired() {
 # changes, except that the files (in DB) of retired lists the block had
 # are deleted, and a running clamd reloads (freshclam keeps the file of a
 # source it no longer lists, and ClamAV would go on loading it). Undo puts
-# the block back as it was before the fix (freshclam downloads those again).
+# the block back as it was before the fix, not those files: freshclam
+# downloads them again at its next update (until then the detections an
+# ignore list switched off stay on), as the confirmation says.
 fix_clamav_extra_rewrite() {
-    local db="$1" u w rms="" reload=""
+    local db="$1" u w rms="" reload="" f
+    local -a gone=()
     shift
     local -a was=()
     mapfile -t was < <(_clamav_extra_block)
@@ -1554,12 +1559,16 @@ fix_clamav_extra_rewrite() {
     while IFS=$'\t' read -r w u; do [[ "$w" == out ]] && outu["$u"]=1; done < <(_clamav_extra_split)
     while IFS=$'\t' read -r w u; do
         [[ "$w" == in ]] && _clamav_extra_retired "$u" && [[ -z "${keepu[$u]:-}" && -z "${outu[$u]:-}" ]] || continue
-        rms+=$'\n'"rm -f -- $(_q "${db}/$(_clamav_custom_file "$u")")"
+        f=$(_clamav_custom_file "$u")
+        rms+=$'\n'"rm -f -- $(_q "${db}/${f}")"; gone+=("$f")
     done < <(_clamav_extra_split)
-    [[ -n "$rms" ]] && reload=$'\n'"${_CLAMAV_EXTRA_RELOAD}"
+    if [[ -n "$rms" ]]; then
+        reload=$'\n'"${_CLAMAV_EXTRA_RELOAD}"
+        CHANGE_WARN+=("undo leaves files out|Undo lists $(_join ', ' "${gone[@]}") in freshclam.conf again but does not bring back the deleted file: the detections it switched off stay on until freshclam's next update downloads it again.")
+    fi
     apply_change "$(_clamav_extra_replace "${now[@]}")${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}${reload}" \
         "$(_clamav_extra_replace "${was[@]}")"$'\n'"${_CLAMAV_EXTRA_RESTART}" \
-        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has were deleted from ${db}." || true) ${_CLAMAV_EXTRA_TRUST}"
+        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has were deleted from ${db}; undo lists them again, and freshclam downloads them at its next update (until then their detections stay on)." || true) ${_CLAMAV_EXTRA_TRUST}"
 }
 
 # fix_clamav_extra_off DB URL... — take the block out of freshclam.conf and
@@ -1972,18 +1981,16 @@ alarm), then change passwords used on this PC if one of them was run."
         # such as "flatpak run" failing: see below.)
         finding high "ClamAV found $([[ $ninfected -gt 0 ]] && echo "${ninfected} " || true)infected file(s)" \
 "clamscan reported infected files (exit ${rc}$([[ $ninfected -gt 0 ]] && echo ", ${ninfected} in its summary" || true)), but its list of them could not be read.
-Without that list it stays Expected only while the scan reports exactly the
-same (its times and dates aside): a later scan cannot tell these files from
-others, so any other change in its report counts again." \
+Without that list it cannot be marked Expected: nothing tells these files from
+others found later." \
 "Run the check again, or scan these folders with ClamUI or ClamTk, to see which
 files: $(_join ', ' "${targets[@]}"). Then delete them (or check them on
 virustotal.com if you think it is a false alarm), and change passwords used on
 this PC if one of them was run."
-        # No list of files: the item is the scan's whole report (its hash,
-        # without the times and dates that change every run), so any other
-        # report - another file infected later, even with the same count -
-        # counts again.
-        finding_keep_key "${ninfected} in the summary of $(_join ' ' "${targets[@]}") ($(printf '%s\n' "$out" | _clamav_report_hash))"
+        # No list of files: nothing to key it on (a count, or the report's
+        # hash, cannot tell these files from others found later), so it
+        # cannot be marked Expected.
+        finding_no_expected
     elif (( rc == 124 )); then
         mark_skip "the scan was stopped after $(( _CLAMAV_SCAN_LIMIT / 60 )) minutes, before it finished (it scans $(_join ', ' "${targets[@]}"); many files there make it slow)"
     elif [[ $rc -ne 0 && $rc -ne 1 && $nfiles -eq 0 ]] \

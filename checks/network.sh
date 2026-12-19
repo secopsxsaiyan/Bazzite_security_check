@@ -177,14 +177,15 @@ home, ...)." \
     for z in $(printf '%s\n' "${!_FW_SRC[@]}" | sort); do
         check_note "zone ${z}: devices from ${_FW_SRC[$z]// /, } get it, before the zone of the connection"
         # A wide zone bound to addresses lets those devices in as much as
-        # one on a connection: it counts the same way. Bound to a few
-        # addresses or a small network (a NAS, a phone) it is an allowance
-        # someone made on purpose: a finding of its own, low, by hand.
+        # one on a connection: it counts the same way. Bound only to single
+        # addresses, MAC addresses or ipsets (a NAS, a phone) it is an
+        # allowance someone made on purpose: a finding of its own, low, by
+        # hand. A network, even a /24, is every device on a home LAN.
         _fw_zone_load "$z"
         read -ra zsrc_list <<< "${_FW_SRC[$z]}"
         if ! prob=$(_fw_zone_problem "$z"); then
             srcnote+="${srcnote:+ }Devices from ${_FW_SRC[$z]// /, } get the zone '${z}' instead (it is bound to those addresses)."
-        elif _narrow_sources "${zsrc_list[@]}"; then
+        elif _few_sources "${zsrc_list[@]}"; then
             # A finding of its own only when no connection has the zone and
             # it is not the unused default zone (decided below).
             few_cand+=("$z")
@@ -342,9 +343,10 @@ Or use the Firewall settings app (firewall-config)." \
     return 0
 }
 
-# _fw_few_finding — check_firewall's finding for wide zones bound only to a
-# few addresses or a small network (its locals): someone let those devices
-# in on purpose, so it is low, and only said how to change by hand.
+# _fw_few_finding — check_firewall's finding for wide zones bound only to
+# single addresses, MAC addresses or ipsets (_few_sources; its locals):
+# someone let those devices in on purpose, so it is low, and only said how
+# to change by hand.
 _fw_few_finding() {
     local z fsrc
     local -a fkeys=("${few_desc[@]}")
@@ -672,10 +674,15 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     local -A in_perm=()
     _fw_src_load
     # Addresses bound to the old zone of this name for this session only:
-    # the reload drops them, and the undo (its saved file) does not have them.
+    # the reload drops them, and its saved file does not have them, so the
+    # fix and the undo bind them to it again (for this session only) after
+    # their reload.
+    local own_back=""
     if [[ $zone_exists -eq 1 ]]; then
         for fsrc in ${_FW_SRC[$AUDIT_ZONE]:-}; do
-            [[ " ${own_perm//$'\n'/ } " == *" ${fsrc} "* ]] || own_rt+=("$fsrc")
+            [[ " ${own_perm//$'\n'/ } " == *" ${fsrc} "* ]] && continue
+            own_rt+=("$fsrc")
+            own_back+="firewall-cmd --zone=${AUDIT_ZONE} --add-source=$(_q "$fsrc") || true"$'\n'
         done
     fi
     for z2 in $zones_str; do
@@ -709,7 +716,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             rt_back+="firewall-cmd --zone=$(_q "$z2") --add-source=$(_q "$fsrc") || true"$'\n'
         done
     done
-    script+="firewall-cmd --reload"$'\n'"${rt_move}"
+    script+="firewall-cmd --reload"$'\n'"${own_back}${rt_move}"
     if [[ " $zones_str " == *" $old_def "* ]]; then
         script+="firewall-cmd --set-default-zone=${AUDIT_ZONE}"$'\n'
         undo+="firewall-cmd --set-default-zone=$(_q "$old_def")"$'\n'
@@ -735,6 +742,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         undo+="firewall-cmd --permanent --delete-zone=${AUDIT_ZONE} || true"$'\n'
     fi
     undo+="firewall-cmd --reload"
+    rt_back+="$own_back"
     [[ -n "$rt_back" ]] && undo+=$'\n'"${rt_back%$'\n'}"
     local allows="nothing (all incoming connections blocked)" newdef=""
     [[ ${#kept[@]} -gt 0 ]] && allows=$(_join ', ' "${kept[@]}")
@@ -754,9 +762,9 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         CHANGE_WARN+=("for this session only|Bound to their zone only until the next reload or restart (not saved), so moved only for this session: $(_join ', ' "${src_rt[@]}"). After a restart those devices get the zone of the connection.")
     fi
     if [[ $zone_exists -eq 1 ]]; then
-        local rt_note="Addresses bound to it for this session only (not saved) are not kept, by the fix or by the undo."
-        [[ ${#own_rt[@]} -gt 0 ]] && rt_note="Addresses bound to it for this session only (not saved) are not kept, by the fix or by the undo: $(_join ', ' "${own_rt[@]}")."
-        CHANGE_WARN+=("replaces zone|A zone named '${AUDIT_ZONE}' exists from an earlier run; it is rebuilt from what you ticked (the undo puts it back as it was saved). ${rt_note}")
+        local rt_note=""
+        [[ ${#own_rt[@]} -gt 0 ]] && rt_note=" Addresses bound to it for this session only (not saved) are bound to it again for this session, by the fix and by the undo: $(_join ', ' "${own_rt[@]}")."
+        CHANGE_WARN+=("replaces zone|A zone named '${AUDIT_ZONE}' exists from an earlier run; it is rebuilt from what you ticked (the undo puts it back as it was saved).${rt_note}")
     fi
     # The new zone keeps services and ports only; say what else goes.
     local -a extras=()
@@ -858,16 +866,43 @@ _media_found_ports() {
     printf '%s' "${out# }"
 }
 
-# _ctr_media_for_port PORT PROTO — the media server found running in a
-# container on this PC (see _media_servers) whose ports include PORT/PROTO;
-# status 1 for none. Only for a container's forwarded port: a server found
-# as a service or a Flatpak is matched by its own process instead.
+# _ctr_media_for_port PORT PROTO [PID] — the media server found running in
+# a container on this PC (see _media_servers) whose ports include
+# PORT/PROTO and that the forwarder PID forwards for; status 1 for none.
+# Only for a container's forwarded port: a server found as a service or a
+# Flatpak is matched by its own process instead. The forwarder is matched
+# to the container by ID where its control group (or its parent's, conmon
+# for rootlessport) names one (libpod-ID.scope, libpod-conmon-ID.scope,
+# docker-ID.scope); a forwarder of another container is not the server's.
+# Without an ID it is the server's only when exactly one media container
+# found here serves that port.
 _ctr_media_for_port() {
-    local key why how
+    local key why how h cx id p line path ppid="" n=0 one=""
+    local re='(libpod-conmon-|libpod-|docker-)([0-9a-f]{12,64})\.scope(/|$)'
+    local -a ids=()
+    if [[ "${3:-}" =~ ^[0-9]+$ ]]; then
+        ppid=$(timeout 2 awk '/^PPid:/ { print $2; exit }' "$(_r "/proc/$3/status")" 2>/dev/null) || ppid=""
+        [[ "$ppid" =~ ^[0-9]+$ && "$ppid" -gt 1 ]] || ppid=""
+        for p in "$3" $ppid; do
+            while IFS= read -r line; do
+                path="${line#*:}"; path="${path#*:}"
+                [[ "$path" =~ $re ]] && ids+=("${BASH_REMATCH[2]}")
+            done < <(timeout 2 head -c 65536 -- "$(_r "/proc/${p}/cgroup")" 2>/dev/null || true)
+        done
+    fi
     while IFS=$'\t' read -r key why how; do
         [[ -n "$key" && " $how " == *" ctr "* ]] || continue
-        _ports_cover "$(_media_ports "$key" | tr '\n' ' ')" "$1" "$2" && { echo "$key"; return 0; }
+        _ports_cover "$(_media_ports "$key" | tr '\n' ' ')" "$1" "$2" || continue
+        for h in $how; do
+            [[ "$h" =~ ^cid:([0-9a-f]{12,64})$ ]] || continue
+            cx="${BASH_REMATCH[1]}"
+            for id in "${ids[@]}"; do
+                [[ "$id" == "$cx"* || "$cx" == "$id"* ]] && { echo "$key"; return 0; }
+            done
+            n=$((n + 1)); one="$key"
+        done
     done < <(_media_servers)
+    [[ ${#ids[@]} -eq 0 && $n -eq 1 ]] && { echo "$one"; return 0; }
     return 1
 }
 
@@ -1078,6 +1113,26 @@ _narrow_sources() {
         n="${cidr##*/}"
         if [[ "$cidr" == *:* ]]; then (( n >= 64 )) || return 1
         else (( n >= 24 )) || return 1; fi
+    done
+    return 0
+}
+
+# _few_sources SOURCE... — every SOURCE is one device: a single address
+# (IPv4 /32, IPv6 /128, or no prefix), a MAC address or an ipset. Stricter
+# than _narrow_sources: a zone bound to a network, even a /24 (every device
+# on a home LAN, the PC's own connected subnet included), is not "a few
+# devices".
+_few_sources() {
+    local s cidr
+    [[ $# -gt 0 ]] || return 1
+    for s in "$@"; do
+        case "$s" in
+            mac:*|ipset:*) continue ;;
+            not:*|destination|IPv4|IPv6) return 1 ;;
+        esac
+        _fw_src_mac "$s" && continue
+        cidr=$(_fw_src_ip "$s") || return 1
+        [[ "$cidr" == */32 && "$cidr" != *:* ]] || [[ "$cidr" == */128 && "$cidr" == *:* ]] || return 1
     done
     return 0
 }
@@ -1648,7 +1703,7 @@ check_listening_services() {
         if k=$(_media_server_of "$proc" "$pid"); then
             m=$(_media_name "$k")
             [[ -n "$pid" && "$(_proc_owner "$pid")" == root ]] && media_root["$m"]=1
-        elif _ctr_forwarder "$proc" && k=$(_ctr_media_for_port "$port" "$proto"); then
+        elif _ctr_forwarder "$proc" && k=$(_ctr_media_for_port "$port" "$proto" "$pid"); then
             m=$(_media_name "$k")
         fi
         [[ -n "$m" ]] && media["$m"]=1

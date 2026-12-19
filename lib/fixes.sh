@@ -117,6 +117,21 @@ _chmod_by_hand() {
 # keep their own "before" copy and undo in the right order).
 _bk_path() { printf '%s/backups/%s/f%s%s' "$STATE_DIR" "$RUN_ID" "${CURRENT_FINDING:-0}" "$1"; }
 
+# _root_dir_check DIR — a shell test (for the lines below) that DIR is a
+# real folder only root can change: owned by root, not writable by group or
+# others (and not a link). Otherwise another account could swap the file in
+# it between the check and the copy.
+_root_dir_check() {
+    printf '{ _p=$(stat -c %s -- %s 2>/dev/null) && [ "${_p%%%% *}" = 0 ] && [ "${_p##* }" = directory ] && _p=${_p#* } && [ $(( 0${_p%%%% *} & 022 )) -eq 0 ]; }' \
+        "'%u %a %F'" "$(_q "$1")"
+}
+
+# _UNDO_TRAP — the first line of every undo step: a file restore refused
+# on the way (_restore_cmd sets _undo_fail and goes on, so the rest of the
+# step - a reload, addresses bound again - still runs) fails the step at
+# its end.
+readonly _UNDO_TRAP='trap '"'"'_rc=$?; [ -z "${_undo_fail:-}" ] || exit 1; exit "$_rc"'"'"' EXIT'
+
 # _backup_cmd FILE [OWNER] — shell lines that back FILE up (or remember it
 # did not exist), for use inside a fix script. With OWNER (for files in a
 # user's home) FILE is read as that user, so a symlink planted in its place
@@ -124,7 +139,9 @@ _bk_path() { printf '%s/backups/%s/f%s%s' "$STATE_DIR" "$RUN_ID" "${CURRENT_FIND
 # its final name once complete: a failed read stops the fix and leaves no
 # (empty or partial) backup that a rollback would write back. Without
 # OWNER, a symbolic link in FILE's place stops the fix (root would copy, and
-# later write back, what it points to), and the copy never follows one.
+# later write back, what it points to), and the copy never follows one; nor
+# does a folder above it that another account can change (see
+# _root_dir_check): the fix stops.
 _backup_cmd() {
     local f="$1" owner="${2:-}" b
     b=$(_bk_path "$f")
@@ -133,16 +150,21 @@ _backup_cmd() {
         printf 'if runuser -u %s -- test -e %s; then runuser -u %s -- cat -- %s > %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
             "$(_q "$owner")" "$(_q "$f")" "$(_q "$owner")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")"
     else
-        printf 'if [ -L %s ]; then echo %s >&2; exit 1; elif [ -e %s ]; then cp -a --no-dereference -- %s %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
-            "$(_q "$f")" "$(_q "${f} is a symbolic link: not changed")" "$(_q "$f")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")"
+        printf 'if [ -L %s ]; then echo %s >&2; exit 1; elif ! %s; then echo %s >&2; exit 1; elif [ -e %s ]; then cp -a --no-dereference -- %s %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
+            "$(_q "$f")" "$(_q "${f} is a symbolic link: not changed")" "$(_root_dir_check "$(dirname -- "$f")")" \
+            "$(_q "$(dirname -- "$f") can be changed by another account (or is a link): ${f} not changed")" \
+            "$(_q "$f")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")"
     fi
 }
 
 # _restore_cmd FILE [OWNER] — shell lines that put FILE back as it was
 # before. With OWNER the file is written as that user (root never writes
 # into a folder the user controls). Without OWNER, neither the backup nor
-# FILE is read or written through a symbolic link: one there stops the
-# undo with a message.
+# FILE is read or written through a symbolic link, nor written in a folder
+# another account can change (see _root_dir_check); the file is replaced,
+# never written through (cp --remove-destination). A refused restore says
+# so, sets _undo_fail and lets the rest of the undo run: the step fails at
+# its end (_UNDO_TRAP).
 _restore_cmd() {
     local f="$1" owner="${2:-}" b
     b=$(_bk_path "$f")
@@ -150,8 +172,9 @@ _restore_cmd() {
         printf 'if [ -e %s ]; then runuser -u %s -- tee -- %s < %s > /dev/null; elif [ -e %s.absent ]; then runuser -u %s -- rm -f -- %s; fi\n' \
             "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")"
     else
-        printf 'if [ -L %s ] || [ -L %s ]; then echo %s >&2; exit 1; elif [ -e %s ]; then cp -a --no-dereference -- %s %s; elif [ -e %s.absent ]; then rm -f -- %s; fi\n' \
+        printf 'if [ -L %s ] || [ -L %s ]; then echo %s >&2; _undo_fail=1; elif ! %s; then echo %s >&2; _undo_fail=1; elif [ -e %s ]; then cp -aT --no-dereference --remove-destination -- %s %s || _undo_fail=1; elif [ -e %s.absent ]; then rm -f -- %s; fi\n' \
             "$(_q "$b")" "$(_q "$f")" "$(_q "${f} or its backup is a symbolic link: not restored")" \
+            "$(_root_dir_check "$(dirname -- "$f")")" "$(_q "$(dirname -- "$f") can be changed by another account (or is a link): ${f} not restored")" \
             "$(_q "$b")" "$(_q "$b")" "$(_q "$f")" "$(_q "$b")" "$(_q "$f")"
     fi
 }
@@ -353,7 +376,7 @@ $(tail -n 15 <<< "$out")"
         # The mark is ".rolledback", not ".done": a "done" step tells
         # _sync_undone that a working fix was undone.
         _signals_hold
-        _undo_run bash -c "$undo" || undo_rc=$?
+        _undo_run bash -c "${_UNDO_TRAP}"$'\n'"$undo" || undo_rc=$?
         [[ $undo_rc -eq 0 && -n "$kept" && -f "$kept" ]] && mv -f -- "$kept" "${kept%.sh}.rolledback"
         _signals_release
         if [[ $undo_rc -eq 0 ]]; then
@@ -568,7 +591,7 @@ _recheck() {
     (
         FINDINGS_FILE=""; VERBOSE=0; QUIET=1
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
-        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_NOEXP=()
         F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
         CHECK_NOTE=(); CHECK_NA=(); CHECK_SKIPPED=(); CHECK_FAILED=(); CHECK_ERRORS=()
         _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
@@ -733,8 +756,8 @@ _undo_record() {
     n=$(find "$dir" -maxdepth 1 -name '[0-9][0-9]-undo.*' 2>/dev/null | wc -l)
     f=$(printf '%s/%02d-undo.sh' "$dir" $((n + 1)))
     {
-        printf '#!/usr/bin/env bash\n# TITLE: %s\n# Applied: %s\n# FINDING: %s\nset -uo pipefail\n' \
-            "${1//$'\n'/ }" "$(date '+%Y-%m-%d %H:%M')" "${CURRENT_FINDING:-}"
+        printf '#!/usr/bin/env bash\n# TITLE: %s\n# Applied: %s\n# FINDING: %s\n%s\nset -uo pipefail\n' \
+            "${1//$'\n'/ }" "$(date '+%Y-%m-%d %H:%M')" "${CURRENT_FINDING:-}" "$_UNDO_TRAP"
         printf '%s\n' "$2"
     } > "$f"
     chmod 700 "$f"
