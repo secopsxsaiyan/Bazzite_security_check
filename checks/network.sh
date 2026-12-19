@@ -81,7 +81,8 @@ _fw_zone_load() {
     _fw_zone_open "$1" > /dev/null
 }
 
-# _fw_perm_verdict ZONE PORT PROTO [ENTRY] [RULES] — _fw_port_verdict as
+# _fw_perm_verdict ZONE PORT PROTO [ENTRY] [RULES] [ADDRESSES] —
+# _fw_port_verdict_at (the port listened on at ADDRESSES) as
 # ZONE's saved (permanent) settings have it, without the port ENTRY when one
 # is given, with the rich rules RULES (one per line) added when given (the
 # ones the fix adds there): what the next reload brings back. "unread" when
@@ -107,7 +108,7 @@ _fw_perm_verdict() {
     fi
     [[ -n "${5:-}" ]] && pall=$(_fw_with_rules "$pall" "$5")
     _FW_ZONE_ALL["$1"]="$pall"; unset "_FW_ZONE_OPEN[$1]"
-    _fw_port_verdict "$1" "$2" "$3"
+    _fw_port_verdict_at "$1" "$2" "$3" "${6:-}"
 }
 
 # _fw_with_rules TEXT RULES — a zone's "--list-all" TEXT with the rich
@@ -1315,7 +1316,8 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
 # _listeners — "proto<TAB>address<TAB>port<TAB>process<TAB>pid" for every
 # socket listening on a non-loopback address (DHCP client ports excluded):
 # one line per protocol, port and program (two programs on one port are
-# two lines).
+# two lines; a program on several addresses, one of them its own, has the
+# address "*").
 _listeners() {
     _have ss || return 0
     ss -H -tulpn 2>/dev/null | awk '
@@ -1334,7 +1336,19 @@ _listeners() {
             }
             gsub(/[^A-Za-z0-9._@:+-]/, "?", proc)
             print proto "\t" host "\t" port "\t" proc "\t" pid
-        }' | sort -u -t$'\t' -k1,1 -k3,3n -k4,4 || true
+        }' | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 | awk -F'\t' -v OFS='\t' '
+        # One line per protocol, port and program. A program on more than
+        # one address, one of them its own (not 0.0.0.0, :: or *), has the
+        # address "*": a rule for one local address (_fw_dest_is) must not
+        # make the port look closed while it listens on another one too.
+        function flush() { if (k != "") { if (multi && own) line[2] = "*"; print line[1], line[2], line[3], line[4], line[5] } }
+        {
+            key = $1 "\t" $3 "\t" $4
+            if (key != k) { flush(); k = key; split($0, line, "\t"); multi = 0; own = 0 }
+            else if ($2 != line[2]) multi = 1
+            if ($2 != "0.0.0.0" && $2 != "::" && $2 != "*") own = 1
+        }
+        END { flush() }' || true
 }
 
 # _media_proc PROCESS — the media server (jellyfin, plex, emby, navidrome or
@@ -2219,8 +2233,9 @@ _fw_rule_eval() {
 # _fw_loopback_addr ADDRESS — ADDRESS (an address or a network, as a rich
 # rule writes it: "127.0.0.1", "127.0.0.0/8", "127.0.0.0/255.0.0.0", "::1",
 # "::1/128", "::ffff:127.0.0.1") lies wholly on loopback: inside
-# 127.0.0.0/8, ::1, or an IPv4 loopback address written as ::ffff:127.x.
-# A wider network ("127.0.0.0/7", "::/0") is not.
+# 127.0.0.0/8, ::1 (any spelling: "0::1", "0:0::1", "0000:...:0001"), or an
+# IPv4 loopback address written as ::ffff:127.x. A wider network
+# ("127.0.0.0/7", "::/0") is not.
 _fw_loopback_addr() {
     local a="${1,,}" p=""
     if [[ "$a" == */* ]]; then p="${a#*/}"; a="${a%%/*}"; fi
@@ -2230,11 +2245,68 @@ _fw_loopback_addr() {
         (( 10#${p:-32} >= 8 && 10#${p:-32} <= 32 ))
     elif [[ "$a" =~ ^::ffff:127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
         (( 10#${p:-128} >= 104 && 10#${p:-128} <= 128 ))
-    elif [[ "$a" == ::1 || "$a" =~ ^0{1,4}(:0{1,4}){6}:0{0,3}1$ ]]; then
+    elif _fw_ip6_norm "$a" && [[ "$_IP6N" == 0:0:0:0:0:0:0:1 ]]; then
         (( 10#${p:-128} == 128 ))
     else
         return 1
     fi
+}
+
+# _fw_ip6_norm ADDRESS — sets _IP6N to the IPv6 ADDRESS written out in
+# full, eight groups without leading zeros ("0::01" is "0:0:0:0:0:0:0:1").
+# Status 1 (and _IP6N empty) when it is not one written that way (an IPv4
+# part, "::ffff:1.2.3.4", is not read).
+_IP6N=""
+_fw_ip6_norm() {
+    local a="${1,,}" x n i
+    local -a ip6_h=() ip6_t=() ip6_g=()
+    _IP6N=""
+    [[ "$a" =~ ^[0-9a-f:]+$ ]] || return 1
+    if [[ "$a" == *::* ]]; then
+        [[ "${a#*::}" != *::* ]] || return 1
+        IFS=: read -ra ip6_h <<< "${a%%::*}"
+        IFS=: read -ra ip6_t <<< "${a#*::}"
+        n=$(( 8 - ${#ip6_h[@]} - ${#ip6_t[@]} ))
+        (( n >= 1 )) || return 1
+        ip6_g=("${ip6_h[@]}")
+        for (( i = 0; i < n; i++ )); do ip6_g+=(0); done
+        ip6_g+=("${ip6_t[@]}")
+    else
+        [[ "$a" != :* && "$a" != *: ]] || return 1
+        IFS=: read -ra ip6_g <<< "$a"
+    fi
+    (( ${#ip6_g[@]} == 8 )) || return 1
+    n=""
+    for x in "${ip6_g[@]}"; do
+        [[ "$x" =~ ^[0-9a-f]{1,4}$ ]] || return 1
+        printf -v x '%x' "$(( 16#$x ))"
+        n+="${n:+:}${x}"
+    done
+    _IP6N="$n"
+}
+
+# _fw_route_localnet — route_localnet is on (not 0) in /proc/sys/net/ipv4/
+# conf for "all", "default" or an interface other than lo: the kernel then
+# routes packets for 127.0.0.0/8 that come in on that interface (Docker
+# with userland-proxy off sets it on docker0, kube-proxy and k3s set it
+# everywhere), so a rule about an IPv4 loopback address is an ordinary rule
+# there. Every interface counts, not only those bound to a zone: a zone
+# bound to sources takes packets from any of them. One that cannot be read
+# counts as 0, the kernel's default. Read once per root (_r).
+_FW_LN=0; _FW_LN_ROOT=""; _FW_LN_DONE=0
+_fw_route_localnet() {
+    local root f v
+    root=$(_r /proc/sys/net/ipv4/conf)
+    if (( ! _FW_LN_DONE )) || [[ "$_FW_LN_ROOT" != "$root" ]]; then
+        _FW_LN=0; _FW_LN_ROOT="$root"; _FW_LN_DONE=1
+        for f in "$root"/*/route_localnet; do
+            [[ "$f" != */lo/route_localnet ]] || continue
+            v=""
+            { read -r v < "$f"; } 2>/dev/null || [[ -n "$v" ]] || continue
+            [[ "$v" =~ ^[0-9]+$ ]] && (( 10#$v != 0 )) && { _FW_LN=1; break; }
+        done
+    fi
+    (( _FW_LN ))
 }
 
 # _fw_split_loopback — the rule _fw_rule_split last split reaches loopback
@@ -2245,14 +2317,19 @@ _fw_loopback_addr() {
 # loopback address never comes in on another interface, so such a rule
 # changes nothing: a reject or drop blocks nothing (not a catch-all, not
 # counted, copied as it is or left out harmlessly) and an accept lets no
-# other device in (not a limited access). Its globals (_FE_*, _FA_VAL)
-# are those of the last element read.
+# other device in (not a limited access). That holds for IPv4 only while
+# route_localnet is off (_fw_route_localnet): when it is on, a rule about
+# 127.0.0.0/8 (or ::ffff:127.x) is read as an ordinary rule. ::1 is never
+# routed from another interface. Its globals (_FE_*, _FA_VAL) are those of
+# the last element read.
 _fw_split_loopback() {
     local el
     for el in source destination; do
         _fw_elem "$el" || continue
         (( ! _FE_NOT )) || continue
-        _fw_attr address && _fw_loopback_addr "$_FA_VAL" && return 0
+        _fw_attr address && _fw_loopback_addr "$_FA_VAL" || continue
+        [[ "${_FA_VAL,,}" == *.* ]] && _fw_route_localnet && continue
+        return 0
     done
     return 1
 }
@@ -2376,18 +2453,63 @@ _fw_port_verdict() {
 }
 
 # _fw_dest_is ADDRESS — the rule _fw_rule_split last split has a
-# destination of exactly ADDRESS, one address (no prefix, /32 or /128;
-# not inverted, not an ipset): ADDRESS is a socket's own address, not a
-# wildcard (an IPv4 address written as "::ffff:..." counts as itself).
+# destination (not inverted, not an ipset) that holds ADDRESS: for IPv4
+# that address or a network around it (a prefix or a mask: "/24",
+# "/255.255.255.0", "/32", "/255.255.255.255"); for IPv6 that address
+# only (no prefix or /128, any spelling: "fe80::1" is "fe80:0::01").
+# ADDRESS is a socket's own address, not a wildcard (an IPv4 address
+# written as "::ffff:..." counts as itself). Anything it cannot read does
+# not hold it: the rule is not counted as closing the port.
 _fw_dest_is() {
-    local a="${1,,}" d
+    local a="${1,,}" d p="" ia id m
     [[ "$a" =~ ^::ffff:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]] && a="${BASH_REMATCH[1]}"
     case "$a" in ""|0.0.0.0|::|\*) return 1 ;; esac
     _fw_elem destination || return 1
     (( ! _FE_NOT )) || return 1
     _fw_attr address || return 1
-    d="${_FA_VAL,,}"; d="${d%/32}"; d="${d%/128}"
-    [[ "$d" == "$a" ]]
+    d="${_FA_VAL,,}"
+    if [[ "$d" == */* ]]; then p="${d#*/}"; d="${d%%/*}"; fi
+    if [[ "$a" == *.* ]]; then
+        if [[ "$p" == *.* ]]; then p=$(_fw_mask_prefix "$p") || return 1; fi
+        p="${p:-32}"
+        [[ "$p" =~ ^[0-9]{1,2}$ ]] && (( 10#$p <= 32 )) || return 1
+        ia=$(_fw_ip4_int "$a") && id=$(_fw_ip4_int "$d") || return 1
+        m=$(( 10#$p == 0 ? 0 : (0xFFFFFFFF << (32 - 10#$p)) & 0xFFFFFFFF ))
+        (( (ia & m) == (id & m) ))
+    else
+        [[ -z "$p" || "$p" =~ ^0*128$ ]] || return 1
+        _fw_ip6_norm "$a" || return 1
+        ia="$_IP6N"
+        _fw_ip6_norm "$d" && [[ "$_IP6N" == "$ia" ]]
+    fi
+}
+
+# _fw_ip4_int ADDRESS — the IPv4 ADDRESS as one number; status 1 when it
+# is not one.
+_fw_ip4_int() {
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    local o n=0
+    for o in "${BASH_REMATCH[@]:1}"; do
+        (( 10#$o <= 255 )) || return 1
+        n=$(( n * 256 + 10#$o ))
+    done
+    printf '%s' "$n"
+}
+
+# _fw_port_verdict_at ZONE PORT PROTO [ADDRESSES] — _fw_port_verdict for a
+# port its programs listen on at ADDRESSES (space-separated): closed only
+# when it is closed on each of them; else the first verdict that is not.
+# Without ADDRESSES, _fw_port_verdict without one.
+_fw_port_verdict_at() {
+    local a v=""
+    local -a vat_a=()
+    read -ra vat_a <<< "${4:-}"
+    for a in "${vat_a[@]}"; do
+        v=$(_fw_port_verdict "$1" "$2" "$3" "$a")
+        [[ "$v" == closed ]] || { printf '%s\n' "$v"; return 0; }
+    done
+    [[ -n "$v" ]] || v=$(_fw_port_verdict "$1" "$2" "$3")
+    printf '%s\n' "$v"
 }
 
 # _fw_verdict_key VERDICT — a _fw_port_verdict with its sources sorted (and
@@ -2584,7 +2706,8 @@ _port_item() {
 # "?", so the same zone looks the same in every finding.
 _zone_shown() { printf "'%s'" "${1//[^[:graph:]]/?}"; }
 
-# _rejectable_in_zone ZONE PORT PROTO — ZONE lets PORT/PROTO in through a
+# _rejectable_in_zone ZONE PORT PROTO [ADDRESSES] — ZONE lets PORT/PROTO
+# (listened on at ADDRESSES, see _fw_port_verdict_at) in through a
 # range of ports or a whole protocol (a reject rule can block it there).
 # Not when the zone does not let it in (blocked already, by an earlier fix),
 # nor when a rule with a negative priority accepts it from everyone, from
@@ -2603,7 +2726,7 @@ _zone_shown() { printf "'%s'" "${1//[^[:graph:]]/?}"; }
 # Why it is not, when it is not, is in _RJ_WHY (for the fix's note; call it
 # directly, not in $(...), to read it).
 _rejectable_in_zone() {
-    local z="$1" port="$2" proto="$3" e p r hit=0
+    local z="$1" port="$2" proto="$3" laddrs="${4:-}" e p r hit=0
     _RJ_WHY="the zone name has characters that cannot be passed to firewall-cmd"
     [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
     _RJ_WHY="the firewall rules changed since the check"
@@ -2611,7 +2734,7 @@ _rejectable_in_zone() {
     _RJ_WHY="could not read the zone"
     _fw_zone_load "$z" || return 1
     _RJ_WHY="not open to other devices any more"
-    [[ "$(_fw_port_verdict "$z" "$port" "$proto")" == open ]] || return 1
+    [[ "$(_fw_port_verdict_at "$z" "$port" "$proto" "$laddrs")" == open ]] || return 1
     while IFS= read -r r; do
         [[ -n "$r" ]] || continue
         (( $(_rule_priority "$r") < 0 )) || continue
@@ -2818,8 +2941,18 @@ check_listening_services() {
     # Looked up once here; _media_server_of reads it in subshells.
     _media_servers > /dev/null
     local llmnr=0
-    local -A seen=() close_seen=()
+    local -A seen=() close_seen=() port_addrs=()
+    local lst
     _fw_src_load
+    lst=$(_listeners)
+    # Every address each port is listened on (all its programs): the fix
+    # sees it closed by a rule for one local address only when it is
+    # closed on each of them (_fw_port_verdict_at).
+    while IFS=$'\t' read -r proto addr port proc pid; do
+        [[ -n "$port" ]] || continue
+        addr="${addr%%%*}"
+        [[ " ${port_addrs["${port}/${proto}"]:-} " == *" ${addr} "* ]] || port_addrs["${port}/${proto}"]+="${port_addrs["${port}/${proto}"]:+ }${addr}"
+    done <<< "$lst"
     while IFS=$'\t' read -r proto addr port proc pid; do
         [[ -n "$port" ]] || continue
         [[ -n "${seen[${proto}${port}${proc}]:-}" ]] && continue
@@ -2917,12 +3050,12 @@ check_listening_services() {
                     while IFS= read -r ent; do
                         [[ -n "$ent" && -z "${close_seen[$ent]:-}" ]] || continue
                         close_seen["$ent"]=1
-                        close+=("${ent}|${wlab}|port|${pkey//|//}")
+                        close+=("${ent}|${wlab}|port|${pkey//|//}|${port_addrs["${port}/${proto}"]:-}")
                     done <<< "$entries"
-                elif _rejectable_in_zone "$z" "$port" "$proto"; then
+                elif _rejectable_in_zone "$z" "$port" "$proto" "${port_addrs["${port}/${proto}"]:-}"; then
                     [[ -n "${close_seen[${z}|${port}/${proto}]:-}" ]] && continue
                     close_seen["${z}|${port}/${proto}"]=1
-                    close+=("${z}|${port}/${proto}|${wlab}|reject|${pkey//|//}")
+                    close+=("${z}|${port}/${proto}|${wlab}|reject|${pkey//|//}|${port_addrs["${port}/${proto}"]:-}")
                 else
                     man=1
                 fi
@@ -2932,7 +3065,7 @@ check_listening_services() {
         else
             blocked+=("${port}/${proto}  ${proc}")
         fi
-    done < <(_listeners)
+    done <<< "$lst"
 
     [[ ${#known[@]} -gt 0 ]] && check_note "Expected: $(_join ', ' "${known[@]}")"
     [[ ${#limited[@]} -gt 0 ]] && check_note "Limited by your firewall rules: $(_join ', ' "${limited[@]}")"
@@ -3113,21 +3246,28 @@ _port_close_risk() {
     echo "low|A program you start on this port later is only reachable from this PC until you open it again."
 }
 
-# fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW[|KEY]"... — block ports in the
+# fix_close_ports "ZONE|PORT/PROTO|WHAT|HOW[|KEY[|ADDRESSES]]"... — block ports in the
 # firewall, now and permanently: HOW "port" removes a port the zone opens by
 # itself, "reject" adds a rich rule that blocks it where the zone opens it
 # with others (a range like 1025-65535). The person ticks the ports that are
 # Expected to stay open (those of a feature in use start ticked, as do
 # ports marked Expected before); every other port is blocked. No reload:
 # that would also drop other runtime-only changes.
+# ADDRESSES (space-separated) are the ones the port is listened on: a rule
+# for one local address closes it only when it is closed on each of them
+# (_fw_port_verdict_at). Without them (a fix line saved by an earlier
+# version), such a rule is not counted: the port is blocked as if it were
+# open, which only adds a rule that changes nothing.
 fix_close_ports() {
     local -a items=() todo=() order=()
-    local a z e what how risk warn t key zl
+    local a z e what how risk warn t key zl ads
     # One row per port: closing it applies to every zone listed for it.
-    local -A zones_of=() what_of=() key_of=()
+    local -A zones_of=() what_of=() key_of=() ads_of=()
     for a in "$@"; do
         # KEY: what the port is Expected as (the port and its program).
-        IFS='|' read -r z e what how key <<< "$a"
+        IFS='|' read -r z e what how key ads <<< "$a"
+        # Addresses only (a wildcard is "*"); anything else is dropped.
+        [[ -z "${ads//[0-9A-Fa-f.:* ]/}" ]] || ads=""
         [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
         if [[ "$how" == reject ]]; then
             [[ "$e" =~ ^[0-9]{1,5}/(tcp|udp)$ ]] || continue
@@ -3139,6 +3279,7 @@ fix_close_ports() {
         [[ " ${zones_of[$e]:-} " == *" ${z}:${how} "* ]] || zones_of["$e"]+="${zones_of[$e]:+ }${z}:${how}"
         [[ -n "${what_of[$e]:-}" ]] || what_of["$e"]="$what"
         [[ -n "${key_of[$e]:-}" ]] || key_of["$e"]="${key:-$e}"
+        [[ -n "${ads_of["$e"]:-}" ]] || ads_of["$e"]="$ads"
     done
     # Each zone is read again as the firewall has it now, not as the check
     # saw it (the caches are dropped for it; ipsets and source zones too):
@@ -3215,10 +3356,10 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
         if [[ -z "${_FCP_Q[$k]+x}" ]]; then "$@" > /dev/null 2>&1; _FCP_Q["$k"]=$?; fi
         return "${_FCP_Q[$k]}"
     }
-    # _fcp_pv ZONE PORT PROTO ENTRIES — _fw_perm_verdict, asked once per
-    # argument list.
+    # _fcp_pv ZONE PORT PROTO ENTRIES [RULES] [ADDRESSES] — _fw_perm_verdict,
+    # asked once per argument list.
     _fcp_pv() {
-        local k="pv|$1|$2|$3|$4|${5:-}"
+        local k="pv|$1|$2|$3|$4|${5:-}|${6:-}"
         [[ -n "${_FCP_Q[$k]+x}" ]] || _FCP_Q["$k"]=$(_fw_perm_verdict "$@")
         printf '%s' "${_FCP_Q[$k]}"
     }
@@ -3242,7 +3383,7 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
             lmanual+=("${e} (zone ${zs}: could not read the zone)")
             return 0
         fi
-        v=$(_fw_port_verdict "$z" "$lp" "${e#*/}")
+        v=$(_fw_port_verdict_at "$z" "$lp" "${e#*/}" "${ads_of["$e"]:-}")
         # Closed now: "already closed" only when the saved settings keep it
         # closed too (the next reload brings those back), without every
         # entry of this zone this run removes. A port entry left only in
@@ -3252,7 +3393,7 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
             [[ "$how" == port ]] && _fcp_q "pq|$z|$e" firewall-cmd --permanent --zone="$z" --query-port="$e" && perm=1
             rmz=$(_fcp_rm "$z")
             (( perm )) && [[ " $rmz " != *" ${e} "* ]] && rmz+="${rmz:+ }${e}"
-            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$rmz")
+            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$rmz" "" "${ads_of["$e"]:-}")
             if [[ "$pv" == closed && $perm -eq 1 ]]; then
                 script+="firewall-cmd --permanent --zone=${qz} --remove-port=${qe}"$'\n'
                 undo+="firewall-cmd --permanent --zone=${qz} --add-port=${qe}"$'\n'
@@ -3282,7 +3423,7 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
                 lmanual+=("${e} (zone ${zs}: let in only from ${v#only } by a rule now)")
                 return 0
             fi
-            if ! _rejectable_in_zone "$z" "${e%/*}" "${e#*/}"; then
+            if ! _rejectable_in_zone "$z" "${e%/*}" "${e#*/}" "${ads_of["$e"]:-}"; then
                 lmanual+=("${e} (zone ${zs}: ${_RJ_WHY:-the firewall rules changed since the check})")
                 return 0
             fi
@@ -3302,13 +3443,13 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
             # lower priority only there, say), the next reload opens it
             # again. Either way the port is left to manual steps, as for an
             # entry.
-            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$(_fcp_rm "$z")" "$(printf '%s\n' "${adds[@]}")")
+            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$(_fcp_rm "$z")" "$(printf '%s\n' "${adds[@]}")" "${ads_of["$e"]:-}")
             if [[ "$pv" == unread ]]; then
                 lmanual+=("${e} (zone ${zs}: the saved settings could not be read)")
                 return 0
             fi
             if [[ "$pv" != closed ]]; then
-                rv=$(_FW_ZONE_ALL["$z"]=$(_fw_with_rules "${_FW_ZONE_ALL[$z]:-}" "$(printf '%s\n' "${adds[@]}")"); _fw_port_verdict "$z" "$lp" "${e#*/}")
+                rv=$(_FW_ZONE_ALL["$z"]=$(_fw_with_rules "${_FW_ZONE_ALL[$z]:-}" "$(printf '%s\n' "${adds[@]}")"); _fw_port_verdict_at "$z" "$lp" "${e#*/}" "${ads_of["$e"]:-}")
                 if [[ "$(_fw_verdict_key "$pv")" != "$(_fw_verdict_key "$rv")" && "$pv" == open ]]; then
                     lmanual+=("${e} (zone ${zs}: open again at the next reload: the saved settings open it another way)")
                     return 0
@@ -3356,7 +3497,7 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
             # back is not known).
             rmz=$(_fcp_rm "$z")
             [[ " $rmz " == *" ${e} "* ]] || rmz+="${rmz:+ }${e}"
-            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$rmz")
+            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$rmz" "" "${ads_of["$e"]:-}")
             if [[ "$pv" == unread ]]; then
                 lmanual+=("${e} (zone ${zs}: the saved settings could not be read)")
                 return 0

@@ -16,7 +16,9 @@ firewall range was checked.
 - In the item list of a fix, a **tick means Expected**: that item stays as it
   is, and is saved as Expected. Everything not ticked is fixed. Ticked at the
   start: what this PC uses (feature detection, the risk of the change) and
-  what was marked Expected before. One exception: in the firewall zone fix,
+  what was marked Expected before, unless the problem got more severe since
+  then: its items do not start ticked, and ticking one again is a new choice,
+  saved at the new severity. One exception: in the firewall zone fix,
   a media server whose container publishes no ports (or uses another
   container's network) always starts unticked, even if it was ticked in an
   earlier run while its container published ports. Its tick counts for that
@@ -163,7 +165,9 @@ connected. After `--remove-rich-rule` (the undo), 8080 connected again.
 
 A port blocked like this is not reachable for Security Check either: `_fw_port_verdict` reads the zone's rules in firewalld's order (see "Who can reach a port" below), so the reject rule closes the port unless a rule checked before it lets the port in. For the same reason a wide range (1025-65535) that reject or drop rules shut for every address at priority 0 or below does not make the zone wide: one rule with no source, no destination and no family, or one rule for each address family (`family="ipv4"` and `family="ipv6"` alone, or a source of `0.0.0.0/0` and `::/0`). A rule for a single family leaves the other one in, and a rule that names any other source (a single address, or a network such as a /24) only shuts out those addresses, so the zone stays wide; and a rich accept of a wide range only does when no rule before it shuts its first port. A reject or drop with a limit does not count as closing it, and the action word is read outside quoted values (a log prefix that says "reject" or "accept" is only text). Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
 
-firewalld always lets this PC reach itself (loopback) before any zone or rule, so rules about 127.0.0.0/8 or ::1 are read as changing nothing, and no fix ever blocks loopback. Its nftables backend accepts every packet with `iifname "lo"` in `filter_INPUT` before it jumps to any zone (`firewall/core/nftables.py`). A reject or drop whose source or destination is a loopback address is never a rule that shuts everyone out (the zone fix copies it as it is, with no manual steps and no warning), and an accept from a loopback address is not access for some devices. Programs listening only on 127.0.0.0/8 or ::1 are never reported or blocked.
+firewalld always lets this PC reach itself (loopback) before any zone or rule, so rules about 127.0.0.0/8 or ::1 are read as changing nothing, and no fix ever blocks loopback. Its nftables backend accepts every packet with `iifname "lo"` in `filter_INPUT` before it jumps to any zone (`firewall/core/nftables.py`). A reject or drop whose source or destination is a loopback address is never a rule that shuts everyone out (the zone fix copies it as it is, with no manual steps and no warning), and an accept from a loopback address is not access for some devices. Programs listening only on 127.0.0.0/8 or ::1 are never reported or blocked. `::1` counts in any spelling (`0::1`, `0:0::1`, `0000:...:0001`).
+
+This rests on one assumption about the kernel: a packet for 127.0.0.0/8 that comes in on another interface is dropped. That stops being true when `net.ipv4.conf.<interface>.route_localnet` is 1 (Docker with `userland-proxy` off sets it on `docker0`; kube-proxy and k3s set it everywhere). So Security Check reads `/proc/sys/net/ipv4/conf/{all,default,<interface>}/route_localnet` for every interface but `lo` (every one, not only those bound to a zone: a zone bound to sources takes packets from any interface). While they are all 0, or cannot be read (the kernel's default, and what firewalld assumes), an IPv4 loopback rule changes nothing as above; otherwise it is read as an ordinary rule (an accept for `destination address="127.0.0.1"` lets the port in). `::1` is never routed from another interface and is not affected.
 
 ## Who can reach a port
 
@@ -178,7 +182,12 @@ target. A rule limited to some addresses (a source, ipset, MAC or one
 family) does not decide for everyone: an accept of that kind makes the port
 "only from" those addresses. A reject or drop of that kind is passed over,
 except that one for each whole family (IPv4 and IPv6) together close the
-port as a rule with no source does. The interface's zone counts for devices on its
+port as a rule with no source does. One for a destination and no source
+closes it for a program listening on an address inside that destination
+(an IPv4 network by its prefix or mask; for IPv6 that one address only),
+never for one on every address; a program on more than one of the PC's
+own addresses is listed as on `*`, and the port-blocking fix sees the port
+closed only when it is closed on every address it is listened on. The interface's zone counts for devices on its
 own network only when they can get it: over IPv6 (the program listens on
 IPv6 and the interface has an IPv6 address) or from an IPv4 network of the
 interface that no source zone covers; otherwise only addresses behind a

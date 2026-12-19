@@ -1095,15 +1095,21 @@ _kept_changed() {
 }
 
 # _expected_item_saved I ITEM — ITEM of finding I's item list was marked
-# Expected earlier.
+# Expected earlier, at a severity that still accepts the finding's own: an
+# item of a problem that got more severe does not start ticked (ticking it
+# again is the new decision, saved at the new severity).
 _expected_item_saved() {
     [[ "$1" =~ ^[0-9]+$ && -n "${F_CHECK[$1]:-}" ]] || return 1
-    local base k ik
+    local base k ik sev
     base="$(_kept_base "$1")${_XP_LIST:+ (${_XP_LIST})}"
     ik=$(_item_key "$2")
+    sev=$(_orig_sev "$1")
     for k in "${!KEPT[@]}"; do
         # $base is a literal prefix (a "*" or "[" in a title is text).
         [[ "$k" == "$base"\ \[*\] ]] || continue
+        # A list apart from the problem's own items ("what stays reachable")
+        # does not make it Expected: its ticks are kept whatever the level.
+        [[ -n "$_XP_LIST" ]] || _sev_allows "${KEPT[$k]##*$'\t'}" "$sev" || continue
         _csv_has "$(_entry_items "$k")" "$ik" && return 0
         # Saved by an earlier version, the old way (until this version
         # first saves the entries).
@@ -1161,7 +1167,8 @@ expected_items_save() {
         today=$(date +%Y-%m-%d); date="$today"
         sev=$(_orig_sev "$i"); [[ "$sev" == info ]] && sev=""
     elif [[ -n "$sev" ]] && (( $(_sev_rank "$(_orig_sev "$i")") < $(_sev_rank "$sev") )) && [[ "$(_orig_sev "$i")" != info ]]; then
-        # Ticked again at a more severe level: Expected at that level.
+        # Ticked again at a more severe level (such an item does not start
+        # ticked, so the tick is a new choice): Expected at that level.
         sev=$(_orig_sev "$i")
     fi
     items=$(for t in "${!want[@]}"; do printf '%s\n' "$t"; done | sort -u | paste -sd, -)

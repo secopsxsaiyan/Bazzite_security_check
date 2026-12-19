@@ -1194,6 +1194,28 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
           && ! grep -qF '>> /etc/group' "$W/clam-fix.sh" && [[ -z "$(bash -n "$W/clam-fix.sh" 2>&1)" ]] \
           && fix_clamd_group jane.doe clamav 1 && ! grep -qF '/etc/group' "$W/clam-fix.sh" \
           && grep -qx 'usermod -aG clamav jane.doe' "$W/clam-fix.sh" ) && echo "clamd-group-etc-group-written-safely"
+    # The copy itself, run against a group file in the root-only test
+    # folder (getent and usermod stubbed): the line is added, the file
+    # keeps its mode, and a link in its place is refused, untouched.
+    ( _in_group() { return 1; }; rm -f "$W/clam-fix.sh"
+      GB="$W/grp-bin"; GF="$RW/group"; mkdir -p "$GB"
+      printf '#!/bin/bash\n[[ "$*" == "group clamav" ]] && echo "clamav:x:983:"\n' > "$GB/getent"
+      printf '#!/bin/bash\necho "usermod $*" >> "%s"\n' "$W/grp-usermod.log" > "$GB/usermod"
+      chmod 755 "$GB/getent" "$GB/usermod"; : > "$W/grp-usermod.log"
+      printf 'root:x:0:\nwheel:x:10:bdatest\n' > "$GF"; chmod 640 "$GF"
+      fix_clamd_group jane.doe clamav 0 && sed "s#/etc/group#${GF}#g" "$W/clam-fix.sh" > "$W/grp-fix.sh" \
+          && ! grep -qF '/etc/group' "$W/grp-fix.sh" \
+          && PATH="$GB:$PATH" bash "$W/grp-fix.sh" > "$W/grp-fix.out" 2>&1 \
+          && [[ "$(cat "$GF")" == $'root:x:0:\nwheel:x:10:bdatest\nclamav:x:983:' && "$(stat -c %a "$GF")" == 640 && ! -L "$GF" ]] \
+          && grep -qx 'usermod -aG clamav jane.doe' "$W/grp-usermod.log" && ok1=1
+      # Run again: the group is there now, so nothing is copied twice.
+      PATH="$GB:$PATH" bash "$W/grp-fix.sh" > "$W/grp-fix.out" 2>&1 && [[ "$(grep -c '^clamav:' "$GF")" == 1 ]] && ok2=1
+      printf 'root:x:0:\n' > "$W/grp.target"; rm -f "$GF"; ln -s "$W/grp.target" "$GF"
+      rc=1
+      if ! PATH="$GB:$PATH" bash "$W/grp-fix.sh" > "$W/grp-fix.out" 2>&1 \
+          && [[ -L "$GF" && "$(cat "$W/grp.target")" == root:x:0: ]] && grep -q 'it is a link' "$W/grp-fix.out" \
+          && ! compgen -G "$RW/group.??????" > /dev/null && [[ "${ok1:-}${ok2:-}" == 11 ]]; then rc=0; fi
+      rm -f "$GF" "$W/grp.target"; exit "$rc" ) && echo "clamd-group-etc-group-copy-run"
     # Only an absolute socket path of plain characters is taken from scan.conf (it goes into pasted commands).
     cp "$CR/etc/clamd.d/scan.conf" "$W/scan.keep"
     printf 'LocalSocket /run/x$(id)\n' > "$CR/etc/clamd.d/scan.conf"; s1=$(_clamd_socket)
@@ -1652,7 +1674,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
          extra-sigs-damaged-block-left-alone keyed-lists-setting-off-is-a-note keyed-lists-none-is-a-finding keyed-lists-one-is-a-note keyed-lists-both-is-a-note keyed-lists-malwarepatrol-is-only-named keyed-lists-told-by-host helper-offered-without-clamav \
-         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-group-args-checked clamd-group-dotted-name-and-odd-name-manual clamd-group-etc-group-written-safely clamd-socket-plain-paths-only \
+         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-group-args-checked clamd-group-dotted-name-and-odd-name-manual clamd-group-etc-group-written-safely clamd-group-etc-group-copy-run clamd-socket-plain-paths-only \
          helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual \
          clamd-running-not-enabled-offered clamd-runtime-only-not-set-up clamd-fix-needs-the-socket clamd-undo-line-level \
          helper-not-offered-with-a-bad-key helper-wrong-key-refused-before-download helper-expired-key-said-before-download helper-key-problem-told-at-check-time \
@@ -2058,6 +2080,21 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
              && "$(_fw_verdict_key "only 10.0.0.5")" != "$(_fw_verdict_key "only 10.0.0.5 10.0.0.9")" \
              && "$(_fw_verdict_key open)" == open ]] \
        && echo "port-verdict-destination-limited-family-and-nobody"
+    # A deny for a destination network closes the port for a socket on an
+    # address inside it (IPv4 by prefix or mask); IPv6 only for that one
+    # address, in any spelling. A port listened on at several addresses is
+    # closed only when it is closed on each.
+    _FW_ZONE_ALL["vtest6"]=$'vtest6\n  target: default\n  services: \n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n\trule destination address="192.168.1.0/24" reject\n\trule destination address="10.0.0.5/255.255.255.255" reject\n\trule destination address="172.16.0.0/255.255.0.0" reject'
+    _FW_ZONE_ALL["vtest7"]=$'vtest7\n  target: default\n  services: \n  ports: 1025-65535/tcp\n  protocols: \n  rich rules: \n\trule family="ipv6" destination address="fe80:0::01" reject\n\trule family="ipv6" destination address="fd00::/64" reject'
+    [[ "$(_fw_port_verdict vtest6 2000 tcp 192.168.1.77)" == closed && "$(_fw_port_verdict vtest6 2000 tcp 192.168.2.1)" == open \
+       && "$(_fw_port_verdict vtest6 2000 tcp 10.0.0.5)" == closed && "$(_fw_port_verdict vtest6 2000 tcp 10.0.0.6)" == open \
+       && "$(_fw_port_verdict vtest6 2000 tcp 172.16.9.9)" == closed && "$(_fw_port_verdict vtest6 2000 tcp 172.17.0.1)" == open \
+       && "$(_fw_port_verdict vtest7 2000 tcp fe80::1)" == closed && "$(_fw_port_verdict vtest7 2000 tcp fe80::2)" == open \
+       && "$(_fw_port_verdict vtest7 2000 tcp fd00::1)" == open \
+       && "$(_fw_port_verdict_at vtest1 2000 tcp "192.168.1.5")" == closed \
+       && "$(_fw_port_verdict_at vtest1 2000 tcp "192.168.1.5 192.168.1.6")" == open \
+       && "$(_fw_port_verdict_at vtest1 2000 tcp "192.168.1.5 *")" == open && "$(_fw_port_verdict_at vtest1 2000 tcp "")" == open ]] \
+       && echo "port-verdict-destination-network-and-addresses"
     # A port entry is in 1-65535, a range low to high, without leading zeros.
     ! _fw_port_entry 99999/tcp && ! _fw_port_entry 0/tcp && ! _fw_port_entry 9000-8990/tcp && ! _fw_port_entry 65000-65536/udp \
         && ! _fw_port_entry 080/tcp && ! _fw_port_entry 80-090/tcp && ! _fw_port_entry 00080/tcp \
@@ -2170,6 +2207,25 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
             && [[ "$(_fw_port_verdict LOZ 3000 tcp)" == open && "$(_fw_port_verdict LOZ 4000 tcp)" == closed ]] \
             && [[ -z "$(_fw_limited_accepts LOZ 3000 tcp)" ]] && ! _fw_rich_accepts LOZ 4000 tcp \
             && echo "loopback-rules-change-nothing"
+    )
+    # With route_localnet on (Docker without its userland proxy, k3s), the
+    # kernel routes 127.0.0.0/8 from other interfaces: a rule about it is
+    # an ordinary rule then. Not for ::1, which also counts in any spelling.
+    (
+        LNR="$W/lnroot"
+        for d in all default lo eth0; do mkdir -p "$LNR/proc/sys/net/ipv4/conf/$d"; echo 0 > "$LNR/proc/sys/net/ipv4/conf/$d/route_localnet"; done
+        _FW_ZONE_ALL["LNZ"]=$'LNZ (active)\n  target: default\n  services: \n  ports: \n  protocols: \n  rich rules: \n\trule family="ipv4" destination address="127.0.0.1" port port="8080" protocol="tcp" accept\n\trule family="ipv6" destination address="0:0::1" port port="8081" protocol="tcp" accept'
+        AUDIT_ROOT="$LNR"; unset '_FW_ZONE_OPEN[LNZ]'
+        v0=$(_fw_port_verdict LNZ 8080 tcp); v0b=$(_fw_port_verdict LNZ 8081 tcp)
+        echo 1 > "$LNR/proc/sys/net/ipv4/conf/eth0/route_localnet"
+        unset '_FW_ZONE_OPEN[LNZ]'
+        v1=$(_fw_port_verdict LNZ 8080 tcp); v1b=$(_fw_port_verdict LNZ 8081 tcp)
+        AUDIT_ROOT="$W/no-such-root"; unset '_FW_ZONE_OPEN[LNZ]'
+        v2=$(_fw_port_verdict LNZ 8080 tcp)
+        [[ "$v0" == closed && "$v0b" == closed && "$v1" != closed && "$v1b" == closed && "$v2" == closed ]] \
+            && _fw_loopback_addr 0::1 && _fw_loopback_addr ::0:1 && _fw_loopback_addr 0:0::1 && _fw_loopback_addr 0000:0:0:0:0:0:0:0001 \
+            && ! _fw_loopback_addr ::1:0 && ! _fw_loopback_addr 0::1/64 \
+            && echo "loopback-route-localnet-counts"
     )
     # Every zone left: nothing is asked or applied, and the reasons are said.
     # A rule that shuts everyone out of every port is never copied (it would
@@ -3967,6 +4023,27 @@ DOCKER
         [[ "$(tr '\n' ' ' < "$KS/list")" == "z|22/tcp=on z|8080/tcp=off " && "${todo[*]}" == "z|22/tcp z|8080/tcp" ]] \
             && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[27036/tcp\\]\t2026-10-01\t\tmedium' "$KS/expected" \
             && echo "expected-pick-preticks-and-untick-drops"
+        # Marked Expected at medium, found again at high: it counts, and its
+        # item does not start ticked, so confirming the list as it opens
+        # leaves the medium mark alone instead of saving it at high. (In a
+        # subshell: the port fix below goes on from the list above.)
+        ( cp "$KS/expected" "$KS/expected.keep"
+        reset_findings
+        printf 'check_listening_services\t# service(s) can be reached from your network [22/tcp]\t2026-10-01\t\tmedium\n' > "$KS/expected"; kept_load
+        CURRENT_CHECK=check_listening_services
+        finding high "1 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp"
+        kept_apply
+        CURRENT_FINDING=0; todo=()
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$3" == on ]] && printf '%s\n' "$1"; shift 3; done; return 0; }
+        expected_pick todo "t" "z|22/tcp" "22/tcp" "22" off
+        xw_keys=${#_XP_P_KEYS[@]}
+        _expected_pending_drop
+        [[ "${F_STATE[0]}" == open && "${todo[*]}" == "z|22/tcp" && "$xw_keys" == 0 ]] \
+            && ! _expected_item_saved 0 22/tcp \
+            && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[22/tcp\\]\t2026-10-01\t\tmedium' "$KS/expected" \
+            && echo "expected-worse-not-preticked"
+          cp "$KS/expected.keep" "$KS/expected" )
+        kept_load
         # Port fix: block every port except the Expected one: a port the
         # zone opens itself is removed, one in a range gets a reject rich
         # rule (runtime and permanent), and the undo takes them away again.
@@ -5108,6 +5185,26 @@ DOCKER
         _FW_ZONE_OPEN=()
         [[ "$(_fw_port_verdict LZ 9090 tcp)" == "only 10.0.0.5" ]] && ! _rejectable_in_zone LZ 9090 tcp && _narrow_sources 10.0.0.5 \
             && echo "block-keeps-limited-accepts-verdict"
+        # A deny for the one local address the port is listened on: the fix
+        # sees it closed there and adds nothing. Listened on at another
+        # address too, or with no address (a fix line saved before), it
+        # still blocks the port.
+        _FW_ZONE_ALL["LZD"]=$'LZD (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule destination address="192.168.1.5" port port="9091" protocol="tcp" reject'
+        firewall-cmd() { case "$*" in *--query-rich-rule*) return 1 ;; esac; _fw_live "$@"; }
+        _FW_ZONE_OPEN=(); _fw_live_now
+        : > "$W/exp6-fix.txt"
+        fix_close_ports "LZD|9091/tcp|web (pid 3)|reject|9091/tcp /usr/bin/web|192.168.1.5" > /dev/null 2>&1; rc1=$?
+        t1=$(cat "$W/exp6-fix.txt"); : > "$W/exp6-fix.txt"
+        fix_close_ports "LZD|9091/tcp|web (pid 3)|reject|9091/tcp /usr/bin/web|192.168.1.5 10.0.0.5" > /dev/null 2>&1
+        t2=$(cat "$W/exp6-fix.txt"); : > "$W/exp6-fix.txt"
+        fix_close_ports "LZD|9091/tcp|web (pid 3)|reject|9091/tcp /usr/bin/web" > /dev/null 2>&1
+        t3=$(cat "$W/exp6-fix.txt"); : > "$W/exp6-fix.txt"
+        fix_close_ports "LZD|9091/tcp|web (pid 3)|reject|9091/tcp /usr/bin/web|192.168.1.5;x" > /dev/null 2>&1
+        t4=$(cat "$W/exp6-fix.txt")
+        unset -f firewall-cmd
+        [[ $rc1 -ne 0 && -z "$t1" && "$t2" == *"--add-rich-rule="* && "$t3" == *"--add-rich-rule="* && "$t4" == *"--add-rich-rule="* ]] \
+            && _rejectable_in_zone LZD 9091 tcp && ! _rejectable_in_zone LZD 9091 tcp 192.168.1.5 && _rejectable_in_zone LZD 9091 tcp "192.168.1.5 10.0.0.5" \
+            && echo "port-fix-sees-destination-rule-at-its-address"
         # Only accepts from a real source are kept, and the copy names this
         # port alone: one for every port (no port in it) is copied for this
         # port; one only for a family is not; one for a service is copied
@@ -5467,6 +5564,19 @@ DOCKER
         }
         mapfile -t L < <(_listeners)
         [[ ${#L[@]} -eq 2 && "${L[*]}" == *$'\tnode\t11'* && "${L[*]}" == *$'\tpython3\t12'* ]] && echo "listeners-two-programs-one-port"
+        # One program on two of the PC's own addresses: "*", so a rule for
+        # one of them does not make the port look closed. 0.0.0.0 and ::
+        # stay as they were.
+        ss() {
+            printf '%s\n' 'tcp   LISTEN 0 511 192.168.1.5:8080 0.0.0.0:* users:(("node",pid=11,fd=20))' \
+                'tcp   LISTEN 0 511 10.0.0.5:8080 0.0.0.0:* users:(("node",pid=11,fd=21))' \
+                'tcp   LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=13,fd=3))' \
+                'tcp   LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=13,fd=4))' \
+                'tcp   LISTEN 0 5 192.168.1.5:9000 0.0.0.0:* users:(("app",pid=14,fd=3))'
+        }
+        mapfile -t L < <(_listeners)
+        [[ ${#L[@]} -eq 3 && "${L[0]}" == $'tcp\t0.0.0.0\t22\tsshd\t13' && "${L[1]}" == $'tcp\t*\t8080\tnode\t11' \
+           && "${L[2]}" == $'tcp\t192.168.1.5\t9000\tapp\t14' ]] && echo "listeners-own-addresses-wildcard"
     )
 
     # Container image names come from the user's own store: only plain
@@ -6187,8 +6297,8 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          fix-args-kept repo-section-not-run fix-umask-022 fix-after-note-shown fix-after-note-in-report \
          fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
          affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         source-rebind-failure-fails-the-step source-session-move-checked rebind-zone-named-once few-sources-ipset-read few-sources-ipset-options-and-wrapped-entries ipset-read-once-per-run media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-fix-moves-and-undo-restores source-zone-moved-is-fixed source-zone-session-only-moved-for-session source-zone-existing-zone-restored-by-undo source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once source-zone-netmask-and-bare-mac source-zone-verdicts only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
-         limited-accept-limit-kept port-element-attributes-any-order odd-zone-name-left-to-manual limited-accept-not-copyable-left-to-manual fix-rechecks-reject-leaves-uncopyable fix-left-ports-noted-on-the-problem fix-only-wide-not-already-closed fix-unread-zone-left-to-manual zone-read-failure-not-cached fix-manual-entry-rechecks-others fix-saved-settings-reopen-left-to-manual fix-reject-saved-settings-reopen-left-to-manual fix-already-closed-without-run-entries unread-zone-counts-as-reachable unread-zone-noted-not-tight wide-zone-rich-accept-all wide-zone-rich-accept-range wide-zone-rich-accept-limited-not-wide port-entry-out-of-span-refused firewall-deny-rules-copied firewall-deny-rule-blocking-ticked-item-not-copied firewall-deny-uncopyable-left-to-manual loopback-rules-change-nothing wide-zone-uncopyable-deny-left-to-manual fix-range-rechecked-at-listening-port fix-entry-not-chosen-left-to-manual fix-saved-entry-only-said fix-runtime-closed-saved-open-not-already fix-saved-only-entry-removed fix-both-entries-chosen-closed mac-source-must-be-a-mac limited-copy-row-says-rate active-zone-name-read-whole wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
+         source-rebind-failure-fails-the-step source-session-move-checked rebind-zone-named-once few-sources-ipset-read few-sources-ipset-options-and-wrapped-entries ipset-read-once-per-run media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-fix-moves-and-undo-restores source-zone-moved-is-fixed source-zone-session-only-moved-for-session source-zone-existing-zone-restored-by-undo source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once source-zone-netmask-and-bare-mac source-zone-verdicts only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict port-fix-sees-destination-rule-at-its-address remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-copied-for-this-port rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+         limited-accept-limit-kept port-element-attributes-any-order odd-zone-name-left-to-manual limited-accept-not-copyable-left-to-manual fix-rechecks-reject-leaves-uncopyable fix-left-ports-noted-on-the-problem fix-only-wide-not-already-closed fix-unread-zone-left-to-manual zone-read-failure-not-cached fix-manual-entry-rechecks-others fix-saved-settings-reopen-left-to-manual fix-reject-saved-settings-reopen-left-to-manual fix-already-closed-without-run-entries unread-zone-counts-as-reachable unread-zone-noted-not-tight wide-zone-rich-accept-all wide-zone-rich-accept-range wide-zone-rich-accept-limited-not-wide port-entry-out-of-span-refused firewall-deny-rules-copied firewall-deny-rule-blocking-ticked-item-not-copied firewall-deny-uncopyable-left-to-manual loopback-rules-change-nothing loopback-route-localnet-counts wide-zone-uncopyable-deny-left-to-manual fix-range-rechecked-at-listening-port fix-entry-not-chosen-left-to-manual fix-saved-entry-only-said fix-runtime-closed-saved-open-not-already fix-saved-only-entry-removed fix-both-entries-chosen-closed mac-source-must-be-a-mac limited-copy-row-says-rate active-zone-name-read-whole wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
          yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
          undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
          kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
@@ -6212,9 +6322,9 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
          media-by-found-server-not-name media-port-only-for-found-server media-name-alone-not-trusted media-unasked-note \
          media-forwarded-port-only-for-container-server media-forwarder-matched-by-id media-zone-opens-own-ports media-other-account-not-the-server media-unit-system-or-user-exact-place media-quadlet-container-by-id media-scope-container-by-id media-container-without-id-matches-nothing media-system-and-user-units-apart media-use-not-turned-on-by-upgrade \
          container-image-names-cleaned inverted-source-uppercase-not rule-element-outside-quotes \
-         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied everyone-source-not-limited wide-source-is-everyone log-prefix-source-is-text listeners-two-programs-one-port \
+         negative-priority-accept-not-rejectable negative-priority-family-or-not-accept-not-rejectable priority-minus-one-accept-copied everyone-source-not-limited wide-source-is-everyone log-prefix-source-is-text listeners-two-programs-one-port listeners-own-addresses-wildcard \
          item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items expected-keys-suid-item-and-unrun-check expected-keys-all-for-a-new-file suid-root-file-starts-unticked \
-         dashboard-review-without-fixes expected-rows-built-once wide-zone-rich-accept-home-network-wide wide-zone-rich-service-range wide-zone-shut-by-deny-for-everyone-not-wide port-verdict-destination-limited-family-and-nobody firewall-zone-destination-deny-left-to-manual firewall-zone-all-left-nothing-applied firewall-deny-rules-named-by-zone unread-source-zone-listener-reachable fix-saved-settings-unread-left-to-manual fix-reject-saved-settings-unread-left-to-manual expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
+         dashboard-review-without-fixes expected-rows-built-once wide-zone-rich-accept-home-network-wide wide-zone-rich-service-range wide-zone-shut-by-deny-for-everyone-not-wide port-verdict-destination-limited-family-and-nobody port-verdict-destination-network-and-addresses firewall-zone-destination-deny-left-to-manual firewall-zone-all-left-nothing-applied firewall-deny-rules-named-by-zone unread-source-zone-listener-reachable fix-saved-settings-unread-left-to-manual fix-reject-saved-settings-unread-left-to-manual expected-rows-key-has-items-and-check expected-rows-key-has-indexes; do
     expect "$W/t6.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"

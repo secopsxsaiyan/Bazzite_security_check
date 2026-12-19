@@ -17,7 +17,8 @@ All notable changes to this project are listed here. The format follows
   means "this is how I want it": the problem no longer lowers the score and is
   not offered as a fix, but it stays in the results, marked Expected. It counts
   again when it gets worse (more severe, or a new port or item), and then says
-  what changed. **Ignore** leaves it for this check-up. One Apply saves the
+  what changed; once more severe, its items no longer start ticked in the
+  fix's item list. **Ignore** leaves it for this check-up. One Apply saves the
   Expected marks and then shows the chosen fixes. Any problem can be marked
   Expected, not only one whose fix would stop a feature you use.
 - Settings lists every Expected problem, also ones this check-up did not find,
@@ -478,7 +479,9 @@ All notable changes to this project are listed here. The format follows
   plain text (tags removed, entities decoded).
 - firewalld always lets this PC reach itself (loopback) before any zone or
   rule, so rules about 127.0.0.0/8 or ::1 are read as changing nothing, and
-  no fix ever blocks loopback.
+  no fix ever blocks loopback. While `route_localnet` is on for an
+  interface (Docker without its userland proxy, k3s), the kernel routes
+  127.0.0.0/8 from it, and IPv4 loopback rules are read as ordinary rules.
 
 ## [1.6.0] - 2026-11-21
 
