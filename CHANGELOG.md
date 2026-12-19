@@ -33,9 +33,10 @@ All notable changes to this project are listed here. The format follows
   before the reject, and undo removes those too. When a rule with a negative
   priority lets the port in from everyone, from one address family (IPv4 or
   IPv6, also written as a `0.0.0.0/0` or `::/0` source or a netmask written
-  out, `0.0.0.0/0.0.0.0`), from a network wider than an IPv4 /24
-  or an IPv6 /64 (`0.0.0.0/1`, `10.0.0.0/8`, `1.0.0.0/8`; none is copied as a
-  limited source either),
+  out, `0.0.0.0/0.0.0.0`), from any network, even a home IPv4 /24 or IPv6
+  /64 (`0.0.0.0/1`, `10.0.0.0/8`, `192.168.1.0/24`; only single devices count
+  as limited sources, so none of these is copied either: closing the port
+  ends a /24's access, or you mark the port Expected),
   from every address but some (`source NOT ...`) or for a destination
   only, a reject would change nothing for most devices, so the port has
   manual steps. An accept with a limit is copied with that limit, so those
@@ -47,14 +48,21 @@ All notable changes to this project are listed here. The format follows
   letters, digits, `_` and `-` is left to manual steps by the port fixes and
   the zone fix, and named in the problem.
 - A firewall zone whose own target is "default" but that has a rich rule
-  accepting everyone (no source, one address family, or a wide network) on
-  every port, on a whole protocol, or on a wide range of ports (1025-65535)
-  is reported as a wide zone too.
+  accepting everyone (no source, one address family, or any network, a home
+  /24 too) on every port, on a whole protocol, on a wide range of ports
+  (1025-65535), or for a service that opens such a range is reported as a
+  wide zone too, when that rule really lets them in (no earlier reject or
+  drop rule shuts the port). A wide range that a reject or drop rule for
+  everyone (no source, one address family, or a network) shuts at priority
+  0 or below is not counted: firewalld checks those rules first.
 - The firewall zone fix copies the old zone's reject and drop rules to the
   new zone, so addresses you blocked stay blocked (undo takes them away with
-  the rest). A zone with such a rule that cannot be copied safely (a log
-  prefix with a space, for example) is left as it is, with manual steps,
-  and named in the problem and in the fix.
+  the rest; rules from several zones are listed with the zone each came
+  from). A zone with such a rule that cannot be copied safely (a log prefix
+  with a space, for example, or a rule that shuts everyone out of every
+  port, which would block what you tick too) is left as it is, with manual
+  steps, and named in the problem and in the fix. When every zone is left
+  that way, the fix changes nothing and says why.
 - What a fix leaves to do by hand is kept with its problem in the report
   also when the fix failed or was skipped.
 - In the window, a problem's title and other text from the PC is spoken
@@ -112,7 +120,8 @@ All notable changes to this project are listed here. The format follows
 - ClamUI setup in the deep check. With the ClamUI Flatpak installed, the
   ClamAV packages are layered with `clamd` in one rpm-ostree step; after the
   restart a fix sets up `clamd@scan.service` for ClamUI (turns on only the
-  first of the two `#LocalSocket` lines in `/etc/clamd.d/scan.conf`, adds
+  first `#LocalSocket` line in `/etc/clamd.d/scan.conf` with the socket's
+  path, never another socket commented out before it, adds
   `NotifyClamd` to `/etc/freshclam.conf`, turns on and starts clamd only
   once the virus definitions are there; until then the finding has manual
   steps only). clamd counts as set up only when `clamd@scan.service` is
@@ -267,9 +276,10 @@ All notable changes to this project are listed here. The format follows
   instead of writing through it. A refused write-back no longer stops the
   rest of the undo (a reload, addresses bound again): the undo goes on and
   then reports that it failed.
-- A port that the firewall lets in only from a few addresses you named
-  (an accept rule for one address or a small network) is a note, not a
-  problem.
+- A port that the firewall lets in only from single devices you named (an
+  accept rule for one address, a MAC address or an ipset of single
+  addresses) is a note, not a problem. A rule for a network, even a home
+  /24, lets in every device there: the port is a problem.
 - The port fix's list has one row per port, closed in every zone that lets
   it in. After the fix, ports left as Expected count as fixed, and the
   summary says which ports were blocked and which are Expected.
@@ -315,9 +325,17 @@ All notable changes to this project are listed here. The format follows
 - A firewall zone that could not be read was taken as one that opens
   nothing, and kept that way for the rest of the check even once it could be
   read. Now the firewall check says the zone could not be read and leaves it
-  out, and a listening port behind it counts as reachable.
-- A port outside 1-65535 (99999/tcp) or a range written high to low was
-  accepted as a port a zone may open.
+  out, and a listening port behind it counts as reachable. A connection's
+  zone or the default zone that cannot be read is a low problem of its own
+  ("Could not check firewall zone ..."), with the command to look at it. A
+  zone bound to addresses that cannot be read makes a listening port count
+  as reachable too (its devices may get in), with manual steps.
+- A port outside 1-65535 (99999/tcp), a range written high to low, or a port
+  written with leading zeros (`080/tcp`) was accepted as a port a zone may
+  open.
+- The port fix removed a port that is open now even when the firewall's
+  saved settings could not be read; the next reload might open it again.
+  Now it leaves that port as it is, with manual steps, and says why.
 - The port fix could report a port as blocked while an entry it left to
   manual steps still opened it; entries left are now checked against the
   others again. It also leaves a port to manual steps when the saved

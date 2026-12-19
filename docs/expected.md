@@ -74,7 +74,7 @@ firewall range was checked.
 
 | Check | Problem | Items | Fix | Item list |
 | --- | --- | --- | --- | --- |
-| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. A port the zone opens on its own is removed; a port inside a range the zone opens (Fedora's 1025-65535) gets a reject rich rule. |
+| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. A port the zone opens on its own is removed; a port inside a range the zone opens (Fedora's 1025-65535) gets a reject rich rule. A port whose zone's saved settings cannot be read is left as it is, with manual steps. |
 | Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** |
 | Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. |
 | Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem. Another address or a wider zone counts again. |
@@ -158,7 +158,7 @@ chain filter_IN_fwtestzone_allow {
 From a second container on the same network: 8080 was refused and 8081
 connected. After `--remove-rich-rule` (the undo), 8080 connected again.
 
-A port blocked like this is not reachable for Security Check either: `_fw_port_verdict` reads the zone's rules in firewalld's order (see "Who can reach a port" below), so the reject rule closes the port unless a rule checked before it lets the port in. A reject or drop with a limit does not count as closing it, and the action word is read outside quoted values (a log prefix that says "reject" or "accept" is only text). Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
+A port blocked like this is not reachable for Security Check either: `_fw_port_verdict` reads the zone's rules in firewalld's order (see "Who can reach a port" below), so the reject rule closes the port unless a rule checked before it lets the port in. For the same reason a wide range (1025-65535) that a reject or drop rule for everyone (no source, one address family, or a network) shuts at priority 0 or below does not make the zone wide, and a rich accept of a wide range only does when no rule before it shuts its first port. A reject or drop with a limit does not count as closing it, and the action word is read outside quoted values (a log prefix that says "reject" or "accept" is only text). Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
 
 ## Who can reach a port
 
@@ -191,12 +191,22 @@ The fix closes 3389 in FedoraServer (its own entry) and with a reject rule
 in FedoraWorkstation, and 9120 only with a reject rule in
 FedoraWorkstation; the accept rule for 10.10.69.141 stays.
 
-A port that every zone lets in only from a few addresses named in accept
-rules (single addresses, an IPv4 /24 or narrower, an IPv6 /64 or narrower,
-a MAC address or an ipset) is a choice, not a problem: it is listed as a
-note ("Limited by your firewall rules: 9120/tcp hermes only from
-10.10.69.141 …") and is not an item of the problem. A broad one (a /8, a
-whole address family) still counts.
+A port that every zone lets in only from single devices named in accept
+rules (single addresses, `/32` or `/128`, a MAC address or an ipset of
+single addresses) is a choice, not a problem: it is listed as a note
+("Limited by your firewall rules: 9120/tcp hermes only from 10.10.69.141
+…") and is not an item of the problem. A network still counts, even a home
+IPv4 /24 or IPv6 /64 (every device on that network), as does a /8 or a
+whole address family. Blocking such a port does not copy an accept for a
+network before the reject: that network's access ends (mark the port
+Expected to keep it).
+
+A zone bound to addresses that cannot be read may let its devices in: a
+listening port counts as reachable through it ("maybe from the addresses
+bound to zone 'X', which could not be read"), with manual steps. A
+connection's zone or the default zone that cannot be read is a low problem
+of its own, "Could not check firewall zone X", with the command that shows
+it (`firewall-cmd --zone=X --list-all`).
 
 The fix's list has one row per port, closed in every zone listed for it,
 with one Expected key. After the fix the re-check counts what is left of

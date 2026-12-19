@@ -938,8 +938,9 @@ _clamd_socket_off() {
 }
 
 # fix_clamd_setup EDIT NOTIFY START STATE ACTIVE DB [SOCKET] — set clamd up
-# for ClamUI: turn on the first "#LocalSocket SOCKET" line of scan.conf
-# (EDIT 1; SOCKET is needed then), add NotifyClamd to freshclam.conf
+# for ClamUI: turn on the first "#LocalSocket SOCKET" line of scan.conf,
+# the one with that path (another socket commented out before it stays
+# off; EDIT 1; SOCKET is needed then), add NotifyClamd to freshclam.conf
 # (NOTIFY 1), and turn on and (re)start clamd@scan (START 1; STATE is its
 # systemctl is-enabled state, ACTIVE 1 when it was running). Nothing
 # changes while DB lacks the definitions. Undo puts the service back as it
@@ -956,8 +957,8 @@ fix_clamd_setup() {
         script+=$'\n'"$(_backup_cmd "$c")
 _root_file_ok ${c} || exit 1
 tmp=\$(mktemp ${c}.XXXXXX)
-awk 'NR == FNR { if (\$0 ~ /^[ \\t]*LocalSocket[ \\t]/) live = 1; next }
-!live && !done && /^#[ \\t]*LocalSocket[ \\t]+[^ \\t]+[ \\t]*\$/ { sub(/^#[ \\t]*/, \"\"); done = 1 }
+awk -v p=$(_sq "$sock") 'NR == FNR { if (\$0 ~ /^[ \\t]*LocalSocket[ \\t]/) live = 1; next }
+!live && !done && /^#[ \\t]*LocalSocket[ \\t]+[^ \\t]+[ \\t]*\$/ { s = \$0; sub(/^#[ \\t]*LocalSocket[ \\t]+/, \"\", s); sub(/[ \\t]+\$/, \"\", s); if (s == p) { sub(/^#[ \\t]*/, \"\"); done = 1 } }
 { print }
 END { if (!live && !done) exit 3 }' ${c} ${c} > \"\$tmp\" || { rc=\$?; rm -f -- \"\$tmp\"; exit \"\$rc\"; }
 _root_replace \"\$tmp\" ${c} || exit 1"
