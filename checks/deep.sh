@@ -234,6 +234,18 @@ _suspicious_exec() {
 # an Expected item, so a file that changes counts again.
 _content_hash() { head -c 1048576 | sha256sum | cut -c1-16; }
 
+# _clamav_report_hash — 32 hex of a SHA-256 of a whole clamscan report on
+# stdin, without the summary lines that change on every run or with every
+# definitions update (Time, Start/End Date, Data scanned/read, Known
+# viruses, Engine version). What it found and counted (Scanned files,
+# Infected files, the lines before the summary) stays in: another report
+# is another hash.
+_clamav_report_hash() {
+    awk '/^-+ SCAN SUMMARY -+$/ { s = 1 }
+         s && /^(Time|Start Date|End Date|Data scanned|Data read|Known viruses|Engine version):/ { next }
+         { print }' | sha256sum | cut -c1-32
+}
+
 check_deep_autostart() {
     local u h f exec_line entry
     local -a all=() bad=() badk=()
@@ -424,7 +436,6 @@ _CLAMUI_KEY_FPR="037273A518BE90BA6EA27B3CDEF2A3E473DE1E26"
 readonly _CLAMAV_EXTRA_BEGIN="# Added by Security Check (extra signatures): third-party lists, turned on in its Settings"
 readonly _CLAMAV_EXTRA_END="# End of the extra signatures added by Security Check"
 readonly -a _CLAMAV_EXTRA_URLS=(
-    https://mirror.seichter.de/sanesecurity/sigwhitelist.ign2
     https://mirror.seichter.de/sanesecurity/rogue.hdb
     https://mirror.seichter.de/sanesecurity/malwarehash.hsb
     https://mirror.seichter.de/sanesecurity/blurl.ndb
@@ -432,6 +443,14 @@ readonly -a _CLAMAV_EXTRA_URLS=(
     https://mirror.seichter.de/sanesecurity/foxhole_generic.cdb
     https://mirror.seichter.de/sanesecurity/foxhole_filename.cdb
     https://sigs.interserver.net/interserver256.hdb
+)
+# Lists earlier versions added and this one no longer does: Sanesecurity's
+# ignore list switches detections off, and it comes from a source nothing
+# verifies. A block that still has one differs from what this version
+# writes (the rewrite takes it out and deletes its file); taking the block
+# out deletes its file too.
+readonly -a _CLAMAV_EXTRA_RETIRED=(
+    https://mirror.seichter.de/sanesecurity/sigwhitelist.ign2
 )
 
 # _clamav_db_dir — where freshclam keeps the virus definitions
@@ -1243,10 +1262,20 @@ got=$(sha256sum -- "$d/$rpm" | cut -d' ' -f1)
 if [ "$(printf '%s\n' "$want" | grep -c .)" != 1 ] || [ "$got" != "$want" ]; then echo "$rpm does not match its checksum in the release's SHA256SUMS. Nothing was installed."; exit 1; fi
 if [ "$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' "$d/$rpm" 2>/dev/null)" != @PKG@" "@VER@ ]; then echo "$rpm is not ClamUI's helper "@VER@". Nothing was installed."; exit 1; fi
 # A copy of the checked file stays in Security Check's own folder (root's
-# only): undoing a later update puts this version back from it. Without
+# only), with its checksum beside it: undoing a later update puts this
+# version back from it, once the copy still has that checksum. Without
 # that copy nothing is layered.
-if install -d -m 700 @KEEP@ && install -m 600 "$d/$rpm" @KEEP@/"$rpm"; then :; else echo "Could not keep a copy of $rpm, so undoing a later update could not put this version back. Nothing was installed."; exit 1; fi
-@INSTALL@ "$d/$rpm"
+if install -d -m 700 @KEEP@ && install -m 600 "$d/$rpm" @KEEP@/"$rpm" \
+   && [ "$(sha256sum -- @KEEP@/"$rpm" | cut -d' ' -f1)" = "$got" ] \
+   && (umask 077 && printf '%s\n' "$got" > @KEEP@/"$rpm.sha256"); then :; else echo "Could not keep a copy of $rpm, so undoing a later update could not put this version back. Nothing was installed."; exit 1; fi
+@INSTALL@ "$d/$rpm" || exit 1
+# Only two copies are needed: this one, and the one this fix's undo puts
+# back (@KEPTNAME@); older ones go.
+for f in @KEEP@/*.rpm; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    b=${f##*/}
+    if [ "$b" != "$rpm" ] && [ "$b" != @KEPTNAME@ ]; then rm -f -- "$f" "$f.sha256"; fi
+done
 EOS
 
 # The undo: take out the helper VERSION for ARCH layered from a file (in
@@ -1277,13 +1306,16 @@ for i, x in enumerate(deps):
 print(" ".join(sorted(found)))' @PKG@ @VER@ @ARCH@ || true)
 kept=@KEPT@
 if [ -n "$pk" ]; then
-    if [ -n "$kept" ] && [ -f "$kept" ] && [ ! -L "$kept" ] \
+    # The copy is checked again: still the file it was when it was kept
+    # (the checksum beside it), and still that package.
+    if [ -n "$kept" ] && [ -f "$kept" ] && [ ! -L "$kept" ] && [ -f "$kept.sha256" ] && [ ! -L "$kept.sha256" ] \
+       && [ "$(sha256sum -- "$kept" | cut -d' ' -f1)" = "$(head -n 1 -- "$kept.sha256")" ] \
        && [ "$(rpm -qp --nosignature --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$kept" 2>/dev/null)" = @OLD@ ]; then
         set --
         for p in $pk; do set -- "$@" "--uninstall=$p"; done
         rpm-ostree install "$@" "$kept"
     else
-        [ -z "$kept" ] || echo "The copy of the older helper ($kept) is gone or not that package any more: it is not put back."
+        [ -z "$kept" ] || echo "The copy of the older helper ($kept) is gone, changed since it was kept, or not that package any more: it is not put back."
         rpm-ostree uninstall $pk
     fi
 fi
@@ -1300,13 +1332,15 @@ EOS
 # with this tool; gpg works in a throwaway folder, deleted with the
 # downloads at the end. Any failure stops the fix before rpm-ostree runs,
 # so nothing is layered - also when the copy below cannot be kept. A copy of the file it layers is kept in
-# STATE_DIR/clamui-helper; when OLD's copy is there, the undo puts OLD back.
+# STATE_DIR/clamui-helper (with its SHA-256 beside it, NAME.rpm.sha256);
+# when OLD's copy is there, the undo puts OLD back if the copy still has
+# that checksum. Older copies than these two are deleted.
 fix_clamui_helper() {
     local v="$1" a="$2" old="${3:-}" script undo inst="rpm-ostree install" keep="${STATE_DIR}/clamui-helper" kept="" back
     [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,3}$ && "$a" =~ ^(x86_64|aarch64)$ ]] || return 3
     [[ -z "$old" || "$old" =~ ^${_CLAMUI_HELPER_PKG}-[0-9A-Za-z.+~_-]+$ ]] || return 3
     [[ -n "$old" ]] && inst+=" --uninstall=$(_q "$old")"
-    [[ -n "$old" && -f "${keep}/${old}.rpm" && ! -L "${keep}/${old}.rpm" ]] && kept="${keep}/${old}.rpm"
+    [[ -n "$old" && -f "${keep}/${old}.rpm" && ! -L "${keep}/${old}.rpm" && -f "${keep}/${old}.rpm.sha256" ]] && kept="${keep}/${old}.rpm"
     script="$_CLAMUI_HELPER_SCRIPT"
     script="${script//@API@/"$(_q "${_CLAMUI_API}/v${v}")"}"
     script="${script//@BASE@/"$(_q "${_CLAMUI_RELEASES}/v${v}")"}"
@@ -1314,6 +1348,7 @@ fix_clamui_helper() {
     script="${script//@FPR@/"$(_q "$_CLAMUI_KEY_FPR")"}"
     script="${script//@INSTALL@/"$inst"}"
     script="${script//@KEEP@/"$(_q "$keep")"}"
+    script="${script//@KEPTNAME@/"$(_q "${kept##*/}")"}"
     undo="# Only when this fix layered it."$'\n'"$_CLAMUI_HELPER_UNDO"
     undo="${undo//@KEPT@/"$(_q "$kept")"}"
     undo="${undo//@OLD@/"$(_q "$old")"}"
@@ -1481,7 +1516,7 @@ readonly _CLAMAV_EXTRA_RESTART="systemctl try-restart clamav-freshclam.service |
 readonly _CLAMAV_EXTRA_RELOAD="if systemctl is-active --quiet ${_CLAMD_UNIT}; then systemctl reload-or-restart ${_CLAMD_UNIT} || echo \"clamd did not reload; it drops the removed lists when it next starts or checks for new definitions.\"; fi"
 
 # What the extra lists are not: signed. Said wherever they are offered.
-readonly _CLAMAV_EXTRA_TRUST="Unlike ClamAV's own definitions, these lists are not signature-verified: freshclam does not check where they come from, so the Sanesecurity mirror mirror.seichter.de and sigs.interserver.net are trusted as they are. That includes Sanesecurity's ignore list sigwhitelist.ign2, which can switch detections off."
+readonly _CLAMAV_EXTRA_TRUST="Unlike ClamAV's own definitions, these lists are not signature-verified: freshclam does not check where they come from, so the Sanesecurity mirror mirror.seichter.de and sigs.interserver.net are trusted as they are. No ignore list (such as Sanesecurity's sigwhitelist.ign2) is added: one from such a source could switch detections off."
 
 # fix_clamav_extra_on URL... — add the extra sources to freshclam.conf.
 # Undo takes exactly that block out again.
@@ -1491,19 +1526,40 @@ fix_clamav_extra_on() {
         "freshclam downloads them with ClamAV's own definitions, from its next update on. They are free, but not ClamAV's: Sanesecurity's lists are donation-ware without a formal licence, and InterServer publishes no licence. ${_CLAMAV_EXTRA_TRUST} They catch more phishing, scams and known malware files, and can give more false alarms. To take them out again: turn them off in Settings and run the deep check."
 }
 
-# fix_clamav_extra_rewrite URL... — write the block again with these
+# _clamav_extra_retired URL — URL is a list an earlier version added and
+# this one no longer does (_CLAMAV_EXTRA_RETIRED).
+_clamav_extra_retired() {
+    local u
+    for u in "${_CLAMAV_EXTRA_RETIRED[@]}"; do [[ "$u" == "$1" ]] && return 0; done
+    return 1
+}
+
+# fix_clamav_extra_rewrite DB URL... — write the block again with these
 # sources, in its place, when it differs from what this tool writes
 # (changed by hand, or by an older version). Nothing outside the block
-# changes. Undo puts the block back as it was before the fix.
+# changes, except that the files (in DB) of retired lists the block had
+# are deleted, and a running clamd reloads (freshclam keeps the file of a
+# source it no longer lists, and ClamAV would go on loading it). Undo puts
+# the block back as it was before the fix (freshclam downloads those again).
 fix_clamav_extra_rewrite() {
+    local db="$1" u w rms="" reload=""
+    shift
     local -a was=()
     mapfile -t was < <(_clamav_extra_block)
     [[ ${#was[@]} -ge 2 && "${was[0]}" == "$_CLAMAV_EXTRA_BEGIN" && "${was[-1]}" == "$_CLAMAV_EXTRA_END" ]] || return 3
     local -a now=()
     mapfile -t now < <(_clamav_extra_lines "$@")
-    apply_change "$(_clamav_extra_replace "${now[@]}")"$'\n'"${_CLAMAV_EXTRA_RESTART}" \
+    local -A keepu=() outu=()
+    for u in "$@"; do keepu["$u"]=1; done
+    while IFS=$'\t' read -r w u; do [[ "$w" == out ]] && outu["$u"]=1; done < <(_clamav_extra_split)
+    while IFS=$'\t' read -r w u; do
+        [[ "$w" == in ]] && _clamav_extra_retired "$u" && [[ -z "${keepu[$u]:-}" && -z "${outu[$u]:-}" ]] || continue
+        rms+=$'\n'"rm -f -- $(_q "${db}/$(_clamav_custom_file "$u")")"
+    done < <(_clamav_extra_split)
+    [[ -n "$rms" ]] && reload=$'\n'"${_CLAMAV_EXTRA_RELOAD}"
+    apply_change "$(_clamav_extra_replace "${now[@]}")${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}${reload}" \
         "$(_clamav_extra_replace "${was[@]}")"$'\n'"${_CLAMAV_EXTRA_RESTART}" \
-        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was. ${_CLAMAV_EXTRA_TRUST}"
+        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has were deleted from ${db}." || true) ${_CLAMAV_EXTRA_TRUST}"
 }
 
 # fix_clamav_extra_off DB URL... — take the block out of freshclam.conf and
@@ -1515,7 +1571,7 @@ fix_clamav_extra_off() {
     local db="$1" u w rms=""
     shift
     local -A known=() out=()
-    for u in "${_CLAMAV_EXTRA_URLS[@]}"; do known["$u"]=1; done
+    for u in "${_CLAMAV_EXTRA_URLS[@]}" "${_CLAMAV_EXTRA_RETIRED[@]}"; do known["$u"]=1; done
     while IFS=$'\t' read -r w u; do [[ "$w" == out ]] && out["$u"]=1; done < <(_clamav_extra_split)
     for u in "$@"; do
         [[ -n "${known[$u]:-}" && -z "${out[$u]:-}" ]] || continue
@@ -1565,10 +1621,17 @@ _clamav_extra_check() {
             local -A want=() got=()
             local lost="" extra=""
             for u in "${add[@]}"; do want["$u"]=1; done
-            for u in "${inb[@]}"; do got["$u"]=1; [[ -n "${want[$u]:-}" ]] || extra+=$'\n'"  ${u}"; done
+            local retired=""
+            for u in "${inb[@]}"; do
+                got["$u"]=1; [[ -n "${want[$u]:-}" ]] || extra+=$'\n'"  ${u}"
+                [[ -z "${want[$u]:-}" ]] && _clamav_extra_retired "$u" && retired+="${retired:+, }$(_clamav_custom_file "$u")"
+            done
             for u in "${add[@]}"; do [[ -n "${got[$u]:-}" ]] || lost+=$'\n'"  ${u}"; done
             manual="sudoedit /etc/freshclam.conf"$'\n'"# Between \"${_CLAMAV_EXTRA_BEGIN}\""$'\n'"# and \"${_CLAMAV_EXTRA_END}\", keep only these lines:"
             for u in "${add[@]}"; do manual+=$'\n'"#   DatabaseCustomURL ${u}"; done
+            for u in "${inb[@]}"; do
+                [[ -z "${want[$u]:-}" ]] && _clamav_extra_retired "$u" && manual+=$'\n'"sudo rm -f -- $(_q "${db}/$(_clamav_custom_file "$u")")"
+            done
             manual+=$'\n'"sudo systemctl try-restart clamav-freshclam.service"
             finding info "The extra virus signatures in /etc/freshclam.conf differ from Security Check's list" \
 "The block of extra signatures that Security Check added to
@@ -1576,10 +1639,13 @@ _clamav_extra_check() {
 by hand, or written by an older version.$([[ -n $lost ]] && echo "
 Missing from it:${lost}" || true)$([[ -n $extra ]] && echo "
 In it, but not in Security Check's list:${extra}" || true)$([[ -z $lost && -z $extra ]] && echo "
-Its sources are the same; other lines in it differ." || true)
+Its sources are the same; other lines in it differ." || true)$([[ -n $retired ]] && echo "
+This version no longer adds ${retired}: an ignore list switches detections
+off, and nothing verifies where it comes from. The fix takes it out and
+deletes its file from ${db}." || true)
 The fix writes only that block again, with this version's lists; the rest
 of the file stays as it is. Lines of your own belong outside the block." \
-                "$manual" fix_clamav_extra_rewrite "${add[@]}"
+                "$manual" fix_clamav_extra_rewrite "$db" "${add[@]}"
             finding_change "freshclam.conf: the extra signatures' block changed (${#inb[@]} source(s))" \
                 "freshclam.conf: the block as Security Check writes it (${#add[@]} source(s): Sanesecurity, InterServer)"
             return 0
@@ -1601,8 +1667,8 @@ sigs.interserver.net, and ClamUI and the deep check scan with them. They
 can give more false alarms than ClamAV's own.
 They are not signature-verified: unlike ClamAV's own definitions, freshclam
 does not check where they come from, so those two servers are trusted as
-they are. That includes Sanesecurity's ignore list sigwhitelist.ign2, which
-can switch detections off." \
+they are. No ignore list (such as Sanesecurity's sigwhitelist.ign2) is
+added: one from such a source could switch detections off." \
             "$manual" fix_clamav_extra_on "${add[@]}"
         finding_change "freshclam.conf: ClamAV's own definitions$([[ ${#listed[@]} -gt 0 ]] && echo " and ${#listed[@]} extra source(s) of yours" || true)" \
             "freshclam.conf: ${#add[@]} free third-party lists added (Sanesecurity via mirror.seichter.de, InterServer; not signature-verified)"
@@ -1907,16 +1973,17 @@ alarm), then change passwords used on this PC if one of them was run."
         finding high "ClamAV found $([[ $ninfected -gt 0 ]] && echo "${ninfected} " || true)infected file(s)" \
 "clamscan reported infected files (exit ${rc}$([[ $ninfected -gt 0 ]] && echo ", ${ninfected} in its summary" || true)), but its list of them could not be read.
 Without that list it stays Expected only while the scan reports exactly the
-same: a later scan cannot tell these files from others, so any change in its
-report counts again." \
+same (its times and dates aside): a later scan cannot tell these files from
+others, so any other change in its report counts again." \
 "Run the check again, or scan these folders with ClamUI or ClamTk, to see which
 files: $(_join ', ' "${targets[@]}"). Then delete them (or check them on
 virustotal.com if you think it is a false alarm), and change passwords used on
 this PC if one of them was run."
-        # No list of files: the item is the scan's whole report (its hash),
-        # so any other report - another file infected later, even with the
-        # same count - counts again.
-        finding_keep_key "${ninfected} in the summary of $(_join ' ' "${targets[@]}") ($(printf '%s' "$out" | _content_hash))"
+        # No list of files: the item is the scan's whole report (its hash,
+        # without the times and dates that change every run), so any other
+        # report - another file infected later, even with the same count -
+        # counts again.
+        finding_keep_key "${ninfected} in the summary of $(_join ' ' "${targets[@]}") ($(printf '%s\n' "$out" | _clamav_report_hash))"
     elif (( rc == 124 )); then
         mark_skip "the scan was stopped after $(( _CLAMAV_SCAN_LIMIT / 60 )) minutes, before it finished (it scans $(_join ', ' "${targets[@]}"); many files there make it slow)"
     elif [[ $rc -ne 0 && $rc -ne 1 && $nfiles -eq 0 ]] \

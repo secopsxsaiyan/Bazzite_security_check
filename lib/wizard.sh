@@ -81,7 +81,8 @@ _img_named() {
 # HOW how it was found, space-separated: "unit:NAME.service" for a system
 # service, "uunit:NAME.service" for one of the desktop user's,
 # "flatpak:APP", "ctr" for a container made from the server's image, with
-# "cid:ID" for each such container's ID). Looked up once per run: a service (running or set to
+# "cid:ID" for each such container's ID; "ctr" only when an ID was found:
+# a container without one is found, but no process is matched to it). Looked up once per run: a service (running or set to
 # start), a Flatpak, or a container. "why" is the first way it was found.
 _MEDIA_FOUND=""; _MEDIA_LOOKED=0
 _media_servers() {
@@ -121,8 +122,12 @@ _media_servers() {
             fi
             [[ -n "$key" ]] || continue
             [[ -n "${why["$key"]+x}" ]] || { order+=("$key"); why["$key"]="${name} runs in a container (${img//[[:cntrl:]]/ })"; }
-            [[ " ${how["$key"]:-} " == *" ctr "* ]] || how["$key"]+="${how["$key"]:+ }ctr"
-            [[ "$cid" =~ ^[0-9a-f]{12,64}$ ]] && how["$key"]+=" cid:${cid}"
+            # Its processes are matched only by the container's ID: without
+            # one, it is found but no process is taken for it.
+            if [[ "$cid" =~ ^[0-9a-f]{12,64}$ ]]; then
+                [[ " ${how["$key"]:-} " == *" ctr "* ]] || how["$key"]+="${how["$key"]:+ }ctr"
+                how["$key"]+=" cid:${cid}"
+            fi
         done < <(_ctr_images)
         for key in "${order[@]}"; do out+="${key}"$'\t'"${why[$key]}"$'\t'"${how[$key]}"$'\n'; done
         _MEDIA_FOUND="$out"; _MEDIA_LOOKED=1

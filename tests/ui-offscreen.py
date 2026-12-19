@@ -1457,7 +1457,9 @@ def sc_a11y():
               "choose with nothing ticked: the row that starts with the focus shows its ring (%d shown)" % len(rings()))
         key(K().Key_Escape)
     yield from answered("f1", "choose with nothing ticked")
-    markup = re.compile(r"<[A-Za-z!/]|&(amp|lt|gt|nbsp|quot);")
+    # Tags and entities, named or numeric (&#60; &#x3c;): a screen reader
+    # would read them out as characters.
+    markup = re.compile(r"<[A-Za-z!/]|&(amp|lt|gt|nbsp|quot|apos);|&#[0-9]+;|&#[xX][0-9A-Fa-f]+;")
     undone = dict(S["confirm"], undo=False)
     notes = dict(S["dashboard"], reboot_reasons="A service was switched off", report_note="The folder could not be written",
                  prev=True, gone=1, new_titles="A new finding")

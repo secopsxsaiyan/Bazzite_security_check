@@ -64,10 +64,21 @@ Install it as an app, then start it from the application menu:
 curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash -s -- --install
 ```
 
-Both download the latest release into `~/bazzite-sec-audit` and start it
-there; it asks for your administrator password itself. `get.sh` itself is
-fetched over TLS (HTTPS) straight from the `main` branch and is not signed:
-it is the small starter you can read below. It then checks the release it
+Prefer the same commands pinned to a release: then `get.sh` is the one of
+that release's tag, not whatever the `main` branch holds when you run it.
+For 1.7.0 (put the newest tag from the
+[releases](https://github.com/secopsxsaiyan/Bazzite_security_check/releases)
+in its place):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --install
+```
+
+All of them download the latest release (or the one named with `--version`)
+into `~/bazzite-sec-audit` and start it there; it asks for your
+administrator password itself. `get.sh` itself is fetched over TLS (HTTPS)
+from GitHub and is not signed: it is the small starter you can read below. It then checks the release it
 downloads before it is even unpacked: the SSH signature over the release's
 `SHA256SUMS` must be good for the project's release key (the same key the
 app's updater trusts, carried inside `get.sh`), and the archive must match
@@ -241,9 +252,11 @@ They are not signature-verified. ClamAV's own definitions are signed and
 freshclam checks them; these lists are plain files, and freshclam does not
 check where they come from. Sanesecurity's come from its mirror
 `mirror.seichter.de`, InterServer's from `sigs.interserver.net`, and both
-servers are trusted as they are. That includes Sanesecurity's ignore list
-`sigwhitelist.ign2`, which can switch detections off: whoever controls the
-mirror could use it to hide a file from ClamAV.
+servers are trusted as they are. No ignore list is added (Sanesecurity's
+`sigwhitelist.ign2`, which earlier builds added, can switch detections off:
+whoever controls the mirror could use it to hide a file from ClamAV). A block
+that still lists it is reported, and its fix takes it out and deletes its
+file.
 
 When the setting is on, the deep check offers to add them to
 `/etc/freshclam.conf` as one marked block (`# Added by Security Check (extra

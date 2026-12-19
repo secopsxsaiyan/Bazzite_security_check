@@ -122,7 +122,9 @@ _bk_path() { printf '%s/backups/%s/f%s%s' "$STATE_DIR" "$RUN_ID" "${CURRENT_FIND
 # user's home) FILE is read as that user, so a symlink planted in its place
 # cannot make root copy a file the user may not read. The copy only takes
 # its final name once complete: a failed read stops the fix and leaves no
-# (empty or partial) backup that a rollback would write back.
+# (empty or partial) backup that a rollback would write back. Without
+# OWNER, a symbolic link in FILE's place stops the fix (root would copy, and
+# later write back, what it points to), and the copy never follows one.
 _backup_cmd() {
     local f="$1" owner="${2:-}" b
     b=$(_bk_path "$f")
@@ -131,14 +133,16 @@ _backup_cmd() {
         printf 'if runuser -u %s -- test -e %s; then runuser -u %s -- cat -- %s > %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
             "$(_q "$owner")" "$(_q "$f")" "$(_q "$owner")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")"
     else
-        printf 'if [ -e %s ]; then cp -a -- %s %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
-            "$(_q "$f")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")"
+        printf 'if [ -L %s ]; then echo %s >&2; exit 1; elif [ -e %s ]; then cp -a --no-dereference -- %s %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
+            "$(_q "$f")" "$(_q "${f} is a symbolic link: not changed")" "$(_q "$f")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")"
     fi
 }
 
 # _restore_cmd FILE [OWNER] — shell lines that put FILE back as it was
 # before. With OWNER the file is written as that user (root never writes
-# into a folder the user controls).
+# into a folder the user controls). Without OWNER, neither the backup nor
+# FILE is read or written through a symbolic link: one there stops the
+# undo with a message.
 _restore_cmd() {
     local f="$1" owner="${2:-}" b
     b=$(_bk_path "$f")
@@ -146,7 +150,8 @@ _restore_cmd() {
         printf 'if [ -e %s ]; then runuser -u %s -- tee -- %s < %s > /dev/null; elif [ -e %s.absent ]; then runuser -u %s -- rm -f -- %s; fi\n' \
             "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")"
     else
-        printf 'if [ -e %s ]; then cp -a -- %s %s; elif [ -e %s.absent ]; then rm -f -- %s; fi\n' \
+        printf 'if [ -L %s ] || [ -L %s ]; then echo %s >&2; exit 1; elif [ -e %s ]; then cp -a --no-dereference -- %s %s; elif [ -e %s.absent ]; then rm -f -- %s; fi\n' \
+            "$(_q "$b")" "$(_q "$f")" "$(_q "${f} or its backup is a symbolic link: not restored")" \
             "$(_q "$b")" "$(_q "$b")" "$(_q "$f")" "$(_q "$b")" "$(_q "$f")"
     fi
 }

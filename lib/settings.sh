@@ -117,8 +117,8 @@ known malware files, but have no formal licence (Sanesecurity's are
 donation-ware) and can give more false alarms.
 
 They are not signature-verified: freshclam does not check where they come
-from, so those two servers are trusted as they are. That includes
-Sanesecurity's ignore list sigwhitelist.ign2, which can switch detections
+from, so those two servers are trusted as they are. No ignore list (such
+as Sanesecurity's sigwhitelist.ign2) is added: one could switch detections
 off. Turned off again, the deep check offers to take them out." "Yes" "No" \
             "$([[ $CLAMAV_EXTRA_SIGS -eq 1 ]] && echo y || echo n)" && extra=1
         action=save

@@ -707,8 +707,8 @@ _KEPT_MIGRATE=1     # 0 in a re-check: never write the file there
 
 # _kept_migrate — carry entries of earlier versions over, once: an entry
 # without items for a problem that now lists items (the sudo rules, the
-# infected files, ...) becomes an entry of the items it has in this run;
-# an item that is now named with more ("8080/tcp" for a port that is now
+# infected files, ...) is not carried over (which items it meant is not
+# known; kept_apply notes it on the problem: _kept_itemless_old); an item that is now named with more ("8080/tcp" for a port that is now
 # "8080/tcp /usr/bin/node", with its program) becomes the items of this run
 # that start with it; an item written the old way (";" for ",", "(" for
 # "[", spaces for tabs: _item_key_old) becomes this run's item it stands for;
@@ -717,8 +717,8 @@ _KEPT_MIGRATE=1     # 0 in a re-check: never write the file there
 # run has that old key. Saved at once; nothing else changes.
 _kept_migrate() {
     (( _KEPT_MIGRATE && ${#KEPT[@]} > 0 )) && [[ "$KEPT_FILE_STATE" == ok ]] || return 0
-    local i base leg old k items
-    local -A from=() newitems=() bases_of=() seen=()
+    local i base leg old k
+    local -A from=() bases_of=() seen=()
     for i in "${!F_TITLE[@]}"; do
         base=$(_kept_base "$i"); leg="${F_CHECK[$i]}"$'\t'"$(_finding_key_legacy "${F_TITLE[$i]}")"
         [[ "$leg" != "$base" && -z "${seen[$base]:-}" ]] && bases_of["$leg"]+="x"
@@ -731,10 +731,12 @@ _kept_migrate() {
         elif [[ "$leg" != "$base" && -n "${KEPT[$leg]+x}" && "${bases_of[$leg]:-}" == x ]]; then old="$leg"; fi
         [[ -n "$old" ]] || continue
         if [[ -n "${F_KEYX[$i]:-}" ]]; then
-            # Only while the problem has no entry with items yet.
-            for k in "${!KEPT[@]}"; do [[ "$k" == "$base ["*"]" ]] && { old=""; break; }; done
-            [[ -n "$old" ]] || continue
-            from["$base"]="$old"; newitems["$base"]+=",${F_KEYX[$i]}"
+            # An entry without items, for a problem that now lists items:
+            # which of them it meant is not known (a listener or rule added
+            # since would be one of them), so it covers none. It stays as it
+            # is (Settings can remove it); kept_apply notes on the problem
+            # that it was marked earlier, so its items can be ticked.
+            continue
         elif [[ "$old" != "$base" ]]; then
             from["$base"]="$old"
         fi
@@ -790,15 +792,9 @@ _kept_migrate() {
     for base in "${!from[@]}"; do
         old="${from[$base]}"
         [[ -n "${KEPT[$old]+x}" ]] || continue
-        if [[ -n "${newitems[$base]:-}" ]]; then
-            items=$(tr ',' '\n' <<< "${newitems[$base]}" | grep -v '^$' | sort -u | paste -sd, -)
-            KEPT["$base [${items}]"]="${KEPT[$old]}"
-        else
-            KEPT["$base"]="${KEPT[$old]}"
-        fi
+        KEPT["$base"]="${KEPT[$old]}"
         unset 'KEPT[$old]'
-        log "expected: an entry of an earlier version now covers: ${base//$'\t'/ | }${items:+ [${items}]}"
-        items=""
+        log "expected: an entry of an earlier version now covers: ${base//$'\t'/ | }"
     done
     for k in "${!KEPT[@]}"; do rows+=("${k}"$'\t'"${KEPT[$k]}"); done
     if _kept_save "${rows[@]}"; then
@@ -866,9 +862,25 @@ kept_apply() {
             F_STATE[i]="expected"
         elif [[ -n "$(_kept_related "$i")" ]]; then
             F_EXP_NOTE[i]=$(_kept_changed_text "$i")
+        elif _kept_itemless_old "$i" > /dev/null; then
+            F_EXP_NOTE[i]="Marked Expected in an earlier version, which did not list its items: tick the ones that are expected."
         fi
     done
     _kept_recount
+}
+
+# _kept_itemless_old I — finding I lists items, and an entry of an earlier
+# version names the problem without items (under its key now or the old
+# all-"#" one): it was marked Expected before its items were listed. Prints
+# that entry's key.
+_kept_itemless_old() {
+    [[ -n "${F_KEYX[$1]:-}" ]] || return 1
+    local base leg
+    base=$(_kept_base "$1"); leg="${F_CHECK[$1]}"$'\t'"$(_finding_key_legacy "${F_TITLE[$1]}")"
+    if [[ -n "${KEPT[$base]+x}" ]]; then printf '%s' "$base"
+    elif [[ "$leg" != "$base" && -n "${KEPT[$leg]+x}" ]]; then printf '%s' "$leg"
+    else return 1
+    fi
 }
 
 # _kept_unapply — every Expected finding back to the state it had.
@@ -979,6 +991,9 @@ expected_change() {
         case "$i" in add|drop) mode="$i"; continue ;; esac
         [[ "$i" =~ ^[0-9]+$ && -n "${F_CHECK[$i]:-}" ]] || continue
         while IFS=$'\t' read -r kind k; do [[ -n "$k" ]] && dropk["$k"]=1; done < <(_kept_related "$i")
+        # An entry of an earlier version without items: replaced by the
+        # items marked now (or gone with them).
+        k=$(_kept_itemless_old "$i") && dropk["$k"]=1
         [[ "$mode" == add ]] && add+=("$i")
     done
     for k in "${!KEPT[@]}"; do

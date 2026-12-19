@@ -3,6 +3,9 @@
 # services that listen on the network, and the SSH server.
 
 readonly AUDIT_ZONE="bazzite-desktop"
+# Where firewalld keeps the zones of its saved configuration (a test sets
+# another folder).
+_FW_ZONES_DIR="/etc/firewalld/zones"
 
 # ====================== INTERFACES ======================
 # _virtual_iface NAME — bridges and links that belong to containers, VMs or
@@ -163,7 +166,8 @@ home, ...)." \
 
     local def ifc z prob
     local -A seen=() used=()
-    local -a bad_zones=() bad_ifaces=() bad_src=() desc=() few_src=() few_desc=() zsrc_list=()
+    local -a bad_zones=() bad_ifaces=() bad_src=() desc=() few_src=() few_desc=() zsrc_list=() few_cand=()
+    local -A few_cdesc=()
     def=$(_fw_default_zone)
     check_note "firewalld is running; default zone: ${def}"
     # Zones bound to sources come first for devices with those addresses.
@@ -181,8 +185,10 @@ home, ...)." \
         if ! prob=$(_fw_zone_problem "$z"); then
             srcnote+="${srcnote:+ }Devices from ${_FW_SRC[$z]// /, } get the zone '${z}' instead (it is bound to those addresses)."
         elif _narrow_sources "${zsrc_list[@]}"; then
-            few_src+=("$z")
-            few_desc+=("zone '${z}' (for devices from ${_FW_SRC[$z]// /, }) ${prob}")
+            # A finding of its own only when no connection has the zone and
+            # it is not the unused default zone (decided below).
+            few_cand+=("$z")
+            few_cdesc["$z"]="zone '${z}' (for devices from ${_FW_SRC[$z]// /, }) ${prob}"
         else
             bad_src+=("$z")
             seen["$z"]=1
@@ -212,9 +218,23 @@ home, ...)." \
     [[ -n "$def" ]] && _fw_zone_load "$def"
     if [[ -n "$def" && -z "${used[$def]:-}" ]] && prob=$(_fw_zone_problem "$def"); then
         unused_default=1
-        bad_zones+=("$def")
-        desc+=("the default zone '${def}', which new connections get, ${prob}")
+        if [[ -z "${seen[$def]:-}" ]]; then
+            seen["$def"]=1
+            bad_zones+=("$def")
+            desc+=("the default zone '${def}', which new connections get, ${prob}")
+        fi
     fi
+    # A wide zone bound to a few addresses that a connection also has, or
+    # that is the default zone: the wide finding has it (and its fix moves
+    # those addresses with it), so it is not said again as "a few devices".
+    for z in "${few_cand[@]}"; do
+        if [[ -n "${seen[$z]:-}" ]]; then
+            srcnote+="${srcnote:+ }Devices from ${_FW_SRC[$z]// /, } get the zone '${z}' too (it is also bound to those addresses)."
+        else
+            few_src+=("$z")
+            few_desc+=("${few_cdesc[$z]}")
+        fi
+    done
 
     [[ ${#bad_zones[@]} -gt 0 ]] && _fw_wide_finding
     [[ ${#few_src[@]} -gt 0 ]] && _fw_few_finding
@@ -408,12 +428,67 @@ _fw_item_ports() {
 _fw_has_service() { grep -qx "$1" < <(firewall-cmd --get-services 2>/dev/null | tr ' ' '\n'); }
 
 # _fw_src_movable ZONE SOURCE — fix_firewall_zone moves SOURCE from ZONE to
-# its new zone: an address or network, not one of the zone 'trusted' (bound
-# there on purpose), nor an ipset or a MAC address.
+# its new zone: an IPv4 or IPv6 address or network (checked strictly, see
+# _fw_src_ip; a dotted netmask is fine), not one of the zone 'trusted'
+# (bound there on purpose), nor an ipset or a MAC address. firewall-cmd
+# --list-sources prints a MAC address bare ("aa:bb:cc:dd:ee:ff"): it is
+# told apart from IPv6 first (six groups of two, which no IPv6 address
+# is) and left alone, as the person is told.
 _fw_src_movable() {
     [[ "$1" != trusted ]] || return 1
-    [[ "$2" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] && return 1
-    [[ "$2" =~ ^[0-9.]+(/[0-9.]+)?$ || ( "$2" == *:* && "$2" =~ ^[0-9A-Fa-f:.]+(/[0-9]+)?$ ) ]]
+    _fw_src_mac "$2" && return 1
+    _fw_src_ip "$2" > /dev/null
+}
+
+# _fw_src_mac SOURCE — SOURCE is a MAC address as firewalld lists it.
+_fw_src_mac() { [[ "$1" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]]; }
+
+# _fw_ip6_ok ADDRESS — ADDRESS is an IPv6 address: hex groups of 1-4
+# digits, eight of them or fewer with one "::", the last two may be an
+# IPv4 address (::ffff:192.0.2.1).
+_fw_ip6_ok() {
+    local a="$1" v4 g n=0 dbl=0
+    local -a parts=()
+    [[ "$a" == *:* && "$a" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+    if [[ "$a" == *.* ]]; then
+        v4="${a##*:}"
+        _fw_src_ip "$v4" > /dev/null && [[ "$v4" != */* ]] || return 1
+        a="${a%"$v4"}0:0"
+    fi
+    [[ "$a" != *::*::* && "$a" != *:::* ]] || return 1
+    [[ "$a" == *::* ]] && dbl=1
+    [[ "$a" != :* || "$a" == ::* ]] || return 1
+    [[ "$a" != *: || "$a" == *:: ]] || return 1
+    IFS=: read -ra parts <<< "$a"
+    for g in "${parts[@]}"; do
+        [[ -n "$g" ]] || continue
+        [[ "$g" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+        n=$((n + 1))
+    done
+    if (( dbl )); then (( n <= 7 )); else (( n == 8 )); fi
+}
+
+# _fw_src_ip SOURCE — SOURCE is an IPv4 or IPv6 address, with or without a
+# prefix length (IPv4 also a dotted netmask: "/255.255.255.0" is /24).
+# Prints it as ADDRESS/PREFIX (the prefix a number: 32 or 128 without
+# one); status 1 for anything else.
+_fw_src_ip() {
+    local s="$1" a p="" o
+    a="${s%%/*}"
+    [[ "$s" == */* ]] && p="${s#*/}"
+    if [[ "$a" == *:* ]]; then
+        _fw_ip6_ok "$a" || return 1
+        [[ -n "$p" ]] || p=128
+        [[ "$p" =~ ^[0-9]{1,3}$ ]] && (( 10#$p <= 128 )) || return 1
+    else
+        [[ "$a" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+        for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+        if [[ -z "$p" ]]; then p=32
+        elif [[ "$p" == *.* ]]; then p=$(_fw_mask_prefix "$p") || return 1
+        else [[ "$p" =~ ^[0-9]{1,2}$ ]] && (( 10#$p <= 32 )) || return 1
+        fi
+    fi
+    printf '%s/%s' "$a" "$((10#$p))"
 }
 
 # fix_firewall_zone OLD_DEFAULT "BAD_ZONES" IFACE... — build a zone from what
@@ -562,7 +637,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         if (( ${#add[@]} > n_add )); then kept+=("${short[$t]:-$t}"); else missing+=("${short[$t]:-$t}"); fi
     done
 
-    local script="" undo="" ifc uuid czone zone_exists=0 zfile="/etc/firewalld/zones/${AUDIT_ZONE}.xml"
+    local script="" undo="" ifc uuid czone zone_exists=0 zfile="${_FW_ZONES_DIR}/${AUDIT_ZONE}.xml"
     grep -qx "$AUDIT_ZONE" < <(firewall-cmd --permanent --get-zones 2>/dev/null | tr ' ' '\n') && zone_exists=1
     # A zone of that name from an earlier run is rebuilt: its file is kept
     # first, and the undo writes it back (with its mode and owner) instead
@@ -577,10 +652,11 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         script+="firewall-cmd --permanent --zone=${AUDIT_ZONE}$(printf ' %q' "${add[@]}")"$'\n'
     fi
     # The rebuilt zone keeps the addresses bound to it before.
-    local fsrc z2 unmove=""
-    local -a src_moved=() src_left=()
+    local fsrc z2 unmove="" own_perm=""
+    local -a src_moved=() src_left=() own_rt=()
     if [[ $zone_exists -eq 1 ]]; then
-        for fsrc in $(firewall-cmd --permanent --zone="$AUDIT_ZONE" --list-sources 2>/dev/null || true); do
+        own_perm=$(firewall-cmd --permanent --zone="$AUDIT_ZONE" --list-sources 2>/dev/null || true)
+        for fsrc in $own_perm; do
             script+="firewall-cmd --permanent --zone=${AUDIT_ZONE} --add-source=$(_q "$fsrc")"$'\n'
         done
     fi
@@ -595,6 +671,13 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     local -a src_rt=()
     local -A in_perm=()
     _fw_src_load
+    # Addresses bound to the old zone of this name for this session only:
+    # the reload drops them, and the undo (its saved file) does not have them.
+    if [[ $zone_exists -eq 1 ]]; then
+        for fsrc in ${_FW_SRC[$AUDIT_ZONE]:-}; do
+            [[ " ${own_perm//$'\n'/ } " == *" ${fsrc} "* ]] || own_rt+=("$fsrc")
+        done
+    fi
     for z2 in $zones_str; do
         [[ "$z2" != "$AUDIT_ZONE" ]] || continue
         perm=$(firewall-cmd --permanent --zone="$z2" --list-sources 2>/dev/null || true)
@@ -620,6 +703,9 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
             src_moved+=("$fsrc"); src_rt+=("$fsrc")
             rt_move+="firewall-cmd --zone=$(_q "$z2") --remove-source=$(_q "$fsrc") || true"$'\n'
             rt_move+="firewall-cmd --zone=${AUDIT_ZONE} --add-source=$(_q "$fsrc")"$'\n'
+            # Taken off the new zone first (firewalld binds an address to one
+            # zone only), whatever the reload before it left there.
+            rt_back+="firewall-cmd --zone=${AUDIT_ZONE} --remove-source=$(_q "$fsrc") || true"$'\n'
             rt_back+="firewall-cmd --zone=$(_q "$z2") --add-source=$(_q "$fsrc") || true"$'\n'
         done
     done
@@ -667,7 +753,11 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     if [[ ${#src_rt[@]} -gt 0 ]]; then
         CHANGE_WARN+=("for this session only|Bound to their zone only until the next reload or restart (not saved), so moved only for this session: $(_join ', ' "${src_rt[@]}"). After a restart those devices get the zone of the connection.")
     fi
-    [[ $zone_exists -eq 1 ]] && CHANGE_WARN+=("replaces zone|A zone named '${AUDIT_ZONE}' exists from an earlier run; it is rebuilt from what you ticked (the undo puts it back as it was).")
+    if [[ $zone_exists -eq 1 ]]; then
+        local rt_note="Addresses bound to it for this session only (not saved) are not kept, by the fix or by the undo."
+        [[ ${#own_rt[@]} -gt 0 ]] && rt_note="Addresses bound to it for this session only (not saved) are not kept, by the fix or by the undo: $(_join ', ' "${own_rt[@]}")."
+        CHANGE_WARN+=("replaces zone|A zone named '${AUDIT_ZONE}' exists from an earlier run; it is rebuilt from what you ticked (the undo puts it back as it was saved). ${rt_note}")
+    fi
     # The new zone keeps services and ports only; say what else goes.
     local -a extras=()
     local x
@@ -789,8 +879,8 @@ _ctr_media_for_port() {
 # ("ctr": Docker or root's Podman in system.slice or machine.slice, rootless
 # Podman or Docker in the desktop user's user@UID.service, or a Quadlet's
 # UNIT.service/libpod-payload-ID). The container's ID (from the scope's
-# name) must be one of the "cid:ID" given; any container counts only when
-# none is given, except a Quadlet's, which always needs its ID.
+# name or the payload's) must be one of the "cid:ID" given: with none given,
+# no container counts (a container of another image could be named so).
 # A program's name alone says
 # nothing: any program can be called "jellyfin"; nor does a unit or scope
 # of that name in another account's session.
@@ -828,14 +918,13 @@ _pid_in_media() {
                     # Docker's or Podman's own scope (docker-ID.scope,
                     # libpod-ID.scope; /docker/ID on cgroup v1): its ID must
                     # be that of a container found (either may be the short
-                    # form); any container counts only when no IDs were found.
+                    # form); without IDs found, no container counts.
                     rest=""
                     if [[ "$path" =~ ^/(system|machine)\.slice/(.*/)?${cre} ]]; then rest="${BASH_REMATCH[4]}"
                     elif [[ "$path" =~ ^/docker/([0-9a-f]{12,64})(/|$) ]]; then rest="${BASH_REMATCH[1]}"
                     elif [[ -n "$user" && "$path" == "$user"* && "/${path#"$user"}" =~ /${cre} ]]; then rest="${BASH_REMATCH[2]}"
                     fi
                     if [[ -n "$rest" ]]; then
-                        [[ "$cids" == " " ]] && return 0
                         for cx in $cids; do [[ "$rest" == "$cx"* || "$cx" == "$rest"* ]] && return 0; done
                         continue
                     fi
@@ -971,21 +1060,24 @@ _listener_reach() {
 }
 
 # _narrow_sources SOURCE... — every SOURCE is a single address or a small
-# network (an IPv4 /24 or narrower, an IPv6 /64 or narrower), a MAC address
-# or an ipset: the person allowed these on purpose. A whole address family,
-# a "not ..." or a destination is not narrow.
+# network (an IPv4 /24 or narrower, an IPv6 /64 or narrower; a dotted
+# netmask such as "/255.255.255.0" read as its prefix), a MAC address (as
+# "mac:..." of a rule, or bare as a zone lists it) or an ipset: the person
+# allowed these on purpose. A whole address family, a "not ...", a
+# destination, or anything that is not a valid address is not narrow.
 _narrow_sources() {
-    local s n
+    local s cidr n
     [[ $# -gt 0 ]] || return 1
     for s in "$@"; do
         case "$s" in
             mac:*|ipset:*) continue ;;
             not:*|destination|IPv4|IPv6) return 1 ;;
         esac
-        n=""; [[ "$s" == */* ]] && n="${s##*/}"
-        [[ -z "$n" || "$n" =~ ^[0-9]+$ ]] || return 1
-        if [[ "$s" == *:* ]]; then (( ${n:-128} >= 64 )) || return 1
-        else [[ "${s%/*}" =~ ^[0-9.]+$ ]] && (( ${n:-32} >= 24 )) || return 1; fi
+        _fw_src_mac "$s" && continue
+        cidr=$(_fw_src_ip "$s") || return 1
+        n="${cidr##*/}"
+        if [[ "$cidr" == *:* ]]; then (( n >= 64 )) || return 1
+        else (( n >= 24 )) || return 1; fi
     done
     return 0
 }

@@ -82,7 +82,7 @@ firewall range was checked.
 | User accounts | one problem per account | - | per account | Nothing to convert: each account is its own problem, marked Expected on its own. |
 | sudo rules | sudo works without a password (one problem per rule, all with this title) | the file and the rule | `fix_sudo_line` | One rule per problem, no list. Its rule is its item: marking one rule Expected does not cover a rule added later. |
 | sudo rules | A polkit rule approves admin actions without asking (one per file) | the file and a hash of what is in it | none | No fix. Another file, or this one changed, counts again. |
-| Malware scan (deep) | ClamAV found N infected file(s) | each file with what ClamAV calls it (or, without a list, the count and a hash of the whole scan report) | none | No fix. Another infected file counts again; without a list it stays Expected only while the scan reports exactly the same; any change in its report counts again. |
+| Malware scan (deep) | ClamAV found N infected file(s) | each file with what ClamAV calls it (or, without a list, the count and a hash of the whole scan report) | none | No fix. Another infected file counts again; without a list it stays Expected only while the scan reports exactly the same (the times and dates of the scan, and the definitions' version, aside); any other change in its report counts again. |
 | Malware scan (deep) | freshclam cannot download N extra signature source(s) | sources | `fix_clamav_custom_off` | Turns off every failing source; no list (a failing source is not something to keep). Items count for Expected. |
 | Layered packages | N removed and M replaced base package(s) | packages | none | No fix. Items count for Expected. |
 | Docker and containers | The Docker API listens on the network (port N) | ports | none | No fix. Items count for Expected. |
@@ -95,7 +95,7 @@ Item keys say what makes an item worse: a port is keyed with the program that li
 
 Ticks in an item list are saved when the fix is applied, or at once when every item is ticked (then there is nothing to apply). A fix skipped or cancelled on its "Apply" page saves none.
 
-Entries of earlier versions carry over at the first check-up: an entry without items, for a problem that now lists items, becomes an entry of the items the problem has then; an entry whose key had every number as "#" moves to the name it belongs to, unless two problems of the check-up could be meant (then it stays, and can be removed in Settings).
+Entries of earlier versions carry over at the first check-up, with one exception: an entry without items, for a problem that now lists items, covers none of them, because which ones were marked is not known (something added since would otherwise be Expected unseen). That problem counts again with the note "Marked Expected in an earlier version, which did not list its items: tick the ones that are expected"; marking its items replaces the old entry. An entry whose key had every number as "#" moves to the name it belongs to, unless two problems of the check-up could be meant (then it stays, and can be removed in Settings).
 
 ## A port inside a firewall range: the reject rich rule
 
