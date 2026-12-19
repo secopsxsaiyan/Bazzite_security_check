@@ -131,8 +131,11 @@ Item {
                 // A radio button: Space chooses it, and choosing it again keeps it.
                 checkable: true
                 checked: on
+                // One choice event per change: choosing the segment that is
+                // already the choice sends none.
                 onToggled: {
-                    pill.chosen(modelData)
+                    if (!seg.on)
+                        pill.chosen(modelData)
                     checked = Qt.binding(function () { return seg.on })
                 }
                 focusPolicy: modelData === pill.tabKey ? Qt.StrongFocus : Qt.ClickFocus

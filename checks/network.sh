@@ -78,10 +78,12 @@ _fw_zone_load() {
     _fw_zone_open "$1" > /dev/null
 }
 
-# _fw_perm_verdict ZONE PORT PROTO [ENTRY] — _fw_port_verdict as ZONE's
-# saved (permanent) settings have it, without the port ENTRY when one is
-# given: what the next reload brings back. "unread" when they cannot be
-# read. Run it in $(...): it fills the caches of that subshell only.
+# _fw_perm_verdict ZONE PORT PROTO [ENTRY] [RULES] — _fw_port_verdict as
+# ZONE's saved (permanent) settings have it, without the port ENTRY when one
+# is given, with the rich rules RULES (one per line) added when given (the
+# ones the fix adds there): what the next reload brings back. "unread" when
+# they cannot be read. Run it in $(...): it fills the caches of that
+# subshell only.
 # ENTRY may be several, space-separated (every entry the fix removes in the
 # zone). Only the zone's own settings are the saved ones: the ports of its
 # services come from the service definitions as firewalld runs them now
@@ -100,8 +102,21 @@ _fw_perm_verdict() {
                 print "  " out; next }
             { print }' <<< "$pall")
     fi
+    [[ -n "${5:-}" ]] && pall=$(_fw_with_rules "$pall" "$5")
     _FW_ZONE_ALL["$1"]="$pall"; unset "_FW_ZONE_OPEN[$1]"
     _fw_port_verdict "$1" "$2" "$3"
+}
+
+# _fw_with_rules TEXT RULES — a zone's "--list-all" TEXT with the rich
+# rules RULES (one per line) added to its rich rules (a "rich rules:" line
+# is added when it has none). The rules are passed through the environment:
+# awk -v would read a backslash in them as an escape.
+_fw_with_rules() {
+    FW_ADD_RULES="$2" awk '
+        function add(  n, i, r) { n = split(ENVIRON["FW_ADD_RULES"], r, "\n"); for (i = 1; i <= n; i++) if (r[i] != "") print "\t" r[i]; done = 1 }
+        { print; line = $0; sub(/^[ \t]+/, "", line) }
+        !done && index(line, "rich rules:") == 1 { add() }
+        END { if (!done) { print "  rich rules: "; add() } }' <<< "$1"
 }
 
 declare -gA _FW_SVC_PORTS=()
@@ -635,7 +650,7 @@ _fw_deny_covers() {
         dc_ents=("${dc_r}/${_FA_VAL}")
     elif _fw_elem service; then
         _fw_attr name || return 1
-        [[ "$_FA_VAL" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+        [[ "$_FA_VAL" =~ ^[A-Za-z0-9_.+-]+$ ]] || return 1
         read -ra dc_ents <<< "$(_fw_service_ports "$_FA_VAL")"
     elif _fw_elem protocol; then
         _fw_attr value || return 1
@@ -1062,22 +1077,36 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     # of the new zone, and said. Rules that name no port (a remote address
     # shut out of everything) are copied as they are.
     local -a deny_keep=() deny_skip=()
-    local dhit tk
+    local dhit tk dwho
     for dr in "${deny_add[@]}"; do
         dhit=""
-        # A rule that shuts out named sources only (not a whole address
-        # family) still blocks just those: kept, even over a ticked item -
-        # leaving it out would let them in.
+        # Which sources the rule shuts out, read as _fw_rule_eval reads
+        # them (a /0 network or a 0.0.0.0 netmask is a whole family, an
+        # inverted source "not:..."). One that names its sources only (an
+        # address, a network, an ipset or a MAC address, not inverted)
+        # blocks just those: kept, even over a ticked item - leaving it
+        # out would let them in. One for everyone, a whole family, every
+        # address but some, or one local address (a destination only)
+        # would block the ticked item for (almost) every device. A rule
+        # at a positive priority (checked after the zone's ports and
+        # services) or with a limit (it only slows connections down) never
+        # blocks a ticked item: copied as it is.
         _fw_rule_split "$dr"
-        if _fw_elem source && _fw_attr address && [[ "$_FA_VAL" != 0.0.0.0/0 && "$_FA_VAL" != ::/0 ]]; then dhit=""
-        elif _fw_elem source && ! _fw_attr address; then dhit=""
-        else
-        for tk in "${kept[@]}"; do
-            [[ -n "${tick_ent[$tk]:-}" ]] && _fw_deny_covers "$dr" "${tick_ent[$tk]}" && dhit+="${dhit:+, }${tk}"
-        done
+        _fw_rule_who; dwho="$_FV_WHO"
+        if (( $(_rule_priority "$dr") <= 0 )) && _fw_action_limit && [[ -z "$_FA_VAL" ]]; then
+            case "$dwho" in
+                ""|IPv4|IPv6|not:*|destination)
+                    for tk in "${kept[@]}"; do
+                        [[ -n "${tick_ent[$tk]:-}" ]] && _fw_deny_covers "$dr" "${tick_ent[$tk]}" && dhit+="${dhit:+, }${tk}"
+                    done ;;
+            esac
         fi
         if [[ -n "$dhit" ]]; then
-            deny_skip+=("${dr} (zone '${deny_from[$dr]}'; ticked: ${dhit})")
+            if [[ "$dwho" == destination ]]; then
+                deny_skip+=("${dr} (zone '${deny_from[$dr]}'; ticked: ${dhit}; it applied to one local address only)")
+            else
+                deny_skip+=("${dr} (zone '${deny_from[$dr]}'; ticked: ${dhit})")
+            fi
             continue
         fi
         deny_keep+=("$dr")
@@ -2109,8 +2138,10 @@ _fw_range_denied() {
 # (_fw_deny_whole: no source, or a whole family) and names no port and no
 # service: it shuts them out of every port (or of a whole protocol such as
 # tcp). Copied to the zone fix_firewall_zone builds, it would block what
-# the person ticks too. A deny that names a source (a remote network) is
-# not one: it is copied like any other (_fw_rule_clean).
+# the person ticks too. An inverted source ("source NOT address=...")
+# shuts out every address but those: one too. A deny that names a source
+# (a remote network) is not one: it is copied like any other
+# (_fw_rule_clean).
 _fw_deny_catchall() {
     local pr
     (( $(_rule_priority "$1") <= 0 )) || return 1
@@ -2119,6 +2150,7 @@ _fw_deny_catchall() {
         [[ "$_FV_ACT" == reject || "$_FV_ACT" == drop ]] || return 1
         if _fw_elem port || _fw_elem service; then return 1; fi
         _fw_action_limit && [[ -z "$_FA_VAL" ]] || return 1
+        if [[ "$_FV_WHO" == not:* ]]; then ! _fw_elem destination; return; fi
         _fw_deny_whole "$_FV_WHO"
         return
     done
@@ -2126,13 +2158,23 @@ _fw_deny_catchall() {
 }
 
 _fw_rule_eval() {
-    local bare k kind="" plen a
+    local bare
     _FV_ACT=""; _FV_WHO=""
     _fw_rule_split "$1"
     _fw_split_hits "$2" "$3" || return 1
     bare=" ${_FR_BARE} "
     [[ "$bare" =~ \ (accept|reject|drop)(\ |$) ]] || return 1
     _FV_ACT="${BASH_REMATCH[1]}"
+    _fw_rule_who
+    [[ -z "$_FV_WHO" && "$_FV_ACT" != accept && "$bare" == *" limit "* ]] && return 1
+    return 0
+}
+
+# _fw_rule_who — _FV_WHO (see _fw_rule_eval) of the rule _fw_rule_split
+# last split, whatever port it is about.
+_fw_rule_who() {
+    local k kind="" plen a
+    _FV_WHO=""
     # The source, destination and family are elements outside quoted values
     # (a log prefix may say "source address=..."); the value is the one of
     # that element. firewalld writes an inverted source as
@@ -2156,7 +2198,6 @@ _fw_rule_eval() {
     elif _fw_rule_family; then _FV_WHO="IPv${_FA_VAL#ipv}"
     fi
     _FV_WHO="${_FV_WHO//[^A-Za-z0-9.:\/_-]/}"
-    [[ -z "$_FV_WHO" && "$_FV_ACT" != accept && "$bare" == *" limit "* ]] && return 1
     return 0
 }
 
@@ -2196,10 +2237,13 @@ _fw_port_verdict() {
                 if [[ "$_FV_ACT" == accept ]]; then only+="${only:+ }${_FV_WHO}"; continue; fi
                 # A reject or drop for one whole family (_fw_deny_whole, no
                 # limit) shuts that family out; once both are, it counts as
-                # one from no source. One that names a source does not.
+                # one from no source. One that names a source does not, nor
+                # one for a family an accept for that whole family came
+                # before (that family is let in already).
                 _fw_deny_whole "$_FV_WHO" && _fw_action_limit && [[ -z "$_FA_VAL" ]] || continue
-                dfam+=" ${_FV_WHO}"
-                [[ "$dfam" == *IPv4* && "$dfam" == *IPv6* ]] || continue
+                [[ " $only " == *" ${_FV_WHO} "* ]] && continue
+                dfam+=" ${_FV_WHO} "
+                [[ "$dfam" == *" IPv4 "* && "$dfam" == *" IPv6 "* ]] || continue
             fi
             [[ "$_FV_ACT" == accept ]] && { echo open; return 0; }
             [[ -n "$only" ]] && { printf 'only %s\n' "$only"; return 0; }
@@ -3033,7 +3077,7 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
     # _fcp_pv ZONE PORT PROTO ENTRIES — _fw_perm_verdict, asked once per
     # argument list.
     _fcp_pv() {
-        local k="pv|$1|$2|$3|$4"
+        local k="pv|$1|$2|$3|$4|${5:-}"
         [[ -n "${_FCP_Q[$k]+x}" ]] || _FCP_Q["$k"]=$(_fw_perm_verdict "$@")
         printf '%s' "${_FCP_Q[$k]}"
     }
@@ -3048,7 +3092,7 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
     # already; a port pair left without any removal into pman.
     _fcp_one() {
         local -a lim=() adds=()
-        local lr u_rt="" u_pm=""
+        local lr rv u_rt="" u_pm=""
         qz=$(_q "$z"); qe=$(_q "$e"); zs=$(_zone_shown "$z")
         # A port pair whose entry nothing below removes: out of rmset next
         # round (set back where the entry is removed).
@@ -3101,13 +3145,6 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
                 lmanual+=("${e} (zone ${zs}: ${_RJ_WHY:-the firewall rules changed since the check})")
                 return 0
             fi
-            # The saved settings get the rule too: when they cannot be read,
-            # what they hold (and what the next reload brings back) is not
-            # known, so the port is left to manual steps, as for an entry.
-            if [[ "$(_fcp_pv "$z" "$lp" "${e#*/}" "$(_fcp_rm "$z")")" == unread ]]; then
-                lmanual+=("${e} (zone ${zs}: the saved settings could not be read)")
-                return 0
-            fi
             # Sources the person's own accept rules let in keep access: those
             # rules are added again before the reject (a negative priority
             # runs first), and the reject gets a negative priority too, so it
@@ -3117,6 +3154,28 @@ $(_expected_pick_text "is blocked in the firewall")" "${items[@]}" || return 1
                 [[ -n "$lr" ]] && adds+=("${lr#*$'\t'}")
             done
             if [[ ${#adds[@]} -gt 0 ]]; then adds+=("$(_reject_rule "$e" -1)"); else adds=("$(_reject_rule "$e")"); fi
+            # The saved settings get the rules too. When they cannot be
+            # read, what they hold (and what the next reload brings back) is
+            # not known; when, with the rules added, they still let the port
+            # in other than the zone now will (an accept from everyone at a
+            # lower priority only there, say), the next reload opens it
+            # again. Either way the port is left to manual steps, as for an
+            # entry.
+            pv=$(_fcp_pv "$z" "$lp" "${e#*/}" "$(_fcp_rm "$z")" "$(printf '%s\n' "${adds[@]}")")
+            if [[ "$pv" == unread ]]; then
+                lmanual+=("${e} (zone ${zs}: the saved settings could not be read)")
+                return 0
+            fi
+            if [[ "$pv" != closed ]]; then
+                rv=$(_FW_ZONE_ALL["$z"]=$(_fw_with_rules "${_FW_ZONE_ALL[$z]:-}" "$(printf '%s\n' "${adds[@]}")"); _fw_port_verdict "$z" "$lp" "${e#*/}")
+                if [[ "$pv" != "$rv" && "$pv" == open ]]; then
+                    lmanual+=("${e} (zone ${zs}: open again at the next reload: the saved settings open it another way)")
+                    return 0
+                elif [[ "$pv" != "$rv" ]]; then
+                    lmanual+=("${e} (zone ${zs}: open again at the next reload: the saved settings let it in from some addresses)")
+                    return 0
+                fi
+            fi
             for rule in "${adds[@]}"; do
                 qr=$(_q "$rule")
                 _fcp_q "rq|$z|$rule" firewall-cmd --zone="$z" --query-rich-rule="$rule" \

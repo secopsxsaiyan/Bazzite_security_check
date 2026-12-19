@@ -64,14 +64,18 @@ All notable changes to this project are listed here. The format follows
   the rest; rules from several zones are listed with the zone each came
   from). A zone with such a rule that cannot be copied safely (a log prefix
   with a space, for example, or a rule that shuts every address out of
-  every port - no source, or a whole family - which would block what you
-  tick too) is left as it is, with manual steps, and named in the problem
-  and in the fix. A rule that shuts out a remote network is copied like any
-  other. A rule for a port, service or protocol that covers something you
-  tick, for everyone or a whole address family (a port-22 reject with SSH
-  ticked), is not copied, since it would block what you chose to keep
-  reachable; a warning names it. One that names its sources is copied: it
-  still shuts out only those. When every
+  every port - no source, a whole family, or every address but some
+  (`source NOT address=...`) - which would block what you tick too) is
+  left as it is, with manual steps, and named in the problem and in the
+  fix. A rule that shuts out a remote network is copied like any other. A
+  rule for a port, service or protocol that covers something you tick, for
+  everyone, a whole address family (also as `0.0.0.0/0.0.0.0`), every
+  address but some, or one local address only (a destination, no source)
+  - a port-22 reject with SSH ticked - is not copied, since it would block
+  what you chose to keep reachable; a warning names it. One that names its
+  sources (an address, a network, an ipset or a MAC address) is copied: it
+  still shuts out only those. So is one at a positive priority (firewalld
+  checks it after what the zone lets in) or with a limit. When every
   zone is left that way, the fix changes nothing and says why.
 - What a fix leaves to do by hand is kept with its problem in the report
   also when the fix failed or was skipped.
@@ -348,7 +352,9 @@ All notable changes to this project are listed here. The format follows
 - The port fix removed a port that is open now even when the firewall's
   saved settings could not be read; the next reload might open it again.
   Now it leaves that port as it is, with manual steps, and says why. The
-  same goes for a port it would block with a reject rule.
+  same goes for a port it would block with a reject rule, and for one whose
+  saved settings, with that rule added, would still let it in (an accept
+  rule at a lower priority that only they hold, say).
 - The port fix could report a port as blocked while an entry it left to
   manual steps still opened it; entries left are now checked against the
   others again. It also leaves a port to manual steps when the saved
