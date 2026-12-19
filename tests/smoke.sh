@@ -4418,15 +4418,17 @@ DOCKER
             && echo "few-sources-ipset-options-and-wrapped-entries"
         # An ipset is read once per run: asked again, no firewall-cmd call.
         (
-            eval "$(declare -f firewall-cmd | sed '1s/^firewall-cmd /ipc_fw_base /')"
-            IPC_N=0
-            firewall-cmd() { IPC_N=$((IPC_N + 1)); ipc_fw_base "$@"; }
+            if declare -f firewall-cmd > /dev/null; then eval "$(declare -f firewall-cmd | sed '1s/^firewall-cmd /ipc_fw_base /')"
+            else ipc_fw_base() { command firewall-cmd "$@"; }; fi
+            # firewall-cmd runs in $( ), so it counts in a file.
+            : > "$W/ipc.n"; ipc() { wc -l < "$W/ipc.n"; }
+            firewall-cmd() { echo x >> "$W/ipc.n"; ipc_fw_base "$@"; }
             _FW_IPSET_FEW=()
-            _fw_ipset_few nas; r1=$?; n1=$IPC_N
-            _fw_ipset_few nas; r2=$?; n2=$IPC_N
-            _fw_ipset_few lan; r3=$?; n3=$IPC_N
+            _fw_ipset_few nas; r1=$?; n1=$(ipc)
+            _fw_ipset_few nas; r2=$?; n2=$(ipc)
+            _fw_ipset_few lan; r3=$?; n3=$(ipc)
             _fw_ipset_few lan; r4=$?
-            [[ $r1 -eq 0 && $r2 -eq 0 && $r3 -ne 0 && $r4 -ne 0 && $n1 -eq 2 && $n2 -eq 2 && $n3 -eq 4 && $IPC_N -eq 4 ]] \
+            [[ $r1 -eq 0 && $r2 -eq 0 && $r3 -ne 0 && $r4 -ne 0 && $n1 -eq 2 && $n2 -eq 2 && $n3 -eq 4 && $(ipc) -eq 4 ]] \
                 && echo "ipset-read-once-per-run"
         )
         # A wide zone bound to a few addresses that is also a connection's
