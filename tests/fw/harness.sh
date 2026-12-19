@@ -26,8 +26,10 @@
 #   listeners  tests/fw/srv.py, TCP+UDP, v4+v6, on 22 80 546 2222 3773
 #              5000 40000 (8080 and 9090 deliberately not)
 #
-# The bsc-block fix (plan phase 4, cases B*): PLAN writes the fix and undo
-# scripts with tests/fw/fixgen.sh from the live state; APPLY and UNDO run
+# The bsc-block fix (plan phase 4, cases B*) and the zone fixes (plan
+# phase 6: "PLAN NAME narrow ZONE KEEP", "PLAN NAME stale ZONE ENTRY"):
+# PLAN writes the fix and undo scripts with tests/fw/fixgen.sh from the
+# live state; APPLY and UNDO run
 # them as the tool does, with firewall-cmd wrapped so its calls (and so its
 # reloads) are counted; ASSERT runs a check that must succeed. Each goes to
 # WORK/actions.tsv (index, exit status, reloads, the case line), judged by
@@ -311,12 +313,19 @@ do_held() {  # do_held LINE
     stop_hold
 }
 
-do_plan() {  # do_plan NAME PORTS
-    local name=$1 ports=$2
+do_plan() {  # do_plan NAME PORTS | NAME narrow ZONE KEEP | NAME stale ZONE ENTRY
+    local name=$1 ports=$2 kind z x
+    local -a opts=()
     [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { case_error "PLAN: bad name $name"; return; }
     mkdir -p "$CW/fixtmp" "$CW/fix"
     printf '+ PLAN %s %s\n' "$name" "$ports" >> "$CW/setup.log"
-    timeout 120 bash "$HERE/fixgen.sh" block --listeners "$CASE_SPEC" --lan vh --closed "$ports" \
+    read -r kind z x <<< "$ports"
+    case $kind in
+        narrow) opts=(narrow --zone "$z" --keep "${x:-}") ;;
+        stale) opts=(stale --zone "$z" --entry "${x:-}") ;;
+        *) opts=(block --closed "$ports") ;;
+    esac
+    timeout 120 bash "$HERE/fixgen.sh" "${opts[@]}" --listeners "$CASE_SPEC" --lan vh \
         --tmp "$CW/fixtmp" --script "$CW/fix/fix-$name.sh" --undo "$CW/fix/undo-$name.sh" \
         >> "$CW/setup.log" 2>&1 \
         || case_error "PLAN $name $ports failed: $(tail -n 2 "$CW/setup.log" | tr '\n' ' ')"

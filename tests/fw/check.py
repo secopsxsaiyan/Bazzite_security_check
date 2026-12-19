@@ -36,6 +36,10 @@ Case-file keywords (one per line; "#" starts a comment line):
                                       must be in one of the report's labels
   PLAN <name> <P/PROTO,...>  write the bsc-block fix and undo scripts for
                        these ports (tests/fw/fixgen.sh, from the live state)
+  PLAN <name> narrow <zone> <entries>   the same for narrowing the zone,
+                       keeping these entries (service:ssh,port:5000/tcp)
+  PLAN <name> stale <zone> <P/PROTO>    the same for removing an unused
+                       port entry
   APPLY <name> -> <status> <reloads> [<text>]   run the fix as the tool does:
                        its exit status, how many firewall-cmd --reload it
                        ran, and text its output must contain

@@ -22,6 +22,7 @@ and a cap on its output. With --ruleset-file it reads only the files named
     fwreach.py report --listeners SPEC --lan IFACES [--format tsv|json]
                       [--ruleset-file F] [--host-file F] [--sysctl-file F]
                       [--fwstate-file F] [--mask T:C:H,...]
+                      [--zone ZONE --drop ENTRIES]
 
   SPEC    ID:proto:addr:port,... (ID digits, proto tcp|udp, addr a literal
           address with an optional %scope, "*", "0.0.0.0" or "::")
@@ -30,6 +31,10 @@ and a cap on its output. With --ruleset-file it reads only the files named
   --mask  evaluate as if these rules were absent: TABLE:CHAIN:HANDLE, where
           TABLE is "family/name" or just "name"
   --fwstate-file  firewalld's state as tests/fw/dumpstate.py writes it
+  --drop  evaluate as if ZONE had not these entries (their rules left out):
+          ENTRIES is "port:P[-Q]/PROTO,protocol:NAME,service:NAME,..."; when
+          they cannot be mapped to their rules, the JSON's "drop" says why
+          (and the TSV an N line), and nothing is left out
 
 The bsc-block fix (plan section 2; checks/network.sh writes the script):
 
@@ -38,6 +43,23 @@ The bsc-block fix (plan section 2; checks/network.sh writes the script):
                       --before FILE [--known-dnat P/PROTO<FROMPORT,...]
                       [--policy bsc-block]
     fwreach.py bindings save|restore FILE
+
+Narrowing a zone in place, and removing unused port entries (plan 2.7, 2.8):
+
+    fwreach.py gate narrow --zone ZONE [--remove ENTRIES] [--add ENTRIES]
+    fwreach.py verify --listeners SPEC --lan IFACES --before FILE --zone ZONE
+                      [--removed ENTRIES] [--added ENTRIES] [--closed P/PROTO,...]
+
+  gate narrow   as gate (firewalld 2.0+ on nftables), and ZONE is in the
+            running firewall and the saved settings, not target ACCEPT, has
+            every entry to remove and none to add (nor a port entry sharing
+            ports with one that stays), in both; the entries to remove can
+            be mapped to their rules
+  verify --zone   FILE is "report --zone ZONE --drop REMOVED" from before
+            the change: every listener is as it says, except those on a
+            port an added entry opens (only not unknown); --closed ports
+            have no way in; the entries are out of (added ones in) ZONE in
+            both; exit 6 when not
 
   gate      may the fix go ahead? firewalld 2.0 or later is running on
             nftables with its table loaded; for create, no saved bsc-block
@@ -62,7 +84,8 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
   S  engine     nft|unavailable  <reason>
   S  firewalld  running|stopped|unread  <version>  <backend>  <default-zone>
   Z  <zone>  <flags>  <target>  <ifaces>  <sources>  <single:0|1>
-     <wide-entries>  <wide-rich>  <services>  <ports>
+     <wide-entries>  <wide-rich>  <services>  <ports>  <protocols>
+  E  <zone>  <port entry>  stale|manual  <why>
   D  <what differs between runtime and saved settings>
   L  <id>  open|limited|closed|unknown  <ratelimited:0|1>
   W  <id>  zone|policy|table|dnat|target|unknown  <name>  <iface>
@@ -78,6 +101,10 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
        zone on the low, middle or high port (or cannot tell). wide-rich:
        the same for accept rich rules from everyone or a network ("all":
        every port). Lists are space-separated.
+  E    a narrow tcp/udp port entry of the default or an active zone that
+       nothing listens on: "stale" when the zone lets the entry's low port
+       in now and nothing does once its rule is left out (removing it
+       closes the port); "manual" when it cannot be mapped to its rule.
   D    one item each, such as "zone public: ports". Interfaces and sources
        bound at run time are not counted.
   W    each way in for the L before it: what let it in (from the chain and
@@ -1980,7 +2007,7 @@ def zone_records(st, ev, ex, lan, notes):
         act = st.active.get(z) or {}
         rec = {"zone": z, "flags": flags, "target": "", "ifaces": act.get("interfaces", []),
                "sources": act.get("sources", []), "single": False, "wide": [], "wide_rich": [],
-               "services": [], "ports": [], "confirmed": False}
+               "services": [], "ports": [], "protocols": [], "confirmed": False}
         out.append(rec)
         if not isinstance(s, dict):
             continue
@@ -1989,7 +2016,8 @@ def zone_records(st, ev, ex, lan, notes):
                    ifaces=strs(s.get("interfaces")) or rec["ifaces"], sources=srcs,
                    single=sources_single(st, srcs),
                    services=sorted(strs(s.get("services"))),
-                   ports=[port_text(p) for p in pairs(s.get("ports"))])
+                   ports=[port_text(p) for p in pairs(s.get("ports"))],
+                   protocols=sorted(strs(s.get("protocols"))))
         opened = zone_open(st, s)
         wide = [] if opened == "ALL" else wide_ranges(opened)
         wrich = rich_wide(st, s)
@@ -2002,6 +2030,376 @@ def zone_records(st, ev, ex, lan, notes):
             except (Budget, RecursionError):
                 notes.append("zone %s: the wide ranges were not confirmed (time or size bound)" % zname(z))
         rec["wide"], rec["wide_rich"] = wide, wrich
+    return out
+
+
+# --- zone entries: narrowing a zone, unused port entries (plan 2.7, 2.8) ----
+#
+# An entry is "port:P/PROTO" or "port:P-Q/PROTO" (one of the zone's own port
+# entries), "protocol:NAME" or "service:NAME". firewalld (2.x, nftables)
+# turns each into plain accept rules in the zone's chain filter_IN_<zone>_allow:
+# "tcp dport 22 accept", "ip6 daddr fe80::/64 udp dport 546 accept" (a
+# service with a destination), "meta l4proto udp accept". To see what the
+# zone lets in without some entries, those rules are left out of the
+# evaluation ("report --zone Z --drop ENTRIES"). An entry is mapped only
+# when the plain accept rules of its kind in that chain are exactly as many
+# as the zone's settings make; otherwise it is not mapped, and the caller
+# leaves it to manual steps.
+
+PORT_ENTRY_RE = re.compile(r"^([0-9]{1,5})(?:-([0-9]{1,5}))?/(tcp|udp|sctp|dccp)\Z")
+PROTO_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
+SVC_NAME_RE = re.compile(r"^[A-Za-z0-9_.+][A-Za-z0-9_.+-]{0,63}\Z")
+MAX_ENTRIES = 256
+
+
+def port_range(text):
+    """(lo, hi) of "22" or "1025-65535", or None."""
+    lo, sep, hi = (text or "").partition("-")
+    if not lo.isdigit() or (sep and not hi.isdigit()) or len(lo) > 5 or len(hi) > 5:
+        return None
+    lo, hi = int(lo), int(hi) if sep else int(lo)
+    return (lo, hi) if 0 < lo <= hi < 65536 else None
+
+
+def parse_entries(text):
+    """[(kind, value)] from "port:P[-Q]/PROTO,protocol:NAME,service:NAME"."""
+    out = []
+    for x in [x for x in (text or "").split(",") if x]:
+        kind, sep, val = x.partition(":")
+        ok = False
+        if sep and kind == "port":
+            m = PORT_ENTRY_RE.match(val)
+            if m and port_range(val.rpartition("/")[0]) is not None:
+                rng = port_range(val.rpartition("/")[0])
+                val = ("%d" % rng[0] if rng[0] == rng[1] else "%d-%d" % rng) + "/" + m.group(3)
+                ok = True
+        elif sep and kind == "protocol":
+            ok = bool(PROTO_NAME_RE.match(val))
+        elif sep and kind == "service":
+            ok = bool(SVC_NAME_RE.match(val))
+        if not ok:
+            raise ValueError("bad entry %r" % x[:60])
+        if (kind, val) not in out:
+            out.append((kind, val))
+    if len(out) > MAX_ENTRIES:
+        raise ValueError("more than %d entries" % MAX_ENTRIES)
+    return out
+
+
+def entry_text(e):
+    return "%s:%s" % e
+
+
+def _net_key(v):
+    """Canonical network text ("224.0.0.251/32") of an address, a prefix
+    (an nft {"prefix": ...} or "a/n"), or None."""
+    if isinstance(v, dict) and isinstance(v.get("prefix"), dict):
+        v = "%s/%s" % (v["prefix"].get("addr"), v["prefix"].get("len"))
+    if not isinstance(v, str):
+        return None
+    try:
+        return str(ipaddress.ip_network(v, strict=False))
+    except ValueError:
+        return None
+
+
+def _port_key(text):
+    r = port_range(text)
+    if r is None:
+        return None
+    return "%d" % r[0] if r[0] == r[1] else "%d-%d" % r
+
+
+def rule_key(rule):
+    """The element a plain accept rule of a zone's _allow chain stands for:
+    ("proto", NAME), or ("port", PROTO, "lo[-hi]", destination or None);
+    None for any other rule."""
+    ex = rule.expr if rule is not None else []
+    if len(ex) not in (2, 3) or list(ex[-1]) != ["accept"]:
+        return None
+    ms = []
+    for e in ex[:-1]:
+        m = e.get("match")
+        if not isinstance(m, dict) or m.get("op", "==") != "==" or not isinstance(m.get("left"), dict) \
+                or len(m["left"]) != 1:
+            return None
+        ms.append(m)
+    daddr = None
+    if len(ms) == 2:
+        pl = ms[0]["left"].get("payload")
+        if not isinstance(pl, dict) or pl.get("field") != "daddr" or pl.get("protocol") not in ("ip", "ip6"):
+            return None
+        daddr = _net_key(ms[0].get("right"))
+        if daddr is None:
+            return None
+        ms = ms[1:]
+    left, right = ms[0]["left"], ms[0].get("right")
+    pl, meta = left.get("payload"), left.get("meta")
+    if isinstance(pl, dict) and pl.get("field") == "dport" and pl.get("protocol") in WIDE_PROTOS:
+        v = port_value(right)
+        return ("port", pl["protocol"], v, daddr) if v is not None else None
+    if isinstance(meta, dict) and meta.get("key") == "l4proto" and daddr is None and not isinstance(right, dict):
+        n = norm_name(right, "l4proto")
+        return ("proto", n) if n else None
+    return None
+
+
+def service_keys(st, name, depth=0):
+    """The rule keys a service makes in a zone (its includes too), or None
+    when it has something this does not map (source ports, an odd
+    destination, includes too deep, settings that cannot be read)."""
+    s = st.services.get(name)
+    if not isinstance(s, dict) or depth > 8:
+        return None
+    if pairs(s.get("source_ports")):
+        return None
+    dest = s.get("destination") if isinstance(s.get("destination"), dict) else {}
+    dests = []
+    for fam in sorted(dest):
+        k = _net_key(dest[fam]) if fam in ("ipv4", "ipv6") else None
+        if k is None:
+            return None
+        dests.append(k)
+    out = []
+    for port, proto in pairs(s.get("ports")):
+        pk = _port_key(port)
+        if pk is None or proto not in WIDE_PROTOS:
+            return None
+        out += [("port", proto, pk, d) for d in (dests or [None])]
+    for p in strs(s.get("protocols")):
+        if dests:
+            return None
+        out.append(("proto", p))
+    for inc in strs(s.get("includes")):
+        got = service_keys(st, inc, depth + 1)
+        if got is None:
+            return None
+        out += got
+    return out
+
+
+def zone_keys(st, s):
+    """({rule key: how many rules the zone's settings make}, set of keys a
+    rich rule may also make in a way this does not count)."""
+    cnt, unsure = {}, set()
+
+    def add(keys):
+        for k in keys:
+            cnt[k] = cnt.get(k, 0) + 1
+
+    for port, proto in pairs(s.get("ports")):
+        add([("port", proto, _port_key(port), None)])
+    for p in strs(s.get("protocols")):
+        add([("proto", p)])
+    for n in strs(s.get("services")):
+        keys = service_keys(st, n)
+        if keys is None:
+            unsure.add(("service", n))
+        else:
+            add(keys)
+    for text in rich_rules(s):
+        r = rich_parse(text)
+        if r is None:
+            unsure.add("rich")
+            continue
+        act, lim = rich_action(r)
+        if act != "accept" or rich_get(r, ("source",))[0] is not None or r[0][1].get("family"):
+            continue        # another shape: a source or family match, or no accept
+        el, a = rich_get(r, RICH_ELEMENTS)
+        keys = []
+        if el == "port" and _port_key(a.get("port")) is not None:
+            keys = [("port", a.get("protocol"), _port_key(a.get("port")), None)]
+        elif el == "protocol":
+            keys = [("proto", a.get("value"))]
+        elif el == "service":
+            keys = service_keys(st, a.get("name")) or []
+        if lim is not None:
+            continue        # its rule has a limit: another shape
+        if rich_get(r, ("destination",))[0] is not None:
+            unsure.update(("port",) + k[1:3] if k[0] == "port" else k for k in keys)
+            continue
+        add(keys)
+    return cnt, unsure
+
+
+def has_entry(s, kind, val):
+    if kind == "port":
+        port, _s, proto = val.rpartition("/")
+        return any(proto == p and _port_key(x) == port for x, p in pairs(s.get("ports")))
+    if kind == "protocol":
+        return val in strs(s.get("protocols"))
+    return val in strs(s.get("services"))
+
+
+def port_overlaps(val, s, skip=()):
+    """The zone's own port entry (other than those in skip) that shares a
+    port with the entry val ("P[-Q]/PROTO"), or None."""
+    rng, _s, proto = val.rpartition("/")
+    a = port_range(rng)
+    for x, p in pairs(s.get("ports")):
+        b = port_range(x)
+        if p == proto and b and a and ("port", "%s/%s" % (_port_key(x), p)) not in skip \
+                and b[0] <= a[1] and a[0] <= b[1]:
+            return "%s/%s" % (x, p)
+    return None
+
+
+def allow_chain(rs, zone):
+    return rs.chains.get(("inet", "firewalld", "filter_IN_%s_allow" % zone))
+
+
+def entry_refs(rs, st, zone, entries):
+    """(refs of the rules the entries make in the zone's _allow chain, None)
+    or (None, why they cannot be mapped). The entries must be in the zone's
+    running settings."""
+    s = st.zone(zone) if ZNAME_RE.match(zone or "") else None
+    if not isinstance(s, dict):
+        return None, "zone %s could not be read" % zname(zone)
+    need = {}
+    for kind, val in entries:
+        if not has_entry(s, kind, val):
+            return None, "%s is not in zone %s" % (clean(entry_text((kind, val))), zname(zone))
+        if kind == "port":
+            port, _s, proto = val.rpartition("/")
+            keys = [("port", proto, port, None)]
+        elif kind == "protocol":
+            keys = [("proto", val)]
+        else:
+            keys = service_keys(st, val)
+            if keys is None:
+                return None, "the rules of service %s in zone %s cannot be told apart" % (clean(val), zname(zone))
+        for k in keys:
+            need[k] = need.get(k, 0) + 1
+    chain = allow_chain(rs, zone)
+    if chain is None:
+        # No rules for the zone in the running firewall (it filters
+        # nothing now): leaving out its entries changes nothing.
+        return [], None
+    have = {}
+    for r in chain.rules:
+        k = rule_key(r)
+        if k is not None:
+            have.setdefault(k, []).append(r.ref())
+    want, unsure = zone_keys(st, s)
+    if "rich" in unsure:
+        return None, "a rich rule of zone %s cannot be read" % zname(zone)
+    refs = []
+    for k, n in sorted(need.items(), key=lambda x: json.dumps(x[0])):
+        if (k[0] == "port" and ("port",) + k[1:3] in unsure) or (k[0] == "proto" and k in unsure) \
+                or any(u[0] == "service" for u in unsure):
+            return None, "zone %s has rules for %s that cannot be told apart" % (zname(zone), _key_text(k))
+        got = have.get(k, [])
+        if len(got) != want.get(k, 0) or n > len(got):
+            return None, "the rules for %s in zone %s are not as its settings say" % (_key_text(k), zname(zone))
+        refs += got[:n]
+    return refs, None
+
+
+def _key_text(k):
+    if k[0] == "proto":
+        return "protocol %s" % clean(k[1])
+    return "%s/%s%s" % (clean(k[2]), clean(k[1]), (" to %s" % k[3]) if k[3] else "")
+
+
+def without_rules(rs, refs):
+    """A copy of the ruleset without the rules refs (sets are shared)."""
+    refs = set(refs)
+    out = Ruleset()
+    out.sets, out.nrules, out.nelems = rs.sets, rs.nrules - len(refs), rs.nelems
+    out.unsure, out.notes = list(rs.unsure), list(rs.notes)
+    for k, c in rs.chains.items():
+        n = Chain(c.family, c.table, c.name)
+        n.base, n.type, n.hook, n.prio, n.policy, n.order = c.base, c.type, c.hook, c.prio, c.policy, c.order
+        n.rules = [r for r in c.rules if r.ref() not in refs]
+        out.chains[k] = n
+    return out
+
+
+def is_loopback_listener(L):
+    if L.bind is None:
+        return False
+    return (4 in L.fams and is_loop4(L.bind)) or (6 in L.fams and L.bind == 1)
+
+
+def stale_records(st, rs, host, ex, listeners, lan, clock, deadline, notes):
+    """[dict] for the narrow tcp/udp port entries of the default and active
+    zones that nothing listens on (on an address other than loopback):
+    "stale" when the evaluator finds a way in through the zone on the
+    entry's low port now and none once the entry's rule is left out;
+    "manual" when the entry cannot be mapped to its rule. Entries that
+    close nothing, or where it cannot tell, are left out (plan 2.8)."""
+    out = []
+    if rs is None or rs.unsure or st.state != "running":
+        return out
+    names = set(st.active)
+    if st.default_zone:
+        names.add(st.default_zone)
+    for z in sorted(names):
+        s = st.zone(z)
+        if not isinstance(s, dict) or s.get("target") == "ACCEPT":
+            continue
+        ifs = zone_eval_ifaces(st, z, lan)
+        for port, proto in pairs(s.get("ports")):
+            rng = port_range(port)
+            if proto not in ("tcp", "udp") or rng is None or rng[1] - rng[0] + 1 >= 1000:
+                continue
+            if any(L.proto == proto and rng[0] <= L.port <= rng[1] and not is_loopback_listener(L)
+                   for L in listeners):
+                continue
+            entry = "%s/%s" % (_port_key(port), proto)
+            if opened_elsewhere(st, s, entry, rng[0]):
+                continue        # removing it would change nothing
+            refs, why = entry_refs(rs, st, z, [("port", entry)])
+            if refs is None:
+                out.append({"zone": z, "entry": entry, "state": "manual", "why": why})
+                continue
+            L = synth_listener(proto, rng[0])
+            try:
+                now = evaluate_listener(Evaluator(rs, host, clock=clock, deadline=deadline), L, ifs)
+                if now["unknowns"] or not any(ex.decider_owner(b)[:2] == ("zone", z) for b in now["ways"]):
+                    continue
+                # Closed once removed: from every LAN interface too, not
+                # only those of this zone (another zone may open it).
+                after = evaluate_listener(Evaluator(without_rules(rs, refs), host, clock=clock,
+                                                    deadline=deadline), L, ifs + [i for i in lan if i not in ifs])
+            except (Budget, RecursionError):
+                notes.append("zone %s: unused port entries were not all checked (time or size bound)" % zname(z))
+                return out
+            if after["verdict"] == "closed" and not after["unknowns"]:
+                out.append({"zone": z, "entry": entry, "state": "stale", "why": ""})
+    return out
+
+
+def opened_elsewhere(st, s, entry, port):
+    """True when the zone's settings open port (of the entry's protocol)
+    some other way too: another own port entry, a service, or the whole
+    protocol (an accept rich rule is left to the evaluator)."""
+    proto = entry.rpartition("/")[2]
+    others = [("port", "%s/%s" % (_port_key(x), p)) for x, p in pairs(s.get("ports"))
+              if "%s/%s" % (_port_key(x), p) != entry]
+    others += [("service", n) for n in strs(s.get("services"))]
+    others += [("protocol", p) for p in strs(s.get("protocols"))]
+    return any(p == proto and lo <= port <= hi for p, lo, hi in opened_ranges(st, others))
+
+
+def opened_ranges(st, entries):
+    """[(proto, lo, hi)] the entries open (services through their ports and
+    includes, as firewalld runs them now)."""
+    out = []
+    for kind, val in entries:
+        if kind == "port":
+            rng, _s, proto = val.rpartition("/")
+            r = port_range(rng)
+            if r:
+                out.append((proto, r[0], r[1]))
+        elif kind == "protocol":
+            out.append((val, 1, 65535))
+        else:
+            for k in service_keys(st, val) or []:
+                if k[0] == "proto":
+                    out.append((k[1], 1, 65535))
+                elif port_range(k[2]):
+                    out.append((k[1],) + port_range(k[2]))
     return out
 
 
@@ -2568,8 +2966,27 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
         notes.append("ignored %d LAN interface name(s) with odd characters" % len(bad_if))
     listeners = parse_listeners(args.get("listeners") or "")       # ValueError: usage
     mask = parse_mask(args.get("mask") or "")                       # ValueError: usage
+    drop_zone, drop = args.get("zone"), parse_entries(args.get("drop") or "")   # ValueError: usage
+    if drop and not ZNAME_RE.match(drop_zone or ""):
+        raise ValueError("--drop needs --zone with a plain zone name")
     rs, host, st, reason = load_inputs(args, lan, mask, collector or Collector(clock=clock))
     engine = "nft" if rs is not None else "unavailable"
+    dropped = None
+    if drop:
+        # What the zone lets in without these entries (plan 2.7, 2.8): the
+        # whole report is of the ruleset without their rules.
+        dropped = {"zone": drop_zone, "entries": [entry_text(e) for e in drop], "ok": False, "why": ""}
+        if rs is None:
+            dropped["why"] = "the ruleset could not be read"
+        elif st.state != "running":
+            dropped["why"] = "firewalld could not be read"
+        else:
+            refs, why = entry_refs(rs, st, drop_zone, drop)
+            if refs is None:
+                dropped["why"] = why
+            else:
+                rs = without_rules(rs, refs)
+                dropped["ok"] = True
     if rich is None:
         rich = load_rich()
     ex = Explainer(rs, st, rich or None)
@@ -2586,13 +3003,18 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
     elif st.backend and st.backend != "nftables":
         notes.append("firewalld uses the %s backend; set FirewallBackend=nftables for exact results"
                      % clean(st.backend))
-    zones, dr = [], []
+    zones, dr, stale = [], [], []
     if st.state == "running":
         try:
             ev = Evaluator(rs, host, clock=clock, deadline=deadline) if rs is not None else None
             zones = zone_records(st, ev, ex, lan, notes)
         except Exception as e:  # never raise out of report
             notes.append("zones: internal error: %s" % type(e).__name__)
+        if not drop:
+            try:
+                stale = stale_records(st, rs, host, ex, listeners, lan, clock, deadline, notes)
+            except Exception as e:  # never raise out of report
+                notes.append("unused port entries: internal error: %s" % type(e).__name__)
         dr = drift(st)
     out = []
     for L, r in results:
@@ -2605,7 +3027,7 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
             ways, keep, denied = [], [], []
         out.append((L, r, ways, keep, denied))
     return {"engine": engine, "reason": reason, "fw": st, "zones": zones, "drift": dr,
-            "listeners": out, "notes": notes, "ex": ex}
+            "listeners": out, "notes": notes, "ex": ex, "stale": stale, "drop": dropped}
 
 
 def report_json(doc):
@@ -2614,6 +3036,7 @@ def report_json(doc):
             "firewalld": {"state": st.state, "reason": st.reason, "version": st.version,
                           "backend": st.backend, "default_zone": st.default_zone},
             "zones": doc["zones"], "drift": [drift_text(d) for d in doc["drift"]],
+            "stale": doc.get("stale") or [], "drop": doc.get("drop"),
             "listeners": [{"id": L.id, "proto": L.proto, "addr": L.addr, "port": L.port,
                            "verdict": r["verdict"], "ratelimited": r["ratelimited"],
                            "reason": r["reason"], "ways": [way_json(b) for b in r["ways"][:256]],
@@ -2635,7 +3058,11 @@ def report_tsv(doc):
                                 clean(" ".join(z["ifaces"])), clean(" ".join(z["sources"])),
                                 "1" if z["single"] else "0", clean(" ".join(z["wide"])),
                                 clean(" ".join(z["wide_rich"])), clean(" ".join(z["services"])),
-                                clean(" ".join(z["ports"]))]))
+                                clean(" ".join(z["ports"])), clean(" ".join(z.get("protocols") or []))]))
+    for e in doc.get("stale") or []:
+        lines.append("\t".join(["E", zname(e["zone"]), clean(e["entry"]), e["state"], clean(e["why"])]))
+    if doc.get("drop") and not doc["drop"]["ok"]:
+        lines.append("\t".join(["N", clean("--drop: %s" % doc["drop"]["why"])]))
     for d in doc["drift"]:
         lines.append("\t".join(["D", clean(drift_text(d))]))
     for L, r, ways, keep, _denied in doc["listeners"]:
@@ -2687,7 +3114,7 @@ BSC_RULE_RE = re.compile(
 BSC_EMPTY = ("services", "ports", "protocols", "source_ports", "icmp_blocks", "forward_ports",
              "masquerade", "disable", "icmp_block_inversion")
 BSC_WORDS = ("version", "short", "description")
-GATE_MODES = ("create", "use")
+GATE_MODES = ("create", "use", "narrow")
 
 
 def bsc_rule(r):
@@ -2759,22 +3186,70 @@ def has_fw_table(doc):
     return False
 
 
+def gate_common(st, ruleset_doc):
+    """Why no fix may change the firewall now (plan 2.1, gate 1), or None."""
+    if st.state == "stopped":
+        return "firewalld is not running"
+    if st.state != "running":
+        return "firewalld could not be read (%s)" % clean(st.reason or st.state)
+    v = fw_version(st.version)
+    if v is None:
+        return "the firewalld version could not be read"
+    if v < (2, 0):
+        return "firewalld %s is older than 2.0" % clean(st.version)
+    if st.backend != "nftables":
+        return "firewalld uses the %s backend, not nftables" % clean(st.backend or "unknown")
+    if not has_fw_table(ruleset_doc):
+        return "table inet firewalld is not in the ruleset"
+    return None
+
+
+def gate_narrow(st, ruleset_doc, zone, remove, add):
+    """(ok, why, notes) for gate narrow (plan 2.7): the zone is there, the
+    same way, in the running firewall and the saved settings; it does not
+    accept everything; every entry to remove is in both, and every one to
+    add in neither (nor a port entry that shares a port with one that
+    stays: firewalld would merge them, and the undo could not split them
+    again); and the entries to remove can be mapped to their rules."""
+    why = gate_common(st, ruleset_doc)
+    if why:
+        return False, why, []
+    if not ZNAME_RE.match(zone or ""):
+        return False, "the zone name has other characters than letters, digits, _ and -", []
+    if not remove and not add:
+        return False, "nothing to change", []
+    rt, pm = st.zones.get(zone), st.pzones.get(zone)
+    for what, s in (("the running firewall", rt), ("the saved settings", pm)):
+        if not isinstance(s, dict):
+            return False, "zone %s is not in %s" % (zone, what), []
+        if s.get("target") == "ACCEPT":
+            return False, "zone %s accepts everything in %s: not narrowed" % (zone, what), []
+        for e in remove:
+            if not has_entry(s, *e):
+                return False, "%s is not in zone %s in %s" % (clean(entry_text(e)), zone, what), []
+        for e in add:
+            if has_entry(s, *e):
+                return False, "%s is in zone %s already in %s" % (clean(entry_text(e)), zone, what), []
+            o = port_overlaps(e[1], s, remove) if e[0] == "port" else None
+            if o:
+                return False, "%s shares ports with %s of zone %s in %s" % (clean(entry_text(e)), clean(o), zone,
+                                                                            what), []
+    try:
+        rs = load_ruleset(ruleset_doc)
+    except BadInput as e:
+        return False, "the ruleset cannot be read: %s" % clean(e), []
+    refs, why = entry_refs(rs, st, zone, remove)
+    if refs is None:
+        return False, why, []
+    return True, "", []
+
+
 def gate_check(mode, st, ruleset_doc, policy=BSC_POLICY):
     """(ok, why, notes) for gate create|use (plan 2.1)."""
     notes = []
-    if st.state == "stopped":
-        return False, "firewalld is not running", notes
-    if st.state != "running":
-        return False, "firewalld could not be read (%s)" % clean(st.reason or st.state), notes
-    v = fw_version(st.version)
-    if v is None:
-        return False, "the firewalld version could not be read", notes
-    if v < (2, 0):
-        return False, "firewalld %s is older than 2.0" % clean(st.version), notes
-    if st.backend != "nftables":
-        return False, "firewalld uses the %s backend, not nftables" % clean(st.backend or "unknown"), notes
-    if not has_fw_table(ruleset_doc):
-        return False, "table inet firewalld is not in the ruleset", notes
+    why = gate_common(st, ruleset_doc)
+    if why:
+        return False, why, notes
     rt, pm = st.policies.get(policy), st.ppolicies.get(policy)
     if mode == "create":
         if policy in st.ppolicies:
@@ -2830,7 +3305,11 @@ def cmd_gate(mode, args, collector=None, out=None):
     out = out or sys.stdout
     try:
         st, doc = load_gate_inputs(args, collector or Collector())
-        ok, why, notes = gate_check(mode, st, doc, args.get("policy", BSC_POLICY))
+        if mode == "narrow":
+            ok, why, notes = gate_narrow(st, doc, args.get("zone"), parse_entries(args.get("remove")),
+                                         parse_entries(args.get("add")))
+        else:
+            ok, why, notes = gate_check(mode, st, doc, args.get("policy", BSC_POLICY))
     except (BadInput, OSError) as e:
         ok, why, notes = False, "cannot read the firewall: %s" % (e if isinstance(e, BadInput) else "input"), []
     except Exception as e:  # a gate that cannot decide refuses
@@ -2957,15 +3436,22 @@ def with_closed_ports(spec, closed):
     return ",".join([x for x in [spec] + extra if x])
 
 
-def verify_check(before, doc, closed, known=(), policy=None):
+def verify_check(before, doc, closed, known=(), policy=None, zone=None):
     """(exit status, [lines]) after a bsc-block change (plan 2.4):
     3 a closed port still has a way in that is not a known forwarded port
       or a device that was kept;
     4 another listener changed, or a kept device lost its access;
     5 something could not be told (unknown, unread);
     6 the policy differs between the running firewall and the saved
-      settings, or is not as this tool writes it;
-    0 none of these."""
+      settings, or is not as this tool writes it (with zone: the zone does
+      not have the change in both);
+    0 none of these.
+    zone (NAME, REMOVED, ADDED): after narrowing a zone (plan 2.7, 2.8).
+    before is then "report --zone NAME --drop REMOVED", what the zone lets
+    in without those entries: every listener must be as it says there,
+    except those on a port an ADDED entry opens (they need only not be
+    unknown); the entries are out of (and the added ones in) the zone, in
+    the running firewall and the saved settings."""
     probs = {3: [], 4: [], 5: [], 6: []}
     known = set(known)
     closed = set(closed)
@@ -2973,6 +3459,16 @@ def verify_check(before, doc, closed, known=(), policy=None):
             or before["engine"].get("state") != "nft":
         probs[5].append("the firewall was not read before the change")
         before = {}
+    opened = []
+    if zone is not None:
+        zn, removed, added = zone
+        d = before.get("drop") if isinstance(before.get("drop"), dict) else {}
+        if before and removed and (d.get("zone") != zn or not d.get("ok")
+                                   or sorted(d.get("entries") or []) != sorted(entry_text(e) for e in removed)):
+            probs[5].append("the firewall was not read without the entries before the change%s"
+                            % ((": " + clean(d.get("why"))) if d.get("why") else ""))
+            before = {}
+        opened = opened_ranges(doc["fw"], added)
     if doc["engine"] != "nft":
         probs[5].append("the firewall cannot be read now: %s" % clean(doc["reason"]))
     blist = {}
@@ -3011,6 +3507,10 @@ def verify_check(before, doc, closed, known=(), policy=None):
                 if not any(_kept(b, k) for b in direct):
                     probs[4].append("%s: a device that had access lost it: %s" % (name, clean(k[3])))
             continue
+        if any(p == L.proto and lo <= L.port <= hi for p, lo, hi in opened):
+            if r["verdict"] == "unknown":
+                probs[5].append("%s (listener %s): cannot tell whether it is reachable now" % (name, L.id))
+            continue
         if b4 is None:
             probs[5].append("%s (listener %s) was not read before the change" % (name, L.id))
             continue
@@ -3019,6 +3519,27 @@ def verify_check(before, doc, closed, known=(), policy=None):
             what = "%s (listener %s) changed: %s before, %s now" % (name, L.id, clean(b4.get("verdict")),
                                                                   r["verdict"])
             (probs[5] if r["verdict"] == "unknown" else probs[4]).append(what)
+    if zone is not None:
+        st = doc["fw"]
+        zn, removed, added = zone
+        if st.state != "running":
+            probs[5].append("firewalld could not be read: %s" % clean(st.reason or st.state))
+        for what, s in (("the running firewall", st.zones.get(zn)), ("the saved settings", st.pzones.get(zn))):
+            if st.state != "running":
+                break
+            if not isinstance(s, dict):
+                probs[6].append("zone %s is not in %s" % (zn, what))
+                continue
+            for e in removed:
+                if has_entry(s, *e):
+                    probs[6].append("%s is still in zone %s in %s" % (clean(entry_text(e)), zn, what))
+            for e in added:
+                if e[0] == "port":
+                    there = has_entry(s, *e) or _port_inside(e[1], s)
+                else:
+                    there = has_entry(s, *e)
+                if not there:
+                    probs[6].append("%s is not in zone %s in %s" % (clean(entry_text(e)), zn, what))
     if policy is not None:
         st = doc["fw"]
         if st.state != "running":
@@ -3042,9 +3563,24 @@ def verify_check(before, doc, closed, known=(), policy=None):
     return 0, []
 
 
+def _port_inside(val, s):
+    """The entry val ("P[-Q]/PROTO") is inside one of the zone's own port
+    entries (firewalld merges a port next to or inside another)."""
+    rng, _s, proto = val.rpartition("/")
+    a = port_range(rng)
+    for x, p in pairs(s.get("ports")):
+        b = port_range(x)
+        if p == proto and a and b and b[0] <= a[0] and a[1] <= b[1]:
+            return True
+    return False
+
+
 def cmd_verify(args, collector=None, rich=None, out=None):
     out = out or sys.stdout
-    closed = parse_closed(args["closed"])                      # ValueError: usage
+    zone = None
+    if args.get("zone"):
+        zone = (args["zone"], parse_entries(args.get("removed")), parse_entries(args.get("added")))
+    closed = parse_closed(args["closed"]) if args.get("closed") or zone is None else []   # ValueError: usage
     known = parse_known_dnat(args.get("known-dnat"))           # ValueError: usage
     policy = args.get("policy")
     if policy is not None and not ZNAME_RE.match(policy):
@@ -3055,7 +3591,7 @@ def cmd_verify(args, collector=None, rich=None, out=None):
         before = None
     a = dict(args, listeners=with_closed_ports(args["listeners"], closed))
     doc = build_report(a, collector, rich)
-    code, lines = verify_check(before, doc, closed, known, policy)
+    code, lines = verify_check(before, doc, closed, known, policy, zone)
     for ln in lines:
         out.write("%s\n" % clean(ln))
     out.write("verify\t%s\n" % ("ok" if code == 0 else "failed %d" % code))
@@ -3175,9 +3711,10 @@ def cmd_bindings(what, path, collector=None, run=None, out=None):
 
 # --- command line -----------------------------------------------------------
 
-OPTS = {"listeners", "lan", "format", "ruleset-file", "host-file", "sysctl-file", "fwstate-file", "mask"}
-VERIFY_OPTS = OPTS | {"closed", "before", "known-dnat", "policy"}
-GATE_OPTS = {"policy", "ruleset-file", "fwstate-file"}
+OPTS = {"listeners", "lan", "format", "ruleset-file", "host-file", "sysctl-file", "fwstate-file", "mask",
+        "zone", "drop"}
+VERIFY_OPTS = OPTS | {"closed", "before", "known-dnat", "policy", "removed", "added"}
+GATE_OPTS = {"policy", "ruleset-file", "fwstate-file", "zone", "remove", "add"}
 
 
 def parse_opts(argv, allowed):
@@ -3202,18 +3739,33 @@ def parse_args(argv):
 
 def parse_verify_args(argv):
     args = parse_opts(argv, VERIFY_OPTS)
-    for k in ("listeners", "lan", "closed", "before"):
+    need = ("listeners", "lan", "before") if "zone" in args else ("listeners", "lan", "closed", "before")
+    for k in need:
         if k not in args:
-            raise ValueError("--listeners, --lan, --closed and --before are required")
+            raise ValueError("--listeners, --lan, --closed (or --zone) and --before are required")
+    if "zone" in args:
+        if not ZNAME_RE.match(args["zone"]) or "drop" in args:
+            raise ValueError("bad --zone")
+        if not parse_entries(args.get("removed")) and not parse_entries(args.get("added")):
+            raise ValueError("--zone needs --removed or --added")
+    elif "removed" in args or "added" in args:
+        raise ValueError("--removed and --added need --zone")
     return args
 
 
 def parse_gate_args(argv):
     if not argv or argv[0] not in GATE_MODES:
-        raise ValueError("gate create|use")
+        raise ValueError("gate create|use|narrow")
     args = parse_opts(argv[1:], GATE_OPTS)
     if not ZNAME_RE.match(args.get("policy", BSC_POLICY)):
         raise ValueError("bad policy name")
+    if argv[0] == "narrow":
+        if not ZNAME_RE.match(args.get("zone", "")):
+            raise ValueError("gate narrow needs --zone with a plain zone name")
+        parse_entries(args.get("remove"))
+        parse_entries(args.get("add"))
+    elif {"zone", "remove", "add"} & set(args):
+        raise ValueError("--zone, --remove and --add are for gate narrow")
     return argv[0], args
 
 
@@ -3237,7 +3789,8 @@ def main(argv):
             parsed = parse_args(argv[2:])
         elif mode == "verify":
             parsed = parse_verify_args(argv[2:])
-            parse_closed(parsed["closed"])
+            if parsed.get("closed") or "zone" not in parsed:
+                parse_closed(parsed["closed"])
             parse_known_dnat(parsed.get("known-dnat"))
         elif mode == "gate":
             parsed = parse_gate_args(argv[2:])

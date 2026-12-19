@@ -537,7 +537,7 @@ class Tsv(unittest.TestCase):
         for line in out.splitlines():
             self.assertTrue(re.match(r"^[ -~\t]*$", line), repr(line))
             self.assertEqual(line.count("\t") + 1, {"S": 4 if line.startswith("S\tengine") else 6,
-                                                    "Z": 11, "D": 2, "N": 2}[line[0]], repr(line))
+                                                    "Z": 12, "D": 2, "N": 2}[line[0]], repr(line))
         z = [ln.split("\t") for ln in out.splitlines() if ln.startswith("Z\t")]
         names = dict((r[1], r) for r in z)
         for masked in ("my?zone", "a?b", "c?d", "zon?", "x??31m"):

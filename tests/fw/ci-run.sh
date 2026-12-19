@@ -61,8 +61,9 @@ unshare -n bash -euo pipefail -c preflight > "$OUT/preflight.log" 2>&1 \
 # with this image's Python. check.py also replays each fresh case through
 # lib/fwreach.py (the differential step).
 # test_fwstate.py runs its firewall.core.rich test here (python3-firewall);
-# test_fwfix.py the bsc-block gate, verify, bindings and script tests.
-for t in test_fwreach.py test_fwstate.py test_fwfix.py; do
+# test_fwfix.py the bsc-block gate, verify, bindings and script tests;
+# test_fwzone.py the zone narrowing and unused port entry ones.
+for t in test_fwreach.py test_fwstate.py test_fwfix.py test_fwzone.py; do
     if [[ -f $HERE/$t ]]; then
         python3 -I "$HERE/$t"
     fi

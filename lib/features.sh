@@ -917,10 +917,10 @@ _kept_itemless_old() {
 
 # The fix functions that show a list where items are ticked as Expected
 # (they call expected_pick). A fix that starts to call it is added here
-# (the smoke test compares this list with the sources). _fix_close_entries
-# is fix_close_ports' 1.6 way for unused port entries (until plan phase 6).
+# (the smoke test compares this list with the sources). _fix_stale_entries
+# is fix_close_ports' way for unused port entries.
 readonly -a _ITEM_LIST_FIXES=(
-    fix_close_ports _fix_close_entries fix_firewall_zone fix_containers_localhost fix_flatpak_restrict
+    fix_close_ports _fix_stale_entries fix_firewall_zone fix_containers_localhost fix_flatpak_restrict
     fix_kargs_delete fix_sysctl fix_layered_remove fix_chmod_files
     fix_remove_world_write fix_strip_suid
 )

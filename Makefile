@@ -42,12 +42,15 @@ test-ui:
 # the TSV output with nft, ip and busctl answered from the fixtures
 # (test_fwstate.py), then the bsc-block fix: gate, verify and bindings over
 # the fixtures, and the fix and undo scripts run with stand-ins for
-# firewall-cmd and the helper (test_fwfix.py). Python and bash, no root, no
+# firewall-cmd and the helper (test_fwfix.py), then the zone fixes: entries
+# mapped to their rules, unused port entries, gate narrow, verify --zone and
+# the narrowing scripts (test_fwzone.py). Python and bash, no root, no
 # network, no firewall touched: fine on any machine.
 test-fw-unit:
 	python3 -I tests/fw/test_fwreach.py
 	python3 -I tests/fw/test_fwstate.py
 	python3 -I tests/fw/test_fwfix.py
+	python3 -I tests/fw/test_fwzone.py
 
 # Firewall harness (tests/fw/, plan section 3): a private firewalld in a
 # throwaway privileged Fedora container, real packets over a veth pair, one

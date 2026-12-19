@@ -209,6 +209,20 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- The firewall zone fix narrows the wide zone in place instead of building a
+  zone `bazzite-desktop`: its wide port ranges (Fedora's 1025-65535) and whole
+  protocols go, so do its own services and ports you untick, and what you
+  tick is added, now and after a restart, with no firewall reload. The
+  zone's rich rules, addresses, forwarded ports and connections stay as they
+  are, so nothing is "not carried over" or moved. The check reads the zones
+  from firewalld itself and checks the change on the live rules afterwards;
+  when the result is not what was planned, the change is taken back. Undo
+  puts the ranges back. A zone that accepts everything, or that only a rich
+  rule or a service makes wide, is left to manual steps.
+- Ports the firewall opens that nothing uses are found from firewalld's
+  settings and the live rules (removing the entry must close the port); the
+  fix removes the entry now and after a restart, with no reload, checks the
+  port is closed, and undo adds it back.
 - A property-based fuzz test (fast-check) of the window's text helpers runs in
   CI (Node 22.12 or newer).
 - CI uploads its SARIF results with `github/codeql-action/upload-sarif`

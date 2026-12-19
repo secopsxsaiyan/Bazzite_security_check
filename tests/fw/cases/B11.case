@@ -1,0 +1,20 @@
+ID B11
+DESC unused port entry 5000/tcp in public (nothing in the listener list uses it): the report finds it unused, the fix removes it now and saved with no reload and checks the port is closed; undo adds it back
+NOTE tests/fw/srv.py does listen on 5000, so the probes see the port open or closed; the evaluator is told nothing listens there (no LISTEN line for 5000)
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-port=5000/tcp && firewall-cmd --permanent --zone=public --add-port=5000/tcp
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 5000 -> ACCEPT
+VERDICT 1 open
+PLAN b11 stale public 5000/tcp
+APPLY b11 -> 0 0
+ASSERT ! firewall-cmd --zone=public --query-port=5000/tcp
+ASSERT ! firewall-cmd --permanent --zone=public --query-port=5000/tcp
+PROBE 198.18.0.2 tcp 5000 -> REJECT
+PROBE fd00:b5c::2 tcp 5000 -> REJECT
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+VERDICT 1 open
+UNDO b11 -> 0 0
+ASSERT firewall-cmd --zone=public --query-port=5000/tcp
+ASSERT firewall-cmd --permanent --zone=public --query-port=5000/tcp
+PROBE 198.18.0.2 tcp 5000 -> ACCEPT

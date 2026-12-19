@@ -1,0 +1,39 @@
+ID B10
+DESC narrow the default zone in place: ssh and 5000/tcp ticked, the rest not; 1025-65535 tcp and udp go now and saved with no reload; undo puts them back with no reload
+NOTE plan 3.2 ticks 25565/tcp, where nothing listens here (no ACCEPT to probe); 5000/tcp has a listener (tests/fw/srv.py), and lies inside 1025-65535, so it is added only after the range is removed
+LISTEN 1:tcp:*:22
+LISTEN 2:tcp:*:2222
+LISTEN 3:tcp:*:5000
+LISTEN 4:udp:*:40000
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.2 tcp 5000 -> ACCEPT
+PROBE 198.18.0.2 udp 40000 -> ACCEPT
+VERDICT 2 open
+VERDICT 3 open
+PLAN b10 narrow FedoraWorkstation service:ssh,port:5000/tcp
+APPLY b10 -> 0 0
+ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/tcp
+ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/udp
+ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp
+ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/udp
+ASSERT [ "$(firewall-cmd --zone=FedoraWorkstation --list-ports)" = 5000/tcp ]
+ASSERT [ "$(firewall-cmd --permanent --zone=FedoraWorkstation --list-ports)" = 5000/tcp ]
+ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=ssh
+PROBE 198.18.0.2 tcp 2222 -> REJECT
+PROBE fd00:b5c::2 tcp 2222 -> REJECT
+PROBE 198.18.0.2 udp 40000 -> NOTACCEPT
+PROBE 198.18.0.2 tcp 5000 -> ACCEPT
+PROBE fd00:b5c::2 tcp 5000 -> ACCEPT
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+VERDICT 1 open
+VERDICT 2 closed
+VERDICT 3 open
+VERDICT 4 closed
+UNDO b10 -> 0 0
+ASSERT [ "$(firewall-cmd --permanent --zone=FedoraWorkstation --list-ports | tr ' ' '\n' | sort | paste -sd' ' -)" = "1025-65535/tcp 1025-65535/udp" ]
+ASSERT [ "$(firewall-cmd --zone=FedoraWorkstation --list-ports | tr ' ' '\n' | sort | paste -sd' ' -)" = "1025-65535/tcp 1025-65535/udp" ]
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.2 udp 40000 -> ACCEPT
+PROBE 198.18.0.2 tcp 5000 -> ACCEPT
+VERDICT 2 open
+VERDICT 4 open

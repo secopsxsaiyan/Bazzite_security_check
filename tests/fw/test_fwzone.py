@@ -1,0 +1,584 @@
+#!/usr/bin/python3 -I
+"""Unit tests for the zone fixes, plan phase 6: lib/fwreach.py zone entries
+(rule keys, mapping entries to their rules, "report --zone Z --drop"),
+unused port entries (E records), "gate narrow" and "verify --zone" over the
+harness fixtures, and the scripts checks/network.sh writes
+(_zone_narrow_script, _zone_narrow_undo), run with stand-ins for
+firewall-cmd and lib/fwreach.py. stdlib unittest and bash; no root, nothing
+live, no firewall touched.
+
+    python3 -I tests/fw/test_fwzone.py        (make test-fw-unit)
+"""
+
+import copy
+import gzip
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+FIXTURES = os.path.join(HERE, "fixtures")
+LIB = os.path.join(ROOT, "lib", "fwreach.py")
+
+
+def _load(name, path):
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fw = _load("fwreach", LIB)
+
+FWZ = "FedoraWorkstation"
+WIDE = "port:1025-65535/tcp,port:1025-65535/udp"
+SPEC = "1:tcp:*:80,2:tcp:*:2222,3:udp:*:40000,4:tcp:*:22,5:tcp:*:5000"
+
+
+def fx(case, leg="f45"):
+    return os.path.join(FIXTURES, leg, case)
+
+
+def gz(path):
+    with gzip.open(path, "rb") as f:
+        return json.loads(f.read())
+
+
+def fwstate(case):
+    return gz(os.path.join(fx(case), "fwstate.json.gz"))
+
+
+def ruleset_doc(case):
+    return gz(os.path.join(fx(case), "ruleset.json.gz"))
+
+
+def args(case, spec=SPEC, **kw):
+    d = fx(case)
+    a = {"listeners": spec, "lan": "vh", "ruleset-file": os.path.join(d, "ruleset.json.gz"),
+         "host-file": os.path.join(d, "host.json"), "sysctl-file": os.path.join(d, "sysctl.json"),
+         "fwstate-file": os.path.join(d, "fwstate.json.gz")}
+    a.update(kw)
+    return a
+
+
+def report(case, spec=SPEC, **kw):
+    return fw.build_report(args(case, spec, **kw), rich=False)
+
+
+def verdicts(doc):
+    return dict((L.port, r["verdict"]) for L, r, _w, _k, _d in doc["listeners"])
+
+
+def as_json(doc):
+    return json.loads(json.dumps(fw.report_json(doc)))
+
+
+def sv(sig, value):
+    return {"type": sig, "data": value}
+
+
+def set_zone(doc, zone, both=True, **settings):
+    """The firewalld state document with these zone settings replaced
+    (runtime, and saved too when both)."""
+    doc = copy.deepcopy(doc)
+    views = [doc["runtime"]["zones"]] + ([doc["permanent"]["zones"]] if both else [])
+    for v in views:
+        d = v[zone]["data"][0]
+        for k, val in settings.items():
+            if k in ("ports", "source_ports"):
+                d[k] = sv("a(ss)", val)
+            elif k in ("services", "protocols", "rules_str"):
+                d[k] = sv("as", val)
+            else:
+                d[k] = sv("s", val)
+    return doc
+
+
+def state(doc):
+    return fw.FwState.from_doc(doc)
+
+
+def rule(*expr):
+    return fw.Rule("inet", "firewalld", "filter_IN_x_allow", 1, list(expr))
+
+
+def m(left, right):
+    return {"match": {"op": "==", "left": left, "right": right}}
+
+
+ACCEPT = {"accept": None}
+
+
+class Entries(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(fw.parse_entries("port:1025-65535/tcp,protocol:udp,service:ssh,port:22/tcp,port:22/tcp"),
+                         [("port", "1025-65535/tcp"), ("protocol", "udp"), ("service", "ssh"), ("port", "22/tcp")])
+        self.assertEqual(fw.parse_entries(""), [])
+        for bad in ("port:0/tcp", "port:70000/tcp", "port:20-10/tcp", "port:22/icmp", "port:22", "ports:22/tcp",
+                    "service:-x", "service:a b", "service:a'b", "protocol:TCP", "protocol:", "x", "service:$(id)"):
+            with self.assertRaises(ValueError, msg=bad):
+                fw.parse_entries(bad)
+
+    def test_rule_keys(self):
+        tcp22 = m({"payload": {"protocol": "tcp", "field": "dport"}}, 22)
+        rng = m({"payload": {"protocol": "udp", "field": "dport"}}, {"range": [1025, 65535]})
+        d6 = m({"payload": {"protocol": "ip6", "field": "daddr"}}, {"prefix": {"addr": "fe80::", "len": 64}})
+        d4 = m({"payload": {"protocol": "ip", "field": "daddr"}}, "224.0.0.251")
+        l4 = m({"meta": {"key": "l4proto"}}, "udp")
+        self.assertEqual(fw.rule_key(rule(tcp22, ACCEPT)), ("port", "tcp", "22", None))
+        self.assertEqual(fw.rule_key(rule(rng, ACCEPT)), ("port", "udp", "1025-65535", None))
+        self.assertEqual(fw.rule_key(rule(d6, tcp22, ACCEPT)), ("port", "tcp", "22", "fe80::/64"))
+        self.assertEqual(fw.rule_key(rule(d4, tcp22, ACCEPT)), ("port", "tcp", "22", "224.0.0.251/32"))
+        self.assertEqual(fw.rule_key(rule(l4, ACCEPT)), ("proto", "udp"))
+        saddr = m({"payload": {"protocol": "ip", "field": "saddr"}}, "10.0.0.1")
+        for r in (rule(tcp22, {"ct helper": "x"}), rule(saddr, tcp22, ACCEPT), rule(tcp22, {"drop": None}),
+                  rule(tcp22, {"limit": {"rate": 1}}, ACCEPT), rule(ACCEPT), rule(d6, l4, ACCEPT),
+                  rule({"match": {"op": "!=", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
+                                  "right": 22}}, ACCEPT)):
+            self.assertIsNone(fw.rule_key(r), r.expr)
+
+    def test_entry_refs_fedora_workstation(self):
+        st, rs = state(fwstate("Z2")), fw.load_ruleset(ruleset_doc("Z2"))
+        refs, why = fw.entry_refs(rs, st, FWZ, fw.parse_entries(WIDE))
+        self.assertIsNone(why)
+        self.assertEqual(len(refs), 2)
+        # samba-client includes netbios-ns: its 138/udp and netbios-ns's
+        # 137/udp (the ct helper rule is not an accept).
+        refs, why = fw.entry_refs(rs, st, FWZ, fw.parse_entries("service:samba-client"))
+        self.assertEqual(len(refs), 2)
+        # dhcpv6-client's rule has a destination (fe80::/64).
+        refs, why = fw.entry_refs(rs, st, FWZ, fw.parse_entries("service:dhcpv6-client"))
+        self.assertEqual(len(refs), 1)
+        for e in ("port:22/tcp", "service:mdns", "protocol:tcp"):
+            refs, why = fw.entry_refs(rs, st, FWZ, fw.parse_entries(e))
+            self.assertIsNone(refs)
+            self.assertIn("is not in zone", why)
+
+    def test_entry_refs_protocol_and_includes(self):
+        st, rs = state(fwstate("R18")), fw.load_ruleset(ruleset_doc("R18"))
+        refs, why = fw.entry_refs(rs, st, "public", fw.parse_entries("protocol:udp,service:bsca"))
+        self.assertIsNone(why)
+        self.assertEqual(len(refs), 2)
+
+    def test_entry_refs_not_as_the_settings_say(self):
+        rs = fw.load_ruleset(ruleset_doc("Z2"))
+        # The settings say a port entry 22/tcp too (the ssh service makes
+        # the same rule): two rules expected, one found.
+        doc = set_zone(fwstate("Z2"), FWZ, ports=[["1025-65535", "udp"], ["1025-65535", "tcp"], ["22", "tcp"]])
+        refs, why = fw.entry_refs(rs, state(doc), FWZ, fw.parse_entries("port:22/tcp"))
+        self.assertIsNone(refs)
+        self.assertIn("not as its settings say", why)
+        # A rich rule that cannot be read: nothing is mapped.
+        doc = set_zone(fwstate("Z2"), FWZ, rules_str=['rule port port="22" protocol="tcp" accept "'])
+        refs, why = fw.entry_refs(rs, state(doc), FWZ, fw.parse_entries(WIDE))
+        self.assertIsNone(refs)
+        # An accept rich rule with a destination on a port being removed.
+        doc = set_zone(fwstate("Z2"), FWZ, rules_str=[
+            'rule destination address="198.18.0.1" port port="1025-65535" protocol="tcp" accept'])
+        refs, why = fw.entry_refs(rs, state(doc), FWZ, fw.parse_entries("port:1025-65535/tcp"))
+        self.assertIsNone(refs)
+        self.assertIn("cannot be told apart", why)
+
+
+class Drop(unittest.TestCase):
+    def test_without_the_wide_ranges(self):
+        self.assertEqual(verdicts(report("Z2")), {80: "closed", 2222: "open", 40000: "open", 22: "open", 5000: "open"})
+        doc = report("Z2", zone=FWZ, drop=WIDE)
+        self.assertEqual(doc["drop"], {"zone": FWZ, "entries": ["port:1025-65535/tcp", "port:1025-65535/udp"],
+                                       "ok": True, "why": ""})
+        self.assertEqual(verdicts(doc), {80: "closed", 2222: "closed", 40000: "closed", 22: "open", 5000: "closed"})
+        self.assertEqual(as_json(doc)["drop"]["ok"], True)
+        # A service: ssh's rule goes, 22 is closed.
+        doc = report("Z2", zone=FWZ, drop="service:ssh")
+        self.assertEqual(verdicts(doc)[22], "closed")
+
+    def test_not_mapped_changes_nothing(self):
+        doc = report("Z2", zone=FWZ, drop="port:22/tcp")
+        self.assertFalse(doc["drop"]["ok"])
+        self.assertEqual(verdicts(doc)[2222], "open")
+        self.assertIn("N\t--drop: port:22/tcp is not in zone FedoraWorkstation", fw.report_tsv(doc))
+
+    def test_usage(self):
+        with self.assertRaises(ValueError):
+            fw.build_report(args("Z2", drop=WIDE), rich=False)          # no --zone
+        with self.assertRaises(ValueError):
+            fw.build_report(args("Z2", zone="a b", drop=WIDE), rich=False)
+        with self.assertRaises(ValueError):
+            fw.build_report(args("Z2", zone=FWZ, drop="port:x"), rich=False)
+
+
+class Stale(unittest.TestCase):
+    def test_runtime_entry_nothing_listens(self):
+        # G2: public opens 2222/tcp (runtime only); nothing listens there.
+        doc = report("G2", "1:tcp:*:22")
+        self.assertEqual(doc["stale"], [{"zone": "public", "entry": "2222/tcp", "state": "stale", "why": ""}])
+        self.assertIn("E\tpublic\t2222/tcp\tstale\t", fw.report_tsv(doc))
+        # Something listens on it: not unused.
+        self.assertEqual(report("G2", "1:tcp:*:22,2:tcp:*:2222")["stale"], [])
+        # On a loopback address only: still unused.
+        self.assertEqual(len(report("G2", "1:tcp:*:22,2:tcp:127.0.0.1:2222")["stale"]), 1)
+
+    def test_entry_that_closes_nothing(self):
+        # R1: a reject runs first, so the entry lets nobody in now.
+        self.assertEqual(report("R1", "1:tcp:*:22")["stale"], [])
+        # R3: the reject comes after the entry: removing it closes 2222.
+        self.assertEqual([e["entry"] for e in report("R3", "1:tcp:*:22")["stale"]], ["2222/tcp"])
+
+    def test_wide_ranges_are_not_unused_entries(self):
+        self.assertEqual(report("Z2", "1:tcp:*:22")["stale"], [])
+
+    def test_open_another_way_too(self):
+        # A rich rule of public accepts 2222 from everyone as well.
+        doc = set_zone(fwstate("G2"), "public", rules_str=['rule port port="2222" protocol="tcp" accept'])
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "fwstate.json")
+            with open(p, "w") as f:
+                json.dump(doc, f)
+            # The rule is only in the settings, not the ruleset: the rules
+            # are not as the settings say, so the entry is left to manual steps.
+            got = report("G2", "1:tcp:*:22", **{"fwstate-file": p})["stale"]
+            self.assertEqual([(e["entry"], e["state"]) for e in got], [("2222/tcp", "manual")])
+        finally:
+            shutil.rmtree(d)
+
+
+class GateNarrow(unittest.TestCase):
+    def gate(self, remove, add, doc=None, rdoc=None, zone=FWZ):
+        st = state(doc if doc is not None else fwstate("Z2"))
+        return fw.gate_narrow(st, rdoc if rdoc is not None else ruleset_doc("Z2"), zone,
+                              fw.parse_entries(remove), fw.parse_entries(add))
+
+    def test_ok(self):
+        self.assertEqual(self.gate(WIDE, "port:5000/tcp,service:mdns")[:2], (True, ""))
+        self.assertEqual(self.gate(WIDE, "")[:2], (True, ""))
+
+    def test_refused(self):
+        cases = [
+            ("", "", "nothing to change"),
+            ("port:80/tcp", "", "port:80/tcp is not in zone FedoraWorkstation in the running firewall"),
+            ("", "service:ssh", "service:ssh is in zone FedoraWorkstation already"),
+            ("", "port:5000/tcp", "shares ports with 1025-65535/tcp"),
+            ("port:1025-65535/tcp", "port:5000/udp", "shares ports with 1025-65535/udp"),
+        ]
+        for remove, add, why in cases:
+            ok, got, _n = self.gate(remove, add)
+            self.assertFalse(ok, (remove, add))
+            self.assertIn(why, got)
+        ok, got, _n = self.gate(WIDE, "", zone="a b")
+        self.assertFalse(ok)
+        ok, got, _n = self.gate(WIDE, "", rdoc={"nftables": []})
+        self.assertIn("table inet firewalld is not in the ruleset", got)
+
+    def test_saved_settings_differ(self):
+        doc = copy.deepcopy(fwstate("Z2"))
+        doc["permanent"]["zones"][FWZ]["data"][0]["ports"] = sv("a(ss)", [["1025-65535", "udp"]])
+        ok, why, _n = self.gate(WIDE, "", doc=doc)
+        self.assertFalse(ok)
+        self.assertIn("is not in zone FedoraWorkstation in the saved settings", why)
+
+    def test_accept_target(self):
+        doc = set_zone(fwstate("Z2"), FWZ, target="ACCEPT")
+        ok, why, _n = self.gate(WIDE, "", doc=doc)
+        self.assertIn("accepts everything", why)
+
+    def test_cli(self):
+        self.assertEqual(fw.parse_gate_args(["narrow", "--zone", FWZ, "--remove", WIDE])[0], "narrow")
+        for argv in (["narrow"], ["narrow", "--zone", "a b"], ["create", "--zone", FWZ],
+                     ["narrow", "--zone", FWZ, "--add", "port:x"]):
+            with self.assertRaises(ValueError, msg=argv):
+                fw.parse_gate_args(argv)
+        out = []
+
+        class W(object):
+            def write(self, s):
+                out.append(s)
+        d = fx("Z2")
+        rc = fw.cmd_gate("narrow", {"zone": FWZ, "remove": WIDE, "add": "port:5000/tcp",
+                                    "ruleset-file": os.path.join(d, "ruleset.json.gz"),
+                                    "fwstate-file": os.path.join(d, "fwstate.json.gz")}, out=W())
+        self.assertEqual((rc, "".join(out)), (0, "ok\tnarrow\n"))
+
+
+class VerifyZone(unittest.TestCase):
+    """verify --zone: before is the report without the removed entries."""
+
+    NARROWED = dict(ports=[["5000", "tcp"]])
+
+    def after(self, drop=WIDE, settings=None, case="Z2", spec=SPEC, closed=()):
+        a = args(case, spec)
+        if drop:
+            a.update(zone=FWZ if case == "Z2" else "public", drop=drop)
+        a["listeners"] = fw.with_closed_ports(spec, list(closed))
+        doc = fw.build_report(a, rich=False)
+        if settings is not None:
+            doc["fw"] = state(set_zone(fwstate(case), FWZ if case == "Z2" else "public", **settings))
+        return doc
+
+    def check(self, before, after, removed=WIDE, added="port:5000/tcp", closed=(), zone=FWZ):
+        return fw.verify_check(before, after, closed, (), None,
+                               (zone, fw.parse_entries(removed), fw.parse_entries(added)))
+
+    def test_ok(self):
+        before = as_json(report("Z2", zone=FWZ, drop=WIDE))
+        self.assertEqual(self.check(before, self.after(settings=self.NARROWED)), (0, []))
+
+    def test_something_else_changed(self):
+        # The wide ranges still let 2222 in: not as planned.
+        before = as_json(report("Z2", zone=FWZ, drop=WIDE))
+        code, lines = self.check(before, self.after(drop="", settings=self.NARROWED))
+        self.assertEqual(code, 4)
+        self.assertTrue(any("2222/tcp (listener 2) changed: closed before, open now" in x for x in lines), lines)
+
+    def test_zone_not_changed_in_both(self):
+        before = as_json(report("Z2", zone=FWZ, drop=WIDE))
+        code, lines = self.check(before, self.after(settings=None))
+        self.assertEqual(code, 6)
+        self.assertIn("port:1025-65535/tcp is still in zone FedoraWorkstation in the running firewall", lines)
+        code, lines = self.check(before, self.after(settings=dict(ports=[])))
+        self.assertEqual(code, 6)
+        self.assertEqual(lines, ["port:5000/tcp is not in zone FedoraWorkstation in the running firewall",
+                                 "port:5000/tcp is not in zone FedoraWorkstation in the saved settings"])
+
+    def test_before_without_the_drop(self):
+        code, lines = self.check(as_json(report("Z2")), self.after(settings=self.NARROWED))
+        self.assertEqual(code, 5)
+        before = as_json(report("Z2", zone=FWZ, drop="port:1025-65535/tcp"))
+        self.assertEqual(self.check(before, self.after(settings=self.NARROWED))[0], 5)
+        before = as_json(report("Z2", zone=FWZ, drop="port:22/tcp"))     # not mapped
+        self.assertEqual(self.check(before, self.after(settings=self.NARROWED))[0], 5)
+
+    def test_only_added(self):
+        # Nothing removed: before is the plain report.
+        before = as_json(report("Z2"))
+        code, lines = self.check(before, self.after(drop="", settings=dict(
+            ports=[["1025-65535", "udp"], ["1025-65535", "tcp"]], services=["dhcpv6-client", "mdns", "samba-client",
+                                                                             "ssh"])),
+            removed="", added="service:mdns")
+        self.assertEqual((code, lines), (0, []))
+
+    def test_unused_entry_removed(self):
+        spec = "1:tcp:*:22"
+        before = as_json(report("G2", spec, zone="public", drop="port:2222/tcp"))
+        gone = dict(ports=[])
+        code, lines = self.check(before, self.after(drop="port:2222/tcp", settings=gone, case="G2", spec=spec,
+                                                    closed=[(2222, "tcp")]),
+                                 removed="port:2222/tcp", added="", closed=[(2222, "tcp")], zone="public")
+        self.assertEqual((code, lines), (0, []))
+        # Still there: 2222 is reachable.
+        code, lines = self.check(before, self.after(drop="", settings=gone, case="G2", spec=spec,
+                                                    closed=[(2222, "tcp")]),
+                                 removed="port:2222/tcp", added="", closed=[(2222, "tcp")], zone="public")
+        self.assertEqual(code, 3)
+
+    def test_cli(self):
+        base = ["--listeners", SPEC, "--lan", "vh", "--before", "/x"]
+        self.assertEqual(fw.parse_verify_args(base + ["--zone", FWZ, "--removed", WIDE])["zone"], FWZ)
+        for extra in ([], ["--zone", FWZ], ["--zone", "a b", "--removed", WIDE], ["--removed", WIDE],
+                      ["--zone", FWZ, "--removed", WIDE, "--drop", WIDE]):
+            with self.assertRaises(ValueError, msg=extra):
+                fw.parse_verify_args(base + extra)
+
+
+SOURCE = 'source %s; source %s; ' % (os.path.join(ROOT, "lib", "common.sh"), os.path.join(ROOT, "checks", "network.sh"))
+
+STUB_FWCMD = r'''#!/bin/bash
+printf 'firewall-cmd %s\n' "$*" >> "$STUB_LOG"
+case "$*" in
+    *--query-*) exit "${STUB_QUERY:-1}" ;;
+esac
+exit 0
+'''
+STUB_FWREACH = r'''import os, sys
+with open(os.environ["STUB_LOG"], "a") as f:
+    f.write("fwreach %s\n" % " ".join(sys.argv[1:]))
+mode = sys.argv[1]
+if mode == "report":
+    sys.stdout.write("{}\n")
+code = {"gate": "STUB_GATE", "verify": "STUB_VERIFY"}.get(mode)
+sys.exit(int(os.environ.get(code, "0")) if code else 0)
+'''
+
+
+class Scripts(unittest.TestCase):
+    """The narrowing fix and undo scripts, as text and run with stand-ins:
+    firewall-cmd and lib/fwreach.py only log their arguments."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = tempfile.mkdtemp()
+        for sub in ("bin", "lib", "tmp"):
+            os.makedirs(os.path.join(cls.d, sub))
+        with open(os.path.join(cls.d, "bin", "firewall-cmd"), "w") as f:
+            f.write(STUB_FWCMD)
+        os.chmod(os.path.join(cls.d, "bin", "firewall-cmd"), 0o755)
+        with open(os.path.join(cls.d, "lib", "fwreach.py"), "w") as f:
+            f.write(STUB_FWREACH)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.d)
+
+    def build(self, func, *argv):
+        script = SOURCE + 'SCRIPT_DIR=%s RUN_TMP=%s; %s "$@"' % (self.d, os.path.join(self.d, "tmp"), func)
+        p = subprocess.run(["bash", "-c", script, "bash"] + list(argv), capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout
+
+    def narrow(self, *groups, spec="1:tcp:*:22,2:tcp:*:2222"):
+        rc, out = self.build("_zone_narrow_script", spec, "vh", *groups)
+        self.assertEqual(rc, 0, groups)
+        return out
+
+    def run_fix(self, script, **env):
+        log = os.path.join(self.d, "log")
+        open(log, "w").close()
+        e = {"PATH": os.path.join(self.d, "bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+             "STUB_LOG": log, "LC_ALL": "C"}
+        e.update(dict((k, str(v)) for k, v in env.items()))
+        body = "set -euo pipefail\numask 022\n_fix_note=%s/note\n%s" % (self.d, script)
+        p = subprocess.run(["bash", "-c", body], capture_output=True, text=True, env=e, timeout=60)
+        with open(log) as f:
+            calls = [ln.rstrip("\n") for ln in f]
+        return p.returncode, calls, p.stderr
+
+    G = (FWZ, WIDE, "service:mdns,port:5000/tcp", "")
+
+    def test_text(self):
+        s = self.narrow(*self.G)
+        self.assertNotIn("--reload", s)
+        for x in s.splitlines():
+            if "fwreach.py" in x:
+                self.assertIn("python3 -I ", x)
+        self.assertEqual(sum(1 for x in s.splitlines() if "fwreach.py" in x), 1)     # only through _fwr
+        # Removed first, then added (firewalld would refuse a port inside a range it still has).
+        self.assertLess(s.index("--remove-port=1025-65535/tcp;"), s.index("--add-port=5000/tcp;"))
+
+    def test_runs_in_order(self):
+        rc, calls, _e = self.run_fix(self.narrow(*self.G), STUB_QUERY=0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0], "fwreach gate narrow --zone FedoraWorkstation --remove " + WIDE
+                         + " --add service:mdns,port:5000/tcp")
+        self.assertTrue(calls[1].startswith("fwreach report --listeners 1:tcp:*:22,2:tcp:*:2222 --lan vh --zone "
+                                            "FedoraWorkstation --drop " + WIDE + " --format json"))
+        changes = [c for c in calls if c.startswith("firewall-cmd") and "--query-" not in c]
+        self.assertEqual(changes, [
+            "firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/tcp",
+            "firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/udp",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/udp"])
+        self.assertTrue(calls[-1].startswith("fwreach verify --listeners 1:tcp:*:22,2:tcp:*:2222 --lan vh --before "))
+        self.assertTrue(calls[-1].endswith(" --zone FedoraWorkstation --removed " + WIDE
+                                           + " --added service:mdns,port:5000/tcp"))
+        self.assertFalse(os.listdir(os.path.join(self.d, "tmp")))
+        # Nothing there yet: everything ticked is added.
+        rc, calls, _e = self.run_fix(self.narrow(*self.G), STUB_QUERY=1)
+        self.assertEqual([c for c in calls if "--add-" in c], [
+            "firewall-cmd --zone=FedoraWorkstation --add-service=mdns",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --add-service=mdns",
+            "firewall-cmd --zone=FedoraWorkstation --add-port=5000/tcp",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --add-port=5000/tcp"])
+
+    def test_gate_refused_changes_nothing(self):
+        rc, calls, err = self.run_fix(self.narrow(*self.G), STUB_GATE=1)
+        self.assertEqual(rc, 1)
+        self.assertEqual([c for c in calls if c.startswith("firewall-cmd")], [])
+        self.assertIn("Nothing was changed", err)
+
+    def test_verify_failure_takes_back_what_it_did(self):
+        # The wide ranges were there (query yes), so they were removed; the
+        # ticked ones were there too, so nothing was added.
+        rc, calls, err = self.run_fix(self.narrow(*self.G), STUB_QUERY=0, STUB_VERIFY=4)
+        self.assertEqual(rc, 1)
+        v = [n for n, c in enumerate(calls) if c.startswith("fwreach verify")][0]
+        self.assertEqual(calls[v + 1:], [
+            "firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/udp",
+            "firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/udp",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp",
+            "firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/tcp"])
+        self.assertIn("The check after the change failed", err)
+
+    def test_two_zones_and_a_closed_port(self):
+        s = self.narrow(*(self.G + ("public", "port:5000/tcp", "", "5000/tcp")))
+        self.assertIn("--zone public --removed port:5000/tcp --closed 5000/tcp", s)
+        self.assertEqual(s.count("_fwr gate narrow"), 2)
+        self.assertEqual(s.count("_fwr verify"), 2)
+
+    def test_refused_arguments(self):
+        for groups in ((FWZ, "", "", ""), ("a b", WIDE, "", ""), (FWZ, "port:1025-65535/tcp;x", "", ""),
+                       (FWZ, "port:x/tcp", "", ""), (FWZ, WIDE, "service:a'b", ""), (FWZ, WIDE, "", "5000"),
+                       (FWZ, WIDE, ""), (FWZ, ",port:22/tcp", "", ""), (FWZ, "service:$(id)", "", "")):
+            rc, out = self.build("_zone_narrow_script", "1:tcp:*:22", "vh", *groups)
+            self.assertEqual((rc, out), (1, ""), groups)
+        rc, out = self.build("_zone_narrow_script", "1:tcp:*:22;x", "vh", *self.G)
+        self.assertEqual((rc, out), (1, ""))
+
+    def test_undo(self):
+        rc, u = self.build("_zone_narrow_undo", *self.G)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("fwreach", u)
+        self.assertNotIn("--reload", u)
+        rc, calls, _e = self.run_fix("set +e\n" + u)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [
+            "firewall-cmd --state",
+            # What was added goes first: a range put back would take in a port added inside it.
+            "firewall-cmd --zone=FedoraWorkstation --remove-port=5000/tcp",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=5000/tcp",
+            "firewall-cmd --zone=FedoraWorkstation --remove-service=mdns",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --remove-service=mdns",
+            "firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/udp",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/udp",
+            "firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/tcp",
+            "firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp"])
+
+
+class Fixgen(unittest.TestCase):
+    """tests/fw/fixgen.sh narrow|stale (what the harness's PLAN runs) on a
+    fixture's report."""
+
+    def plan(self, case, spec, *opts):
+        d = tempfile.mkdtemp()
+        try:
+            rep = os.path.join(d, "report.tsv")
+            with open(rep, "w") as f:
+                f.write(fw.report_tsv(fw.build_report(args(case, spec), rich=False)))
+            p = subprocess.run(["bash", os.path.join(HERE, "fixgen.sh")] + list(opts)
+                               + ["--listeners", spec, "--lan", "vh", "--tmp", d, "--script",
+                                  os.path.join(d, "fix"), "--undo", os.path.join(d, "undo"), "--report", rep],
+                               capture_output=True, text=True, timeout=60)
+            fix = undo = ""
+            if p.returncode == 0:
+                with open(os.path.join(d, "fix")) as f:
+                    fix = f.read()
+                with open(os.path.join(d, "undo")) as f:
+                    undo = f.read()
+            return p.returncode, p.stdout.splitlines(), fix, undo
+        finally:
+            shutil.rmtree(d)
+
+    def test_narrow(self):
+        rc, out, fix, undo = self.plan("Z2", SPEC, "narrow", "--zone", FWZ, "--keep", "service:ssh,port:5000/tcp")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, ["remove\tport:1025-65535/udp,port:1025-65535/tcp", "add\tport:5000/tcp"])
+        self.assertTrue(fix.startswith("set -euo pipefail\numask 022\n_fix_note="))
+        self.assertTrue(undo.startswith("#!/usr/bin/env bash\n# TITLE: narrow FedoraWorkstation\ntrap "))
+
+    def test_stale(self):
+        rc, out, fix, _u = self.plan("G2", "1:tcp:*:22", "stale", "--zone", "public", "--entry", "2222/tcp")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, ["remove\tport:2222/tcp", "add\t"])
+        self.assertIn("--closed 2222/tcp", fix)
+        # Not an unused entry (something listens on it).
+        rc, _o, _f, _u = self.plan("G2", "1:tcp:*:22,2:tcp:*:2222", "stale", "--zone", "public", "--entry", "2222/tcp")
+        self.assertNotEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
