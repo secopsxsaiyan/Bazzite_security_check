@@ -1716,7 +1716,7 @@ printf 'secret\n' > "$W/rootsecret"; chmod 600 "$W/rootsecret"
         CURRENT_FINDING=9; fix_autologin_off "$IP/kde.conf"; bash "$W/t6-ip.sh" > /dev/null 2>&1; r1=$?
         ! grep -q 'sed -i' "$W/t6-ip.sh" && ip0=1
         CURRENT_FINDING=10; fix_repo_setting "$IP/c.repo" "copr:x" gpgcheck 1; bash "$W/t6-ip.sh" > /dev/null 2>&1; r2=$?
-        ! grep -q 'sed -i' "$W/t6-ip.sh" && ip0+=1
+        ! grep -q 'sed -i' "$W/t6-ip.sh" && ip0+="1"
         CURRENT_FINDING=11; fix_autologin_override; sed -i "s|/etc/sddm.conf.d|$IP/sddm.d|g" "$W/t6-ip.sh"; bash "$W/t6-ip.sh" > /dev/null 2>&1; r3=$?
         [[ $r1 -eq 0 && $r2 -eq 0 && $r3 -eq 0 && "${ip0:-}" == 11 && "$(sed -n 2p "$IP/kde.conf")" == "# disabled by bazzite-sec-audit: User=kid" \
            && "$(stat -c %a "$IP/kde.conf")" == 640 && "$(sed -n 4p "$IP/c.repo")" == "gpgcheck=1" && "$(stat -c %a "$IP/c.repo")" == 600 \
@@ -3357,6 +3357,7 @@ PODMAN
         # by itself: listed unticked ("publishes no ports"); one on the
         # host's network opens its usual ports; a port published on a
         # loopback address only (127.0.0.1) is not opened, and said.
+        ( _expected_item_saved() { return 1; }   # ticks saved by the blocks above do not count here
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 0)" >> "$W/media-labels.txt"; [[ "$3" == on ]] && echo "$1"; shift 3; done; }
         mz() { rm -f "$W/media-items.txt" "$W/media-labels.txt" "$W/media-fw.sh"; USE_MEDIA=1; _FEATURE_SEEN=(); fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0; }
         _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:-\n'; }; mz
@@ -3373,7 +3374,7 @@ PODMAN
         _media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:- > /dev/null; s1=$?
         _media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:- cnet:0123456789ab:host > /dev/null; s2=$?
         _media_open_ports jellyfin unit:jellyfin.service ctr cid:0123456789ab cport:0123456789ab:- > /dev/null; s3=$?
-        [[ "$n1$n2$n3$n4" == 1111 && $s1 -eq 2 && $s2 -eq 0 && $s3 -eq 0 ]] && echo "media-container-without-ports-not-opened"
+        [[ "$n1$n2$n3$n4" == 1111 && $s1 -eq 2 && $s2 -eq 0 && $s3 -eq 0 ]] && echo "media-container-without-ports-not-opened" )
         unset -f _ctr_stopped_media
     )
     # Which media containers are not running: listed by "ps -a" (with an
