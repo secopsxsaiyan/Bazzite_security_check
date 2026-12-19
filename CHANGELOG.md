@@ -186,6 +186,8 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- A property-based fuzz test (fast-check) of the window's text helpers runs in
+  CI.
 - CI uploads its SARIF results with `github/codeql-action/upload-sarif`
   4.39.7 (pinned by commit).
 - CI and the release workflow lint with ShellCheck 0.12.0, downloaded at a

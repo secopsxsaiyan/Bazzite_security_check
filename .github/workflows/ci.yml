@@ -111,3 +111,25 @@ jobs:
           persist-credentials: false
       - name: make test-ui
         run: make test-ui
+
+  fuzz:
+    name: Fuzz (fast-check)
+    # Property-based fuzzing of the window's pure text helpers
+    # (ui/qml/util.mjs). fast-check and its one dependency are locked by
+    # version and hash in package-lock.json; no install scripts run.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: npm ci
+        run: npm ci --ignore-scripts
+      - name: npm run fuzz
+        run: npm run fuzz
