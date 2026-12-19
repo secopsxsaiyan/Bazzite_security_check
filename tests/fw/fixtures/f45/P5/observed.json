@@ -1,0 +1,89 @@
+{
+ "hard": [],
+ "id": "P5",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 3773 -> ACCEPT",
+     "port": 3773,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 22273
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 3773 -> ACCEPT",
+     "port": 3773,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 42265
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "DROP",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 3773 -> DROP",
+     "port": 3773,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "DROP",
+       "detail": "timeout",
+       "sport": 34950
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "DROP",
+     "hard": [],
+     "line": "PROBE fd00:b5c::3 tcp 3773 -> DROP",
+     "port": 3773,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "DROP",
+       "detail": "timeout",
+       "sport": 29756
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::3"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

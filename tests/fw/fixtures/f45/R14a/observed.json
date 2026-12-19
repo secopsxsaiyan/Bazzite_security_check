@@ -1,0 +1,51 @@
+{
+ "hard": [],
+ "id": "R14a",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT:rst",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> REJECT:rst",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "rst",
+       "sport": 42768
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT:rst",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 2222 -> REJECT:rst",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "rst",
+       "sport": 33516
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

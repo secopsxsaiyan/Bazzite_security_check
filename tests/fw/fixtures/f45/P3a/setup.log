@@ -1,0 +1,9 @@
+success
+success
++ firewall-cmd --permanent --new-policy=bscp && firewall-cmd --permanent --policy=bscp --add-ingress-zone=ANY && firewall-cmd --permanent --policy=bscp --add-egress-zone=HOST && firewall-cmd --permanent --policy=bscp --set-priority=-100 && firewall-cmd --permanent --policy=bscp --set-target=DROP && firewall-cmd --reload
+success
+success
+success
+success
+success
+success

@@ -1,11 +1,14 @@
 ID G4
 DESC a direct rule with an xt match (-m time) drops IPv4 2222
-NOTE needs nft_compat and xt_time on the runner kernel (the job loads them); the evaluator must say unknown
+NOTE needs nft_compat and xt_time on the runner kernel (the job loads them)
+NOTE the direct rule is in table ip filter, so only IPv4 meets the xt match: the IPv4-only listener is unknown, while the dual-stack one is open because IPv6 is accepted from everyone
 NOTE --timestop 23:59:59 rather than 23:59 so the rule covers the whole UTC day
 SETUP firewall-cmd --direct --add-rule ipv4 filter INPUT 0 -p tcp --dport 2222 -m time --timestart 00:00 --timestop 23:59:59 -j DROP
 LISTEN 1:tcp:*:2222
+LISTEN 2:tcp:0.0.0.0:2222
 PROBE 198.18.0.2 tcp 2222 -> DROP
 PROBE 198.18.0.3 tcp 2222 -> DROP
 PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
 PROBE fd00:b5c::3 tcp 2222 -> ACCEPT
-VERDICT 1 unknown
+VERDICT 1 open
+VERDICT 2 unknown

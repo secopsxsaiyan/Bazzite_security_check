@@ -1,0 +1,5 @@
+success
+success
++ firewall-cmd --zone=public --add-port=2222/tcp && firewall-cmd --zone=public --add-rich-rule='rule priority="1" port port="2222" protocol="tcp" reject'
+success
+success

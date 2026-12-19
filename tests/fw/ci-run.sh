@@ -57,8 +57,9 @@ export -f preflight
 unshare -n bash -euo pipefail -c preflight > "$OUT/preflight.log" 2>&1 \
     || { cat "$OUT/preflight.log"; die "kernel preflight failed (nftables, conntrack, nat or veth)"; }
 
-# The unit tests (plan section 3.5) join here once tests/fw/test_fwreach.py
-# exists (phase 2).
+# The evaluator's unit tests (plan section 3.5), on the committed fixtures,
+# with this image's Python. check.py also replays each fresh case through
+# lib/fwreach.py (the differential step).
 if [[ -f $HERE/test_fwreach.py ]]; then
     python3 -I "$HERE/test_fwreach.py"
 fi

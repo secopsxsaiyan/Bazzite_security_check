@@ -1,0 +1,2 @@
++ firewall-cmd --direct --add-rule ipv4 filter INPUT 0 -p tcp --dport 2222 -m time --timestart 00:00 --timestop 23:59:59 -j DROP
+success

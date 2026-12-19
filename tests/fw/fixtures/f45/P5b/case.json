@@ -1,0 +1,50 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "a t3-vpn-only style policy: accept 3773 from 198.18.0.2, drop the rest",
+ "doc": null,
+ "id": "P5b",
+ "label": [],
+ "lines": [
+  "ID P5b",
+  "DESC a t3-vpn-only style policy: accept 3773 from 198.18.0.2, drop the rest",
+  "NOTE synthetic copy of the owner workstation's t3-vpn-only policy (ANY->HOST, priority -14000)",
+  "SETUP firewall-cmd --permanent --new-policy=bscvpn && firewall-cmd --permanent --policy=bscvpn --add-ingress-zone=ANY && firewall-cmd --permanent --policy=bscvpn --add-egress-zone=HOST && firewall-cmd --permanent --policy=bscvpn --set-priority=-14000 && firewall-cmd --permanent --policy=bscvpn --add-rich-rule='rule priority=\"-1\" family=\"ipv4\" source address=\"198.18.0.2\" port port=\"3773\" protocol=\"tcp\" accept' && firewall-cmd --permanent --policy=bscvpn --add-rich-rule='rule port port=\"3773\" protocol=\"tcp\" drop' && firewall-cmd --reload",
+  "LISTEN 1:tcp:*:3773",
+  "PROBE 198.18.0.2 tcp 3773 -> ACCEPT",
+  "PROBE 198.18.0.3 tcp 3773 -> DROP",
+  "PROBE fd00:b5c::2 tcp 3773 -> DROP",
+  "PROBE fd00:b5c::3 tcp 3773 -> DROP",
+  "VERDICT 1 limited"
+ ],
+ "listen": [
+  "1:tcp:*:3773"
+ ],
+ "notes": [
+  "synthetic copy of the owner workstation's t3-vpn-only policy (ANY->HOST, priority -14000)"
+ ],
+ "steps": 1,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 limited"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1018-aws",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

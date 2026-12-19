@@ -1,0 +1,6 @@
+success
+success
++ firewall-cmd --zone=public --add-icmp-block=echo-request
+success
++ firewall-cmd --zone=public --add-icmp-block-inversion
+success

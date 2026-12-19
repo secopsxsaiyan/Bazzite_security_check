@@ -134,6 +134,22 @@ jobs:
       - name: npm run fuzz
         run: npm run fuzz
 
+  fw-unit:
+    name: Firewall evaluator (unit)
+    # lib/fwreach.py against the harness fixtures in tests/fw/fixtures/ and
+    # synthetic rulesets. Pure Python, no root; the fw-harness job runs the
+    # same tests again inside its Fedora containers.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: make test-fw-unit
+        run: make test-fw-unit
+
   fw-harness:
     name: Firewall harness (${{ matrix.leg }})
     # tests/fw/: a private firewalld in a throwaway privileged container,

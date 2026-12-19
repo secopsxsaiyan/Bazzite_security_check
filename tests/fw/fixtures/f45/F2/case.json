@@ -1,0 +1,59 @@
+{
+ "conf": [
+  "StrictForwardPorts=yes"
+ ],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "StrictForwardPorts=yes: firewalld's own forward-port works, another table's redirect is rejected",
+ "doc": null,
+ "id": "F2",
+ "label": [],
+ "lines": [
+  "ID F2",
+  "DESC StrictForwardPorts=yes: firewalld's own forward-port works, another table's redirect is rejected",
+  "NOTE resolved from firewalld 2.5.2 source: with StrictForwardPorts, ct status dnat jumps to filter_INPUT_dnat, which accepts only ct original proto-dst of firewalld's forward ports and ends in reject with icmpx admin-prohibited (firewall/core/nftables.py _build_default_rules_dnat)",
+  "NOTE a forward-port without toaddr is IPv4 only: firewall/core/nftables.py sets meta nfproto ipv4 unless toaddr is IPv6, so 8080 over IPv6 is rejected by the zone",
+  "CONF StrictForwardPorts=yes",
+  "ZONE vh public",
+  "SETUP firewall-cmd --zone=public --remove-service=ssh && firewall-cmd --zone=public --add-forward-port=port=8080:proto=tcp:toport=22",
+  "SETUP nft add table inet bscother && nft add chain inet bscother pre '{ type nat hook prerouting priority dstnat; }' && nft add rule inet bscother pre tcp dport 9090 redirect to :22",
+  "LISTEN 1:tcp:*:22",
+  "PROBE 198.18.0.2 tcp 8080 -> ACCEPT",
+  "PROBE 198.18.0.3 tcp 8080 -> ACCEPT",
+  "PROBE 198.18.0.2 tcp 9090 -> REJECT:admin-prohib",
+  "PROBE 198.18.0.3 tcp 9090 -> REJECT:admin-prohib",
+  "PROBE 198.18.0.2 tcp 22 -> REJECT",
+  "PROBE 198.18.0.3 tcp 22 -> REJECT",
+  "VERDICT 1 open"
+ ],
+ "listen": [
+  "1:tcp:*:22"
+ ],
+ "notes": [
+  "resolved from firewalld 2.5.2 source: with StrictForwardPorts, ct status dnat jumps to filter_INPUT_dnat, which accepts only ct original proto-dst of firewalld's forward ports and ends in reject with icmpx admin-prohibited (firewall/core/nftables.py _build_default_rules_dnat)",
+  "a forward-port without toaddr is IPv4 only: firewall/core/nftables.py sets meta nfproto ipv4 unless toaddr is IPv6, so 8080 over IPv6 is rejected by the zone"
+ ],
+ "steps": 1,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1018-aws",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

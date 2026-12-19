@@ -1,0 +1,90 @@
+{
+ "hard": [],
+ "id": "Z5",
+ "soft": [],
+ "status": "DOC",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 icmp - -> NOTACCEPT",
+     "port": null,
+     "proto": "icmp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib"
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 icmp - -> NOTACCEPT",
+     "port": null,
+     "proto": "icmp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib"
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 1
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 icmp - -> ACCEPT",
+     "port": null,
+     "proto": "icmp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "echo-reply"
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 icmp - -> ACCEPT",
+     "port": null,
+     "proto": "icmp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "echo-reply"
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 2
+  }
+ ]
+}

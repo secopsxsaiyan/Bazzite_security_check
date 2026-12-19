@@ -1,0 +1,77 @@
+{
+ "hard": [],
+ "id": "R12",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 10,
+     "dst": "198.18.0.1",
+     "expect": "MIXED",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 count=10 -> MIXED",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 45358
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 38347
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 34101
+      },
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 50536
+      },
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 35679
+      },
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 29337
+      },
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 33664
+      },
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 42728
+      },
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 20967
+      },
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 24919
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

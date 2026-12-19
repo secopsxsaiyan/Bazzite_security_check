@@ -1,0 +1,4 @@
+success
+success
++ firewall-cmd --zone=trusted --add-source="$CLIENT_MAC"
+success

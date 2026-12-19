@@ -1,0 +1,9 @@
+success
+success
++ firewall-cmd --permanent --new-ipset=bscx --type=hash:ip && firewall-cmd --reload
+success
+success
++ firewall-cmd --zone=public --add-rich-rule='rule source ipset="bscx" port port="22" protocol="tcp" reject'
+success
++ firewall-cmd --ipset=bscx --add-entry=198.18.0.2
+success

@@ -1,0 +1,5 @@
+success
+success
++ firewall-cmd --permanent --zone=public --set-target=DROP && firewall-cmd --reload
+success
+success

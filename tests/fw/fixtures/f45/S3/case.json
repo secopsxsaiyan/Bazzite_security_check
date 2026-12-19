@@ -1,0 +1,53 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "interface zone public at ingress priority -10 wins over .2 bound to drop at 0",
+ "doc": null,
+ "id": "S3",
+ "label": [
+  {
+   "step": 1,
+   "text": "1 zone public service ssh"
+  }
+ ],
+ "lines": [
+  "ID S3",
+  "DESC interface zone public at ingress priority -10 wins over .2 bound to drop at 0",
+  "SETUP firewall-cmd --permanent --zone=public --set-ingress-priority=-10 && firewall-cmd --reload",
+  "ZONE vh public",
+  "SETUP firewall-cmd --zone=drop --add-source=198.18.0.2/32",
+  "LISTEN 1:tcp:*:22",
+  "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+  "PROBE 198.18.0.3 tcp 22 -> ACCEPT",
+  "VERDICT 1 open",
+  "LABEL 1 zone public service ssh"
+ ],
+ "listen": [
+  "1:tcp:*:22"
+ ],
+ "notes": [],
+ "steps": 1,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1018-aws",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

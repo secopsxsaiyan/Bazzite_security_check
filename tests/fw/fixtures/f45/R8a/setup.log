@@ -1,0 +1,4 @@
+success
+success
++ firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" source address="198.18.0.2" accept'
+success

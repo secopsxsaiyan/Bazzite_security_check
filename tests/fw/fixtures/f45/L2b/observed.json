@@ -1,0 +1,70 @@
+{
+ "hard": [],
+ "id": "L2b",
+ "soft": [],
+ "status": "DOC",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "127.0.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2>127.0.0.1 syn 22 -> ACCEPT",
+     "port": 22,
+     "proto": "syn",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "syn-ack",
+       "sport": 20396
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 syn 22 -> ACCEPT",
+     "port": 22,
+     "proto": "syn",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "syn-ack",
+       "sport": 22768
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 syn 2222 -> REJECT",
+     "port": 2222,
+     "proto": "syn",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 35095
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

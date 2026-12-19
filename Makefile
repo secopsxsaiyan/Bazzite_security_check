@@ -1,11 +1,11 @@
-.PHONY: lint test test-ui test-fw-harness shellcheck.sarif
+.PHONY: lint test test-ui test-fw-unit test-fw-harness shellcheck.sarif
 
 SHELLCHECK_ARGS := -x -S warning -e SC2034 bazzite-sec-audit.sh get.sh lib/*.sh checks/*.sh tests/smoke.sh tests/ui-e2e.sh tests/ui/readme-samples.sh tests/fw/*.sh
 
 # ShellCheck every script (modules are followed from the entry script).
 lint:
 	shellcheck $(SHELLCHECK_ARGS)
-	python3 -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" ui/app.py tests/ui-offscreen.py tests/ui/e2e-front.py $(wildcard tests/fw/*.py)
+	python3 -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" ui/app.py tests/ui-offscreen.py tests/ui/e2e-front.py lib/fwreach.py $(wildcard tests/fw/*.py)
 	@# get.sh carries its own copy of the release key: it must be release-signers.
 	sed -n "/<< 'KEYS'\$$/,/^KEYS\$$/p" get.sh | sed '1d;$$d' | cmp - release-signers \
 	  || { echo "get.sh: the key between << 'KEYS' and KEYS must equal release-signers"; exit 1; }
@@ -35,6 +35,12 @@ test:
 test-ui:
 	python3 -I tests/ui-offscreen.py $(UI_TEST_ARGS)
 	bash tests/ui-e2e.sh
+
+# Firewall evaluator (lib/fwreach.py) unit tests: replays the harness
+# fixtures in tests/fw/fixtures/ offline and runs synthetic rulesets. Pure
+# Python, no root, no network: fine on any machine.
+test-fw-unit:
+	python3 -I tests/fw/test_fwreach.py
 
 # Firewall harness (tests/fw/, plan section 3): a private firewalld in a
 # throwaway privileged Fedora container, real packets over a veth pair, one

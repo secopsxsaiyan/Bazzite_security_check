@@ -1,0 +1,552 @@
+#!/usr/bin/python3 -I
+"""Unit tests for lib/fwreach.py (plan phase 2). stdlib unittest, no root.
+
+    python3 -I tests/fw/test_fwreach.py        (make test-fw-unit)
+
+1. Fixture replay: every case the CI harness recorded (tests/fw/fixtures/
+   <leg>/<ID>/, from the fw-harness job's fw-fixtures-<leg> artifact) is
+   evaluated offline; every TCP/UDP probe must agree with what was
+   observed (accept vs not-accept) and every VERDICT line must match. The
+   comparison is tests/fw/replay.py, which the harness also runs on fresh
+   fixtures.
+2. Synthetic rulesets: bounds, malformed input, things the evaluator
+   cannot evaluate (always "unknown", never "closed"), rate limits,
+   families, concatenations, interface wildcards, 127.x listeners, the time
+   budget and the TSV output.
+
+Refreshing the fixtures (no root, no namespaces, nothing run):
+    gh run download RUN -n fw-fixtures-f45 -D tests/fw/fixtures/f45
+    gh run download RUN -n fw-fixtures-f43 -D tests/fw/fixtures/f43
+then delete the empty firewalld.log files.
+"""
+
+import gzip
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+FIXTURES = os.path.join(HERE, "fixtures")
+LIB = os.path.join(ROOT, "lib", "fwreach.py")
+
+
+def _load(name, path):
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fw = _load("fwreach", LIB)
+replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
+
+# Per-fixture time limit. The plan's target on the runner is 200 ms; this
+# hard limit is looser so a slow shared runner does not flake.
+FIXTURE_LIMIT = 2.0
+
+
+# --- fixture replay ----------------------------------------------------------
+
+def fixture_cases():
+    out = []
+    if not os.path.isdir(FIXTURES):
+        return out
+    for leg in sorted(os.listdir(FIXTURES)):
+        base = os.path.join(FIXTURES, leg)
+        if not os.path.isdir(base):
+            continue
+        for cid in sorted(os.listdir(base)):
+            d = os.path.join(base, cid)
+            if os.path.isfile(os.path.join(d, "case.json")):
+                out.append((leg, cid, d))
+    return out
+
+
+class FixtureReplay(unittest.TestCase):
+    def test_fixtures_present(self):
+        legs = {leg for leg, _c, _d in fixture_cases()}
+        self.assertIn("f45", legs)
+        self.assertIn("f43", legs)
+        self.assertGreaterEqual(len(fixture_cases()), 60)
+
+    def test_every_case_agrees(self):
+        total = {"probes": 0, "decided": 0, "verdicts": 0}
+        slow = (0.0, "")
+        for leg, cid, d in fixture_cases():
+            with self.subTest(case="%s/%s" % (leg, cid)):
+                problems, st = replay.replay(fw, d, time.perf_counter)
+                self.assertEqual(problems, [])
+                for k in total:
+                    total[k] += st[k]
+                if st["slowest"] > slow[0]:
+                    slow = (st["slowest"], "%s/%s" % (leg, cid))
+                self.assertLess(st["slowest"], FIXTURE_LIMIT)
+        sys.stderr.write("\n  fixtures: %d probes judged (%d decided), %d verdicts; "
+                         "slowest step %.0f ms (%s)\n"
+                         % (total["probes"], total["decided"], total["verdicts"],
+                            slow[0] * 1000, slow[1]))
+        self.assertGreater(total["probes"], 300)
+        self.assertGreater(total["verdicts"], 80)
+
+    def test_g4_ipv4_is_unknown(self):
+        d = os.path.join(FIXTURES, "f45", "G4")
+        rs, host = replay.load_step(fw, d)
+        res = fw.report(rs, host, fw.parse_listeners("1:tcp:*:2222,2:tcp:0.0.0.0:2222"), ["vh"])
+        self.assertEqual([r["verdict"] for _L, r in res], ["open", "unknown"])
+
+    def test_mask_reopens_port(self):
+        # Z1: public has ssh; masking its ssh rule leaves 22 closed.
+        d = os.path.join(FIXTURES, "f45", "Z1")
+        rs, host = replay.load_step(fw, d)
+        L = fw.parse_listeners("1:tcp:*:22")
+        r = fw.report(rs, host, L, ["vh"])[0][1]
+        self.assertEqual(r["verdict"], "open")
+        refs = {tuple(x) for b in r["ways"] for x in b.trail if "_allow" in x[2]}
+        self.assertTrue(refs)
+        rs2, _h = replay.load_step(fw, d, mask=list(refs))
+        self.assertEqual(fw.report(rs2, host, L, ["vh"])[0][1]["verdict"], "closed")
+
+    def test_replay_catches_a_wrong_verdict(self):
+        # The comparison itself must be able to fail.
+        d = os.path.join(FIXTURES, "f45", "Z1")
+        with tempfile.TemporaryDirectory() as t:
+            for f in os.listdir(d):
+                p = os.path.join(d, f)
+                if os.path.isfile(p):
+                    with open(p, "rb") as a, open(os.path.join(t, f), "wb") as b:
+                        b.write(a.read())
+            case = replay.load_json(os.path.join(t, "case.json"))
+            case["verdict"] = [{"step": 1, "text": "1 closed"}]
+            obs = replay.load_json(os.path.join(t, "observed.json"))
+            obs["steps"][0]["probes"][0]["results"][0]["class"] = "REJECT"
+            for name, doc in (("case.json", case), ("observed.json", obs)):
+                with open(os.path.join(t, name), "w", encoding="utf-8") as f:
+                    json.dump(doc, f)
+            problems, _st = replay.replay(fw, t)
+            self.assertEqual(len(problems), 2, problems)
+
+
+# --- synthetic rulesets ------------------------------------------------------
+
+HOST = [
+    {"ifname": "lo", "addr_info": [
+        {"family": "inet", "local": "127.0.0.1", "prefixlen": 8, "scope": "host"},
+        {"family": "inet6", "local": "::1", "prefixlen": 128, "scope": "host"}]},
+    {"ifname": "eth0", "addr_info": [
+        {"family": "inet", "local": "192.168.1.10", "prefixlen": 24, "scope": "global"},
+        {"family": "inet6", "local": "fd00::10", "prefixlen": 64, "scope": "global"},
+        {"family": "inet6", "local": "fe80::10", "prefixlen": 64, "scope": "link"}]},
+    {"ifname": "wl0", "addr_info": [
+        {"family": "inet", "local": "10.0.0.10", "prefixlen": 24, "scope": "global"}]},
+]
+RLN0 = {"all.route_localnet": "0", "eth0.route_localnet": "0", "wl0.route_localnet": "0"}
+
+
+def M(left, right, op="=="):
+    return {"match": {"op": op, "left": left, "right": right}}
+
+
+def P(proto, field):
+    return {"payload": {"protocol": proto, "field": field}}
+
+
+def META(key):
+    return {"meta": {"key": key}}
+
+
+ACCEPT = {"accept": None}
+DROP = {"drop": None}
+REJECT = {"reject": None}
+DPORT22 = M(P("tcp", "dport"), 22)
+
+
+def ruleset(chains, sets=(), family="inet", table="t"):
+    """nft -j document. chains: [(name, base or None, [expr list, ...])];
+    base: (type, hook, prio, policy)."""
+    out = [{"metainfo": {"json_schema_version": 1}},
+           {"table": {"family": family, "name": table, "handle": 1}}]
+    for s in sets:
+        d = {"family": family, "table": table, "handle": 2}
+        d.update(s)
+        out.append({"set": d})
+    h = 10
+    for name, base, _rules in chains:
+        c = {"family": family, "table": table, "name": name, "handle": h}
+        if base:
+            c.update({"type": base[0], "hook": base[1], "prio": base[2], "policy": base[3]})
+        out.append({"chain": c})
+        h += 1
+    for name, _base, rules in chains:
+        for expr in rules:
+            out.append({"rule": {"family": family, "table": table, "chain": name,
+                                 "handle": h, "expr": expr}})
+            h += 1
+    return {"nftables": out}
+
+
+def input_chain(rules, policy="drop", prio=0, extra=()):
+    return ruleset([("in", ("filter", "input", prio, policy), rules)] + list(extra))
+
+
+def verdicts(doc, spec="1:tcp:*:22", lan=("eth0",), sysctl=RLN0, **kw):
+    rs = fw.load_ruleset(doc)
+    host = fw.Host.from_json(HOST, sysctl)
+    return [r for _L, r in fw.report(rs, host, fw.parse_listeners(spec), list(lan), **kw)]
+
+
+def verdict(doc, spec="1:tcp:*:22", **kw):
+    return verdicts(doc, spec, **kw)[0]["verdict"]
+
+
+def packet(doc, fam, saddr, daddr, dport=22, l4="tcp", sport=40000, iif="eth0", mac=None):
+    ev = fw.Evaluator(fw.load_ruleset(doc), fw.Host.from_json(HOST, RLN0))
+    return {(o, c) for o, _d, _p, c in ev.packet(fam, iif, saddr, daddr, l4, dport, sport, mac)}
+
+
+class Basics(unittest.TestCase):
+    def test_accept_all_is_open(self):
+        self.assertEqual(verdict(input_chain([], policy="accept")), "open")
+
+    def test_policy_drop_is_closed(self):
+        self.assertEqual(verdict(input_chain([])), "closed")
+
+    def test_port_rule(self):
+        doc = input_chain([[DPORT22, ACCEPT]])
+        self.assertEqual(verdict(doc), "open")
+        self.assertEqual(verdict(doc, "1:tcp:*:23"), "closed")
+        self.assertEqual(verdict(doc, "1:udp:*:22"), "closed")
+
+    def test_drop_in_any_base_chain_wins(self):
+        doc = ruleset([("a", ("filter", "input", 0, "accept"), [[ACCEPT]]),
+                       ("b", ("filter", "input", 10, "accept"), [[DPORT22, DROP]])])
+        self.assertEqual(verdict(doc), "closed")
+        self.assertEqual(verdict(doc, "1:tcp:*:23"), "open")
+
+    def test_single_source_is_limited(self):
+        doc = input_chain([[M(P("ip", "saddr"), "192.168.1.5"), ACCEPT]])
+        self.assertEqual(verdict(doc), "limited")
+        doc = input_chain([[M(P("ip", "saddr"), {"prefix": {"addr": "192.168.1.0", "len": 24}}), ACCEPT]])
+        self.assertEqual(verdict(doc), "open")
+
+    def test_mac_source_is_limited(self):
+        doc = input_chain([[M(P("ether", "saddr"), "02:00:00:00:00:01"), ACCEPT]])
+        self.assertEqual(verdict(doc), "limited")
+
+    def test_ipset_of_single_hosts_is_limited(self):
+        sets = [{"name": "few", "type": "ipv4_addr", "flags": ["interval"],
+                 "elem": ["192.168.1.5", "192.168.1.6", {"prefix": {"addr": "192.168.1.9", "len": 32}}]}]
+        doc = ruleset([("in", ("filter", "input", 0, "drop"), [[M(P("ip", "saddr"), "@few"), ACCEPT]])], sets)
+        self.assertEqual(verdict(doc), "limited")
+
+    def test_jump_and_return(self):
+        doc = ruleset([("in", ("filter", "input", 0, "drop"), [[{"jump": {"target": "sub"}}], [DPORT22, ACCEPT]]),
+                       ("sub", None, [[M(P("tcp", "dport"), 23), DROP], [{"return": None}], [ACCEPT]])])
+        self.assertEqual(verdict(doc), "open")
+        self.assertEqual(verdict(doc, "1:tcp:*:23"), "closed")
+        self.assertEqual(verdict(doc, "1:tcp:*:24"), "closed")
+
+    def test_goto_does_not_come_back(self):
+        doc = ruleset([("in", ("filter", "input", 0, "accept"), [[{"goto": {"target": "sub"}}], [DROP]]),
+                       ("sub", None, [[M(P("tcp", "dport"), 23), DROP]])])
+        self.assertEqual(verdict(doc), "open")
+
+    def test_dnat_way(self):
+        nat = ("pre", ("nat", "prerouting", -100, "accept"),
+               [[M(P("tcp", "dport"), 8080), {"dnat": {"addr": "192.168.1.10", "port": 22, "family": "ip"}}]])
+        doc = ruleset([nat, ("in", ("filter", "input", 0, "drop"),
+                             [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])])
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "open")
+        self.assertEqual(verdict(doc, "1:tcp::::22"), "closed")
+        away = ("pre", ("nat", "prerouting", -100, "accept"),
+                [[DPORT22, {"dnat": {"addr": "172.17.0.2", "port": 22, "family": "ip"}}]])
+        doc = ruleset([away, ("in", ("filter", "input", 0, "accept"), [])])
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "closed")
+
+    def test_unreadable_nat_target_is_unknown(self):
+        nat = ("pre", ("nat", "prerouting", -100, "accept"),
+               [[M(P("tcp", "dport"), 8080), {"dnat": {"addr": {"map": {}}, "port": {"map": {}}}}]])
+        doc = ruleset([nat, ("in", ("filter", "input", 0, "drop"),
+                             [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])])
+        self.assertEqual(verdict(doc), "unknown")
+
+
+class Malformed(unittest.TestCase):
+    def test_not_a_ruleset(self):
+        for doc in ({}, [], {"nftables": {}}, "x", None, {"nftables": "x"}):
+            with self.assertRaises(fw.BadInput):
+                fw.load_ruleset(doc)
+
+    def test_truncated_and_bad_json(self):
+        for data in (b'{"nftables": [', b"\xff\xfe", b"", b"[" * 100000):
+            with self.assertRaises(fw.BadInput):
+                fw.parse_json_bytes(data)
+
+    def test_wrong_types_are_unknown_not_closed(self):
+        bad_exprs = ["x", [1], [{"match": "x"}, ACCEPT], [{"match": {"left": 1, "right": []}}, ACCEPT],
+                     [M(P("ip", "saddr"), {"prefix": {"addr": "x", "len": "y"}}), ACCEPT],
+                     [M(P("tcp", "dport"), {"range": [1]}), ACCEPT], [{"jump": {"target": 5}}],
+                     [{"jump": {"target": "nonexistent"}}], [{"a": 1, "b": 2}]]
+        for e in bad_exprs:
+            with self.subTest(expr=e):
+                doc = input_chain([e])
+                self.assertEqual(verdict(doc), "unknown")
+
+    def test_malformed_entries_make_closed_unknown(self):
+        doc = input_chain([])
+        doc["nftables"].append({"chain": ["not", "a", "dict"]})
+        self.assertEqual(verdict(doc), "unknown")
+        doc = input_chain([])
+        doc["nftables"].append({"chain": {"family": "inet", "table": "t", "name": "x",
+                                          "hook": "input", "prio": "high"}})
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_too_big(self):
+        with self.assertRaises(fw.BadInput):
+            fw.parse_json_bytes(b" " * (16 * 1024 * 1024 + 1))
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "big.json.gz")
+            with gzip.open(p, "wb") as f:
+                f.write(b" " * (16 * 1024 * 1024 + 1))
+            with self.assertRaises(fw.BadInput):
+                fw.read_capped(p)
+
+    def test_too_many_rules(self):
+        doc = input_chain([[ACCEPT]] * 100001)
+        with self.assertRaises(fw.BadInput):
+            fw.load_ruleset(doc)
+        fw.load_ruleset(input_chain([[ACCEPT]] * 1000))
+
+    def test_too_many_set_elements(self):
+        sets = [{"name": "big", "type": "ipv4_addr", "elem": ["10.0.0.1"] * 2000000}]
+        with self.assertRaises(fw.BadInput):
+            fw.load_ruleset(ruleset([("in", ("filter", "input", 0, "drop"), [])], sets))
+
+    def test_bad_listener_specs(self):
+        for spec in ("x:tcp:*:22", "1:sctp:*:22", "1:tcp:*:0", "1:tcp:*:65536", "1:tcp:1.2.3.4;rm:22",
+                     "1:tcp:*:22\n2:tcp:*:23", "1:tcp:zz::zz:22", ",".join(["1:tcp:*:22"] * 513)):
+            with self.subTest(spec=spec[:40]):
+                with self.assertRaises(ValueError):
+                    fw.parse_listeners(spec)
+        self.assertEqual(len(fw.parse_listeners("1:tcp:fe80::1%eth0:22,2:udp::::53,3:tcp:0.0.0.0:80")), 3)
+
+
+class Unknowns(unittest.TestCase):
+    def test_jump_cycle(self):
+        doc = ruleset([("in", ("filter", "input", 0, "drop"), [[{"jump": {"target": "a"}}]]),
+                       ("a", None, [[{"jump": {"target": "b"}}]]),
+                       ("b", None, [[{"jump": {"target": "a"}}]])])
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_jump_depth(self):
+        def chain_of(n):
+            chains = [("in", ("filter", "input", 0, "drop"), [[{"jump": {"target": "c0"}}]])]
+            for i in range(n):
+                chains.append(("c%d" % i, None, [[{"jump": {"target": "c%d" % (i + 1)}}]]))
+            chains.append(("c%d" % n, None, [[ACCEPT]]))
+            return ruleset(chains)
+        self.assertEqual(verdict(chain_of(63)), "open")
+        self.assertEqual(verdict(chain_of(65)), "unknown")
+
+    def test_unknown_expressions(self):
+        cases = {
+            "queue": [[{"queue": {"num": 0}}]],
+            "osf": [[M({"osf": {"key": "name"}}, "Linux"), ACCEPT]],
+            "socket": [[M({"socket": {"key": "transparent"}}, 1), ACCEPT]],
+            "ct mark": [[M({"ct": {"key": "mark"}}, 1), ACCEPT]],
+            "meta mark from ct": [[{"mangle": {"key": {"meta": {"key": "mark"}}, "value": {"ct": {"key": "mark"}}}}],
+                                  [M(META("mark"), 1), ACCEPT]],
+            "xt match": [[DPORT22, {"xt": {"type": "match", "name": "time"}}, ACCEPT]],
+            "xt target": [[DPORT22, {"xt": {"type": "target", "name": "LOG"}}], [DPORT22, ACCEPT]],
+            "unknown statement": [[{"frobnicate": {}}, ACCEPT]],
+        }
+        for name, rules in cases.items():
+            with self.subTest(expr=name):
+                self.assertEqual(verdict(input_chain(rules)), "unknown")
+
+    def test_unknown_before_a_deny_is_not_open_or_closed(self):
+        doc = input_chain([[M({"osf": {"key": "name"}}, "Linux"), DROP]], policy="accept")
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_certain_wide_accept_beats_unknown(self):
+        doc = ruleset([("in", ("filter", "input", 0, "accept"), [])])
+        doc4 = ruleset([("x", ("filter", "input", 0, "accept"),
+                         [[DPORT22, {"xt": {"type": "match", "name": "time"}}, DROP]])], family="ip")
+        doc["nftables"] += doc4["nftables"][1:]
+        self.assertEqual(verdict(doc), "open")                       # IPv6 is open
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "unknown")
+
+    def test_branch_bound(self):
+        rules = [[M({"osf": {"key": "name"}}, "x%d" % i), {"counter": None}] for i in range(14)]
+        rules.append([ACCEPT])
+        r = verdicts(input_chain(rules))[0]
+        self.assertEqual(r["verdict"], "unknown")
+        self.assertIn("branches", r["reason"])
+
+    def test_time_budget(self):
+        ticks = iter(range(0, 10 ** 6, 7))
+        clock = lambda: float(next(ticks))  # noqa: E731
+        doc = input_chain([[M(P("tcp", "dport"), p), ACCEPT] for p in range(1000, 1010)] + [[ACCEPT]])
+        r = verdicts(doc, "1:tcp:*:22,2:tcp:*:23", clock=clock)
+        self.assertEqual([x["verdict"] for x in r], ["unknown", "unknown"])
+        self.assertIn("time", r[0]["reason"])
+
+
+class Semantics(unittest.TestCase):
+    def test_limited_reject_is_not_a_block(self):
+        doc = input_chain([[DPORT22, {"limit": {"rate": 2, "per": "minute"}}, REJECT], [DPORT22, ACCEPT]])
+        r = verdicts(doc)[0]
+        self.assertEqual((r["verdict"], r["ratelimited"]), ("open", False))
+        self.assertEqual(packet(doc, 4, "192.168.1.5", "192.168.1.10"), {("accept", True), ("deny", True)})
+
+    def test_limited_accept_is_open_and_ratelimited(self):
+        doc = input_chain([[DPORT22, {"limit": {"rate": 1, "burst": 3, "per": "second"}}, ACCEPT]])
+        r = verdicts(doc)[0]
+        self.assertEqual((r["verdict"], r["ratelimited"]), ("open", True))
+
+    def test_not_equal_is_per_family(self):
+        doc = input_chain([[M(P("ip", "saddr"), {"prefix": {"addr": "10.0.0.0", "len": 8}}, "!="), DPORT22, REJECT],
+                           [ACCEPT]])
+        self.assertEqual(packet(doc, 6, "fd00::5", "fd00::10"), {("accept", True)})
+        self.assertEqual(packet(doc, 4, "192.168.1.5", "192.168.1.10"), {("deny", True)})
+        self.assertEqual(packet(doc, 4, "10.1.2.3", "192.168.1.10"), {("accept", True)})
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "open")     # all of 10/8
+        doc = input_chain([[M(P("ip", "saddr"), "10.0.0.5", "!="), DPORT22, REJECT], [ACCEPT]])
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "limited")  # only 10.0.0.5
+        self.assertEqual(verdict(doc, "1:tcp:*:22"), "open")           # IPv6 untouched
+
+    def test_concat_sets(self):
+        sets = [{"name": "si", "type": ["ipv4_addr", "ifname"], "flags": ["interval"],
+                 "elem": [{"concat": ["192.168.1.5", "eth0"]}, {"concat": [{"prefix": {"addr": "10.0.0.0", "len": 8}}, "wl0"]}]}]
+        rule = [M({"concat": [P("ip", "saddr"), META("iifname")]}, "@si"), ACCEPT]
+        doc = ruleset([("in", ("filter", "input", 0, "drop"), [rule])], sets)
+        self.assertEqual(verdict(doc, lan=("eth0",)), "limited")
+        self.assertEqual(verdict(doc, lan=("wl0",)), "open")
+        self.assertEqual(verdict(doc, lan=("eth1",)), "closed")
+        anon = {"set": [{"concat": ["192.168.1.5", 22]}]}
+        doc = input_chain([[M({"concat": [P("ip", "saddr"), P("tcp", "dport")]}, anon), ACCEPT]])
+        self.assertEqual(verdict(doc), "limited")
+        self.assertEqual(verdict(doc, "1:tcp:*:23"), "closed")
+        two = {"set": [{"concat": ["192.168.1.5", 53]}]}
+        doc = input_chain([[M({"concat": [P("ip", "saddr"), P("tcp", "sport")]}, two), ACCEPT]])
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_interface_wildcard(self):
+        doc = input_chain([[M(META("iifname"), "eth*"), ACCEPT]])
+        self.assertEqual(verdict(doc), "open")
+        self.assertEqual(verdict(doc, lan=("wl0",)), "closed")
+        doc = input_chain([[M(META("iifname"), "eth\\*"), ACCEPT]])
+        self.assertEqual(verdict(doc), "closed")
+
+    def test_source_port(self):
+        doc = input_chain([[M(P("udp", "sport"), 53), ACCEPT]])
+        self.assertEqual(verdict(doc, "1:udp:*:40000"), "open")
+        self.assertEqual(verdict(doc, "1:tcp:*:40000"), "closed")
+
+    def test_loopback_listener_and_route_localnet(self):
+        doc = input_chain([], policy="accept")
+        spec = "1:tcp:127.0.0.1:22"
+        self.assertEqual(verdict(doc, spec, sysctl=RLN0), "closed")
+        self.assertEqual(verdict(doc, spec, sysctl=dict(RLN0, **{"eth0.route_localnet": "1"})), "open")
+        self.assertEqual(verdict(doc, spec, sysctl=dict(RLN0, **{"all.route_localnet": "1"})), "open")
+        self.assertEqual(verdict(doc, spec, sysctl={}), "unknown")
+        self.assertEqual(verdict(doc, "1:tcp:::1:22", sysctl=RLN0), "closed")
+
+    def test_link_local_listener_needs_its_interface(self):
+        doc = input_chain([], policy="accept")
+        self.assertEqual(verdict(doc, "1:udp:fe80::10%eth0:546"), "open")
+        self.assertEqual(verdict(doc, "1:udp:fe80::10%eth0:546", lan=("wl0",)), "closed")
+        self.assertEqual(verdict(doc, "1:udp:fd00::99:546"), "closed")   # not a local address
+
+    def test_rpfilter_fib_is_taken_as_routable(self):
+        rp = ("pre", ("filter", "prerouting", -300, "accept"),
+              [[M(META("nfproto"), "ipv6"), M({"fib": {"result": "oif", "flags": ["saddr", "iif"]}}, False), DROP]])
+        doc = ruleset([rp, ("in", ("filter", "input", 0, "accept"), [])])
+        self.assertEqual(verdict(doc), "open")
+
+
+class Output(unittest.TestCase):
+    def test_clean(self):
+        self.assertEqual(fw.clean("a\tb\nc\r\x01\u00e9 ok"), "a?b?c??? ok")
+        self.assertEqual(len(fw.clean("x" * 1000)), 300)
+
+    def run_cli(self, *args):
+        p = subprocess.run([sys.executable, "-I", LIB, "report"] + list(args),
+                           capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_cli_report_tsv(self):
+        d = os.path.join(FIXTURES, "f45", "Z1")
+        rc, out, _err = self.run_cli("--listeners", "1:tcp:*:22,2:tcp:*:2222", "--lan", "vh",
+                                     "--ruleset-file", os.path.join(d, "ruleset.json.gz"),
+                                     "--host-file", os.path.join(d, "host.json"),
+                                     "--sysctl-file", os.path.join(d, "sysctl.json"))
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split("\t")[:3], ["S", "engine", "nft"])
+        self.assertIn("L\t1\topen\t0", lines)
+        self.assertIn("L\t2\tclosed\t0", lines)
+
+    def test_cli_report_json(self):
+        d = os.path.join(FIXTURES, "f45", "S5c")
+        rc, out, _err = self.run_cli("--listeners", "1:tcp:*:2222", "--lan", "vh", "--format", "json",
+                                     "--ruleset-file", os.path.join(d, "ruleset.json.gz"),
+                                     "--host-file", os.path.join(d, "host.json"),
+                                     "--sysctl-file", os.path.join(d, "sysctl.json"))
+        self.assertEqual(rc, 0)
+        doc = json.loads(out)
+        L = doc["listeners"][0]
+        self.assertEqual(L["verdict"], "limited")
+        self.assertTrue(all(w["mac"] == "02:b5:c0:00:00:02" for w in L["ways"]))
+        self.assertTrue(all(w["rules"] and w["rules"][-1][0] == "inet" for w in L["ways"]))
+
+    def test_cli_bad_input_is_unavailable_and_unknown(self):
+        with tempfile.TemporaryDirectory() as t:
+            rs = os.path.join(t, "rs.json")
+            with open(rs, "w") as f:
+                f.write('{"nftables": [ {"table": ')
+            host = os.path.join(t, "host.json")
+            with open(host, "w") as f:
+                json.dump(HOST, f)
+            rc, out, _err = self.run_cli("--listeners", "1:tcp:*:22", "--lan", "eth0",
+                                         "--ruleset-file", rs, "--host-file", host)
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split("\t")[:3], ["S", "engine", "unavailable"])
+        self.assertEqual(lines[1], "L\t1\tunknown\t0")
+
+    def test_cli_no_ruleset_file(self):
+        rc, out, _err = self.run_cli("--listeners", "1:tcp:*:22", "--lan", "eth0")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("S\tengine\tunavailable\t"))
+        self.assertIn("L\t1\tunknown\t0", out.splitlines())
+
+    def test_cli_usage_errors(self):
+        self.assertEqual(self.run_cli("--listeners", "bad", "--lan", "eth0")[0], 2)
+        self.assertEqual(self.run_cli("--lan", "eth0")[0], 2)
+        self.assertEqual(self.run_cli("--listeners", "1:tcp:*:22", "--lan", "eth0", "--format", "xml")[0], 2)
+
+    def test_report_never_raises(self):
+        class Boom(object):
+            chains = property(lambda self: 1 / 0)
+        res = fw.report(Boom(), fw.Host.from_json(HOST, RLN0), fw.parse_listeners("1:tcp:*:22"), ["eth0"])
+        self.assertEqual(res[0][1]["verdict"], "unknown")
+
+    def test_main_prints_engine_line_first(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = fw.cmd_report({"listeners": "1:tcp:*:22", "lan": "eth0"})
+        self.assertEqual(rc, 0)
+        self.assertTrue(buf.getvalue().startswith("S\tengine\t"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

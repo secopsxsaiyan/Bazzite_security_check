@@ -1,0 +1,51 @@
+{
+ "hard": [],
+ "id": "R17",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "fe80::1%vp",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fe80::2%vp>fe80::1%vp udp 546 -> ACCEPT",
+     "port": 546,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 23626
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fe80::2%vp"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 udp 546 -> REJECT",
+     "port": 546,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 59894
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

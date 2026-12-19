@@ -1,0 +1,4 @@
+success
+success
++ firewall-cmd --zone=public --add-rich-rule='rule protocol value="tcp" accept'
+success

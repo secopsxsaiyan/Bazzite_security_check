@@ -4,8 +4,11 @@
     check.py list   CASEDIR MODE            case files for MODE (all | v1)
     check.py case   CASEFILE WORKDIR OUTDIR check one case's observations,
                                             write OUTDIR/fixtures/<ID>/
-                                            {case.json,observed.json} and
-                                            append a row to OUTDIR/results.tsv
+                                            {case.json,observed.json}, replay
+                                            them through lib/fwreach.py (the
+                                            evaluator differential, tests/fw/
+                                            replay.py) and append a row to
+                                            OUTDIR/results.tsv
     check.py summary OUTDIR                 OUTDIR/summary.md; exit 1 if any
                                             case FAILed or ERRORed
 
@@ -25,8 +28,9 @@ Case-file keywords (one per line; "#" starts a comment line):
   PROBE ... -> EXPECT  see probe.py; consecutive PROBE lines run together
   HOLD <src> tcp <port>  open a TCP flow and keep it (C1)
   HELD -> EXPECT       send again on the held flow
-  LISTEN <id>:<proto>:<addr>:<port>   metadata for the evaluator (phase 2)
-  VERDICT <id> <verdict>              metadata (phase 2)
+  LISTEN <id>:<proto>:<addr>:<port>   a listener for the evaluator
+  VERDICT <id> <verdict> [ratelimited]  the evaluator's verdict for it,
+                                      checked against this step's fixture
   LABEL <id> <text>                   metadata (phase 3)
 
 EXPECT is ACCEPT, REJECT, REJECT:<kind>, DROP, NOTACCEPT, MIXED (count>1:
@@ -34,6 +38,7 @@ at least one ACCEPT and one not), or "?" (record only). Accept vs
 not-accept is always a hard check; reject vs drop only with STRICT.
 """
 
+import importlib.util
 import json
 import os
 import sys
@@ -162,6 +167,29 @@ def load_versions(outdir):
     return v
 
 
+def _load(name, path):
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def differential(fixdir):
+    """Problems from replaying this case's fixtures through lib/fwreach.py."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    lib = os.path.join(os.path.dirname(os.path.dirname(here)), "lib", "fwreach.py")
+    if not os.path.exists(lib):
+        return []
+    try:
+        fw = _load("fwreach", lib)
+        rp = _load("fwreplay", os.path.join(here, "replay.py"))
+        problems, _stats = rp.replay(fw, fixdir)
+    except Exception as e:  # report it as a case problem, keep the run going
+        return ["replay failed: %s: %s" % (type(e).__name__, e)]
+    return problems
+
+
 def cmd_case(casefile, work, outdir):
     c = parse_case(casefile)
     cid = c["id"] or os.path.basename(casefile)[:-5]
@@ -200,6 +228,18 @@ def cmd_case(casefile, work, outdir):
             hard += ["%s: %s" % (p.get("line", "?").split("->")[0].strip(), x) for x in h]
             soft += ["%s: %s" % (p.get("line", "?").split("->")[0].strip(), x) for x in s]
         steps.append({"step": k, "probes": probes})
+    versions = load_versions(outdir)
+    case_doc = {k: c[k] for k in ("id", "desc", "notes", "v1", "strict", "doc", "defaultzone",
+                                   "conf", "listen", "verdict", "label", "lines", "steps")}
+    case_doc["versions"] = versions
+    with open(os.path.join(fx, "case.json"), "w", encoding="utf-8") as f:
+        json.dump(case_doc, f, indent=1, sort_keys=True)
+    if env_err is None:
+        # The evaluator differential (plan 3.1, phase 2): lib/fwreach.py on
+        # this run's own fixtures must agree with what the probes saw.
+        with open(os.path.join(fx, "observed.json"), "w", encoding="utf-8") as f:
+            json.dump({"id": cid, "steps": steps}, f, indent=1, sort_keys=True)
+        hard += ["evaluator: " + p for p in differential(fx)]
     if c["doc"] is not None:
         status = "DOC"
         soft = hard + soft
@@ -208,12 +248,6 @@ def cmd_case(casefile, work, outdir):
         status = "ERROR"
     else:
         status = "FAIL" if hard else "PASS"
-    versions = load_versions(outdir)
-    case_doc = {k: c[k] for k in ("id", "desc", "notes", "v1", "strict", "doc", "defaultzone",
-                                   "conf", "listen", "verdict", "label", "lines", "steps")}
-    case_doc["versions"] = versions
-    with open(os.path.join(fx, "case.json"), "w", encoding="utf-8") as f:
-        json.dump(case_doc, f, indent=1, sort_keys=True)
     with open(os.path.join(fx, "observed.json"), "w", encoding="utf-8") as f:
         json.dump({"id": cid, "status": status, "hard": hard, "soft": soft, "steps": steps},
                   f, indent=1, sort_keys=True)
