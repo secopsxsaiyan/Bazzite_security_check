@@ -26,64 +26,66 @@ All notable changes to this project are listed here. The format follows
 - Reports have an "Expected (not counted)" section.
 - An open port shows the program behind it: name, process ID, and its
   service, Flatpak app or container when that can be told.
-- A port inside a range the firewall zone opens (Fedora's 1025-65535) can now
-  be blocked: with a firewall rule for that port alone, now and after a
-  restart. Undo removes the rule. Before, such a port had manual steps only.
-  Addresses your own accept rules let in keep access: each such rule (also
-  one for every port, or one at priority -1) is added again for that port
-  before the reject, and undo removes those too. When a rule with a negative
-  priority lets the port in from everyone, from one address family (IPv4 or
-  IPv6, also written as a `0.0.0.0/0` or `::/0` source or a netmask written
-  out, `0.0.0.0/0.0.0.0`), from any network, even a home IPv4 /24 or IPv6
-  /64 (`0.0.0.0/1`, `10.0.0.0/8`, `192.168.1.0/24`; only single devices count
-  as limited sources, so none of these is copied either: closing the port
-  ends a /24's access, or you mark the port Expected),
-  from every address but some (`source NOT ...`) or for a destination
-  only, a reject would change nothing for most devices, so the port has
-  manual steps. An accept with a limit is copied with that limit, so those
-  addresses keep access at the rate the rule sets (the reject now refuses
-  the rest). An accept that cannot be copied as it is (a limit that cannot
-  be read, a source or destination with other characters) leaves the port
-  to manual steps; the fix checks this again when it runs and says which
-  ports it left. A firewall zone whose name has characters other than
-  letters, digits, `_` and `-` is left to manual steps by the port fixes and
-  the zone fix, and named in the problem.
-- A firewall zone whose own target is "default" but that has a rich rule
-  accepting everyone (no source, one address family, or any network, a home
-  /24 too) on every port, on a whole protocol, on a wide range of ports
-  (1025-65535), or for a service that opens such a range is reported as a
-  wide zone too, when that rule really lets them in (no earlier reject or
-  drop rule shuts the port). A wide range that reject or drop rules shut
-  for every address at priority 0 or below is not counted: firewalld checks
-  those rules first. Every address means one rule with no source, no
-  destination and no family, or one rule for each family (IPv4 and IPv6,
-  alone or as `0.0.0.0/0` and `::/0`); a rule for one family, or one that
-  names any other source (a single address, a /24 or a wider network),
-  leaves the zone wide.
-- The firewall zone fix copies the old zone's reject and drop rules to the
-  new zone, so addresses you blocked stay blocked (undo takes them away with
-  the rest; rules from several zones are listed with the zone each came
-  from). A zone with such a rule that cannot be copied safely (a log prefix
-  with a space, for example, or a rule that refuses every connection to
-  every port - no source, a whole family, every address but some
-  (`source NOT address=...`) or local addresses only (a destination,
-  also with an inverted source) - which would block what you tick too) is
-  left as it is, with manual steps, and named in the problem and in the
-  fix. A rule that shuts out a remote network is copied like any other,
-  and `source NOT address="0.0.0.0/0"` (any /0) shuts out nobody. A rule
-  for a port, service or protocol that covers something you tick, for
-  everyone, a whole address family (also as `0.0.0.0/0.0.0.0`), every
-  address but some, or local addresses only (a destination, no source) - a
-  port-22 reject with SSH ticked - is not copied, since it would block
-  what you chose to keep reachable; a warning names it (and the local
-  address it was about). A limit does not change that: up to its rate the
-  rule still refuses the connections. One that names its sources (an
-  address, a network, an ipset or a MAC address) is copied: it still shuts
-  out only those; when they are a network rather than single devices (a
-  /24 is your whole home network), a warning says the ticked item stays
-  blocked for those addresses. One at a positive priority (firewalld checks
-  it after what the zone lets in) is copied too. When every zone is left
-  that way, the fix changes nothing and says why.
+- **Firewall.** The firewall checks and fixes were rebuilt on what the
+  firewall really does:
+  - Which ports other devices can reach is read from the firewall as it
+    runs: the live nftables rules (every table, not only firewalld's), with
+    firewalld's settings, read over D-Bus, only to say which zone, service
+    or rule lets a port in. Nothing reads `firewall-cmd --list-all` text any
+    more. Each listening port is open, limited, closed, or "may be
+    reachable" when a rule cannot be evaluated or the rules cannot be read;
+    a port is never called closed when that is not sure. Each one says who
+    can reach it and through what ("from any address except 10.0.0.0/8
+    (zone 'FedoraWorkstation', port range 1025-65535/tcp)"), also through a
+    zone bound to addresses (Fedora Server's for 10.0.0.0/8) or a forwarded
+    port.
+  - Only single devices count as limited: an address (`/32`, `/128`), a MAC
+    address, or an ipset that holds only single devices. A port only they
+    can reach is a note, not a problem. A /24 or an IPv6 /64 is your whole
+    home network, and anything wider counts too: such a port is open.
+  - This PC can always reach itself (loopback), and no fix blocks it. A
+    program on 127.0.0.0/8 counts only while `route_localnet` routes it from
+    the network (Docker without its userland proxy, k3s).
+  - Any port can now be blocked, also one inside a range a zone opens
+    (Fedora's 1025-65535), which had manual steps only before. The fix uses
+    one firewall policy of this tool's own, `bsc-block`, checked before
+    every zone: one reject rule per port, in every zone at once. Single
+    devices your rules already let in to that port keep access (their allow
+    rule, with its rate limit, is copied before the reject); a network
+    loses it unless you mark the port Expected. The firewall is reloaded
+    once, the first time, to add the policy; interfaces and addresses bound
+    for this session only are bound again after it. Each fix checks
+    afterwards that the ports are closed and nothing else changed, and
+    takes its change back otherwise. Undo removes the rules, then the
+    policy once it is empty. A port reached through a forwarded port, or
+    one the check is not sure of, gets manual steps. The fix's list has one
+    row per port; after the fix, ports left Expected count as fixed, and
+    the summary says which ports were blocked and which are Expected.
+  - The firewall zone fix narrows the wide zone in place instead of building
+    a zone `bazzite-desktop`: its wide port ranges and whole protocols go,
+    so do its own services and port entries you untick, and what you tick
+    is added, now and after a restart, with no reload. The zone's rich
+    rules, addresses, forwarded ports and connections stay as they are. The
+    change is checked on the live rules afterwards and taken back when the
+    result is not what was planned. Undo puts the ranges back. A zone that
+    accepts everything (`trusted`), one that only a rich rule or a service
+    makes wide, or one with other characters than letters, digits, `_` and
+    `-` in its name is left to manual steps, said in the problem.
+  - A wide zone bound to addresses counts like a connection's zone, named
+    with its addresses. One bound only to single devices was set up on
+    purpose: a low problem of its own, with manual steps only.
+  - Ports the firewall opens that nothing uses are listed only when removing
+    the entry closes the port; the fix removes it now and after a restart,
+    with no reload, checks the port is closed, and undo adds it back.
+  - When the saved firewall settings differ from what runs now (a port added
+    without `--permanent`, say), the problem says what is reachable may
+    change after a restart. The block fix then does not create its policy
+    (its reload would bring the saved settings back) and gives manual steps
+    instead.
+  - A connection's zone or the default zone that cannot be read is a low
+    problem of its own ("Could not check firewall zone ..."), with the
+    command to look at it, instead of being taken as one that opens
+    nothing.
 - What a fix leaves to do by hand is kept with its problem in the report
   also when the fix failed or was skipped.
 - In the window, a problem's title and other text from the PC is spoken
@@ -209,20 +211,6 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
-- The firewall zone fix narrows the wide zone in place instead of building a
-  zone `bazzite-desktop`: its wide port ranges (Fedora's 1025-65535) and whole
-  protocols go, so do its own services and ports you untick, and what you
-  tick is added, now and after a restart, with no firewall reload. The
-  zone's rich rules, addresses, forwarded ports and connections stay as they
-  are, so nothing is "not carried over" or moved. The check reads the zones
-  from firewalld itself and checks the change on the live rules afterwards;
-  when the result is not what was planned, the change is taken back. Undo
-  puts the ranges back. A zone that accepts everything, or that only a rich
-  rule or a service makes wide, is left to manual steps.
-- Ports the firewall opens that nothing uses are found from firewalld's
-  settings and the live rules (removing the entry must close the port); the
-  fix removes the entry now and after a restart, with no reload, checks the
-  port is closed, and undo adds it back.
 - A property-based fuzz test (fast-check) of the window's text helpers runs in
   CI (Node 22.12 or newer).
 - CI uploads its SARIF results with `github/codeql-action/upload-sarif`
@@ -270,63 +258,12 @@ All notable changes to this project are listed here. The format follows
   over to neither, and the problem counts. Infected files that ClamAV
   counted but did not list cannot be marked Expected: nothing tells them
   from files found later, and the problem says so.
-- Firewall rules are read in the order firewalld applies them (rules with a
-  negative priority first, then reject rules, then what the zone allows, then
-  the rest): a port blocked by a reject rule is closed, one that a rule lets
-  in only from some addresses says so (a `0.0.0.0/0` or `::/0` source is a
-  whole address family, not "some addresses"), and a rule with a log, a limit or a
-  positive priority no longer counts as blocking. An inverted source is
-  read as firewalld writes it (`source NOT address=...`), and a log prefix
-  or a `source-port` or `forward-port` rule no longer looks like a rule for
-  the port.
-  A reject or drop rule for one local address and no source closes a port
-  that listens on exactly that address; one that listens on every address
-  still counts as reachable (on the PC's other addresses). An accept for a
-  whole address family with a limit no longer keeps that family in past a
-  later reject or drop for it.
-- Zones bound to addresses ("sources", such as Fedora Server's for
-  10.0.0.0/8) are taken into account: a port says who can reach it ("from
-  10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer')", "only from
-  10.10.69.141", "from addresses outside … only through a router"). A port
-  that no device on this PC's own network can reach freely is a low problem,
-  and so is a wide zone that only addresses behind a router get. The port
-  fix closes a port in each zone that lets everyone in, and the firewall
-  problem names the zone bound to addresses. A wide zone bound to addresses
-  (one that accepts everything, as `trusted`, or opens 1025-65535) is a
-  problem of its own, as severe as on a connection, named with its
-  addresses; the zone fix moves those addresses to the new zone (undo moves
-  them back), except for the zone `trusted`, an ipset or a MAC address,
-  which it names with the commands to move them by hand (the manual steps
-  say the same). Addresses bound only until the next reload are moved for
-  this session only, and undo takes them off the new zone and binds them
-  back the same way. When the only
-  wide zones are ones the fix leaves, it is not offered. A wide zone bound
-  only to single devices (an address, `/32` or `/128`, an ipset or a MAC
-  address; a netmask written out, as `/255.255.255.255`, is read as its
-  prefix) is an allowance made on purpose:
-  a low problem of its own, with manual steps only, unless a connection or
-  the default zone has that zone too (then the wide problem names those
-  addresses, once). A zone bound to a network, even a /24 (on a home LAN
-  every device, this PC's own network included), is the wide problem, with
-  the fix. Only a valid IPv4 or IPv6 address or network is moved;
-  a MAC address, which firewalld lists bare, is left and named. A zone named
-  `bazzite-desktop` from an earlier run is rebuilt by the fix, and undo puts
-  its file back as it was saved instead of deleting it (addresses bound to
-  it for this session only are bound to it again after the reload, by the
-  fix and by the undo, and the fix says so). Fixes run as root refuse to
-  back up, and their undo to write back, a file that is a symbolic link or
-  sits in a folder another account can change (one not owned by root, or
-  writable by its group or others, or a link); the undo replaces the file
-  instead of writing through it. A refused write-back no longer stops the
-  rest of the undo (a reload, addresses bound again): the undo goes on and
-  then reports that it failed.
-- A port that the firewall lets in only from single devices you named (an
-  accept rule for one address, a MAC address or an ipset of single
-  addresses) is a note, not a problem. A rule for a network, even a home
-  /24, lets in every device there: the port is a problem.
-- The port fix's list has one row per port, closed in every zone that lets
-  it in. After the fix, ports left as Expected count as fixed, and the
-  summary says which ports were blocked and which are Expected.
+- Fixes run as root refuse to back up, and their undo to write back, a file
+  that is a symbolic link or sits in a folder another account can change
+  (one not owned by root, or writable by its group or others, or a link);
+  the undo replaces the file instead of writing through it. A refused
+  write-back no longer stops the rest of the undo: the undo goes on and then
+  reports that it failed.
 - Remote desktop (KDE's, GNOME's, xrdp, RustDesk, AnyDesk) is a feature:
   while it runs or is set to start, its port starts ticked as Expected, and
   blocking it is marked high risk.
@@ -366,31 +303,9 @@ All notable changes to this project are listed here. The format follows
   was not root's was still read, and saving into a folder named `kept`
   reported success.
 - Two programs listening on the same port were reported as one.
-- A firewall zone that could not be read was taken as one that opens
-  nothing, and kept that way for the rest of the check even once it could be
-  read. Now the firewall check says the zone could not be read and leaves it
-  out, and a listening port behind it counts as reachable. A connection's
-  zone or the default zone that cannot be read is a low problem of its own
-  ("Could not check firewall zone ..."), with the command to look at it. A
-  zone bound to addresses that cannot be read makes a listening port count
-  as reachable too (its devices may get in), with manual steps.
 - A port outside 1-65535 (99999/tcp), a range written high to low, or a port
   written with leading zeros (`080/tcp`) was accepted as a port a zone may
   open.
-- The port fix removed a port that is open now even when the firewall's
-  saved settings could not be read; the next reload might open it again.
-  Now it leaves that port as it is, with manual steps, and says why. The
-  same goes for a port it would block with a reject rule, and for one whose
-  saved settings, with that rule added, would still let it in (an accept
-  rule at a lower priority that only they hold, say).
-- The port fix could report a port as blocked while an entry it left to
-  manual steps still opened it; entries left are now checked against the
-  others again. It also leaves a port to manual steps when the saved
-  firewall settings would open it again at the next reload, counts a port as
-  "already closed" only when the saved settings keep it closed without every
-  entry the fix removes in that zone, and says when they let it in from
-  some addresses. Its note gives the reason for each port it left, instead
-  of always saying the rules changed since the check.
 - A media server whose container publishes only a wide range of ports was
   left out of the zone fix's list without a word; the fix now says which
   range it does not open.
@@ -443,22 +358,6 @@ All notable changes to this project are listed here. The format follows
   "restored" only when the file was put back, and "NOT restored" otherwise;
   an undo that cannot write back or delete a file in an account's home
   fails.
-- When the firewall refuses to bind an address to a zone for this session
-  (bound again after a reload, or moved to the new zone), the fix or undo
-  says which one, names the zone as it is, and ends with a failure.
-- An ipset bound to a wide zone counts as "a few devices" only when it holds
-  single addresses or MAC addresses (`hash:ip`, `hash:mac`), without a
-  `netmask=` other than 32 or 128 and without a `timeout=`; one with a
-  network, of another type, or that cannot be read is the wide problem.
-  Entries listed over several lines are all read, also a MAC or IPv6
-  address at the start of a line. An ipset with no saved entries (empty, or
-  filled only while the firewall runs) is not a few devices, and the entries
-  the running firewall has count too.
-- A port that a rule accepts only from an ipset counts as limited to a few
-  addresses only when that ipset holds single addresses or MAC addresses as
-  above. One from an ipset of networks (`hash:net` with `192.168.0.0/16`, say)
-  is reported as reachable, and blocking a port no longer copies such an
-  accept rule before the block.
 - A container's port is matched to a media server by the host ports that
   container publishes (Jellyfin with `-p 9000:8096` serves 9000), not by the
   server's usual ports, so another container on 8096 is not taken for it.
@@ -472,7 +371,7 @@ All notable changes to this project are listed here. The format follows
   opening its usual ports, which may be another program's. It always starts
   unticked, even if it was ticked in an earlier run while its container
   published ports, and a tick of it counts for that run only. Those usual
-  ports, when the old zone opens them or something listens on them, get
+  ports, when the zone opens them or something listens on them, get
   their own rows as any other open port. One on another container's network
   is listed unticked the same way (its ports are not known), unless that
   container uses the host's network; one on the host's network gets its
@@ -485,17 +384,11 @@ All notable changes to this project are listed here. The format follows
   stopping or being-removed container counts as not running (also where
   running containers are looked for, which "ps" lists them with), and one
   that publishes its ports on a loopback address only is left out.
-- Whether an ipset holds a few devices is read once per run.
 - A problem that cannot be marked Expected (it has no list of items) but was
   marked before says that the old mark no longer applies, instead of
   dropping it silently.
 - The screen-reader name of a problem's card in the window is its title as
   plain text (tags removed, entities decoded).
-- firewalld always lets this PC reach itself (loopback) before any zone or
-  rule, so rules about 127.0.0.0/8 or ::1 are read as changing nothing, and
-  no fix ever blocks loopback. While `route_localnet` is on for an
-  interface (Docker without its userland proxy, k3s), the kernel routes
-  127.0.0.0/8 from it, and IPv4 loopback rules are read as ordinary rules.
 
 ## [1.6.0] - 2026-11-21
 

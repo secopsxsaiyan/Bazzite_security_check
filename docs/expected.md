@@ -37,51 +37,18 @@ firewall range was checked.
   Items an earlier version wrote with ";" for ",", "(" and ")" for brackets
   and spaces for tabs are carried over to the new form at the first
   check-up that lists the same item.
-- When a port is blocked with a reject rule in a zone that has accept rules
-  of its own for that port limited to some sources (for example
-  `rule family="ipv4" source address="10.0.0.5" port port="8080" protocol="tcp" accept`),
-  those sources keep access: for each such rule, an accept for the same
-  source (and family) and this port alone is added at priority -2, and the
-  reject at priority -1, so firewalld checks them in that order before
-  anything else of the zone. Rules at priority -1 or more are copied (one at
-  -1 would tie with the reject). Only rules about the port (a port, a
-  service or a protocol that covers it, or no port at all: an accept of
-  every port for an address) with a real source (a single address, a MAC
-  address, or an ipset that holds only single devices) count; the copy
-  names this port alone, with the rule's family and destination. One
-  limited only to a family, a destination, "not ..." (firewalld writes
-  `source NOT address=...`), a network (even a home /24) or an ipset that
-  holds networks is not copied: that network's access ends when the port
-  is blocked. A limit on the accept (`accept limit value="1/m"`, with its
-  burst) is kept on the copy, so those sources keep access at the rate
-  that rule sets. That limit now really applies: before, the range let
-  them in anyway once the limit was reached; after, the reject refuses
-  what goes over it. A log or audit element is not copied. When such a
-  rule cannot be copied as it is (its limit cannot be read as firewalld
-  writes it, or its source or destination has other characters than
-  letters, digits and `.:/_-`), the port is not blocked with a rule: it
-  gets manual steps, as the reject would cut those sources off. The fix
-  checks this again as the zone is when it runs; a port that can no
-  longer be blocked this way is left, and the note after the fix says so.
-  The item's row says "addresses your rules allow (10.0.0.5) keep access"
-  (", at the rate your rules set" when a copied rule has a limit). Undo
-  removes exactly the rules that were added, now and permanently. After
-  that, the port counts as open only to those single devices (a network an
-  accept rule named no longer gets in).
-- A rule with a negative priority that accepts the port from everyone comes
-  before any reject the fix could add, so such a port is not blocked with a
-  rule: it gets manual steps.
-- A rule's element is read outside quoted values (a log prefix that says
-  `port port=` or `masquerade` is only text), and `source-port` or
-  `forward-port` is not the port a connection goes to.
+- When a port is blocked, single devices that your firewall rules already
+  let in to it keep access: the block holds a copy of their allow rule
+  before its reject (see "How a port is blocked" below). A network that had
+  access, even a home /24, loses it; mark the port Expected to keep it.
 
 ## Inventory
 
 | Check | Problem | Items | Fix | Item list |
 | --- | --- | --- | --- | --- |
-| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. A port the zone opens on its own is removed; a port inside a range the zone opens (Fedora's 1025-65535) gets a reject rich rule. A port whose zone's saved settings cannot be read is left as it is, with manual steps. |
-| Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** |
-| Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. The fix narrows each wide zone in place (no new zone, no reload): its wide port ranges and whole protocols go, so do its own services and port entries left unticked, and what is ticked is added, now and in the saved settings. Its rich rules, sources, forwarded ports and connections stay as they are. A zone that accepts everything (target ACCEPT), one made wide only by a service or a rich rule, or one with other characters in its name is left to manual steps, said in the problem. |
+| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. Every other port is blocked by this tool's firewall policy `bsc-block`, in every zone at once, also a port inside a range a zone opens (Fedora's 1025-65535). A port reached through a forwarded port, or one the check is not sure about, is left to manual steps. |
+| Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** An entry is listed only when removing it closes the port. The fix removes it from its zone, now and in the saved settings, with no reload. |
+| Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. The fix narrows each wide zone in place (no new zone, no reload): its wide port ranges and whole protocols go, so do its own services and port entries left unticked, and what is ticked is added, now and in the saved settings. The change is checked on the live rules afterwards and taken back when the result is not what was planned. Its rich rules, sources, forwarded ports and connections stay as they are. A zone that accepts everything (target ACCEPT), one made wide only by a service or a rich rule, or one with other characters in its name is left to manual steps, said in the problem. |
 | Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem. Another address or a wider zone counts again. |
 | Flatpak app permissions | N Flatpak app(s) are not really sandboxed | apps | `fix_flatpak_restrict` | **Converted.** Apps likely to break (medium and high risk) start ticked; low-risk apps are restricted. |
 | Layered packages | N package(s) layered on top of the system image | packages | `fix_layered_remove` | **Converted.** High-risk packages (drivers, running services, Security Check's own window) start ticked. |
@@ -118,114 +85,131 @@ Ticks in an item list are saved when the fix is applied, or at once when every i
 
 Entries of earlier versions carry over at the first check-up, with one exception: an entry without items, for a problem that now lists items, covers none of them, because which ones were marked is not known (something added since would otherwise be Expected unseen). That problem counts again with the note "Marked Expected in an earlier version, which did not list its items: tick the ones that are expected"; marking its items replaces the old entry. An entry whose key had every number as "#" moves to the name it belongs to, unless two problems of the check-up could be meant (then it stays, and can be removed in Settings).
 
-## A port inside a firewall range: the reject rich rule
+## How a port is blocked: the bsc-block policy
 
-Fedora's desktop zone opens 1025-65535 for TCP and UDP. Removing a port
-there is not possible, so the fix adds, for each port that is not Expected:
+A port can be open through a zone's own port entry, a service, a range
+(Fedora's desktop zone opens 1025-65535 for TCP and UDP), a whole protocol,
+an accept rule or the zone's target. The port fix changes none of those.
+It blocks the port with one firewalld policy of this tool's own,
+`bsc-block`:
 
-```
-firewall-cmd --zone=ZONE --add-rich-rule='rule port port="8080" protocol="tcp" reject'
-firewall-cmd --permanent --zone=ZONE --add-rich-rule='rule port port="8080" protocol="tcp" reject'
-```
+- ingress zone `ANY` and egress zone `HOST`: it covers every zone at once,
+  for connections to this PC;
+- priority -32768, so firewalld checks it before every zone and every other
+  policy;
+- target `CONTINUE`: a connection it does not refuse goes on to the zones
+  as before.
 
-and its undo removes both with `--remove-rich-rule`. Without a family the
-rule applies to IPv4 and IPv6.
-
-**Why the rule wins over the range.** firewalld's nftables backend gives
-each zone the sub-chains `pre`, `log`, `deny`, `allow` and `post`, jumped to
-in that order (`firewall/core/nftables.py`, `for chain_suffix in ["pre",
-"log", "deny", "allow", "post"]`). A rich rule with a `reject` or `drop`
-action and priority 0 goes to `deny` (`_rich_rule_chain_suffix`); ports,
-protocols and services go to `allow` (`build_policy_ports_rules`,
-`build_policy_protocol_rules`).
-
-**Checked on 2026-12-17** with firewalld 2.3.2 (nftables backend) in a
-Fedora 43 container, with a zone that opens 1025-65535/tcp, the rule above
-for 8080, and programs listening on 8080 and 8081. The zone's chains:
+For each port that is not Expected it holds one rule, without a family, so
+for IPv4 and IPv6:
 
 ```
-chain filter_IN_fwtestzone {
-    jump filter_IN_fwtestzone_pre
-    jump filter_IN_fwtestzone_log
-    jump filter_IN_fwtestzone_deny
-    jump filter_IN_fwtestzone_allow
-    jump filter_IN_fwtestzone_post
-    meta l4proto { icmp, ipv6-icmp } accept
-}
-chain filter_IN_fwtestzone_deny {
-    tcp dport 8080 reject
-}
-chain filter_IN_fwtestzone_allow {
-    tcp dport 1025-65535 accept
-}
+rule port port="8080" protocol="tcp" reject
 ```
 
-From a second container on the same network: 8080 was refused and 8081
-connected. After `--remove-rich-rule` (the undo), 8080 connected again.
+Single devices that your rules already let in to that port keep access:
+before the reject, the policy holds a copy of their allow rule for this port
+alone (an address, a MAC address or an ipset that holds only single
+devices). A limit on that rule is copied too, so they keep access at the
+rate it sets. Because the policy comes first, the copy also comes before
+your other policies for that device and port; the fix says so before it is
+applied. A network that had access, even a home /24, loses it; mark the
+port Expected to keep it. The item's row says "devices your rules allow
+(10.0.0.5) keep access".
 
-A port blocked like this is not reachable for Security Check either: `_fw_port_verdict` reads the zone's rules in firewalld's order (see "Who can reach a port" below), so the reject rule closes the port unless a rule checked before it lets the port in. For the same reason a wide range (1025-65535) that reject or drop rules shut for every address at priority 0 or below does not make the zone wide: one rule with no source, no destination and no family, or one rule for each address family (`family="ipv4"` and `family="ipv6"` alone, or a source of `0.0.0.0/0` and `::/0`). A rule for a single family leaves the other one in, and a rule that names any other source (a single address, or a network such as a /24) only shuts out those addresses, so the zone stays wide; and a rich accept of a wide range only does when no rule before it shuts its first port. A reject or drop with a limit does not count as closing it, and the action word is read outside quoted values (a log prefix that says "reject" or "accept" is only text). Blocked ports are not reported again, not offered again, and the re-check after the fix finds them gone.
+The first time, the policy is made in the saved settings and the firewall
+is reloaded once to load it. Interfaces and addresses bound to a zone for
+this session only are bound again after that reload. This happens only
+while the saved settings and what runs now are the same (see "After a
+restart" below). Later fixes add their rules to the existing policy, now and
+in the saved settings, with no reload.
 
-firewalld always lets this PC reach itself (loopback) before any zone or rule, so rules about 127.0.0.0/8 or ::1 are read as changing nothing, and no fix ever blocks loopback. Its nftables backend accepts every packet with `iifname "lo"` in `filter_INPUT` before it jumps to any zone (`firewall/core/nftables.py`). A reject or drop whose source or destination is a loopback address is never a rule that shuts everyone out (the zone fix copies it as it is, with no manual steps and no warning), and an accept from a loopback address is not access for some devices. Programs listening only on 127.0.0.0/8 or ::1 are never reported or blocked. `::1` counts in any spelling (`0::1`, `0:0::1`, `0000:...:0001`).
+Before it changes anything, the fix's script checks again that it may go
+ahead (for example, that nobody changed the policy by hand). Afterwards it asks the live rules again: each
+blocked port must be closed, the devices that kept access must still get
+in, and nothing else may have changed. Otherwise it takes back what it
+added and says why. Undo (`--undo`) removes exactly the rules it added, now
+and in the saved settings, then the policy once it is empty, using
+`firewall-cmd` only. A port's rule can also be removed from the policy
+`bsc-block` in the Firewall app (firewall-config).
 
-This rests on one assumption about the kernel: a packet for 127.0.0.0/8 that comes in on another interface is dropped. That stops being true when `net.ipv4.conf.<interface>.route_localnet` is 1 (Docker with `userland-proxy` off sets it on `docker0`; kube-proxy and k3s set it everywhere). So Security Check reads `/proc/sys/net/ipv4/conf/{all,default,<interface>}/route_localnet` for every interface but `lo` (every one, not only those bound to a zone: a zone bound to sources takes packets from any interface). While they are all 0, or cannot be read (the kernel's default, and what firewalld assumes), an IPv4 loopback rule changes nothing as above; otherwise it is read as an ordinary rule (an accept for `destination address="127.0.0.1"` lets the port in). `::1` is never routed from another interface and is not affected.
+These ports are not blocked this way; they get manual steps with the reason:
+
+- a port reached through a forwarded port (firewalld lets those in before
+  any policy): remove the forward-port by hand;
+- a port the check is not sure about ("may be reachable", below);
+- every port, when the firewall rules could not be read.
+
+A port entry that nothing listens on ("The firewall opens N port(s) that
+nothing uses") is listed only when removing it closes the port. Its fix
+removes the entry from its zone, now and in the saved settings, with no
+reload, and checks that the port is closed afterwards.
 
 ## Who can reach a port
 
-firewalld gives a connection from an address that a zone is bound to (its
-`sources`, e.g. FedoraServer with 10.0.0.0/8 and 192.168.0.0/16) that zone,
-before the zone of the interface it came in on. For each listening port
-Security Check asks every such zone, then the interface's zone, and reads
-each zone's rules in firewalld's order (`_fw_port_verdict`): rich rules with
-a negative priority, reject and drop rules, what the zone allows (ports,
-services, protocols, accept rules), rules with a positive priority, the
-target. A rule limited to some addresses (a source, ipset, MAC or one
-family) does not decide for everyone: an accept of that kind makes the port
-"only from" those addresses. A reject or drop of that kind is passed over,
-except that one for each whole family (IPv4 and IPv6) together close the
-port as a rule with no source does. One for a destination and no source
-closes it for a program listening on an address inside that destination
-(an IPv4 network by its prefix or mask; for IPv6 that one address only),
-never for one on every address; a program on more than one of the PC's
-own addresses is listed as on `*`, and the port-blocking fix sees the port
-closed only when it is closed on every address it is listened on. The interface's zone counts for devices on its
-own network only when they can get it: over IPv6 (the program listens on
-IPv6 and the interface has an IPv6 address) or from an IPv4 network of the
-interface that no source zone covers; otherwise only addresses behind a
-router get it.
+Security Check reads the firewall as it runs. `lib/fwreach.py` evaluates
+the live nftables rules (`nft -j list ruleset`, as root) for each
+listening port, from each interface that faces a real network (not those
+of containers, VMs or VPNs), in the order the kernel uses:
+every table and chain, not only firewalld's. firewalld's settings, read over
+D-Bus, only explain the result (which zone, service, port entry or rule let
+the port in); the verdict never depends on them, and nothing reads the text
+of `firewall-cmd --list-all`.
 
-On a PC with FedoraServer bound to 10.0.0.0/8 and 192.168.0.0/16, wlp3s0 in
-FedoraWorkstation (1025-65535 open) on 10.10.69.0/24 without IPv6, and in
-FedoraServer port 3389 open and 9120 accepted only from 10.10.69.141 then
-rejected, the problem reads:
+Each port gets one verdict:
+
+- **open**: other devices can reach it from any address, from a network,
+  over another interface, or through a forwarded port. A /24 (IPv6: a /64)
+  is your whole home network, so it counts as open, as does anything wider.
+- **limited**: only single devices can reach it (an address as /32 or /128,
+  a MAC address, or an ipset that holds only single devices). That is a
+  choice, not a problem: it is listed as a note ("Limited by your firewall
+  rules: 9120/tcp hermes only from 10.10.69.141/32 (zone 'FedoraServer',
+  rich rule)") and is not an item of the problem.
+- **closed**: no rule lets it in.
+- **unknown**: nothing lets everyone in for sure, but a rule the check
+  cannot evaluate might. It is never shown as closed: it reads "may be
+  reachable", counts as reachable, and the fix does not touch it. Every
+  port is unknown when the rules cannot be read.
+
+The problem says who can reach each port and through what, for example:
 
 ```
-- 3389/tcp  xrdp (pid …)  on 0.0.0.0: from 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer'); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router
-- 9120/tcp  hermes (pid …)  on 0.0.0.0: only from 10.10.69.141, with an accept rule (zone 'FedoraServer', for 10.0.0.0/8, 192.168.0.0/16); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router
+- 3389/tcp  xrdp (pid …)  on 0.0.0.0: from 10.0.0.0/8,192.168.0.0/16 (zone 'FedoraServer', port 3389/tcp); from any address except 10.0.0.0/8,192.168.0.0/16 (zone 'FedoraWorkstation', port range 1025-65535/tcp)
 ```
 
-The fix closes 3389 in FedoraServer (its own entry) and with a reject rule
-in FedoraWorkstation, and 9120 only with a reject rule in
-FedoraWorkstation; the accept rule for 10.10.69.141 stays.
+Zones bound to addresses ("sources", such as FedoraServer above) count:
+firewalld gives a connection from those addresses that zone before the
+zone of the interface it came in on. A port open through a forwarded port
+says so (`through forwarded port 8080/tcp (zone 'public')`).
 
-A port that every zone lets in only from single devices named in accept
-rules (single addresses, `/32` or `/128`, a MAC address or an ipset of
-single addresses) is a choice, not a problem: it is listed as a note
-("Limited by your firewall rules: 9120/tcp hermes only from 10.10.69.141
-…") and is not an item of the problem. A network still counts, even a home
-IPv4 /24 or IPv6 /64 (every device on that network), as does a /8 or a
-whole address family. Blocking such a port does not copy an accept for a
-network before the reject: that network's access ends (mark the port
-Expected to keep it).
+This PC can always reach itself (loopback): firewalld accepts it before any
+zone or rule, and no fix ever blocks it. A program listening only on
+127.0.0.0/8 or ::1 is not reported, unless
+`net.ipv4.conf.<interface>.route_localnet` is 1 (Docker with
+`userland-proxy` off sets it on `docker0`; kube-proxy and k3s set it
+everywhere). Then the kernel routes 127.0.0.0/8 from that interface, and
+such a port is reported when other devices can reach it. `::1` is never
+routed from another interface.
 
-A zone bound to addresses that cannot be read may let its devices in: a
-listening port counts as reachable through it ("maybe from the addresses
-bound to zone 'X', which could not be read"), with manual steps. A
-connection's zone or the default zone that cannot be read is a low problem
-of its own, "Could not check firewall zone X", with the command that shows
-it (`firewall-cmd --zone=X --list-all`).
+A connection's zone or the default zone that cannot be read is a low
+problem of its own, "Could not check firewall zone X", with the command
+that shows it (`firewall-cmd --zone=X --list-all`).
 
-The fix's list has one row per port, closed in every zone listed for it,
-with one Expected key. After the fix the re-check counts what is left of
+The fix's list has one row per port, blocked in every zone at once, with
+one Expected key. After the fix the re-check counts what is left of
 Expected items as fixed and says so: "checked again: fixed (fixed: 8765/tcp
 /usr/bin/python3; Expected: 3389/tcp /usr/bin/krdpserver)".
 
+### After a restart
+
+The verdicts are for the firewall as it runs now. firewalld also has saved
+settings, which come back at the next reload or restart. When the two
+differ (a port added with `firewall-cmd --add-port` without `--permanent`,
+say), the problem says so: "The saved firewall settings differ from what
+runs now (…); after a restart, what is reachable may differ." Interfaces
+bound for this session only do not count. While they differ, the port fix
+does not create `bsc-block`, since its one reload would bring back the
+saved settings: the ports get manual steps with that reason. The policy's
+own rules are checked in both, so a blocked port stays blocked after a
+restart.
