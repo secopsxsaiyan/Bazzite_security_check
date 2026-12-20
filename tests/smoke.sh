@@ -4696,9 +4696,11 @@ DOCKER
     )
 
     # Two programs on one port are two listeners; the same program on IPv4
-    # and IPv6 is one.
+    # and IPv6 is one, on both families ("*").
     (
         _have() { [[ "$1" == ss ]]; }
+        mkdir -p "$W/v6o/proc/sys/net/ipv6"; echo 0 > "$W/v6o/proc/sys/net/ipv6/bindv6only"
+        AUDIT_ROOT="$W/v6o"
         ss() {
             printf '%s\n' 'tcp   LISTEN 0 511 0.0.0.0:8080 0.0.0.0:* users:(("node",pid=11,fd=20))' \
                 'tcp   LISTEN 0 511 [::]:8080 [::]:* users:(("node",pid=11,fd=21))' \
@@ -4707,8 +4709,8 @@ DOCKER
         mapfile -t L < <(_listeners)
         [[ ${#L[@]} -eq 2 && "${L[*]}" == *$'\tnode\t11'* && "${L[*]}" == *$'\tpython3\t12'* ]] && echo "listeners-two-programs-one-port"
         # One program on two of the PC's own addresses: "*", so a rule for
-        # one of them does not make the port look closed. 0.0.0.0 and ::
-        # stay as they were.
+        # one of them does not make the port look closed. 0.0.0.0 alone
+        # stays as it was; 0.0.0.0 and :: together are "*".
         ss() {
             printf '%s\n' 'tcp   LISTEN 0 511 192.168.1.5:8080 0.0.0.0:* users:(("node",pid=11,fd=20))' \
                 'tcp   LISTEN 0 511 10.0.0.5:8080 0.0.0.0:* users:(("node",pid=11,fd=21))' \
@@ -4717,8 +4719,39 @@ DOCKER
                 'tcp   LISTEN 0 5 192.168.1.5:9000 0.0.0.0:* users:(("app",pid=14,fd=3))'
         }
         mapfile -t L < <(_listeners)
-        [[ ${#L[@]} -eq 3 && "${L[0]}" == $'tcp\t0.0.0.0\t22\tsshd\t13' && "${L[1]}" == $'tcp\t*\t8080\tnode\t11' \
+        [[ ${#L[@]} -eq 3 && "${L[0]}" == $'tcp\t*\t22\tsshd\t13' && "${L[1]}" == $'tcp\t*\t8080\tnode\t11' \
            && "${L[2]}" == $'tcp\t192.168.1.5\t9000\tapp\t14' ]] && echo "listeners-own-addresses-wildcard"
+        # A lone [::] takes IPv4 too unless bindv6only is 1 (unread: as 0);
+        # ss's "*" (an IPv6 socket that takes IPv4) is both; 0.0.0.0 alone
+        # is IPv4 only; [::1] stays loopback.
+        ss() {
+            printf '%s\n' 'tcp   LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=13,fd=4))' \
+                'tcp   LISTEN 0 50 *:8096 *:* users:(("jellyfin",pid=15,fd=9))' \
+                'udp   UNCONN 0 0 [::]:5353 [::]:* users:(("avahi-daemon",pid=16,fd=13))' \
+                'udp   UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("avahi-daemon",pid=16,fd=12))' \
+                'tcp   LISTEN 0 5 0.0.0.0:7000 0.0.0.0:* users:(("app",pid=17,fd=3))' \
+                'tcp   LISTEN 0 5 [::1]:631 [::]:* users:(("cupsd",pid=18,fd=7))'
+        }
+        mapfile -t L < <(_listeners lo)
+        [[ ${#L[@]} -eq 5 && "${L[0]}" == $'tcp\t::1\t631\tcupsd\t18\tlo' && "${L[1]}" == $'tcp\t*\t2222\tsshd\t13' \
+           && "${L[2]}" == $'tcp\t0.0.0.0\t7000\tapp\t17' && "${L[3]}" == $'tcp\t*\t8096\tjellyfin\t15' \
+           && "${L[4]}" == $'udp\t*\t5353\tavahi-daemon\t16' ]] && echo "listeners-v6-wildcard-dual-stack"
+        rm -f "$W/v6o/proc/sys/net/ipv6/bindv6only"
+        mapfile -t L < <(_listeners)
+        [[ ${#L[@]} -eq 4 && "${L[0]}" == $'tcp\t*\t2222\tsshd\t13' ]] && echo "listeners-v6-wildcard-unread-dual-stack"
+        echo 1 > "$W/v6o/proc/sys/net/ipv6/bindv6only"
+        mapfile -t L < <(_listeners)
+        [[ ${#L[@]} -eq 4 && "${L[0]}" == $'tcp\t::\t2222\tsshd\t13' && "${L[3]}" == $'udp\t*\t5353\tavahi-daemon\t16' ]] \
+            && echo "listeners-v6-wildcard-v6only"
+        # What _fwr_load asks the helper: IPv6 bracketed, one item each,
+        # every one of them parsed (none "bad").
+        _fwr_run() { printf '%s\n' "$1" > "$W/v6o/spec"; }
+        _fwr_lan() { printf 'eth0'; }
+        _fwr_load
+        [[ "$(< "$W/v6o/spec")" == "1:tcp:[::1]:631,2:tcp:[::]:2222,3:tcp:0.0.0.0:7000,4:tcp:*:8096,5:udp:*:5353" ]] \
+            && python3 -I -c 'import importlib.util as u,sys; s=u.spec_from_file_location("f",sys.argv[1]); f=u.module_from_spec(s); s.loader.exec_module(f); b=[]; L=f.parse_listeners(sys.argv[2],b); assert not b and [x.addr for x in L]==["::1","::","0.0.0.0","*","*"] and L[1].fams==(6,), (b,[x.addr for x in L])' \
+                "$SCRIPT_DIR/lib/fwreach.py" "$(< "$W/v6o/spec")" \
+            && echo "fwr-load-spec-v6-bracketed"
     )
 
     # Container image names come from the user's own store: only plain
@@ -5536,7 +5569,8 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  media-by-found-server-not-name media-port-only-for-found-server media-name-alone-not-trusted media-unasked-note \
  media-forwarded-port-only-for-container-server media-forwarder-matched-by-id media-zone-opens-own-ports media-other-account-not-the-server media-unit-system-or-user-exact-place media-quadlet-container-by-id media-scope-container-by-id media-container-without-id-matches-nothing media-system-and-user-units-apart media-use-not-turned-on-by-upgrade \
  container-image-names-cleaned \
- listeners-two-programs-one-port listeners-own-addresses-wildcard \
+ listeners-two-programs-one-port listeners-own-addresses-wildcard listeners-v6-wildcard-dual-stack \
+ listeners-v6-wildcard-unread-dual-stack listeners-v6-wildcard-v6only fwr-load-spec-v6-bracketed \
  item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items expected-keys-suid-item-and-unrun-check expected-keys-all-for-a-new-file suid-root-file-starts-unticked \
  dashboard-review-without-fixes expected-rows-built-once unread-source-zone-listener-reachable expected-rows-key-has-items-and-check expected-rows-key-has-indexes source-zone-narrowed-in-place unused-entries-removed-except-expected unused-port-entries-from-helper wide-zone-accept-target-left-to-manual wide-zone-keys-as-1-6 wide-zone-rich-only-left-to-manual wide-zone-service-range-said zone-notes-from-helper zones-unread-without-helper; do
     expect "$W/t6.out" "$m" "$m"

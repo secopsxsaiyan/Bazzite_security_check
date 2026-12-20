@@ -603,6 +603,7 @@ STUB_FWCMD = r'''#!/bin/bash
 printf 'firewall-cmd %s\n' "$*" >> "$STUB_LOG"
 case "$*" in
     "--permanent --info-policy=bsc-block") exit "${STUB_EXISTS:-1}" ;;
+    "--info-policy=bsc-block") exit "${STUB_RT_EXISTS:-0}" ;;
     *--query-rich-rule=*) exit "${STUB_QUERY:-1}" ;;
     *--list-*) exit 0 ;;
 esac
@@ -798,6 +799,25 @@ class Scripts(unittest.TestCase):
                                       "firewall-cmd --policy=bsc-block --remove-rich-rule=" + KEEP2,
                                       "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + KEEP2])
         self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
+        # Each rule is asked about afterwards, now and in the saved settings.
+        self.assertIn("firewall-cmd --policy=bsc-block --query-rich-rule=" + REJ2, calls)
+        self.assertIn("firewall-cmd --permanent --policy=bsc-block --query-rich-rule=" + KEEP2, calls)
+
+    def test_undo_fails_when_a_rule_is_left(self):
+        rc, u = self.build("_bsc_undo_script", KEEP2, REJ2)
+        # Still listed (the removal did not take): named, and exit 1.
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_QUERY=0)
+        self.assertEqual(rc, 1)
+        self.assertIn("Still in the running firewall: " + REJ2, err)
+        self.assertIn("Still in the saved settings: " + KEEP2, err)
+        self.assertIn("The undo did not finish", err)
+        # A query that fails while the policy is there cannot tell: exit 1.
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_QUERY=2)
+        self.assertEqual(rc, 1)
+        self.assertIn("Could not tell whether this is out of the running firewall: " + REJ2, err)
+        # The policy gone altogether: nothing left, exit 0.
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=1, STUB_RT_EXISTS=1, STUB_QUERY=2)
+        self.assertEqual(rc, 0, err)
 
 
 class Fixgen(unittest.TestCase):

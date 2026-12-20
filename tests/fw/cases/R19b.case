@@ -1,0 +1,16 @@
+ID R19b
+DESC IPv6 rejected on 22, IPv4 accepted: the IPv4 listener and the dual-stack one are open, the IPv6-only one closed
+NOTE a program on 0.0.0.0 and [::] is asked about as "*": evaluated on 0.0.0.0 alone it would hide a port open over IPv6 (R19a), here over IPv4
+V1
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-rich-rule='rule family="ipv6" port port="22" protocol="tcp" reject'
+LISTEN 1:tcp:[::]:22
+LISTEN 2:tcp:0.0.0.0:22
+LISTEN 3:tcp:*:22
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+PROBE 198.18.0.3 tcp 22 -> ACCEPT
+PROBE fd00:b5c::2 tcp 22 -> REJECT
+PROBE fd00:b5c::3 tcp 22 -> REJECT
+VERDICT 1 closed
+VERDICT 2 open
+VERDICT 3 open

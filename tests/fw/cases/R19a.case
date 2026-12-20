@@ -1,0 +1,19 @@
+ID R19a
+DESC IPv4 rejected on 22, IPv6 accepted: the IPv6 wildcard listener and the dual-stack one are open, the IPv4 one closed
+NOTE the listeners are as checks/network.sh writes them: an IPv6 address bracketed ("[::]"); "::" unbracketed is the same listener
+NOTE "*" is what the tool asks about for a program on 0.0.0.0 and [::], for ss's "*" (an IPv6 socket that takes IPv4 too) and for a lone [::] unless bindv6only is 1
+V1
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" port port="22" protocol="tcp" reject'
+LISTEN 1:tcp:[::]:22
+LISTEN 2:tcp:0.0.0.0:22
+LISTEN 3:tcp:*:22
+LISTEN 4:tcp::::22
+PROBE 198.18.0.2 tcp 22 -> REJECT
+PROBE 198.18.0.3 tcp 22 -> REJECT
+PROBE fd00:b5c::2 tcp 22 -> ACCEPT
+PROBE fd00:b5c::3 tcp 22 -> ACCEPT
+VERDICT 1 open
+VERDICT 2 closed
+VERDICT 3 open
+VERDICT 4 open

@@ -242,6 +242,18 @@ class Basics(unittest.TestCase):
         doc = input_chain([[M(P("ether", "saddr"), "02:00:00:00:00:01"), ACCEPT]])
         self.assertEqual(verdict(doc), "limited")
 
+    def test_mac_range_is_open(self):
+        # Only a single MAC is a single device; a range of them is not.
+        doc = input_chain([[M(P("ether", "saddr"), {"range": ["02:00:00:00:00:01", "02:00:00:00:00:02"]}), ACCEPT]])
+        self.assertEqual(verdict(doc), "open")
+        sets = [{"name": "macs", "type": "ether_addr", "flags": ["interval"],
+                 "elem": ["02:00:00:00:00:01", {"range": ["02:00:00:00:00:10", "02:00:00:00:00:20"]}]}]
+        doc = ruleset([("in", ("filter", "input", 0, "drop"), [[M(P("ether", "saddr"), "@macs"), ACCEPT]])], sets)
+        self.assertEqual(verdict(doc), "open")
+        sets[0]["elem"] = ["02:00:00:00:00:01", "02:00:00:00:00:05"]
+        doc = ruleset([("in", ("filter", "input", 0, "drop"), [[M(P("ether", "saddr"), "@macs"), ACCEPT]])], sets)
+        self.assertEqual(verdict(doc), "limited")
+
     def test_ipset_of_single_hosts_is_limited(self):
         sets = [{"name": "few", "type": "ipv4_addr", "flags": ["interval"],
                  "elem": ["192.168.1.5", "192.168.1.6", {"prefix": {"addr": "192.168.1.9", "len": 32}}]}]
@@ -339,6 +351,55 @@ class Malformed(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fw.parse_listeners(spec)
         self.assertEqual(len(fw.parse_listeners("1:tcp:fe80::1%eth0:22,2:udp::::53,3:tcp:0.0.0.0:80")), 3)
+        for spec in ("1:tcp:[1.2.3.4]:22", "1:tcp:[::]%a]:22", "1:tcp:[fe80::1%a]%b:22", "1:tcp:[*]:22",
+                     "1:tcp:::22", "1:tcp:*:22\n", "1:tcp:[::]:22\n"):
+            with self.subTest(spec=spec):
+                with self.assertRaises(ValueError):
+                    fw.parse_listeners(spec)
+
+    def test_listener_addresses(self):
+        # The port is split off at the last ":"; IPv6 may be bracketed.
+        for item, addr, fams, bind, scope in (
+                ("1:tcp:[::]:22", "::", (6,), None, None),
+                ("1:tcp:::1:22", "::1", (6,), 1, None),
+                ("1:tcp:[::1]:22", "::1", (6,), 1, None),
+                ("1:tcp:fe80::1%eth0:22", "fe80::1%eth0", (6,), 0xfe800000000000000000000000000001, "eth0"),
+                ("1:tcp:[fe80::1%eth0]:22", "fe80::1%eth0", (6,), 0xfe800000000000000000000000000001, "eth0"),
+                ("1:tcp:[fe80::1]%eth0:22", "fe80::1%eth0", (6,), 0xfe800000000000000000000000000001, "eth0"),
+                ("1:tcp:*:22", "*", (4, 6), None, None),
+                ("1:tcp:0.0.0.0:22", "0.0.0.0", (4,), None, None),
+                ("1:tcp:192.168.1.5:22", "192.168.1.5", (4,), 0xc0a80105, None),
+                ("1:tcp:[::ffff:192.168.1.5]:22", "::ffff:192.168.1.5", (4,), 0xc0a80105, None)):
+            with self.subTest(item=item):
+                L = fw.parse_listeners(item)[0]
+                self.assertEqual((L.addr, L.port, L.fams, L.bind, L.scope), (addr, 22, fams, bind, scope))
+        # "::" written unbracketed: "1:tcp:" "::" ":22".
+        self.assertEqual(fw.parse_listeners("1:tcp::::22")[0].addr, "::")
+
+    def test_bad_listener_is_only_that_listener(self):
+        bad = []
+        got = fw.parse_listeners("1:tcp:[::]:22,2:tcp:::22,3:udp:zz::1:53,5:sctp:*:9,4:tcp:*:80", bad)
+        self.assertEqual([L.id for L in got], ["1", "4"])
+        self.assertEqual([(B.id, B.proto, B.port, B.fams) for B, _why in bad],
+                         [("2", "tcp", 22, (4, 6)), ("3", "udp", 53, (4, 6)), ("5", "", 9, (4, 6))])
+        # An item without an ID is not a listener at all: usage.
+        with self.assertRaises(ValueError):
+            fw.parse_listeners("1:tcp:*:22,x:tcp:*:9", [])
+        doc = fw.build_report({"listeners": "1:tcp:[::]:22,2:tcp:::22,3:tcp:0.0.0.0:22", "lan": "eth0",
+                               "ruleset-file": self.tmp_json(input_chain([[DPORT22, ACCEPT]])),
+                               "host-file": self.tmp_json(HOST), "sysctl-file": self.tmp_json(RLN0)}, rich=False)
+        tsv = fw.report_tsv(doc)
+        self.assertIn("L\t1\topen\t0\n", tsv)
+        self.assertIn("L\t2\tunknown\t0\n", tsv)
+        self.assertIn("L\t3\topen\t0\n", tsv)
+        self.assertIn("N\tlistener 2: not evaluated: bad address", tsv)
+
+    def tmp_json(self, doc):
+        f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        self.addCleanup(os.unlink, f.name)
+        json.dump(doc, f)
+        f.close()
+        return f.name
 
 
 class Unknowns(unittest.TestCase):

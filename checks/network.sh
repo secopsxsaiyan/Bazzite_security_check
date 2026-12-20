@@ -542,7 +542,7 @@ _fz_cmd() { printf '%s=%s' "${1%%:*}" "${1#*:}"; }
 _zone_narrow_script() {
     local n_spec="$1" n_lan="$2" lib tmp args z rm add cl e i n=0 g qz
     shift 2
-    [[ "$n_spec" =~ ^[0-9A-Za-z.:*%_@,-]*$ && "$n_lan" =~ ^[A-Za-z0-9_.@:+,-]*$ ]] || return 1
+    [[ "$n_spec" =~ ^[][0-9A-Za-z.:*%_@,-]*$ && "$n_lan" =~ ^[A-Za-z0-9_.@:+,-]*$ ]] || return 1
     (( $# > 0 && $# % 4 == 0 )) || return 1
     local -a groups=("$@") inv=()
     for ((g = 0; g < ${#groups[@]}; g += 4)); do
@@ -1103,14 +1103,19 @@ $(_expected_pick_text "is closed in the firewall")" "${items[@]}" || { _fwr_rese
 # socket listening on a non-loopback address (DHCP client ports excluded):
 # one line per protocol, port and program (two programs on one port are
 # two lines; a program on several addresses, one of them its own, has the
-# address "*").
+# address "*"). "*" is every address of both families: ss writes it for an
+# IPv6 socket that takes IPv4 too, and it is also the address of a program
+# on both 0.0.0.0 and [::], and of a lone [::] unless
+# /proc/sys/net/ipv6/bindv6only says 1 (with 0, the default, or unread, it
+# may take IPv4 as well: never taken for IPv6 only when it is not certain).
 # _listeners lo — the same, and the sockets on loopback addresses too, as
 # lines of their own with a sixth field "lo" (lib/fwreach.py is asked about
 # them: with route_localnet on, other devices can reach 127.0.0.0/8).
 _listeners() {
     _have ss || return 0
-    local lo=0
+    local lo=0 v6only
     [[ "${1:-}" == lo ]] && lo=1
+    v6only=$(cat "$(_r /proc/sys/net/ipv6/bindv6only)" 2>/dev/null) || v6only=""
     ss -H -tulpn 2>/dev/null | awk -v lo="$lo" '
         {
             proto = substr($1, 1, 3); addr = $5
@@ -1128,23 +1133,28 @@ _listeners() {
             }
             gsub(/[^A-Za-z0-9._@:+-]/, "?", proc)
             print proto "\t" host "\t" port "\t" proc "\t" pid "\t" isl
-        }' | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 -k6,6 | awk -F'\t' -v OFS='\t' '
+        }' | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 -k6,6 | awk -F'\t' -v OFS='\t' -v v6only="$v6only" '
         # One line per protocol, port and program (a loopback socket: per
         # address too, never "*"). A program on more than one address, one
         # of them its own (not 0.0.0.0, :: or *), has the address "*": a
         # rule for one local address must not make the port
-        # look closed while it listens on another one too.
+        # look closed while it listens on another one too. So has one on
+        # both 0.0.0.0 and ::, or on * (ss: IPv6 that takes IPv4 too), and
+        # one on :: alone unless bindv6only is 1: it may take IPv4 as well.
         function flush() {
             if (k == "") return
-            if (multi && own) line[2] = "*"
+            if (line[6] != "lo" && ((multi && own) || any || (w4 && w6) || (w6 && v6only != "1"))) line[2] = "*"
             if (line[6] == "lo") print line[1], line[2], line[3], line[4], line[5], "lo"
             else print line[1], line[2], line[3], line[4], line[5]
         }
         {
             key = $1 "\t" $3 "\t" $4 "\t" $6 ($6 == "lo" ? "\t" $2 : "")
-            if (key != k) { flush(); k = key; delete line; split($0, line, "\t"); multi = 0; own = 0 }
+            if (key != k) { flush(); k = key; delete line; split($0, line, "\t"); multi = 0; own = 0; any = 0; w4 = 0; w6 = 0 }
             else if ($2 != line[2]) multi = 1
-            if ($2 != "0.0.0.0" && $2 != "::" && $2 != "*") own = 1
+            if ($2 == "0.0.0.0") w4 = 1
+            else if ($2 == "::") w6 = 1
+            else if ($2 == "*") any = 1
+            else own = 1
         }
         END { flush() }' || true
 }
@@ -1545,6 +1555,14 @@ _fwr_spec_ok() {
         && (( 10#$3 >= 1 && 10#$3 <= 65535 ))
 }
 
+# _fwr_spec_item ID PROTO ADDRESS PORT — one --listeners item; an IPv6
+# address is bracketed ("1:tcp:[::]:22"), so the helper never has to tell
+# its last ":" from the one before the port.
+_fwr_spec_item() {
+    if [[ "$3" == *:* ]]; then printf '%s:%s:[%s]:%s' "$1" "$2" "$3" "$4"
+    else printf '%s:%s:%s:%s' "$1" "$2" "$3" "$4"; fi
+}
+
 # _fwr_lan — the LAN interfaces for the helper, comma-separated (_lan_ifaces;
 # a name the helper would not take is left out).
 _fwr_lan() {
@@ -1599,7 +1617,7 @@ _fwr_load() {
         # At most 512 sockets (the helper's limit); the others stay unknown.
         (( ${#inspec[@]} < 512 )) && _fwr_spec_ok "$proto" "$addr" "$port" || continue
         inspec["$sid"]=1
-        spec+="${spec:+,}${sid}:${proto}:${addr}:${port}"
+        spec+="${spec:+,}$(_fwr_spec_item "$sid" "$proto" "$addr" "$port")"
     done
     _FWR_SPEC="$spec"
     _FWR_LAN=$(_fwr_lan)
@@ -1751,7 +1769,7 @@ _fwr_one() {
             S) [[ "${rec[1]:-}" == engine ]] && eng="${rec[2]:-}" ;;
             L) [[ "${rec[1]:-}" == 1 ]] && v="${rec[2]:-}" ;;
         esac
-    done < <(_fwr_run "1:${1}:${2}:${3}" "$(_fwr_lan)")
+    done < <(_fwr_run "$(_fwr_spec_item 1 "$1" "$2" "$3")" "$(_fwr_lan)")
     [[ "$eng" == nft && "$v" =~ ^(open|limited|closed)$ ]] && _FWR_ONE["$k"]="$v"
     return 0
 }
@@ -1764,6 +1782,9 @@ _reachable() {
     local k="${1}|${2}|${3}" id v
     _fwr_load
     id="${_FWR_ID[$k]:-}"
+    # A program on 0.0.0.0 or :: may be one on both ("*", _listeners): that
+    # one, so a port open over the other family is not missed.
+    [[ -z "$id" && ( "$2" == 0.0.0.0 || "$2" == :: ) ]] && id="${_FWR_ID["${1}|*|${3}"]:-}"
     if [[ -n "$id" ]]; then
         v=$(_fwr_verdict "$id")
     else
@@ -2310,7 +2331,7 @@ _bsc_block_script() {
     shift 4
     local -a rules=()
     local -A cl=()
-    [[ "$b_spec" =~ ^[0-9A-Za-z.:*%_@,-]+$ && "$b_lan" =~ ^[A-Za-z0-9_.@:+,-]*$ ]] || return 1
+    [[ "$b_spec" =~ ^[][0-9A-Za-z.:*%_@,-]+$ && "$b_lan" =~ ^[A-Za-z0-9_.@:+,-]*$ ]] || return 1
     [[ "$b_ports" =~ ^[0-9]{1,5}/(tcp|udp)(,[0-9]{1,5}/(tcp|udp))*$ ]] || return 1
     local dre='^[0-9]{1,5}/(tcp|udp)[<][0-9]{1,5}(,[0-9]{1,5}/(tcp|udp)[<][0-9]{1,5})*$'
     [[ -z "$b_dnat" || "$b_dnat" =~ $dre ]] || return 1
@@ -2391,6 +2412,8 @@ _bsc_block_script() {
 # it holds nothing. firewall-cmd only (it does not need lib/, so it still
 # works after the tool moves), and no reload: the empty policy left in
 # the running firewall does nothing and goes away at the next reload.
+# Each rule is asked about afterwards, now and in the saved settings: one
+# still there (or that cannot be told) is named, and the undo exits 1.
 _bsc_undo_script() {
     local i n p="--policy=${_BSC_POLICY}" qr l
     local -a rules=()
@@ -2403,13 +2426,32 @@ _bsc_undo_script() {
         printf 'firewall-cmd %s --remove-rich-rule=%s || true\n' "$p" "$qr"
         printf 'firewall-cmd --permanent %s --remove-rich-rule=%s || true\n' "$p" "$qr"
     done
+    printf '%s\n' '_bsc_left=0' \
+        "# _bsc_gone WHERE RULE [--permanent] — RULE is out of ${_BSC_POLICY} (or the" \
+        '# policy is not there at all); otherwise it is named and _bsc_left set.' \
+        '_bsc_gone() {' \
+        '    _bsc_w=$1 _bsc_r=$2' \
+        '    shift 2' \
+        "    if firewall-cmd \"\$@\" ${p} --query-rich-rule=\"\$_bsc_r\" >/dev/null 2>&1; then _bsc_s=0; else _bsc_s=\$?; fi" \
+        '    [ "$_bsc_s" = 1 ] && return 0' \
+        "    if [ \"\$_bsc_s\" != 0 ] && ! firewall-cmd \"\$@\" --info-policy=${_BSC_POLICY} >/dev/null 2>&1; then return 0; fi" \
+        '    _bsc_left=1' \
+        '    if [ "$_bsc_s" = 0 ]; then echo "Still in $_bsc_w: $_bsc_r" >&2' \
+        '    else echo "Could not tell whether this is out of $_bsc_w: $_bsc_r" >&2; fi' \
+        '}'
+    for ((i = n; i >= 1; i--)); do
+        qr=$(_q "${rules[i - 1]}")
+        printf '_bsc_gone %s %s\n' "$(_q "the running firewall")" "$qr"
+        printf '_bsc_gone %s %s --permanent\n' "$(_q "the saved settings")" "$qr"
+    done
     printf 'if firewall-cmd --permanent --info-policy=%s >/dev/null 2>&1' "$_BSC_POLICY"
     for l in rich-rules ports services protocols forward-ports; do
         printf ' \\\n   && _bsc_l=$(firewall-cmd --permanent %s --list-%s) && [ -z "$_bsc_l" ]' "$p" "$l"
     done
     printf '%s\n' '; then' \
         "    firewall-cmd --permanent --delete-policy=${_BSC_POLICY}" \
-        'fi'
+        'fi' \
+        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: the rules above are still in ${_BSC_POLICY} (or could not be checked). Remove them in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2; exit 1; }"
 }
 
 # fix_close_ports "PORT/PROTO|WHAT|KEY|IDS"... — block ports for other devices

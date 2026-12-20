@@ -25,7 +25,9 @@ and a cap on its output. With --ruleset-file it reads only the files named
                       [--zone ZONE --drop ENTRIES]
 
   SPEC    ID:proto:addr:port,... (ID digits, proto tcp|udp, addr a literal
-          address with an optional %scope, "*", "0.0.0.0" or "::")
+          address with an optional %scope, an IPv6 one may be bracketed
+          as "[::]:22", "*", "0.0.0.0" or "::"; a bad item makes only that
+          listener "unknown", with an N note)
   IFACES  the LAN interfaces, comma-separated
   F       a file; gzip-compressed files are read too
   --mask  evaluate as if these rules were absent: TABLE:CHAIN:HANDLE, where
@@ -804,7 +806,9 @@ class Evaluator(object):
             setattr(bi, dim, inter)
             if single and dim == "saddr":
                 bi.src_dev = True
-            if dim == "mac":
+            if single and dim == "mac":
+                # Only single MACs are single devices: a range of them is
+                # not one device, however narrow.
                 bi.mac_dev = True
             self.frag()
         if not diff.empty():
@@ -1189,46 +1193,92 @@ class Evaluator(object):
 # --- listeners ---------------------------------------------------------------
 
 class Listener(object):
-    __slots__ = ("id", "proto", "addr", "port", "fams", "bind", "scope")
+    __slots__ = ("id", "proto", "addr", "port", "fams", "bind", "scope", "bad")
+
+    def __init__(self):
+        self.bad = None
 
 
-# An address is hex digits, "." and ":" (or "*"); a %scope (an interface
-# name) may follow it.
-SPEC_RE = re.compile(r"^([0-9]{1,9}):(tcp|udp):([0-9A-Fa-f.:*]+(%[A-Za-z0-9_.@-]{1,15})?):([0-9]{1,5})$")
+# An item is ID:proto:ADDRESS:PORT. The port is split off at the last ":"
+# (an IPv6 address has ":" in it too), and the address may be bracketed
+# ("[::]", "[fe80::1%eth0]", "[fe80::1]%eth0"), which is how
+# checks/network.sh writes every IPv6 one. The address is hex digits, "."
+# and ":" (or "*"), checked by ipaddress; a %scope (an interface name) may
+# follow it.
+ITEM_RE = re.compile(r"^([0-9]{1,9}):(tcp|udp):(.+):([0-9]{1,5})\Z", re.S)
+ADDR_RE = re.compile(r"^(?:\[([0-9A-Fa-f.:]+)(%[A-Za-z0-9_.@-]{1,15})?\]|([0-9A-Fa-f.:*]+))"
+                     r"(%[A-Za-z0-9_.@-]{1,15})?\Z")
+ID_RE = re.compile(r"^([0-9]{1,9}):(?:(tcp|udp):)?(?:.*:([0-9]{1,5}))?", re.S)
 
 
-def parse_listeners(spec):
+def parse_listener(item):
+    """One --listeners item as a Listener; ValueError when it is not one."""
+    m = ITEM_RE.match(item)
+    if not m:
+        raise ValueError("bad listener %r" % item[:80])
+    port = int(m.group(4))
+    if not 0 < port < 65536:
+        raise ValueError("bad port in %r" % item[:80])
+    a = ADDR_RE.match(m.group(3))
+    if not a or (a.group(2) and a.group(4)):
+        raise ValueError("bad address in %r" % item[:80])
+    addr = a.group(1) if a.group(1) is not None else a.group(3)
+    scope = (a.group(2) or a.group(4) or "")[1:]
+    if a.group(1) is not None and ":" not in addr:
+        raise ValueError("bad address in %r" % item[:80])    # only IPv6 is bracketed
+    L = Listener()
+    L.id, L.proto, L.port = m.group(1), m.group(2), port
+    L.addr = addr + ("%" + scope if scope else "")
+    L.scope = scope or None
+    if addr == "*":
+        L.fams, L.bind = (4, 6), None
+    elif addr == "0.0.0.0":
+        L.fams, L.bind = (4,), None
+    elif addr == "::":
+        L.fams, L.bind = (6,), None
+    else:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            raise ValueError("bad address in %r" % item[:80])
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        L.fams, L.bind = (ip.version,), int(ip)
+    return L
+
+
+def bad_listener(item, why):
+    """A stand-in for an item parse_listener refused (its ID can be read):
+    every family, any address, and the protocol and
+    port when they can be read (port 0 when not), so that it is "unknown"
+    and nothing takes its port for unused."""
+    m = ID_RE.match(item)
+    L = Listener()
+    L.id, L.proto, L.addr, L.fams, L.bind, L.scope = m.group(1), m.group(2) or "", "?", (4, 6), None, None
+    port = int(m.group(3)) if m.group(3) else 0
+    L.port = port if 0 < port < 65536 else 0
+    L.bad = clean(why)
+    return L
+
+
+def parse_listeners(spec, bad=None):
+    """The listeners of SPEC. A bad item raises ValueError, or, when bad is
+    a list and its ID can be read, is left out and its bad_listener and
+    the reason are appended to bad. A spec that is too long, has too many
+    items or one without an ID always raises."""
     if len(spec) > MAX_SPEC:
         raise ValueError("--listeners is longer than %d bytes" % MAX_SPEC)
     out = []
-    for item in [x for x in spec.split(",") if x]:
-        m = SPEC_RE.match(item)
-        if not m:
-            raise ValueError("bad listener %r" % item[:80])
-        port = int(m.group(5))
-        if not 0 < port < 65536:
-            raise ValueError("bad port in %r" % item[:80])
-        L = Listener()
-        L.id, L.proto, L.addr, L.port = m.group(1), m.group(2), m.group(3), port
-        addr, _sep, scope = L.addr.partition("%")
-        L.scope = scope or None
-        if addr == "*":
-            L.fams, L.bind = (4, 6), None
-        elif addr == "0.0.0.0":
-            L.fams, L.bind = (4,), None
-        elif addr == "::":
-            L.fams, L.bind = (6,), None
-        else:
-            try:
-                a = ipaddress.ip_address(addr)
-            except ValueError:
-                raise ValueError("bad address in %r" % item[:80])
-            if a.version == 6 and a.ipv4_mapped is not None:
-                a = a.ipv4_mapped
-            L.fams, L.bind = (a.version,), int(a)
-        out.append(L)
-        if len(out) > MAX_LISTENERS:
-            raise ValueError("more than %d listeners" % MAX_LISTENERS)
+    items = [x for x in spec.split(",") if x]
+    if len(items) > MAX_LISTENERS:
+        raise ValueError("more than %d listeners" % MAX_LISTENERS)
+    for item in items:
+        try:
+            out.append(parse_listener(item))
+        except ValueError as e:
+            if bad is None or not ID_RE.match(item):
+                raise
+            bad.append((bad_listener(item, str(e)), str(e)))
     return out
 
 
@@ -2964,7 +3014,13 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
     lan = [x for x in lan if IFACE_RE.match(x) and x != "lo"]
     if bad_if:
         notes.append("ignored %d LAN interface name(s) with odd characters" % len(bad_if))
-    listeners = parse_listeners(args.get("listeners") or "")       # ValueError: usage
+    bad = []
+    # A bad item is only that listener's "unknown" (and a note), not the
+    # whole report's failure; a spec too long or with too many is usage.
+    listeners = parse_listeners(args.get("listeners") or "", bad)  # ValueError: usage
+    for B, why in bad:
+        notes.append("listener %s: not evaluated: %s" % (B.id, why))
+    bad = [B for B, _why in bad]
     mask = parse_mask(args.get("mask") or "")                       # ValueError: usage
     drop_zone, drop = args.get("zone"), parse_entries(args.get("drop") or "")   # ValueError: usage
     if drop and not ZNAME_RE.match(drop_zone or ""):
@@ -3012,7 +3068,10 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
             notes.append("zones: internal error: %s" % type(e).__name__)
         if not drop:
             try:
-                stale = stale_records(st, rs, host, ex, listeners, lan, clock, deadline, notes)
+                if any(not B.port or not B.proto for B in bad):
+                    notes.append("unused port entries: not looked for, a listener's port could not be read")
+                else:
+                    stale = stale_records(st, rs, host, ex, listeners + bad, lan, clock, deadline, notes)
             except Exception as e:  # never raise out of report
                 notes.append("unused port entries: internal error: %s" % type(e).__name__)
         dr = drift(st)
@@ -3026,6 +3085,9 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
             notes.append("listener %s: explanations failed: %s" % (L.id, type(e).__name__))
             ways, keep, denied = [], [], []
         out.append((L, r, ways, keep, denied))
+    for B in bad:
+        out.append((B, {"verdict": "unknown", "ratelimited": False, "ways": [],
+                        "reason": "bad listener: %s" % B.bad}, [], [], []))
     return {"engine": engine, "reason": reason, "fw": st, "zones": zones, "drift": dr,
             "listeners": out, "notes": notes, "ex": ex, "stale": stale, "drop": dropped}
 

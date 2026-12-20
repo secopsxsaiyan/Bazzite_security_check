@@ -38,9 +38,12 @@ All notable changes to this project are listed here. The format follows
     can reach it and through what ("from any address except 10.0.0.0/8
     (zone 'FedoraWorkstation', port range 1025-65535/tcp)"), also through a
     zone bound to addresses (Fedora Server's for 10.0.0.0/8) or a forwarded
-    port.
-  - Only single devices count as limited: an address (`/32`, `/128`), a MAC
-    address, or an ipset that holds only single devices. A port only they
+    port. A program on both IPv4 and IPv6, or on an IPv6 address that may
+    take IPv4 too (`[::]` unless `net.ipv6.bindv6only` is 1), is checked for
+    both: a port open over either one is open.
+  - Only single devices count as limited: an address (`/32`, `/128`), one
+    MAC address (a range of them is not one device), or an ipset that holds
+    only single devices. A port only they
     can reach is a note, not a problem. A /24 or an IPv6 /64 is your whole
     home network, and anything wider counts too: such a port is open.
   - This PC can always reach itself (loopback), and no fix blocks it. A
@@ -57,7 +60,8 @@ All notable changes to this project are listed here. The format follows
     for this session only are bound again after it. Each fix checks
     afterwards that the ports are closed and nothing else changed, and
     takes its change back otherwise. Undo removes the rules, then the
-    policy once it is empty. A port reached through a forwarded port, or
+    policy once it is empty; it fails, naming them, when a rule is still
+    there afterwards. A port reached through a forwarded port, or
     one the check is not sure of, gets manual steps. The fix's list has one
     row per port; after the fix, ports left Expected count as fixed, and
     the summary says which ports were blocked and which are Expected.

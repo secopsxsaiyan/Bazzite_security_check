@@ -109,7 +109,7 @@ rule port port="8080" protocol="tcp" reject
 
 Single devices that your rules already let in to that port keep access:
 before the reject, the policy holds a copy of their allow rule for this port
-alone (an address, a MAC address or an ipset that holds only single
+alone (an address, one MAC address or an ipset that holds only single
 devices). A limit on that rule is copied too, so they keep access at the
 rate it sets. Because the policy comes first, the copy also comes before
 your other policies for that device and port; the fix says so before it is
@@ -130,7 +130,8 @@ blocked port must be closed, the devices that kept access must still get
 in, and nothing else may have changed. Otherwise it takes back what it
 added and says why. Undo (`--undo`) removes exactly the rules it added, now
 and in the saved settings, then the policy once it is empty, using
-`firewall-cmd` only. A port's rule can also be removed from the policy
+`firewall-cmd` only. When a rule is still there afterwards (or that cannot
+be told), the undo names it and fails. A port's rule can also be removed from the policy
 `bsc-block` in the Firewall app (firewall-config).
 
 These ports are not blocked this way; they get manual steps with the reason:
@@ -154,7 +155,9 @@ of containers, VMs or VPNs), in the order the kernel uses:
 every table and chain, not only firewalld's. firewalld's settings, read over
 D-Bus, only explain the result (which zone, service, port entry or rule let
 the port in); the verdict never depends on them, and nothing reads the text
-of `firewall-cmd --list-all`.
+of `firewall-cmd --list-all`. A program listening on both IPv4 and IPv6, or
+on an IPv6 address that may take IPv4 too (`[::]` unless
+`net.ipv6.bindv6only` is 1), is checked for both.
 
 Each port gets one verdict:
 
@@ -162,7 +165,8 @@ Each port gets one verdict:
   over another interface, or through a forwarded port. A /24 (IPv6: a /64)
   is your whole home network, so it counts as open, as does anything wider.
 - **limited**: only single devices can reach it (an address as /32 or /128,
-  a MAC address, or an ipset that holds only single devices). That is a
+  one MAC address, not a range of them, or an ipset that holds only single
+  devices). That is a
   choice, not a problem: it is listed as a note ("Limited by your firewall
   rules: 9120/tcp hermes only from 10.10.69.141/32 (zone 'FedoraServer',
   rich rule)") and is not an item of the problem.
