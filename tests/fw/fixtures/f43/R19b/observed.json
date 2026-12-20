@@ -1,0 +1,95 @@
+{
+ "actions": [],
+ "hard": [
+  "evaluator: step 1: PROBE 198.18.0.2 tcp 22: observed ACCEPT, evaluator says not accepted",
+  "evaluator: step 1: PROBE 198.18.0.3 tcp 22: observed ACCEPT, evaluator says not accepted",
+  "evaluator: step 1: VERDICT 2 open: evaluator says closed",
+  "evaluator: step 1: VERDICT 3 open: evaluator says closed"
+ ],
+ "id": "R19b",
+ "soft": [],
+ "status": "FAIL",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+     "port": 22,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 54452
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 22 -> ACCEPT",
+     "port": 22,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 35245
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 22 -> REJECT",
+     "port": 22,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 57355
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::3 tcp 22 -> REJECT",
+     "port": 22,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 36814
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::3"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

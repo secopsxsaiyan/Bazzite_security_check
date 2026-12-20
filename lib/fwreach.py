@@ -975,7 +975,16 @@ class Evaluator(object):
                     out.append((lb, "unknown" if k == "queue" else k, rule))
                 live = []
             elif k == "reject":
-                out.extend((lb, "reject", rule) for lb, _l in live)
+                # "reject with icmp ..." in an inet table carries an implied
+                # "meta nfproto ipv4" (icmpv6: ipv6) that nft -j leaves out
+                # of the listing: a packet of the other family goes on.
+                rtype = v.get("type") if isinstance(v, dict) else None
+                only = {"icmp": 4, "icmpv6": 6}.get(rtype) if rule.family == "inet" else None
+                for lb, _l in live:
+                    if only is not None and lb.fam != only:
+                        cont.append(lb)
+                    else:
+                        out.append((lb, "reject", rule))
                 live = []
             elif k in ("jump", "goto"):
                 tgt = v.get("target") if isinstance(v, dict) else None
