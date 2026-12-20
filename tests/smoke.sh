@@ -273,6 +273,7 @@ EOF
 stub busctl << EOF
 #!/bin/bash
 if [[ "\${1:-}" != --system ]]; then echo "busctl \$*" >> "$W/calls.log"; exit 0; fi
+echo "busctl \$*" >> "$W/busctl.log"
 exec python3 -I "$HERE/fw/busctl-stub.py" "$FWFX/fwstate.json.gz" "$W/fw-state.json" "\$@"
 EOF
 stub flatpak << EOF
@@ -5378,19 +5379,22 @@ DOCKER
       [[ $a -eq 0 && $b -eq 1 ]] && echo "choice3-tty-default" )
 
     # A port the firewall lets other devices reach is offered to the fix
-    # (the dev server); a port entry nothing uses is the zone's entry fix
-    # (1.6, until plan phase 6); ports a service opens are not.
+    # (the dev server); a port entry nothing uses (the helper's E record) is
+    # the zone's entry fix; ports a service opens are not.
     (
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
         F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=()
         FINDINGS_FILE=""; USE_SHARING=0; CURRENT_CHECK=check_listening_services
         _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
         # lib/fwreach.py (a stand-in): devzone opens 3000 to everyone, the
-        # rest is closed.
+        # rest is closed; its entry 8000/tcp is unused (removing it closes
+        # the port).
         fwr_fake closed
+        _fwr_gate_narrow() { printf 'ok\tnarrow\n'; }
         _fwr_run() {
             local it
             printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tdevzone\n'
+            printf 'E\tdevzone\t8000/tcp\tstale\t\n'
             for it in ${1//,/ }; do
                 if [[ "$it" == *:3000 ]]; then
                     printf 'L\t%s\topen\t0\nW\t%s\tzone\tdevzone\tenp5s0\tipv4\tany\tport 3000/tcp\n' "${it%%:*}" "${it%%:*}"
@@ -5399,9 +5403,8 @@ DOCKER
                 fi
             done
         }
-        printf 'devzone\n' > "$W/iface-zone"
+        _fwr_reset
         check_listening_services
-        rm -f "$W/iface-zone"
         for i in "${!F_TITLE[@]}"; do printf '%s|%s|%s\n' "${F_TITLE[$i]}" "${F_FIX[$i]}" "${F_AFTER[$i]}"; done > "$W/close.txt"
         grep -qF '|blocked by the firewall' < <(grep -F '1 service(s) can be reached from your network|fix_close_ports 3000/tcp\|node' "$W/close.txt") \
             && grep -qF 'The firewall opens 1 port(s) that nothing uses|fix_close_ports devzone\|8000/tcp\|' "$W/close.txt" \
@@ -5419,10 +5422,13 @@ DOCKER
             && grep -qxF -- "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=${r} || true" "$W/close-fix.txt" \
             && ! grep -q -- '--zone=' "$W/close-fix.txt" \
             && ! grep -q -- '--reload' < <(sed -n '/^--$/,$p' "$W/close-fix.txt") && echo "close-ports-fix-and-undo"
+        # The entry is removed now, and from the saved settings only when it
+        # is there (a runtime-only entry); an odd line is never used.
         fix_close_ports "devzone|8000/tcp|nothing listening now" "bad zone;x|8001/tcp|evil"
-        grep -qx 'firewall-cmd --zone=devzone --remove-port=8000/tcp' "$W/close-fix.txt" \
-            && ! grep -q -- '--permanent' "$W/close-fix.txt" && ! grep -q 'evil\|8001' "$W/close-fix.txt" \
-            && echo "runtime-only-port-and-bad-zone"
+        grep -qxF 'firewall-cmd --zone=devzone --query-port=8000/tcp >/dev/null 2>&1 && { _fz_c1=1; firewall-cmd --zone=devzone --remove-port=8000/tcp; }' "$W/close-fix.txt" \
+            && grep -qxF 'firewall-cmd --permanent --zone=devzone --query-port=8000/tcp >/dev/null 2>&1 && { _fz_c2=1; firewall-cmd --permanent --zone=devzone --remove-port=8000/tcp; }' "$W/close-fix.txt" \
+            && grep -qF -- '--zone devzone --removed port:8000/tcp --closed 8000/tcp' "$W/close-fix.txt" \
+            && ! grep -q 'evil\|8001' "$W/close-fix.txt" && echo "runtime-only-port-and-bad-zone"
     )
 
     # What lib/fwreach.py says, as the listening-services check reads it: a
@@ -7186,20 +7192,32 @@ expect "$MD6" "The system image is 41 days old" "image age changed"
 expect "$MD6" "- No changes." "changed numbers are not new findings"
 reject "$W/run6c.out" "since last check" "summary shows no new or resolved findings"
 
-# The default zone is judged even when no connection uses it right now.
+# The default zone is judged even when no connection uses it right now:
+# enp5s0 is bound to the tight zone home, FedoraWorkstation stays the
+# default (the stand-in firewalld's state says so).
 sleep 1
-echo home > "$W/iface-zone"
-: > "$W/calls.log"
+python3 -I -c '
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["active_zones"] = {"home": {"interfaces": ["enp5s0"], "sources": []}}
+st["zones"]["FedoraWorkstation"]["interfaces"] = []
+st["zones"]["home"] = {"target": "default", "interfaces": ["enp5s0"], "services": ["dhcpv6-client", "mdns"], "ports": []}
+json.dump(st, open(sys.argv[2], "w"))' "$W/fw-state0.json" "$W/fw-state.json"
+: > "$W/calls.log"; : > "$W/busctl.log"
 "$TOOL" --no-gui --no-wizard --report-only --use gaming --check firewall --report-dir "$UH/Documents/r6" \
     < /dev/null > "$W/run6d.out" 2>&1
 MD6=$(ls -t "$UH"/Documents/r6/*.md | head -n1)
 expect "$MD6" "the default zone 'FedoraWorkstation', which new connections get" "unused default zone checked"
 expect "$MD6" "### [LOW] The firewall lets in far more" "lower severity while no connection uses it"
+# Each zone's settings are read once in the run (lib/fwreach.py asks
+# firewalld over D-Bus; the check keeps its answer), and nothing parses
+# firewall-cmd --list-all.
 for z in home FedoraWorkstation; do
-    n=$(grep -c -- "--zone=${z} --list-all" "$W/calls.log" || true)
+    n=$(grep -c -- " getZoneSettings2 s ${z}\$" "$W/busctl.log" || true)
     [[ "$n" -eq 1 ]] && ok "zone ${z} read once" || bad "zone ${z} read ${n} times"
 done
-rm -f "$W/iface-zone"
+reject "$W/calls.log" "--list-all" "zones not read from firewall-cmd text"
+cp "$W/fw-state0.json" "$W/fw-state.json"
 
 # Undoing an older run while a newer one has changes asks first.
 mkdir -p "$STATE/undo/29991231-235959"
