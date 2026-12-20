@@ -1,0 +1,14 @@
+ID N1
+DESC every nat prerouting chain runs at the nat hook (-100), whatever its own priority: a filter prerouting chain at -95 sees a packet nat at -90 redirected
+NOTE nf_nat_core registers one hook at NF_IP_PRI_NAT_DST (-100) and runs the nat chains from it, ordered by their own priority
+NOTE the kernel refuses dnat and redirect on the input hook (nft_nat_validate, nft_redir_validate)
+ZONE vh public
+SETUP nft add table inet bscnat && nft add chain inet bscnat pre '{ type nat hook prerouting priority -90; }' && nft add rule inet bscnat pre tcp dport 8080 redirect to :2222
+LISTEN 1:tcp:*:2222
+PROBE 198.18.0.2 tcp 8080 -> ACCEPT
+VERDICT 1 open
+SETUP nft add chain inet bscnat fpre '{ type filter hook prerouting priority -95; }' && nft add rule inet bscnat fpre tcp dport 2222 drop
+PROBE 198.18.0.2 tcp 8080 -> DROP
+PROBE 198.18.0.2 tcp 2222 -> DROP
+VERDICT 1 closed
+ASSERT nft add table inet bscin && nft add chain inet bscin in '{ type nat hook input priority 0; }' && ! nft add rule inet bscin in tcp dport 9090 redirect to :2222

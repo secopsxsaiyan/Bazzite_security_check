@@ -606,6 +606,102 @@ class Semantics(unittest.TestCase):
         self.assertEqual(verdict(doc), "open")
 
 
+class Order(unittest.TestCase):
+    """Hook order, nat on the input hook, no LAN interface, packet types,
+    reject with tcp reset."""
+
+    FWD_ONLY = Basics.FWD_ONLY
+
+    def test_input_hook_redirect_is_unknown(self):
+        # The kernel refuses dnat/redirect on the input hook; should nft -j
+        # list one anyway, the listener is never said to be closed.
+        for prio in (-100, 0, 100):
+            doc = ruleset([("innat", ("nat", "input", prio, "accept"),
+                            [[M(P("tcp", "dport"), 9090), {"redirect": {"port": 22}}]]), self.FWD_ONLY])
+            self.assertEqual(verdict(doc), "unknown", prio)
+        # One to another port (or the port kept) changes nothing.
+        doc = ruleset([("innat", ("nat", "input", 0, "accept"),
+                        [[M(P("tcp", "dport"), 9090), {"redirect": {"port": 2222}}], [{"snat": {"addr": "1.2.3.4"}}]]),
+                       self.FWD_ONLY])
+        self.assertEqual(verdict(doc), "closed")
+
+    def test_nat_prerouting_runs_at_minus_100(self):
+        # firewalld's nat chain says -90; the nat core runs it at -100, so a
+        # filter chain at -95 sees the packet after the redirect.
+        nat = ("nat_pre", ("nat", "prerouting", -90, "accept"),
+               [[M(P("tcp", "dport"), 8080), {"redirect": {"port": 2222}}]])
+        flt = ("f_pre", ("filter", "prerouting", -95, "accept"), [[M(P("tcp", "dport"), 2222), DROP]])
+        inp = ("in", ("filter", "input", 10, "drop"), [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])
+        self.assertEqual(verdict(ruleset([nat, inp]), "1:tcp:*:2222"), "open")
+        self.assertEqual(verdict(ruleset([nat, flt, inp]), "1:tcp:*:2222"), "closed")
+        # A filter chain before -100 sees the original port.
+        flt8080 = ("f_pre", ("filter", "prerouting", -150, "accept"), [[M(P("tcp", "dport"), 2222), DROP]])
+        self.assertEqual(verdict(ruleset([nat, flt8080, inp]), "1:tcp:*:2222"), "open")
+        flt8080 = ("f_pre", ("filter", "prerouting", -150, "accept"), [[M(P("tcp", "dport"), 8080), DROP]])
+        self.assertEqual(verdict(ruleset([nat, flt8080, inp]), "1:tcp:*:2222"), "closed")
+
+    def test_same_priority_as_nat_is_unknown_when_order_matters(self):
+        nat = ("nat_pre", ("nat", "prerouting", -90, "accept"),
+               [[M(P("tcp", "dport"), 8080), {"redirect": {"port": 2222}}]])
+        inp = ("in", ("filter", "input", 10, "drop"), [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])
+        flt = ("f_pre", ("filter", "prerouting", -100, "accept"), [[M(P("tcp", "dport"), 2222), DROP]])
+        res = verdicts(ruleset([nat, flt, inp]), "1:tcp:*:2222")[0]
+        self.assertEqual(res["verdict"], "unknown")
+        self.assertIn("nat priority", res["reason"])
+        # Where the order changes nothing, the verdict stands.
+        flt = ("f_pre", ("filter", "prerouting", -100, "accept"), [[M(P("tcp", "dport"), 9999), DROP]])
+        self.assertEqual(verdict(ruleset([nat, flt, inp]), "1:tcp:*:2222"), "open")
+
+    def test_nat_below_conntrack_priority_still_knows_ct(self):
+        # A nat chain registered at -300 runs at -100, after conntrack.
+        nat = ("nat_pre", ("nat", "prerouting", -300, "accept"),
+               [[M({"ct": {"key": "state"}}, "new", "in"), M(P("tcp", "dport"), 8080), {"redirect": {"port": 2222}}]])
+        inp = ("in", ("filter", "input", 10, "drop"), [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])
+        self.assertEqual(verdict(ruleset([nat, inp]), "1:tcp:*:2222"), "open")
+
+    def test_no_lan_interface_is_unknown(self):
+        doc = input_chain([])
+        res = verdicts(doc, lan=())[0]
+        self.assertEqual(res["verdict"], "unknown")
+        self.assertIn("no LAN interface", res["reason"])
+        d = os.path.join(FIXTURES, "f45", "Z1")
+        files = {"ruleset-file": os.path.join(d, "ruleset.json.gz"), "host-file": os.path.join(d, "host.json"),
+                 "sysctl-file": os.path.join(d, "sysctl.json")}
+        got = {}
+        for lan in ("", "lo", "bad;name", "lo,bad;name", "vh"):
+            args = dict(files, listeners="1:tcp:*:22,2:tcp:*:2222", lan=lan)
+            doc = fw.build_report(args, collector=fw.Collector(run=lambda argv, cap, t: ("missing", b"", "")),
+                                  rich=False)
+            got[lan] = [r["verdict"] for _L, r, _w, _k, _d in doc["listeners"]]
+        self.assertEqual(got["vh"], ["open", "closed"])
+        for lan in ("", "lo", "bad;name", "lo,bad;name"):
+            self.assertEqual(got[lan], ["unknown", "unknown"], lan)
+
+    def test_link_local_only_interface_is_walked(self):
+        host = [{"ifname": "eth0", "addr_info": [
+            {"family": "inet6", "local": "fe80::10", "prefixlen": 64, "scope": "link"}]}]
+        rs = fw.load_ruleset(input_chain([[DPORT22, ACCEPT]]))
+        res = fw.report(rs, fw.Host.from_json(host, {}), fw.parse_listeners("1:tcp:[::]:22"), ["eth0"])
+        self.assertEqual(res[0][1]["verdict"], "open")
+
+    def test_pkttype_is_never_certain_for_udp(self):
+        bcast_drop = input_chain([[M(META("pkttype"), "broadcast"), DROP], [ACCEPT]])
+        self.assertEqual(verdict(bcast_drop, "1:udp:*:5353"), "open")      # unicast certainly gets in
+        host_only = input_chain([[M(META("pkttype"), "host", "!="), ACCEPT], [DROP]])
+        self.assertEqual(verdict(host_only, "1:tcp:*:22"), "closed")
+        self.assertEqual(verdict(host_only, "1:udp:*:5353"), "unknown")    # broadcast may get in
+        self.assertEqual(verdict(input_chain([[M(META("pkttype"), "host"), ACCEPT]]), "1:udp:*:53"), "open")
+
+    def test_tcp_reset_reject_lets_udp_go_on(self):
+        for fam in ("inet", "ip", "ip6"):
+            doc = ruleset([("in", ("filter", "input", 0, "accept"), [[{"reject": {"type": "tcp reset"}}]])],
+                          family=fam)
+            spec = "1:udp:*:53" if fam == "inet" else ("1:udp:0.0.0.0:53" if fam == "ip" else "1:udp::::53")
+            self.assertEqual(verdict(doc, spec), "open", fam)
+            spec = spec.replace("udp", "tcp")
+            self.assertEqual(verdict(doc, spec), "closed", fam)
+
+
 class Output(unittest.TestCase):
     def test_clean(self):
         self.assertEqual(fw.clean("a\tb\nc\r\x01\u00e9 ok"), "a?b?c??? ok")

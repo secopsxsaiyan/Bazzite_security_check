@@ -1,0 +1,8 @@
+ID N2
+DESC "reject with tcp reset" never takes a UDP packet (its implied "meta l4proto tcp" is left out of the listing)
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-port=40000/udp
+SETUP nft add table inet bscrst && nft add chain inet bscrst in '{ type filter hook input priority -5; }' && nft add rule inet bscrst in reject with tcp reset
+LISTEN 1:udp:*:40000
+PROBE 198.18.0.2 udp 40000 -> ACCEPT
+VERDICT 1 open

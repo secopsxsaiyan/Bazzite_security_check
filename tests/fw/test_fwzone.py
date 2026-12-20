@@ -234,6 +234,42 @@ class Stale(unittest.TestCase):
     def test_wide_ranges_are_not_unused_entries(self):
         self.assertEqual(report("Z2", "1:tcp:*:22")["stale"], [])
 
+    def ranged(self, hi, extra=()):
+        """G2 with public's 2222/tcp entry (and its rule) made 2222-HI/tcp,
+        and EXTRA nft -j items added: the report's stale records."""
+        rs, st = ruleset_doc("G2"), fwstate("G2")
+        for x in rs["nftables"]:
+            r = x.get("rule")
+            if r and r["chain"] == "filter_IN_public_allow" and r["expr"][0].get("match", {}).get("right") == 2222:
+                r["expr"][0]["match"]["right"] = {"range": [2222, hi]}
+        rs["nftables"].extend(extra)
+        st["runtime"]["zones"]["public"]["data"][0]["ports"]["data"] = [["2222-%d" % hi, "tcp"]]
+        d = tempfile.mkdtemp()
+        try:
+            for name, doc in (("ruleset.json", rs), ("fwstate.json", st)):
+                with open(os.path.join(d, name), "w") as f:
+                    json.dump(doc, f)
+            return report("G2", "1:tcp:*:22", **{"ruleset-file": os.path.join(d, "ruleset.json"),
+                                                 "fwstate-file": os.path.join(d, "fwstate.json")})["stale"]
+        finally:
+            shutil.rmtree(d)
+
+    def test_range_is_stale_only_when_every_port_closes(self):
+        self.assertEqual([(e["entry"], e["state"]) for e in self.ranged(2224)], [("2222-2224/tcp", "stale")])
+        # 2223 is still forwarded to from 9999 (firewalld lets forwarded
+        # ports in): removing the entry does not close the range.
+        fwd = [{"table": {"family": "ip", "name": "x", "handle": 90}},
+               {"chain": {"family": "ip", "table": "x", "name": "pre", "handle": 1, "type": "nat",
+                          "hook": "prerouting", "prio": -100, "policy": "accept"}},
+               {"rule": {"family": "ip", "table": "x", "chain": "pre", "handle": 2, "expr": [
+                   {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 9999}},
+                   {"redirect": {"port": 2223}}]}}]
+        self.assertEqual(self.ranged(2224, fwd), [])
+        # Too many ports to check one by one: left to manual steps.
+        got = self.ranged(2222 + fw.STALE_RANGE_MAX)
+        self.assertEqual([(e["entry"], e["state"]) for e in got], [("2222-%d/tcp" % (2222 + fw.STALE_RANGE_MAX), "manual")])
+        self.assertIn("port by port", got[0]["why"])
+
     def test_open_another_way_too(self):
         # A rich rule of public accepts 2222 from everyone as well.
         doc = set_zone(fwstate("G2"), "public", rules_str=['rule port port="2222" protocol="tcp" accept'])
@@ -396,6 +432,8 @@ case "$*" in
         # STUB_THERE: entries ("port=5000/tcp") a query finds there.
         for x in ${STUB_THERE:-}; do [[ "$*" == *"--query-$x" ]] && exit 0; done
         exit "${STUB_QUERY:-1}" ;;
+    # STUB_FAIL: a change that fails ("--add-port=1025-65535/tcp").
+    *)  for x in ${STUB_FAIL:-}; do [[ "$*" == *"$x" ]] && exit 1; done ;;
 esac
 exit 0
 '''
@@ -493,6 +531,21 @@ class Scripts(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual([c for c in calls if c.startswith("firewall-cmd")], [])
         self.assertIn("Nothing was changed", err)
+
+    def test_rollback_that_fails_is_named(self):
+        rc, calls, err = self.run_fix(self.narrow(*self.G), STUB_QUERY=0, STUB_VERIFY=3,
+                                      STUB_FAIL="--permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp")
+        self.assertEqual(rc, 1)
+        self.assertIn("Could not be taken back: not back in zone FedoraWorkstation (the saved settings): "
+                      "port:1025-65535/tcp", err)
+        self.assertIn("Not everything this change did was taken back", err)
+        self.assertNotIn("Nothing was changed", err)
+        # Every other inverse still ran.
+        self.assertIn("firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/udp", calls)
+        rc, calls, err = self.run_fix(self.narrow(*self.G), STUB_QUERY=0, STUB_VERIFY=3)
+        self.assertEqual(rc, 1)
+        self.assertIn("Nothing was changed", err)
+        self.assertNotIn("Could not be taken back", err)
 
     def test_verify_failure_takes_back_what_it_did(self):
         # The wide ranges were there (query yes), so they were removed; the

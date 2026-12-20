@@ -148,9 +148,10 @@ These ports are not blocked this way; they get manual steps with the reason:
 - every port, when the firewall rules could not be read.
 
 A port entry that nothing listens on ("The firewall opens N port(s) that
-nothing uses") is listed only when removing it closes the port. Its fix
-removes the entry from its zone, now and in the saved settings, with no
-reload, and checks that the port is closed afterwards.
+nothing uses") is listed only when removing it closes the port (for a
+range, every port in it; a range of more than 64 ports gets manual steps).
+Its fix removes the entry from its zone, now and in the saved settings,
+with no reload, and checks that every port of it is closed afterwards.
 
 ## Who can reach a port
 
@@ -183,7 +184,10 @@ Each port gets one verdict:
   port is unknown when the rules cannot be read. So is a port another port
   may be forwarded or redirected to when the check cannot tell which ports
   that rule takes (no port named in the rule itself, a "not this port"
-  match, a map of address and port).
+  match, a map of address and port). Every port is unknown when no
+  interface facing a network is found (or the addresses cannot be read).
+  A UDP port behind a rule on the packet type (broadcast, multicast) is
+  never called closed or limited by that rule.
 
 The problem says who can reach each port and through what, for example:
 

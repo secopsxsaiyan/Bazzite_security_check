@@ -33,8 +33,10 @@ All notable changes to this project are listed here. The format follows
     firewalld's settings, read over D-Bus, only to say which zone, service
     or rule lets a port in. Nothing reads `firewall-cmd --list-all` text any
     more. Each listening port is open, limited, closed, or "may be
-    reachable" when a rule cannot be evaluated or the rules cannot be read;
-    a port is never called closed when that is not sure. Each one says who
+    reachable" when a rule cannot be evaluated, the rules cannot be read
+    or no interface facing a network is found (one with only an IPv6
+    link-local address counts); a port is never called closed when that is
+    not sure. Each one says who
     can reach it and through what ("from any address except 10.0.0.0/8
     (zone 'FedoraWorkstation', port range 1025-65535/tcp)"), also through a
     zone bound to addresses (Fedora Server's for 10.0.0.0/8) or a forwarded
@@ -63,7 +65,9 @@ All notable changes to this project are listed here. The format follows
     for this session only are bound again after it. Each fix checks
     afterwards that the ports are closed and nothing else changed, and
     takes its change back otherwise (a kept device that gets in somewhere
-    new counts as a change). Undo removes only the rules the fix added (a
+    new counts as a change; after the reload, the session's bindings are
+    put back first, and kept in a file when they cannot be; what cannot be
+    taken back is named). Undo removes only the rules the fix added (a
     rule that was there already stays), then the policy once it is empty;
     it fails, naming them, when a rule is still there afterwards. A port
     reached through a forwarded port, or
@@ -76,7 +80,9 @@ All notable changes to this project are listed here. The format follows
     is added, now and after a restart, with no reload. The zone's rich
     rules, addresses, forwarded ports and connections stay as they are. The
     change is checked on the live rules afterwards and taken back when the
-    result is not what was planned. Undo puts the ranges back; it fails,
+    result is not what was planned (an entry that cannot be put back is
+    named). The zone's `ssh` service is listed like its other services
+    when no SSH server is set up here, so unticking it removes it. Undo puts the ranges back; it fails,
     naming them, when an entry is not as it was afterwards. A zone that
     accepts everything (`trusted`), one that only a rich rule or a service
     makes wide, or one with other characters than letters, digits, `_` and
@@ -85,8 +91,10 @@ All notable changes to this project are listed here. The format follows
     with its addresses. One bound only to single devices was set up on
     purpose: a low problem of its own, with manual steps only.
   - Ports the firewall opens that nothing uses are listed only when removing
-    the entry closes the port; the fix removes it now and after a restart,
-    with no reload, checks the port is closed, and undo adds it back.
+    the entry closes the port (for a range, every port of it, up to 64
+    ports; a longer one gets manual steps); the fix removes it now and after
+    a restart, with no reload, checks the ports are closed, and undo adds it
+    back.
   - When the saved firewall settings differ from what runs now (a port added
     without `--permanent`, say), the problem says what is reachable may
     change after a restart. The block fix then does not create its policy

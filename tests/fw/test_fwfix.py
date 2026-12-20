@@ -642,6 +642,9 @@ case "$*" in
     *--query-rich-rule=*) exit "${STUB_QUERY:-1}" ;;
     *--remove-rich-rule=*) exit "${STUB_REMOVE:-0}" ;;
     *--list-*) exit 0 ;;
+    "--reload") exit "${STUB_RELOAD:-0}" ;;
+    "--permanent --new-policy=bsc-block") exit "${STUB_NEWPOL:-0}" ;;
+    "--permanent --delete-policy=bsc-block") exit "${STUB_DELPOL:-0}" ;;
 esac
 exit 0
 '''
@@ -654,6 +657,13 @@ if mode == "report":
 code = {"gate": "STUB_GATE", "verify": "STUB_VERIFY"}.get(mode)
 if sys.argv[1:3] == ["bindings", "restore"]:
     code = "STUB_RESTORE"
+    # STUB_RESTORE_ONCE: a file; the first restore fails (and makes it).
+    once = os.environ.get("STUB_RESTORE_ONCE")
+    if once:
+        if os.path.exists(once):
+            sys.exit(0)
+        open(once, "w").close()
+        sys.exit(1)
 sys.exit(int(os.environ.get(code, "0")) if code else 0)
 '''
 
@@ -845,11 +855,56 @@ class Scripts(unittest.TestCase):
             "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + KEEP2])
 
     def test_bindings_not_restored_rolls_back(self):
+        kept = self.rec + ".bindings"
+        if os.path.exists(kept):
+            os.unlink(kept)
         rc, calls, err = self.run_fix(self.block(REJ2.replace('priority="-1" ', "")), STUB_RESTORE=1)
         self.assertEqual(rc, 1)
         self.assertFalse(any(c.startswith("fwreach verify") for c in calls))
         self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
         self.assertIn("not bound to their zone again", err)
+        # The trap tries the bindings again before anything else, and keeps
+        # them (next to the record) when that fails too.
+        restores = [n for n, c in enumerate(calls) if c.startswith("fwreach bindings restore ")]
+        removes = [n for n, c in enumerate(calls) if "--remove-rich-rule=" in c]
+        self.assertEqual(len(restores), 2)
+        self.assertLess(restores[1], removes[0])
+        self.assertTrue(os.path.exists(kept))
+        self.assertIn("kept in " + kept, err)
+        os.unlink(kept)
+
+    def test_bindings_put_back_by_the_trap(self):
+        once = os.path.join(self.d, "restore-once")
+        if os.path.exists(once):
+            os.unlink(once)
+        rc, calls, err = self.run_fix(self.block(REJ2.replace('priority="-1" ', "")), STUB_RESTORE_ONCE=once)
+        self.assertEqual(rc, 1)
+        self.assertEqual(sum(1 for c in calls if c.startswith("fwreach bindings restore ")), 2)
+        self.assertFalse(os.path.exists(self.rec + ".bindings"))
+        self.assertIn("Nothing was blocked", err)
+        os.unlink(once)
+
+    def test_reload_failure_puts_bindings_back(self):
+        rc, calls, _e = self.run_fix(self.block(REJ2.replace('priority="-1" ', "")), STUB_RELOAD=1)
+        self.assertEqual(rc, 1)
+        rl = calls.index("firewall-cmd --reload")
+        self.assertTrue(calls[rl + 1].startswith("fwreach bindings restore "))
+        self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
+
+    def test_new_policy_failure_deletes_nothing(self):
+        # A bsc-block made meanwhile by someone else is not this run's to delete.
+        rc, calls, err = self.run_fix(self.block(REJ2.replace('priority="-1" ', "")), STUB_NEWPOL=1)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("firewall-cmd --permanent --delete-policy=bsc-block", calls)
+        self.assertNotIn("--add-rich-rule=", "\n".join(calls))
+
+    def test_rollback_that_fails_is_named(self):
+        rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_VERIFY=3, STUB_REMOVE=1, STUB_DELPOL=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("Could not be taken out of the running firewall: " + REJ2, err)
+        self.assertIn("Could not be taken out of the saved settings: the new bsc-block policy", err)
+        self.assertIn("Not everything this change added was taken back", err)
+        self.assertNotIn("Nothing was blocked", err)
 
     def test_undo_runs(self):
         rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)

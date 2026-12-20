@@ -499,6 +499,15 @@ class Ways(unittest.TestCase):
         notes = []
         return fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host)), notes, r
 
+    def test_too_many_keepers_is_noted(self):
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        rules = [[t.M(t.P("ip", "saddr"), {"set": ["192.168.%d.%d" % (n, i) for i in range(1, 41)]}),
+                  t.DPORT22, t.ACCEPT] for n in (2, 3)]
+        k, notes, r = self.keep(rules)
+        self.assertEqual(r["verdict"], "limited")
+        self.assertEqual(len(k), 64)
+        self.assertEqual(notes, ["listener 1: too many single devices to copy"])
+
     def test_keeper_only_when_it_lets_in_nowhere_new(self):
         t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
         dev, d22 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22

@@ -22,15 +22,18 @@ _vpn_iface() {
     return 1
 }
 
-# _lan_ifaces — interfaces with a global address that face a real network.
+# _lan_ifaces — interfaces with a global or link-local address (devices
+# next to this PC reach it over fe80:: too) that face a real network.
+# Status 1 when the addresses cannot be read (nothing printed).
 _lan_ifaces() {
-    local ifc
+    local ifc out
+    out=$(ip -o addr show 2>/dev/null) || return 1
     while read -r ifc; do
         [[ -n "$ifc" ]] || continue
         _virtual_iface "$ifc" && continue
         _vpn_iface "$ifc" && continue
         printf '%s\n' "$ifc"
-    done < <(ip -o addr show scope global 2>/dev/null | awk '{print $2}' | sed 's/@.*//' | sort -u || true)
+    done < <(awk '/ scope (global|link)( |$)/ {print $2}' <<< "$out" | sed 's/@.*//' | sort -u)
     return 0
 }
 
@@ -465,7 +468,7 @@ _fw_item_ports() {
 }
 
 # _fw_has_service NAME — firewalld knows the predefined service NAME.
-_fw_has_service() { grep -qx "$1" < <(firewall-cmd --get-services 2>/dev/null | tr ' ' '\n'); }
+_fw_has_service() { grep -qxF -- "$1" < <(firewall-cmd --get-services 2>/dev/null | tr ' ' '\n'); }
 
 # _fz_item_entries TAG [PORTS] — the zone entries a checklist item of
 # fix_firewall_zone stands for, space-separated: "service:NAME" (a
@@ -532,12 +535,12 @@ _fz_cmd() { printf '%s=%s' "${1%%:*}" "${1#*:}"; }
 # and ADD put in, each now and in the saved settings and each only when it
 # is (or is not) there, with no reload. SPEC and IFACES are what
 # lib/fwreach.py report is given; CLOSED ("P/PROTO,...", may be empty) the
-# ports that must have no way in afterwards (an unused port entry's low
-# port). Before each zone, "gate narrow" checks again that it may go ahead,
+# ports that must have no way in afterwards (every port of an unused port
+# entry). Before each zone, "gate narrow" checks again that it may go ahead,
 # and "report --drop" writes what the zone lets in without REMOVE; after
 # it, "verify --zone" checks the firewall is just that (with ADD). On any
 # failure an EXIT trap takes back, newest first, exactly what this run
-# changed, and the script exits 1. Status 1 (nothing printed) when any
+# changed (naming each entry it could not put back), and the script exits 1. Status 1 (nothing printed) when any
 # argument is refused.
 _zone_narrow_script() {
     local n_spec="$1" n_lan="$2" lib tmp args z rm add cl e i n=0 g qz
@@ -550,25 +553,28 @@ _zone_narrow_script() {
         [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] && _fz_entries_ok "$rm" && _fz_entries_ok "$add" || return 1
         [[ -n "${rm}${add}" ]] || return 1
         [[ -z "$cl" || "$cl" =~ ^[0-9]{1,5}/(tcp|udp)(,[0-9]{1,5}/(tcp|udp))*$ ]] || return 1
+        # Each inverse that fails is named, and the end says not all was
+        # taken back.
         for e in ${rm//,/ }; do
             n=$((n + 1))
-            inv[n]="firewall-cmd --zone=${z} --add-$(_fz_cmd "$e") || true"
+            inv[n]="firewall-cmd --zone=${z} --add-$(_fz_cmd "$e") || _fz_left $(_q "not back in zone ${z} (the running firewall): ${e}")"
             n=$((n + 1))
-            inv[n]="firewall-cmd --permanent --zone=${z} --add-$(_fz_cmd "$e") || true"
+            inv[n]="firewall-cmd --permanent --zone=${z} --add-$(_fz_cmd "$e") || _fz_left $(_q "not back in zone ${z} (the saved settings): ${e}")"
         done
         for e in ${add//,/ }; do
             n=$((n + 1))
-            inv[n]="firewall-cmd --zone=${z} --remove-$(_fz_cmd "$e") || true"
+            inv[n]="firewall-cmd --zone=${z} --remove-$(_fz_cmd "$e") || _fz_left $(_q "still in zone ${z} (the running firewall): ${e}")"
             n=$((n + 1))
-            inv[n]="firewall-cmd --permanent --zone=${z} --remove-$(_fz_cmd "$e") || true"
+            inv[n]="firewall-cmd --permanent --zone=${z} --remove-$(_fz_cmd "$e") || _fz_left $(_q "still in zone ${z} (the saved settings): ${e}")"
         done
     done
     lib=$(_q "${SCRIPT_DIR}/lib/fwreach.py")
     tmp=$(_q "${RUN_TMP}")
     args="--listeners $(_q "$n_spec") --lan $(_q "$n_lan")"
-    printf '%s\n' "_fwr() { timeout 60 python3 -I ${lib} \"\$@\"; }" "_fz_done=0"
+    printf '%s\n' "_fwr() { timeout 60 python3 -I ${lib} \"\$@\"; }" "_fz_done=0 _fz_bad=0"
     for ((i = 1; i <= n; i++)); do printf '_fz_c%d=0\n' "$i"; done
     printf '%s\n' "_fz_before=\$(mktemp ${tmp}/fz-before.XXXXXX)" \
+        '_fz_left() { _fz_bad=1; echo "Could not be taken back: $1" >&2; }' \
         "# On any failure: take back, newest first, what this run changed." \
         '_fz_end() {' \
         '    _fz_rc=$?' \
@@ -576,7 +582,11 @@ _zone_narrow_script() {
     for ((i = n; i >= 1; i--)); do
         printf '        [ "$_fz_c%d" = 0 ] || %s\n' "$i" "${inv[i]}"
     done
-    printf '%s\n' "        echo $(_q "Nothing was changed: what this change did was taken back.") >&2" \
+    printf '%s\n' '        if [ "$_fz_bad" = 1 ]; then' \
+        "            echo $(_q "Not everything this change did was taken back: the entries above are not as they were. Change them in the Firewall app (firewall-config), under Zones.") >&2" \
+        '        else' \
+        "            echo $(_q "Nothing was changed: what this change did was taken back.") >&2" \
+        '        fi' \
         '        [ "$_fz_rc" -ne 0 ] || _fz_rc=1' \
         '    fi' \
         '    rm -f -- "$_fz_before"' \
@@ -815,7 +825,9 @@ fix_firewall_zone() {
     # server listed unticked above (its ports not its own for sure) are
     # listed as any other open port.
     local proto port proc key svc i p
-    local -A done_ports=() have=([ssh]=1)
+    # A zone service of a row above is not listed again (ssh only when its
+    # row is offered: otherwise the zone's ssh is listed like any other).
+    local -A done_ports=() have=()
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         case "${items[$i]}" in steam) have[steam-streaming]=1 ;; *) have["${items[$i]}"]=1 ;; esac
         [[ -z "${mnoports[${items[$i]}]:-}" ]] || continue
@@ -1034,7 +1046,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
 # others are removed, now and in the saved settings, with no reload, and
 # the script checks the port is closed afterwards (_zone_narrow_script).
 _fix_stale_entries() {
-    local a z e risk warn t st why lp
+    local a z e risk warn t st why lp pr plo phi
     local -a order=() items=() todo=()
     local -A zones_of=() state=() why_of=()
     for a in "$@"; do
@@ -1072,9 +1084,17 @@ $(_expected_pick_text "is closed in the firewall")" "${items[@]}" || { _fwr_rese
         for z in ${zones_of[$e]:-}; do
             case "${state["${z}|${e}"]:-}" in
                 stale)
-                    lp="${e%%[-/]*}/${e##*/}"
+                    # Every port of a range must be closed afterwards (the
+                    # helper says stale only for ranges of up to 64 ports).
+                    pr="${e%/*}"; plo=$((10#${pr%-*})); phi=$((10#${pr#*-}))
+                    if (( phi < plo || phi - plo >= 64 )); then
+                        lmanual+=("${e} (zone $(_zone_shown "$z"): a range too long to check port by port)")
+                        continue
+                    fi
                     sz_rm["$z"]+="${sz_rm[$z]:+,}port:${e}"
-                    [[ ",${sz_cl[$z]:-}," == *",${lp},"* ]] || sz_cl["$z"]+="${sz_cl[$z]:+,}${lp}"
+                    for ((lp = plo; lp <= phi; lp++)); do
+                        [[ ",${sz_cl[$z]:-}," == *",${lp}/${e##*/},"* ]] || sz_cl["$z"]+="${sz_cl[$z]:+,}${lp}/${e##*/}"
+                    done
                     sz_ents["$z"]+="${sz_ents[$z]:+ }${e}" ;;
                 manual) lmanual+=("${e} (zone $(_zone_shown "$z"): ${why_of["${z}|${e}"]:-it cannot be told apart from other rules of the zone})") ;;
                 *) lmanual+=("${e} (zone $(_zone_shown "$z"): something uses it now, or removing it would not close the port)") ;;
@@ -1598,7 +1618,8 @@ _fwr_spec_item() {
 }
 
 # _fwr_lan — the LAN interfaces for the helper, comma-separated (_lan_ifaces;
-# a name the helper would not take is left out).
+# a name the helper would not take is left out). Empty when there are none
+# or they cannot be read: the helper then says "unknown" for every socket.
 _fwr_lan() {
     local ifc out=""
     while IFS= read -r ifc; do
@@ -1989,7 +2010,7 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local id proto addr port proc pid lo label what pkey m k v pp wlab how
+    local id proto addr port proc pid lo label what pkey m k v pp wlab how sk
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=()
     local -A media=() media_root=() cids=() cwhat=() ckey=()
     # Looked up once here; _media_server_of reads it in subshells.
@@ -2005,8 +2026,10 @@ check_listening_services() {
         # A loopback socket is this PC's own; it counts only when other
         # devices certainly reach it (route_localnet on).
         [[ "$lo" == lo && "$v" != open && "$v" != limited ]] && continue
-        [[ -n "${seen[${proto}${port}${proc}]:-}" ]] && continue
-        seen["${proto}${port}${proc}"]=1
+        # The fields come from a \x1f-separated line: \x1f is in none of them.
+        sk="${proto}"$'\x1f'"${port}"$'\x1f'"${proc}"
+        [[ -n "${seen[$sk]:-}" ]] && continue
+        seen["$sk"]=1
         if [[ "$proc" == "systemd-resolve" && "$port" == "5355" ]]; then
             llmnr=1
             continue
@@ -2368,8 +2391,10 @@ _bsc_rec_ok() {
 # reload ("gate use"); if not, the policy is created in the saved settings
 # and the firewall reloaded once, with the bindings kept ("gate create").
 # Then "verify"; on any failure an EXIT trap takes back, in reverse order,
-# exactly what this run added (and a policy it created), and the script
-# exits 1; the record then names only what could not be taken back.
+# exactly what this run added (and a policy it created; after the reload,
+# first the zone bindings, kept next to REC when they cannot be put back),
+# names what it could not take back, and the script exits 1; the record
+# then names only what could not be taken back.
 # Status 1 (nothing printed) when any argument is refused.
 _bsc_block_script() {
     local b_rec="$1" b_spec="$2" b_lan="$3" b_ports="$4" b_dnat="$5" r i n pp lib tmp args p="--policy=${_BSC_POLICY}" qr qrec
@@ -2398,18 +2423,28 @@ _bsc_block_script() {
     args="--listeners $(_q "$b_spec") --lan $(_q "$b_lan")"
     n=${#rules[@]}
     printf '%s\n' "_fwr() { timeout 60 python3 -I ${lib} \"\$@\"; }" \
-        "_bsc_new=0 _bsc_done=0 _bsc_rec=${qrec}"
+        "_bsc_new=0 _bsc_done=0 _bsc_rl=0 _bsc_rb=0 _bsc_bad=0 _bsc_rec=${qrec}"
     for ((i = 1; i <= n; i++)); do printf '_bsc_t%d=0 _bsc_p%d=0\n' "$i" "$i"; done
     printf '%s\n' "_bsc_before=\$(mktemp ${tmp}/bsc-before.XXXXXX)" \
         "_bsc_bind=\$(mktemp ${tmp}/bsc-bind.XXXXXX)" \
+        '_bsc_lft() { _bsc_bad=1; echo "Could not be taken out of $1: $2" >&2; }' \
         "# On any failure: take back, newest first, what this run added." \
         '_bsc_end() {' \
         '    _bsc_rc=$?' \
-        '    if [ "$_bsc_done" != 1 ]; then'
+        '    if [ "$_bsc_done" != 1 ]; then' \
+        '        # After the reload, first the zone bindings it may have dropped.' \
+        '        if [ "$_bsc_rl" = 1 ] && [ "$_bsc_rb" != 1 ]; then' \
+        '            if _fwr bindings restore "$_bsc_bind"; then _bsc_rb=1' \
+        '            elif cp -- "$_bsc_bind" "${_bsc_rec}.bindings"; then' \
+        '                echo "The zone bindings from before the reload could not all be put back; they are kept in ${_bsc_rec}.bindings: bind those interfaces and addresses to their zones again in the Firewall app (firewall-config), or restart the firewall." >&2' \
+        '            else' \
+        "                echo $(_q "The zone bindings from before the reload could not be put back, nor kept: bind your interfaces and addresses to their zones again in the Firewall app (firewall-config), or restart the firewall.") >&2" \
+        '            fi' \
+        '        fi'
     for ((i = n; i >= 1; i--)); do
         qr=$(_q "${rules[i - 1]}")
-        printf '        [ "$_bsc_t%d" = 0 ] || { firewall-cmd %s --remove-rich-rule=%s && _bsc_t%d=0; } || true\n' "$i" "$p" "$qr" "$i"
-        printf '        [ "$_bsc_p%d" = 0 ] || { firewall-cmd --permanent %s --remove-rich-rule=%s && _bsc_p%d=0; } || true\n' "$i" "$p" "$qr" "$i"
+        printf '        [ "$_bsc_t%d" = 0 ] || { firewall-cmd %s --remove-rich-rule=%s && _bsc_t%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the running firewall")" "$qr"
+        printf '        [ "$_bsc_p%d" = 0 ] || { firewall-cmd --permanent %s --remove-rich-rule=%s && _bsc_p%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the saved settings")" "$qr"
     done
     # The record keeps only what could not be taken back (for --undo).
     printf '        { :'
@@ -2418,10 +2453,17 @@ _bsc_block_script() {
     done
     printf '; } > "$_bsc_rec" || true\n'
     printf '%s\n' '        if [ "$_bsc_new" = 1 ]; then' \
-        "            firewall-cmd --permanent --delete-policy=${_BSC_POLICY} || true" \
-        "            echo $(_q "The new ${_BSC_POLICY} policy was taken out of the saved settings; its empty copy in the running firewall does nothing and goes away at the next reload or restart.") >&2" \
+        "            if firewall-cmd --permanent --delete-policy=${_BSC_POLICY}; then" \
+        "                echo $(_q "The new ${_BSC_POLICY} policy was taken out of the saved settings; its empty copy in the running firewall does nothing and goes away at the next reload or restart.") >&2" \
+        '            else' \
+        "                _bsc_lft $(_q "the saved settings") $(_q "the new ${_BSC_POLICY} policy")" \
+        '            fi' \
         '        fi' \
-        "        echo $(_q "Nothing was blocked: what this change added was taken back.") >&2" \
+        '        if [ "$_bsc_bad" = 1 ]; then' \
+        "            echo $(_q "Not everything this change added was taken back (see above): remove it in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2" \
+        '        else' \
+        "            echo $(_q "Nothing was blocked: what this change added was taken back.") >&2" \
+        '        fi' \
         '        [ "$_bsc_rc" -ne 0 ] || _bsc_rc=1' \
         '    fi' \
         '    rm -f -- "$_bsc_before" "$_bsc_bind"' \
@@ -2443,8 +2485,8 @@ _bsc_block_script() {
     printf '%s\n' 'else' \
         "    # The first time: the policy is made in the saved settings, then the one reload." \
         '    _fwr gate create || exit 1' \
+        "    firewall-cmd --permanent --new-policy=${_BSC_POLICY} || exit 1" \
         '    _bsc_new=1' \
-        "    firewall-cmd --permanent --new-policy=${_BSC_POLICY}" \
         "    firewall-cmd --permanent ${p} --set-description=$(_q "Ports blocked by Bazzite Security Check (undo with --undo)")" \
         "    firewall-cmd --permanent ${p} --set-target=CONTINUE" \
         "    firewall-cmd --permanent ${p} --set-priority=-32768" \
@@ -2456,8 +2498,10 @@ _bsc_block_script() {
     printf '%s\n' '    _fwr bindings save "$_bsc_bind"' \
         "   $(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=1' "$i"; done)" \
         "    printf 't%d\\n'$(for ((i = 1; i <= n; i++)); do printf ' %d' "$i"; done) >> \"\$_bsc_rec\"" \
+        '    _bsc_rl=1' \
         '    firewall-cmd --reload' \
         "    _fwr bindings restore \"\$_bsc_bind\" || { echo $(_q "Some interfaces or addresses were not bound to their zone again after the reload (see above): bind them by hand, or restart the firewall.") >&2; exit 1; }" \
+        '    _bsc_rb=1' \
         'fi' \
         "_fwr verify ${args} --closed $(_q "$b_ports") --before \"\$_bsc_before\" --policy ${_BSC_POLICY}$([[ -n "$b_dnat" ]] && printf ' --known-dnat %s' "$(_q "$b_dnat")") || { echo $(_q "The check after the change failed (see above).") >&2; exit 1; }" \
         '_bsc_done=1'
@@ -2712,7 +2756,12 @@ _fcp_block() {
         [[ "$lo" != x || " ${ok_ports[*]} " == *" $((10#$port))/${proto} "* ]] && spec+="${spec:+,}${it}"
     done
     if [[ ${#ok_ports[@]} -gt 0 ]]; then
-        bsc_rec=$(_bk_path "/bsc-block.added")
+        # A record of its own for each apply (a retry in the same run must
+        # not overwrite the record an earlier step's undo reads).
+        : "${_BSC_APPLY_N:=0}"
+        _BSC_APPLY_N=$((_BSC_APPLY_N + 1))
+        while [[ -e "$(_bk_path "/bsc-block.${_BSC_APPLY_N}.added")" ]]; do _BSC_APPLY_N=$((_BSC_APPLY_N + 1)); done
+        bsc_rec=$(_bk_path "/bsc-block.${_BSC_APPLY_N}.added")
         if ! script=$(_bsc_block_script "$bsc_rec" "$spec" "$_FWR_LAN" "$(_join ',' "${ok_ports[@]}")" "$(_join ',' "${dnat_all[@]}")" "${rules[@]}") \
            || ! undo=$(_bsc_undo_script "$bsc_rec" "${rules[@]}"); then
             for e in "${ok_ports[@]}"; do lmanual+=("${e} (the block could not be written safely)"); done

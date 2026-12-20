@@ -28,7 +28,8 @@ and a cap on its output. With --ruleset-file it reads only the files named
           address with an optional %scope, an IPv6 one may be bracketed
           as "[::]:22", "*", "0.0.0.0" or "::"; a bad item makes only that
           listener "unknown", with an N note)
-  IFACES  the LAN interfaces, comma-separated
+  IFACES  the LAN interfaces, comma-separated (none left after "lo" and odd
+          names are dropped: every listener is "unknown")
   F       a file; gzip-compressed files are read too
   --mask  evaluate as if these rules were absent: TABLE:CHAIN:HANDLE, where
           TABLE is "family/name" or just "name"
@@ -105,8 +106,9 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
        every port). Lists are space-separated.
   E    a narrow tcp/udp port entry of the default or an active zone that
        nothing listens on: "stale" when the zone lets the entry's low port
-       in now and nothing does once its rule is left out (removing it
-       closes the port); "manual" when it cannot be mapped to its rule.
+       in now and nothing lets any of its ports in once its rule is left
+       out (removing it closes them all); "manual" when it cannot be
+       mapped to its rule, or is a range of more than 64 ports.
   D    one item each, such as "zone public: ports". Interfaces and sources
        bound at run time are not counted.
   W    each way in for the L before it: what let it in (from the chain and
@@ -134,7 +136,10 @@ region fragments and 4 096 branches per listener, 20 s in total.
 Not modelled, on purpose: established flows (only new connections are
 evaluated), IPv4 rp_filter (it can only make this over-report), and the
 reverse-path "fib saddr ... oif missing" test, which is taken as false: a
-real LAN device has a route back.
+real LAN device has a route back. Packets are walked as unicast: for UDP
+a "meta pkttype" match may also go the other way (broadcast, multicast),
+never with certainty. Chains are walked at the priority they run at: every
+nat prerouting chain at -100 (see NAT_PRIO).
 """
 
 import gzip
@@ -171,7 +176,15 @@ NFPROTO = {"2": "ipv4", "10": "ipv6", "ip": "ipv4", "ip6": "ipv6"}
 TERMINAL = ("accept", "drop", "reject", "queue", "unknown")
 # Statements that never change the verdict or the packet fields modelled.
 NOOP_STMTS = ("counter", "log", "ct helper", "ct timeout", "ct expectation", "synproxy_none")
-NAT_PRIO = -100          # NF_IP_PRI_NAT_DST: every nat prerouting chain runs here
+# nat chains do not hook in at their own priority: nf_nat_core registers
+# one hook per hook point (NF_IP_PRI_NAT_DST -100 on prerouting,
+# NF_IP_PRI_NAT_SRC 100 on input) and runs every nat chain of that hook from
+# it, ordered among themselves by their own priority. dnat and redirect are
+# refused by the kernel outside prerouting and output (nft_nat_validate,
+# nft_redir_validate).
+NAT_PRIO = -100
+NAT_SRC_PRIO = 100
+STALE_RANGE_MAX = 64     # an unused port range is checked port by port up to this
 CONNTRACK_PRIO = -200    # before this, ct state is not known yet
 
 
@@ -591,6 +604,15 @@ def new_branch(fam, iif, daddr, l4, dport, saddr=None, sport=None, mac=None):
 
 # --- the evaluator -----------------------------------------------------------
 
+def eff_prio(c):
+    """The priority a base chain really runs at (see NAT_PRIO)."""
+    if c.type == "nat" and c.hook == "prerouting":
+        return NAT_PRIO
+    if c.type == "nat" and c.hook == "input":
+        return NAT_SRC_PRIO
+    return c.prio
+
+
 class Evaluator(object):
     def __init__(self, rs, host, clock=time.monotonic, deadline=None):
         self.rs, self.host, self.clock = rs, host, clock
@@ -601,12 +623,20 @@ class Evaluator(object):
             if not c.base or c.family not in ("inet", "ip", "ip6"):
                 continue
             if c.hook == "prerouting":
-                eff = NAT_PRIO if c.type == "nat" else c.prio
-                pre.append(((eff, c.prio, c.order), c))
+                pre.append(c)
             elif c.hook == "input":
-                inp.append(((c.prio, c.order), c))
-        self.pre = [c for _k, c in sorted(pre, key=lambda x: x[0])]
-        self.inp = [c for _k, c in sorted(inp, key=lambda x: x[0])]
+                inp.append(c)
+        nat = lambda c: 1 if c.type == "nat" else 0
+        # A chain at the very priority of the nat hook runs before or after
+        # it by the order they were registered in, which nft -j does not
+        # tell: both orders are walked (evaluate_listener), and when they
+        # differ the listener is unknown.
+        self.pre = sorted(pre, key=lambda c: (eff_prio(c), nat(c), c.prio, c.order))
+        tie = any(nat(c) for c in pre) and any(not nat(c) and c.prio == NAT_PRIO for c in pre)
+        self.pre_alt = sorted(pre, key=lambda c: (eff_prio(c), -nat(c), c.prio, c.order)) if tie else None
+        # nat on input only changes the source (snat, masquerade), which is
+        # not modelled: its place among the input chains changes nothing.
+        self.inp = sorted(inp, key=lambda c: (eff_prio(c), nat(c), c.prio, c.order))
 
     # bounds
     def reset(self):
@@ -834,6 +864,16 @@ class Evaluator(object):
             t = self.test_val(f[1], f[2], rhs, op, rule)
             if t is None:
                 return self.unknown_split(b)
+            if f[1] == ("name", "pkttype") and b.l4 != "tcp":
+                # Only unicast is walked, but a UDP socket on a wildcard
+                # address gets broadcast and multicast datagrams too: the
+                # other outcome is possible as well (never certain).
+                self.branches += 1
+                if self.branches > MAX_BRANCHES:
+                    raise Budget("too many branches")
+                y = b.copy()
+                y.unc = True
+                return [(b, t), (y, not t)]
             return [(b, t)]
         s = self.rhs_is(rhs, f[2], rule)
         parts = self.split(b, f[1], s, op) if s is not None else None
@@ -852,7 +892,8 @@ class Evaluator(object):
         if not isinstance(comps, list) or op not in ("==", "in", "!="):
             return self.unknown_split(b)
         fields = [self.field(c, b, rule) for c in comps]
-        if any(f[0] == "unknown" for f in fields):
+        if any(f[0] == "unknown" for f in fields) \
+                or (b.l4 != "tcp" and any(f[0] == "val" and f[1] == ("name", "pkttype") for f in fields)):
             return self.unknown_split(b)
         if any(f[0] == "never" for f in fields):
             return [(b, False)]
@@ -984,10 +1025,12 @@ class Evaluator(object):
                 # "reject with icmp ..." in an inet table carries an implied
                 # "meta nfproto ipv4" (icmpv6: ipv6) that nft -j leaves out
                 # of the listing: a packet of the other family goes on.
+                # "reject with tcp reset" carries an implied "meta l4proto
+                # tcp" (in every family), left out of the listing too.
                 rtype = v.get("type") if isinstance(v, dict) else None
                 only = {"icmp": 4, "icmpv6": 6}.get(rtype) if rule.family == "inet" else None
                 for lb, _l in live:
-                    if only is not None and lb.fam != only:
+                    if (only is not None and lb.fam != only) or (rtype == "tcp reset" and lb.l4 != "tcp"):
                         cont.append(lb)
                     else:
                         out.append((lb, "reject", rule))
@@ -1156,7 +1199,7 @@ class Evaluator(object):
             if not todo:
                 continue
             for b in todo:
-                b.pre_ct = c.prio <= CONNTRACK_PRIO
+                b.pre_ct = eff_prio(c) <= CONNTRACK_PRIO
             go, f = self.run_base(c, todo)
             for b in go:
                 b.pre_ct = False
@@ -1345,12 +1388,14 @@ def dnat_sources(ev, port, l4):
     dport match, only "dport !=", a dport inside a concatenation, a dport
     matched in a chain that jumps to it) a packet to some other port could
     end at this one without being walked: unsure, so the listener is never
-    said to be closed or limited for it."""
+    said to be closed or limited for it. A dnat or redirect to port in a
+    base chain on the input hook (the kernel refuses one there, so nft -j
+    should never list it) is unsure too."""
     srcs, unsure = set(), False
     for c in ev.rs.chains.values():
         if c.family not in ("inet", "ip", "ip6"):
             continue
-        if c.base and c.hook != "prerouting":
+        if c.base and c.hook not in ("prerouting", "input"):
             continue
         for r in c.rules:
             nat = [e for e in r.expr if isinstance(e, dict) and ("dnat" in e or "redirect" in e)]
@@ -1363,6 +1408,9 @@ def dnat_sources(ev, port, l4):
                 if t[0] == "unread" or (t[0] == "port" and t[1] == port):
                     hits = True
             if not hits:
+                continue
+            if c.base and c.hook == "input":
+                unsure = True
                 continue
             got_any, other_l4 = False, False
             for e in r.expr:
@@ -1449,7 +1497,29 @@ def evaluate_listener(ev, L, lan):
     """{"verdict", "ratelimited", "reason", "ways", "unknowns", "denies"} for
     one listener: ways are the accepting branches; unknowns (family, iif,
     rule ref) where a branch ended in something it cannot evaluate; denies
-    (family, rule ref) of certain drops and rejects (for explanations)."""
+    (family, rule ref) of certain drops and rejects (for explanations).
+    With no LAN interface at all nothing can be said: unknown. When a
+    prerouting chain sits at the nat hook's own priority, both orders are
+    walked; when they do not agree, unknown."""
+    if not lan:
+        return {"verdict": "unknown", "ratelimited": False, "reason": "no LAN interface to check from",
+                "ways": [], "unknowns": [], "denies": []}
+    res = _evaluate_listener(ev, L, lan)
+    if ev.pre_alt is None:
+        return res
+    main = ev.pre
+    try:
+        ev.pre = ev.pre_alt
+        alt = _evaluate_listener(ev, L, lan)
+    finally:
+        ev.pre = main
+    if alt["verdict"] != res["verdict"]:
+        why = "a prerouting chain at the nat priority (-100) may run before or after nat"
+        res = dict(res, verdict="unknown", reason="; ".join(x for x in (res["reason"], why) if x))
+    return res
+
+
+def _evaluate_listener(ev, L, lan):
     ev.reset()
     ways, maybe, reasons, unknowns, denies = [], False, [], [], []
     srcs, nat_unsure = dnat_sources(ev, L.port, L.proto)
@@ -2452,8 +2522,9 @@ def stale_records(st, rs, host, ex, listeners, lan, clock, deadline, notes):
     """[dict] for the narrow tcp/udp port entries of the default and active
     zones that nothing listens on (on an address other than loopback):
     "stale" when the evaluator finds a way in through the zone on the
-    entry's low port now and none once the entry's rule is left out;
-    "manual" when the entry cannot be mapped to its rule. Entries that
+    entry's low port now and none to any of its ports once the entry's rule
+    is left out; "manual" when the entry cannot be mapped to its rule or is
+    a range too long to check port by port. Entries that
     close nothing, or where it cannot tell, are left out (plan 2.8)."""
     out = []
     if rs is None or rs.unsure or st.state != "running":
@@ -2480,19 +2551,30 @@ def stale_records(st, rs, host, ex, listeners, lan, clock, deadline, notes):
             if refs is None:
                 out.append({"zone": z, "entry": entry, "state": "manual", "why": why})
                 continue
-            L = synth_listener(proto, rng[0])
+            if rng[1] - rng[0] + 1 > STALE_RANGE_MAX:
+                # Stale only when every port of it closes: too many to check.
+                out.append({"zone": z, "entry": entry, "state": "manual",
+                            "why": "a range of more than %d ports is not checked port by port" % STALE_RANGE_MAX})
+                continue
             try:
-                now = evaluate_listener(Evaluator(rs, host, clock=clock, deadline=deadline), L, ifs)
+                now = evaluate_listener(Evaluator(rs, host, clock=clock, deadline=deadline),
+                                        synth_listener(proto, rng[0]), ifs)
                 if now["unknowns"] or not any(ex.decider_owner(b)[:2] == ("zone", z) for b in now["ways"]):
                     continue
-                # Closed once removed: from every LAN interface too, not
-                # only those of this zone (another zone may open it).
-                after = evaluate_listener(Evaluator(without_rules(rs, refs), host, clock=clock,
-                                                    deadline=deadline), L, ifs + [i for i in lan if i not in ifs])
+                # Closed once removed, every port of it: from every LAN
+                # interface too, not only those of this zone (another zone
+                # may open it).
+                aev = Evaluator(without_rules(rs, refs), host, clock=clock, deadline=deadline)
+                closes = True
+                for port in range(rng[0], rng[1] + 1):
+                    after = evaluate_listener(aev, synth_listener(proto, port), ifs + [i for i in lan if i not in ifs])
+                    if after["verdict"] != "closed" or after["unknowns"]:
+                        closes = False
+                        break
             except (Budget, RecursionError):
                 notes.append("zone %s: unused port entries were not all checked (time or size bound)" % zname(z))
                 return out
-            if after["verdict"] == "closed" and not after["unknowns"]:
+            if closes:
                 out.append({"zone": z, "entry": entry, "state": "stale", "why": ""})
     return out
 
@@ -3086,8 +3168,12 @@ def keepers(ex, L, res, notes, ev):
             v = mac_str(x) if k == "mac" else ip_str(x, b.fam)
             r = 'rule priority="-2" family="ipv%d" source %s="%s" port port="%d" protocol="%s" accept%s' \
                 % (b.fam, k, v, L.port, L.proto, lim)
-            if KEEP_RE.match(r) and r not in out:
+            if not KEEP_RE.match(r):
+                note("listener %s: a device's access could not be written as a rule" % L.id)
+            elif r not in out:
                 out.append(r)
+    if len(out) > 64:
+        note("listener %s: too many single devices to copy" % L.id)
     return out[:64]
 
 
