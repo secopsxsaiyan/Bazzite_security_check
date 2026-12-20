@@ -406,6 +406,41 @@ class Verify(unittest.TestCase):
         code, _l = fw.verify_check(b, after("P4", "1:tcp:*:22", [(22, "tcp")]), [(22, "tcp")])
         self.assertEqual(code, 3)
 
+    def test_kept_device_with_new_access(self):
+        # Before: 192.168.1.5 let in to 22 on eth0 only. After: a copy that
+        # lets it in on every interface (wl0 too), and the reject.
+        dev, d22 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22
+        keep = 'rule priority="-2" family="ipv4" source address="192.168.1.5" port port="22" protocol="tcp" accept'
+        host = fw.Host.from_json(t.HOST, t.RLN0)
+        L = fw.parse_listeners("1:tcp:0.0.0.0:22")[0]
+        lan = ["eth0", "wl0"]
+
+        def res(rules):
+            rs = fw.load_ruleset(t.input_chain(rules))
+            return rs, fw.report(rs, host, [L], lan)[0][1]
+
+        def b4(rules):
+            _rs, r = res(rules)
+            return json.loads(json.dumps({"engine": {"state": "nft"}, "listeners": [
+                {"id": "1", "verdict": r["verdict"], "ratelimited": r["ratelimited"],
+                 "keepers": [keep], "sig": fw.listener_sig(r)}]}))
+
+        def now(rules):
+            rs, r = res(rules)
+            return {"engine": "nft", "reason": "", "listeners": [(L, r, [], [], [])], "ex": fw.Explainer(rs, None)}
+
+        after_rules = [[dev, d22, t.ACCEPT], [d22, t.REJECT]]
+        self.assertEqual(fw.verify_check(b4([[dev, d22, t.ACCEPT]]), now(after_rules), [(22, "tcp")]), (0, []))
+        code, lines = fw.verify_check(b4([[t.M(t.META("iifname"), "eth0"), dev, d22, t.ACCEPT]]),
+                                      now(after_rules), [(22, "tcp")])
+        self.assertEqual(code, 4)
+        self.assertIn("22/tcp: a device that was kept has access it did not have", lines[0])
+        # Rate-limited before, not now.
+        lim = {"limit": {"rate": 1, "per": "second"}}
+        code, lines = fw.verify_check(b4([[dev, d22, lim, t.ACCEPT]]), now(after_rules), [(22, "tcp")])
+        self.assertEqual(code, 4)
+        self.assertIn("without its rate limit", lines[0])
+
     def test_unknown(self):
         # G4: an xt match on IPv4 2222: for an IPv4-only listener it cannot
         # tell whether the port is closed.
@@ -605,6 +640,7 @@ case "$*" in
     "--permanent --info-policy=bsc-block") exit "${STUB_EXISTS:-1}" ;;
     "--info-policy=bsc-block") exit "${STUB_RT_EXISTS:-0}" ;;
     *--query-rich-rule=*) exit "${STUB_QUERY:-1}" ;;
+    *--remove-rich-rule=*) exit "${STUB_REMOVE:-0}" ;;
     *--list-*) exit 0 ;;
 esac
 exit 0
@@ -637,10 +673,25 @@ class Scripts(unittest.TestCase):
         os.chmod(os.path.join(cls.d, "bin", "firewall-cmd"), 0o755)
         with open(os.path.join(cls.d, "lib", "fwreach.py"), "w") as f:
             f.write(STUB_FWREACH)
+        cls.rec = os.path.join(cls.d, "state", "f3", "bsc-block.added")
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.d)
+
+    def record(self, *lines):
+        """The record a block left: None when there is none."""
+        if lines == (None,):
+            if os.path.exists(self.rec):
+                os.unlink(self.rec)
+            return
+        os.makedirs(os.path.dirname(self.rec), exist_ok=True)
+        with open(self.rec, "w") as f:
+            f.write("".join(x + "\n" for x in lines))
+
+    def recorded(self):
+        with open(self.rec) as f:
+            return f.read().split()
 
     def build(self, func, *argv):
         script = SOURCE + 'SCRIPT_DIR=%s RUN_TMP=%s; %s "$@"' % (self.d, os.path.join(self.d, "tmp"), func)
@@ -648,7 +699,7 @@ class Scripts(unittest.TestCase):
         return p.returncode, p.stdout
 
     def block(self, *rules, closed="2222/tcp", dnat="", spec=SPEC):
-        rc, out = self.build("_bsc_block_script", spec, "vh", closed, dnat, *rules)
+        rc, out = self.build("_bsc_block_script", self.rec, spec, "vh", closed, dnat, *rules)
         self.assertEqual(rc, 0, rules)
         return out
 
@@ -704,16 +755,16 @@ class Scripts(unittest.TestCase):
                  ("2222/tcp;x", "", [REJ2]),
                  ("2222/tcp", "", [REJ2 + '"; touch /tmp/x; "'])]
         for closed, dnat, rules in cases:
-            rc, out = self.build("_bsc_block_script", SPEC, "vh", closed, dnat, *rules)
+            rc, out = self.build("_bsc_block_script", self.rec, SPEC, "vh", closed, dnat, *rules)
             self.assertEqual((rc, out), (1, ""), (closed, rules))
         for spec, lan in (("1:tcp:*:22;id", "vh"), (SPEC, "vh x")):
-            rc, out = self.build("_bsc_block_script", spec, lan, "2222/tcp", "", REJ2)
+            rc, out = self.build("_bsc_block_script", self.rec, spec, lan, "2222/tcp", "", REJ2)
             self.assertEqual((rc, out), (1, ""))
-        rc, out = self.build("_bsc_undo_script", "rule port port=\"22\" protocol=\"tcp\" drop")
+        rc, out = self.build("_bsc_undo_script", self.rec, "rule port port=\"22\" protocol=\"tcp\" drop")
         self.assertEqual((rc, out), (1, ""))
 
     def test_undo_text(self):
-        rc, u = self.build("_bsc_undo_script", KEEP2, REJ2)
+        rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
         self.assertEqual(rc, 0)
         self.assertNotIn("fwreach", u)
         self.assertNotIn("--reload", u)
@@ -733,6 +784,8 @@ class Scripts(unittest.TestCase):
         self.assertTrue(calls[-1].endswith(" --policy bsc-block"))
         self.assertEqual(sum(1 for c in calls if c == "firewall-cmd --reload"), 1)
         self.assertFalse(os.listdir(os.path.join(self.d, "tmp")))         # its temporary files are gone
+        # What it added is on record for the undo.
+        self.assertEqual(sorted(self.recorded()), ["p1", "p2", "t1", "t2"])
 
     def test_use_runs_without_reload(self):
         rc, calls, _e = self.run_fix(self.block(KEEP2, REJ2), STUB_EXISTS=0)
@@ -744,10 +797,14 @@ class Scripts(unittest.TestCase):
                                 "firewall-cmd --permanent --policy=bsc-block --add-rich-rule=" + KEEP2,
                                 "firewall-cmd --policy=bsc-block --add-rich-rule=" + REJ2,
                                 "firewall-cmd --permanent --policy=bsc-block --add-rich-rule=" + REJ2])
-        # Rules already there are not added again.
+        self.assertEqual(self.recorded(), ["t1", "p1", "t2", "p2"])
+        # Rules already there are not added again, nor recorded (the undo
+        # leaves them).
+        self.record("t1", "p2")
         rc, calls, _e = self.run_fix(self.block(KEEP2, REJ2), STUB_EXISTS=0, STUB_QUERY=0)
         self.assertEqual(rc, 0)
         self.assertEqual([c for c in calls if "--add-rich-rule=" in c], [])
+        self.assertEqual(self.recorded(), [])
 
     def test_gate_refused_changes_nothing(self):
         for exists in (0, 1):
@@ -768,6 +825,11 @@ class Scripts(unittest.TestCase):
             "firewall-cmd --permanent --delete-policy=bsc-block"])
         self.assertIn("empty copy in the running firewall", err)
         self.assertIn("The check after the change failed", err)
+        self.assertEqual(self.recorded(), [])               # all taken back
+        # A rule that could not be taken out stays on record.
+        rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_VERIFY=3, STUB_REMOVE=1)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.recorded(), ["t1", "p1", "t2", "p2"])
 
     def test_verify_failure_rolls_back_only_what_it_added(self):
         # use: the runtime keeper was there already; only the rest goes.
@@ -790,7 +852,8 @@ class Scripts(unittest.TestCase):
         self.assertIn("not bound to their zone again", err)
 
     def test_undo_runs(self):
-        rc, u = self.build("_bsc_undo_script", KEEP2, REJ2)
+        rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
+        self.record("t1", "p1", "t2", "p2")
         rc, calls, _e = self.run_fix("set +e\n" + u, STUB_EXISTS=0)
         self.assertEqual(rc, 0)
         self.assertEqual(calls[0], "firewall-cmd --state")
@@ -803,8 +866,37 @@ class Scripts(unittest.TestCase):
         self.assertIn("firewall-cmd --policy=bsc-block --query-rich-rule=" + REJ2, calls)
         self.assertIn("firewall-cmd --permanent --policy=bsc-block --query-rich-rule=" + KEEP2, calls)
 
+    def test_undo_takes_out_only_what_the_block_added(self):
+        rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
+        self.assertEqual(rc, 0)
+        # The block found the keeper there already (both), and the reject
+        # in the saved settings: only the runtime reject is taken out.
+        self.record("t2")
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=0)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([c for c in calls if "--remove-rich-rule=" in c],
+                         ["firewall-cmd --policy=bsc-block --remove-rich-rule=" + REJ2])
+        self.assertEqual([c for c in calls if "--query-rich-rule=" in c],
+                         ["firewall-cmd --policy=bsc-block --query-rich-rule=" + REJ2])
+        # Still listed: named, exit 1 (only for what it added).
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_QUERY=0)
+        self.assertEqual(rc, 1)
+        self.assertIn("Still in the running firewall: " + REJ2, err)
+        self.assertNotIn(KEEP2, err)
+        # No record: nothing is changed, and it says so.
+        self.record(None)
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=0)
+        self.assertEqual(rc, 1)
+        self.assertEqual([c for c in calls if "--remove-" in c or "--delete-" in c], [])
+        self.assertIn("is missing: nothing was changed", err)
+        rc, out = self.build("_bsc_undo_script", "rel/path", KEEP2, REJ2)
+        self.assertEqual((rc, out), (1, ""))
+        rc, out = self.build("_bsc_undo_script", "/a/../b", KEEP2, REJ2)
+        self.assertEqual((rc, out), (1, ""))
+
     def test_undo_fails_when_a_rule_is_left(self):
-        rc, u = self.build("_bsc_undo_script", KEEP2, REJ2)
+        rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
+        self.record("t1", "p1", "t2", "p2")
         # Still listed (the removal did not take): named, and exit 1.
         rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_QUERY=0)
         self.assertEqual(rc, 1)

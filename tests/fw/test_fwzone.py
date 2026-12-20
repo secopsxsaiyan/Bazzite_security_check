@@ -392,7 +392,10 @@ SOURCE = 'source %s; source %s; ' % (os.path.join(ROOT, "lib", "common.sh"), os.
 STUB_FWCMD = r'''#!/bin/bash
 printf 'firewall-cmd %s\n' "$*" >> "$STUB_LOG"
 case "$*" in
-    *--query-*) exit "${STUB_QUERY:-1}" ;;
+    *--query-*)
+        # STUB_THERE: entries ("port=5000/tcp") a query finds there.
+        for x in ${STUB_THERE:-}; do [[ "$*" == *"--query-$x" ]] && exit 0; done
+        exit "${STUB_QUERY:-1}" ;;
 esac
 exit 0
 '''
@@ -524,9 +527,10 @@ class Scripts(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("fwreach", u)
         self.assertNotIn("--reload", u)
-        rc, calls, _e = self.run_fix("set +e\n" + u)
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls, [
+        back = "port=1025-65535/tcp port=1025-65535/udp"
+        rc, calls, err = self.run_fix("set +e\n" + u, STUB_THERE=back)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([c for c in calls if "--query-" not in c], [
             "firewall-cmd --state",
             # What was added goes first: a range put back would take in a port added inside it.
             "firewall-cmd --zone=FedoraWorkstation --remove-port=5000/tcp",
@@ -537,6 +541,28 @@ class Scripts(unittest.TestCase):
             "firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/udp",
             "firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/tcp",
             "firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp"])
+        # Each entry is asked about right after its step, now and saved:
+        # what was added before the range is put back (it would cover 5000).
+        q = [n for n, c in enumerate(calls) if c == "firewall-cmd --permanent --zone=FedoraWorkstation --query-port=5000/tcp"]
+        a = calls.index("firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/udp")
+        self.assertTrue(q and q[0] < a)
+        self.assertEqual(sum(1 for c in calls if "--query-" in c), 8)
+
+    def test_undo_fails_plainly(self):
+        rc, u = self.build("_zone_narrow_undo", *self.G)
+        # The range is not back (and the added port still there): named, exit 1.
+        rc, calls, err = self.run_fix(u, STUB_THERE="port=5000/tcp")
+        self.assertEqual(rc, 1)
+        self.assertIn("Still in zone FedoraWorkstation (the running firewall): port:5000/tcp", err)
+        self.assertIn("Not back in zone FedoraWorkstation (the saved settings): port:1025-65535/tcp", err)
+        self.assertIn("The undo did not finish", err)
+        # A query that fails (no such zone, firewalld gone): cannot tell, exit 1.
+        rc, calls, err = self.run_fix(u, STUB_QUERY=112)
+        self.assertEqual(rc, 1)
+        self.assertIn("Could not tell whether this is as it was in zone FedoraWorkstation", err)
+        # A group's entries that are refused: no script.
+        rc, out = self.build("_zone_narrow_undo", FWZ, "port:x/tcp", "", "")
+        self.assertEqual((rc, out), (1, ""))
 
 
 class Fixgen(unittest.TestCase):

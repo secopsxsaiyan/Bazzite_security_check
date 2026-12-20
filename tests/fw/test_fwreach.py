@@ -291,6 +291,76 @@ class Basics(unittest.TestCase):
                              [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])])
         self.assertEqual(verdict(doc), "unknown")
 
+    # Input that lets in only packets forwarded from another port: one sent
+    # to 22 itself is dropped, so only a walk of the forwarded port sees 22.
+    FWD_ONLY = ("in", ("filter", "input", 0, "drop"),
+                [[M({"ct": {"key": "proto-dst", "dir": "original"}}, 22), DROP],
+                 [M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])
+
+    def fwd(self, *chains):
+        return ruleset(list(chains) + [self.FWD_ONLY])
+
+    def test_forward_with_dport_is_walked(self):
+        doc = self.fwd(("pre", ("nat", "prerouting", -100, "accept"),
+                        [[M(P("tcp", "dport"), 8080), {"redirect": {"port": 22}}]]))
+        self.assertEqual(verdict(doc), "open")
+        self.assertEqual(verdict(doc, "1:udp:*:22"), "closed")
+
+    def test_jump_dispatched_redirect_is_unknown(self):
+        # The dport is matched in the chain that jumps; the redirect has none.
+        doc = self.fwd(("pre", ("nat", "prerouting", -100, "accept"),
+                        [[M(P("tcp", "dport"), 8080), {"jump": {"target": "fw"}}]]),
+                       ("fw", None, [[{"redirect": {"port": 22}}]]))
+        self.assertIn(("accept", True), packet(doc, 4, "192.168.1.5", "192.168.1.10", dport=8080))
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_redirect_without_dport_is_unknown(self):
+        doc = self.fwd(("pre", ("nat", "prerouting", -100, "accept"),
+                        [[M(META("iifname"), "eth0"), {"redirect": {"port": 22}}]]))
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_dport_not_equal_is_unknown(self):
+        doc = self.fwd(("pre", ("nat", "prerouting", -100, "accept"),
+                        [[M(P("tcp", "dport"), 22, "!="), {"redirect": {"port": 22}}]]))
+        self.assertIn(("accept", True), packet(doc, 4, "192.168.1.5", "192.168.1.10", dport=9999))
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_dport_in_a_concat_is_unknown(self):
+        sets = [{"name": "fw", "type": ["inet_proto", "inet_service"],
+                 "elem": [{"concat": ["tcp", 8080]}]}]
+        doc = ruleset([("pre", ("nat", "prerouting", -100, "accept"),
+                        [[M({"concat": [META("l4proto"), P("th", "dport")]}, "@fw"),
+                          {"redirect": {"port": 22}}]]), self.FWD_ONLY], sets)
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_concat_map_dnat_is_unknown(self):
+        # tcp dport { 8080, 9090 } dnat ip to ip daddr . tcp dport map
+        #     { 192.168.1.10 . 8080 : 192.168.1.10 . 22 }: no "port" key.
+        dn = {"dnat": {"family": "ip", "addr": {"map": {
+            "key": {"concat": [P("ip", "daddr"), P("tcp", "dport")]},
+            "data": {"set": [[{"concat": ["192.168.1.10", 8080]}, {"concat": ["192.168.1.10", 22]}]]}}}}}
+        doc = self.fwd(("pre", ("nat", "prerouting", -100, "accept"),
+                        [[M(P("tcp", "dport"), {"set": [8080, 9090]}), dn]]))
+        self.assertEqual(verdict(doc), "unknown")
+        doc = self.fwd(("pre", ("nat", "prerouting", -100, "accept"), [[dn]]))
+        self.assertEqual(verdict(doc), "unknown")
+        # A map of plain addresses keeps the port.
+        plain = {"dnat": {"family": "ip", "addr": {"map": {
+            "key": P("tcp", "dport"), "data": {"set": [[8080, "172.17.0.2"]]}}}}}
+        doc = self.fwd(("pre", ("nat", "prerouting", -100, "accept"),
+                        [[M(P("tcp", "dport"), 8080), plain]]))
+        self.assertEqual(verdict(doc), "closed")
+
+    def test_other_nat_rules_stay_decided(self):
+        pre = ("pre", ("nat", "prerouting", -100, "accept"),
+               [[M(P("udp", "dport"), 53), {"redirect": {"port": 22}}],              # another l4
+                [{"dnat": {"addr": "172.17.0.2", "port": 22, "family": "ip"}}],      # another host
+                [M(META("iifname"), "eth0"), {"redirect": {"port": 2222}}],          # another port
+                [{"redirect": None}]])                                                # the port kept
+        self.assertEqual(verdict(self.fwd(pre)), "closed")
+        out = ("out", ("nat", "output", -100, "accept"), [[{"redirect": {"port": 22}}]])
+        self.assertEqual(verdict(self.fwd(out)), "closed")
+
 
 class Malformed(unittest.TestCase):
     def test_not_a_ruleset(self):

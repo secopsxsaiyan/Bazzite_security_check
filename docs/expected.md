@@ -113,7 +113,12 @@ alone (an address, one MAC address or an ipset that holds only single
 devices). A limit on that rule is copied too, so they keep access at the
 rate it sets. Because the policy comes first, the copy also comes before
 your other policies for that device and port; the fix says so before it is
-applied. A network that had access, even a home /24, loses it; mark the
+applied. A copy is made only when it is exact: the device must get in on
+every interface (the policy is for every zone, so a copy of a rule for one
+zone or interface would let it in on the others too), its rule must not
+also name an address of this PC or an interface, and it must pass no other
+rate limit on the way. Otherwise the port gets manual steps, with the
+reason. A network that had access, even a home /24, loses it; mark the
 port Expected to keep it. The item's row says "devices your rules allow
 (10.0.0.5) keep access".
 
@@ -127,9 +132,10 @@ in the saved settings, with no reload.
 Before it changes anything, the fix's script checks again that it may go
 ahead (for example, that nobody changed the policy by hand). Afterwards it asks the live rules again: each
 blocked port must be closed, the devices that kept access must still get
-in, and nothing else may have changed. Otherwise it takes back what it
-added and says why. Undo (`--undo`) removes exactly the rules it added, now
-and in the saved settings, then the policy once it is empty, using
+in (and nowhere new), and nothing else may have changed. Otherwise it takes
+back what it added and says why. Undo (`--undo`) removes exactly the rules
+it added (it keeps a record of them; a rule that was there already stays),
+now and in the saved settings, then the policy once it is empty, using
 `firewall-cmd` only. When a rule is still there afterwards (or that cannot
 be told), the undo names it and fails. A port's rule can also be removed from the policy
 `bsc-block` in the Firewall app (firewall-config).
@@ -174,7 +180,10 @@ Each port gets one verdict:
 - **unknown**: nothing lets everyone in for sure, but a rule the check
   cannot evaluate might. It is never shown as closed: it reads "may be
   reachable", counts as reachable, and the fix does not touch it. Every
-  port is unknown when the rules cannot be read.
+  port is unknown when the rules cannot be read. So is a port another port
+  may be forwarded or redirected to when the check cannot tell which ports
+  that rule takes (no port named in the rule itself, a "not this port"
+  match, a map of address and port).
 
 The problem says who can reach each port and through what, for example:
 

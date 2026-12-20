@@ -170,9 +170,13 @@ for fg_pp in "${fg_order[@]}"; do
 done
 fg_dnat_list=$(IFS=,; printf '%s' "${fg_dnat[*]}")
 
-fg_script=$(_bsc_block_script "$fg_spec" "$fg_lan" "$fg_closed" "$fg_dnat_list" "${fg_rules[@]}") \
+# The record of what the fix added (one per fix script: the undo takes out
+# only those rules).
+fg_rec="${fg_out_script}.added"
+[[ $fg_rec == /* ]] || fg_rec="$PWD/$fg_rec"
+fg_script=$(_bsc_block_script "$fg_rec" "$fg_spec" "$fg_lan" "$fg_closed" "$fg_dnat_list" "${fg_rules[@]}") \
     || die "the fix script was refused (rules: ${fg_rules[*]})"
-fg_undo=$(_bsc_undo_script "${fg_rules[@]}") || die "the undo script was refused"
+fg_undo=$(_bsc_undo_script "$fg_rec" "${fg_rules[@]}") || die "the undo script was refused"
 
 printf '%s\n' 'set -euo pipefail' 'umask 022' "_fix_note=$(_q "$fg_tmp/fix-note")" "$fg_script" > "$fg_out_script"
 {

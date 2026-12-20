@@ -567,7 +567,7 @@ class Branch(object):
     """One packet region: concrete fields plus symbolic saddr, sport and mac."""
     __slots__ = ("fam", "iif", "daddr", "l4", "dport", "odport", "saddr", "sport", "mac",
                  "mark", "dnat", "nat_done", "unc", "src_dev", "mac_dev", "rl", "trail",
-                 "pre_ct", "why", "npre")
+                 "pre_ct", "why", "npre", "lims")
 
     def copy(self):
         b = Branch()
@@ -585,6 +585,7 @@ def new_branch(fam, iif, daddr, l4, dport, saddr=None, sport=None, mac=None):
     b.mark, b.dnat, b.nat_done, b.unc = 0, False, False, False
     b.src_dev, b.mac_dev, b.rl, b.trail, b.pre_ct, b.why = False, False, False, (), False, None
     b.npre = 0              # how many trail entries came before routing
+    b.lims = ()             # rules whose limit the branch passed (either side)
     return b
 
 
@@ -959,13 +960,18 @@ class Evaluator(object):
             elif k in NOOP_STMTS:
                 continue
             elif k == "limit":
+                # Both sides (under the rate, and over it: "limit rate over"
+                # is the same split the other way round) carry the mark: a
+                # copy of an accept further on would not have this limit.
                 nl = []
                 for lb, _lim in live:
                     self.branches += 1
                     if self.branches > MAX_BRANCHES:
                         raise Budget("too many branches")
-                    nl.append((lb.copy(), True))
-                    cont.append(lb)
+                    x, y = lb.copy(), lb.copy()
+                    x.lims = y.lims = lb.lims + (rule.ref(),)
+                    nl.append((x, True))
+                    cont.append(y)
                 live = nl
             elif k in ("accept", "drop", "queue", "continue", "return"):
                 for lb, lim in live:
@@ -1291,43 +1297,105 @@ def parse_listeners(spec, bad=None):
     return out
 
 
+def nat_port(host, kind, v):
+    """What a dnat/redirect statement does to the destination port:
+    ("same",) it keeps it (or sends the packet to another host, where no
+    local listener can get it), ("port", P) it sets P, ("unread",) it
+    cannot be told (a map, a range, a concatenated addr . port map)."""
+    if not isinstance(v, dict):
+        return ("same",) if kind == "redirect" and v is None else ("unread",)
+    p = v.get("port")
+    if p is None:
+        a = v.get("addr")
+        if a is None or kind == "redirect":
+            return ("same",)
+        if isinstance(a, str):
+            return ("same",)
+        # An address map: only plain addresses as its values keep the port
+        # ("dnat ip to ip daddr . tcp dport map { ... : addr . port }" sets
+        # both, with no "port" key).
+        m = a.get("map") if isinstance(a, dict) else None
+        data = m.get("data") if isinstance(m, dict) else None
+        elems = data.get("set") if isinstance(data, dict) else None
+        if isinstance(elems, list) and v.get("type_flags") is None and v.get("flags") is None \
+                and all(isinstance(e, list) and len(e) == 2 and isinstance(e[1], str) for e in elems):
+            return ("same",)
+        return ("unread",)
+    n = num(p)
+    if n is None and isinstance(p, dict) and isinstance(p.get("range"), list) and len(p["range"]) == 2 \
+            and num(p["range"][0]) is not None and num(p["range"][0]) == num(p["range"][1]):
+        n = num(p["range"][0])
+    if n is None or not 0 < n < 65536:
+        return ("unread",)
+    a = v.get("addr")
+    if kind == "dnat" and isinstance(a, str):
+        # A plain address that is not this host's: the packet goes away.
+        ns = [(f, ip_int(a, f)) for f in (4, 6)]
+        ns = [(f, x) for f, x in ns if x is not None]
+        if ns and not any(host.is_local(f, x) for f, x in ns):
+            return ("same",)
+    return ("port", n)
+
+
 def dnat_sources(ev, port, l4):
     """Original destination ports that a dnat/redirect turns into port, and
-    whether some nat target could not be read."""
+    whether that cannot be told for sure. A nat rule whose target port is
+    port, or cannot be read, must name the ports it takes in the same rule
+    (a "dport ==" or "dport in" the sources can be read from); otherwise (no
+    dport match, only "dport !=", a dport inside a concatenation, a dport
+    matched in a chain that jumps to it) a packet to some other port could
+    end at this one without being walked: unsure, so the listener is never
+    said to be closed or limited for it."""
     srcs, unsure = set(), False
     for c in ev.rs.chains.values():
+        if c.family not in ("inet", "ip", "ip6"):
+            continue
+        if c.base and c.hook != "prerouting":
+            continue
         for r in c.rules:
-            nat = [e for e in r.expr if "dnat" in e or "redirect" in e]
+            nat = [e for e in r.expr if isinstance(e, dict) and ("dnat" in e or "redirect" in e)]
             if not nat:
                 continue
-            v = next(iter(nat[0].values()))
-            p = v.get("port") if isinstance(v, dict) else None
-            if p is None:
+            hits = False
+            for e in nat:
+                k, v = next(iter(e.items()))
+                t = nat_port(ev.host, k, v)
+                if t[0] == "unread" or (t[0] == "port" and t[1] == port):
+                    hits = True
+            if not hits:
                 continue
-            p = num(p)
-            if p is None:
-                unsure = True
-                continue
-            if p != port:
-                continue
+            got_any, other_l4 = False, False
             for e in r.expr:
-                m = e.get("match")
+                m = e.get("match") if isinstance(e, dict) else None
                 if not isinstance(m, dict) or m.get("op", "==") not in ("==", "in"):
                     continue
                 left = m.get("left")
                 pl = left.get("payload") if isinstance(left, dict) else None
-                if not isinstance(pl, dict) or pl.get("field") != "dport" \
-                        or pl.get("protocol") not in ("th", l4):
+                if not isinstance(pl, dict) or pl.get("field") != "dport":
+                    continue
+                if pl.get("protocol") not in ("th", l4):
+                    if pl.get("protocol") in ("tcp", "udp", "sctp", "dccp", "udplite"):
+                        other_l4 = True
                     continue
                 got = ev.rhs_is(m.get("right"), "port", r)
                 if got is None:
                     unsure = True
                     continue
+                got_any = True
                 for lo, hi in got[0].iv[:64]:
                     srcs.add(lo)
                     if hi != lo:
                         unsure = True
+                if len(got[0].iv) > 64:
+                    unsure = True
+            if other_l4:
+                # "udp dport 53 redirect to :22": never a packet of this l4.
+                continue
+            if not got_any:
+                unsure = True
     srcs.discard(port)
+    if len(srcs) > 64:
+        unsure = True
     return sorted(srcs)[:64], unsure
 
 
@@ -2881,10 +2949,104 @@ def limit_text(rule):
     return out
 
 
-def keepers(ex, L, res, notes):
+# An interface that is not there now (a VPN or a cable plugged in later):
+# firewalld sends it to the default zone, as nft does any name no rule names.
+OTHER_IF = "bsc-other0"
+
+# What a deciding rule may match on for its copy to be exact: the source, the
+# port and protocol, the family and the connection state. Anything else
+# (the destination address, an interface, a mark, fib, ...) a copy at
+# priority -2 in bsc-block (from ANY zone) cannot carry.
+COPY_FIELDS = (("payload", "ip", "saddr"), ("payload", "ip6", "saddr"), ("payload", "ether", "saddr"),
+               ("payload", "tcp", "dport"), ("payload", "udp", "dport"), ("payload", "th", "dport"),
+               ("payload", "tcp", "sport"), ("payload", "udp", "sport"), ("payload", "th", "sport"),
+               ("meta", "l4proto"), ("meta", "nfproto"), ("meta", "protocol"),
+               ("payload", "ip", "protocol"), ("payload", "ip6", "nexthdr"), ("ct", "state"))
+
+
+def _copy_field(left):
+    if not isinstance(left, dict) or len(left) != 1:
+        return False
+    k, v = next(iter(left.items()))
+    if not isinstance(v, dict):
+        return False
+    if k == "payload":
+        return (k, v.get("protocol"), v.get("field")) in COPY_FIELDS
+    if k == "ct" and v.get("dir") is not None:
+        return False
+    return (k, v.get("key")) in COPY_FIELDS
+
+
+def rule_qualified(rule):
+    """The rule matches on something a copy cannot carry (or cannot be read)."""
+    if rule is None:
+        return True
+    for e in rule.expr:
+        k, v = next(iter(e.items()))
+        if k != "match":
+            continue
+        if not isinstance(v, dict):
+            return True
+        left = v.get("left")
+        comps = left.get("concat") if isinstance(left, dict) and "concat" in left else [left]
+        if not isinstance(comps, list) or not all(_copy_field(c) for c in comps):
+            return True
+    return False
+
+
+def copy_limit(ex, b):
+    """The limit text a copy of b's accept needs ("" for none), or None when
+    the branch passed a limit a copy cannot carry exactly (one in another
+    rule, an inverted "limit rate over", a byte rate): a copy at priority -2
+    would run before it and drop the device's rate limit."""
+    if not b.lims:
+        return ""
+    d = decider(b)
+    if not b.rl or set(b.lims) != {d}:
+        return None
+    return limit_text(ex.rules.get(d))
+
+
+def device_everywhere(ex, ev, L, fam, saddr, mac, lim):
+    """The device (saddr, mac) is let in to L for sure, with the limit lim,
+    on every interface (and every address of this host it may use there):
+    then a copy of its accept, which bsc-block holds for ANY zone, lets it in
+    nowhere new."""
+    host = ev.host
+    ifs = sorted(set(i for _f, _a, i, _s in host.addrs if i != "lo")) + [OTHER_IF]
+    for iif in ifs:
+        for d in candidates(host, L, fam, iif):
+            if fam == 4 and is_loop4(d) and host.route_localnet(iif) is not True:
+                continue
+            ev.reset()
+            sports = []
+            for x, o in ev.pipeline(new_branch(fam, iif, d, L.proto, L.port, saddr, None, mac)):
+                if lim and o == "deny" and not x.unc and x.lims:
+                    # Over the rate: the copy (with the same limit) lets
+                    # these fall through to the reject too.
+                    continue
+                if o != "accept" or x.unc or x.dport != L.port or (x.dnat and x.odport != L.port):
+                    return False
+                if L.bind is not None and x.daddr != L.bind:
+                    return False
+                if copy_limit(ex, x) != lim:
+                    return False
+                sports.extend(x.sport.iv)
+            # Every source port (a walk may split them on another rule).
+            if IS.of(sports) != FULL_SPORT:
+                return False
+    return True
+
+
+def keepers(ex, L, res, notes, ev):
     """Rich rules that keep each single device's access to L when bsc-block
-    rejects the port: copies of its accept at priority -2."""
+    rejects the port: copies of its accept at priority -2. A copy is made
+    only when it is exact: the device's access does not depend on the
+    interface or the address it comes in on (bsc-block takes every zone),
+    and it passes no limit but the one in its own accept. Otherwise a note
+    (and the port is left to manual steps)."""
     out = []
+    walked = {}
 
     def note(text):
         if text not in notes:
@@ -2896,21 +3058,32 @@ def keepers(ex, L, res, notes):
         if b.sport != FULL_SPORT:
             note("listener %s: a device allowed only from some source ports is not copied" % L.id)
             continue
-        lim = ""
-        if b.rl:
-            lim = limit_text(ex.rules.get(decider(b)))
-            if lim is None:
-                note("listener %s: a device's rate-limited access could not be copied" % L.id)
-                continue
+        lim = copy_limit(ex, b)
+        if lim is None:
+            note("listener %s: a device's rate limit could not be copied exactly" % L.id)
+            continue
+        if rule_qualified(ex.rules.get(decider(b))):
+            note("listener %s: a device's allow rule also names an interface or address a copy cannot carry"
+                 % L.id)
+            continue
         if b.mac_dev:
-            vals = [("mac", mac_str(x)) for lo, hi in b.mac.iv for x in range(lo, min(hi, lo + 64) + 1)]
+            vals = [("mac", x) for lo, hi in b.mac.iv for x in range(lo, min(hi, lo + 64) + 1)]
         else:
-            vals = [("address", ip_str(x, b.fam)) for lo, hi in b.saddr.iv
-                    for x in range(lo, min(hi, lo + 64) + 1)]
+            vals = [("address", x) for lo, hi in b.saddr.iv for x in range(lo, min(hi, lo + 64) + 1)]
         if len(vals) > 64:
             note("listener %s: too many single devices to copy" % L.id)
             continue
-        for k, v in vals:
+        for k, x in vals:
+            key = (b.fam, k, x, lim)
+            if key not in walked:
+                one = IS([(x, x)])
+                walked[key] = device_everywhere(ex, ev, L, b.fam, one if k == "address" else None,
+                                                one if k == "mac" else None, lim)
+            if not walked[key]:
+                note("listener %s: a device allowed only on some interfaces or addresses is not copied "
+                     "(the copy would let it in on all of them)" % L.id)
+                continue
+            v = mac_str(x) if k == "mac" else ip_str(x, b.fam)
             r = 'rule priority="-2" family="ipv%d" source %s="%s" port port="%d" protocol="%s" accept%s' \
                 % (b.fam, k, v, L.port, L.proto, lim)
             if KEEP_RE.match(r) and r not in out:
@@ -3085,10 +3258,16 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
                 notes.append("unused port entries: internal error: %s" % type(e).__name__)
         dr = drift(st)
     out = []
+    kev = None
+    if rs is not None:
+        try:
+            kev = Evaluator(rs, host, clock=clock, deadline=clock() + TIME_BUDGET)
+        except Exception as e:  # never raise out of report
+            notes.append("keepers: internal error: %s" % type(e).__name__)
     for L, r in results:
         try:
             ways = way_records(ex, L, r) if rs is not None else []
-            keep = keepers(ex, L, r, notes) if rs is not None else []
+            keep = keepers(ex, L, r, notes, kev) if rs is not None else []
             denied = sorted(set(ex.deny_label(f, ref) for f, ref in r.get("denies") or []))
         except Exception as e:  # never raise out of report
             notes.append("listener %s: explanations failed: %s" % (L.id, type(e).__name__))
@@ -3475,6 +3654,32 @@ def _kept(b, k):
     return b.saddr.has(addr)
 
 
+def _in_ivs(ivs, x):
+    for p in ivs if isinstance(ivs, list) else []:
+        try:
+            if isinstance(p, list) and len(p) == 2 and int(p[0], 16) <= x <= int(p[1], 16):
+                return True
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _had(sig, b, k):
+    """The kept device k was let in before (listener_sig of the report
+    before the change) as the way b lets it in now: same family, interface,
+    address, forwarded-from port and rate limit, for sure."""
+    fam, addr, mac, _r = k
+    want = [b.fam, b.iif, ip_str(b.daddr, b.fam), b.odport if b.dnat else None, True, bool(b.rl)]
+    for g in sig if isinstance(sig, list) else []:
+        if not isinstance(g, list) or len(g) != 9 or g[:6] != want:
+            continue
+        if mac is not None and _in_ivs(g[7], mac):
+            return True
+        if mac is None and addr is not None and _in_ivs(g[6], addr):
+            return True
+    return False
+
+
 def _covered(b, keeps):
     """True when an accepting branch is only devices the plan kept."""
     if not (b.src_dev or b.mac_dev):
@@ -3577,6 +3782,9 @@ def verify_check(before, doc, closed, known=(), policy=None, zone=None):
             for k in keeps:
                 if not any(_kept(b, k) for b in direct):
                     probs[4].append("%s: a device that had access lost it: %s" % (name, clean(k[3])))
+                elif any(_kept(b, k) and not _had(b4.get("sig"), b, k) for b in direct):
+                    probs[4].append("%s: a device that was kept has access it did not have (another "
+                                    "interface or address, or without its rate limit): %s" % (name, clean(k[3])))
             continue
         if any(p == L.proto and lo <= L.port <= hi for p, lo, hi in opened):
             if r["verdict"] == "unknown":

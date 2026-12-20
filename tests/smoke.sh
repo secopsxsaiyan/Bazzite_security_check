@@ -3854,8 +3854,8 @@ DOCKER
           : > "$KS/ports-fix.txt"
           fix_close_ports "3000/tcp|node (pid 4000, unit dev.service)|3000/tcp /usr/bin/node|1" "8080/tcp|jellyfin (pid 5)|8080/tcp /usr/bin/jellyfin|2"
           r=$(_q 'rule port port="3000" protocol="tcp" reject')
-          grep -qxF "    _bsc_p1=1; firewall-cmd --permanent --policy=bsc-block --add-rich-rule=${r}" "$KS/ports-fix.txt" \
-              && grep -qxF "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=${r} || true" "$KS/ports-fix.txt" \
+          grep -qxF "    _bsc_p1=1; echo p1 >> \"\$_bsc_rec\"; firewall-cmd --permanent --policy=bsc-block --add-rich-rule=${r}" "$KS/ports-fix.txt" \
+              && grep -qxF "if _bsc_added p1; then firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$KS/ports-fix.txt" \
               && grep -qF -- '_fwr gate create || exit 1' "$KS/ports-fix.txt" && grep -qF -- '--closed 3000/tcp --before' "$KS/ports-fix.txt" \
               && ! grep -q '8080/tcp\|port=\\"8080' "$KS/ports-fix.txt" && ! grep -q -- '--zone=' "$KS/ports-fix.txt" \
               && bash -n <(sed '/^--$/d' "$KS/ports-fix.txt") ) && echo "ports-blocked-by-policy-except-expected"
@@ -4928,7 +4928,7 @@ DOCKER
         r=$(_q 'rule port port="3000" protocol="tcp" reject')
         grep -qF -- "firewall-cmd --permanent --policy=bsc-block --add-rich-rule=${r}" "$W/close-fix.txt" \
             && grep -qF -- "firewall-cmd --policy=bsc-block --add-rich-rule=${r}" "$W/close-fix.txt" \
-            && grep -qxF -- "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=${r} || true" "$W/close-fix.txt" \
+            && grep -qxF -- "if _bsc_added p1; then firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$W/close-fix.txt" \
             && ! grep -q -- '--zone=' "$W/close-fix.txt" \
             && ! grep -q -- '--reload' < <(sed -n '/^--$/,$p' "$W/close-fix.txt") && echo "close-ports-fix-and-undo"
         # The entry is removed now, and from the saved settings only when it
@@ -5587,16 +5587,17 @@ done
     bk='rule priority="-2" family="ipv4" source address="192.168.1.20" port port="3000" protocol="tcp" accept'
     brk=$(_bsc_reject_rule 3000/tcp keep)
     br40=$(_bsc_reject_rule 40000/udp)
-    bs=$(_bsc_block_script '1:tcp:*:3000,2:udp:*:40000' enp5s0 3000/tcp,40000/udp '' "$bk" "$brk" "$br40")
-    bu=$(_bsc_undo_script "$bk" "$brk" "$br40")
+    brec=/var/lib/bsc-t6/backups/t6/f1/bsc-block.added
+    bs=$(_bsc_block_script "$brec" '1:tcp:*:3000,2:udp:*:40000' enp5s0 3000/tcp,40000/udp '' "$bk" "$brk" "$br40")
+    bu=$(_bsc_undo_script "$brec" "$bk" "$brk" "$br40")
     [[ "$brk" == 'rule priority="-1" port port="3000" protocol="tcp" reject' \
        && "$br40" == 'rule port port="40000" protocol="udp" reject' ]] && echo "bsc-reject-rules"
     [[ "$bs" == *$'\n    _fwr gate create || exit 1\n'* && "$bs" == *"--permanent --new-policy=bsc-block"* \
        && "$bs" == *"--set-priority=-32768"* && "$bs" == *"--set-target=CONTINUE"* \
        && "$bs" == *"--add-ingress-zone=ANY"* && "$bs" == *"--add-egress-zone=HOST"* ]] && echo "bsc-create-branch"
     [[ "$bs" == *$'\n    _fwr gate use || exit 1\n'* \
-       && "$bs" == *"firewall-cmd --policy=bsc-block --query-rich-rule=$(_q "$br40") >/dev/null 2>&1 || { _bsc_t3=1; firewall-cmd --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* \
-       && "$bs" == *"firewall-cmd --permanent --policy=bsc-block --query-rich-rule=$(_q "$br40") >/dev/null 2>&1 || { _bsc_p3=1; firewall-cmd --permanent --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* ]] \
+       && "$bs" == *"firewall-cmd --policy=bsc-block --query-rich-rule=$(_q "$br40") >/dev/null 2>&1 || { _bsc_t3=1; echo t3 >> \"\$_bsc_rec\"; firewall-cmd --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* \
+       && "$bs" == *"firewall-cmd --permanent --policy=bsc-block --query-rich-rule=$(_q "$br40") >/dev/null 2>&1 || { _bsc_p3=1; echo p3 >> \"\$_bsc_rec\"; firewall-cmd --permanent --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* ]] \
         && echo "bsc-use-branch"
     bka="--permanent --policy=bsc-block --add-rich-rule=$(_q "$bk")"
     bra="--permanent --policy=bsc-block --add-rich-rule=$(_q "$brk")"
@@ -5620,6 +5621,12 @@ done
     [[ $bn -eq 1 && "$bseen" == egsrf ]] && echo "bsc-reload-only-when-created"
     [[ "$bu" != *fwreach* && "$bu" != *--reload* && "$bu" == *"--permanent --delete-policy=bsc-block"* \
        && "$bu" == *"--remove-rich-rule=$(_q "$br40")"*"--remove-rich-rule=$(_q "$bk")"* ]] && echo "bsc-undo-firewall-cmd-only"
+    # The undo takes out only what the block recorded it added itself.
+    [[ "$bs" == *"_bsc_rec=${brec}"* && "$bu" == *"_bsc_rec=${brec}"* \
+       && "$bu" == *"if _bsc_added p3; then firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=$(_q "$br40") || true; fi"* \
+       && "$bu" == *"if _bsc_added t1; then _bsc_gone "* ]] \
+        && ! _bsc_undo_script bsc-block.added "$bk" "$brk" > /dev/null \
+        && ! _bsc_block_script /a/../b '1:tcp:*:3000' enp5s0 3000/tcp '' "$brk" > /dev/null && echo "bsc-undo-only-what-was-added"
     # Every call of the helper is python3 -I: in the script, and in checks/ and lib/.
     bi=1
     while IFS= read -r bl; do
@@ -5648,7 +5655,7 @@ done
     _bsc_rule_ok "$bk" && _bsc_rule_ok "$brk" && _bsc_rule_ok "$br40" || bok=0
     [[ $bok -eq 1 ]] && echo "bsc-rule-form-strict"
     # A device kept needs the reject after it (priority -1), not at 0.
-    _bsc_block_script '1:tcp:*:3000' enp5s0 3000/tcp '' "$bk" 'rule port port="3000" protocol="tcp" reject' > /dev/null \
+    _bsc_block_script "$brec" '1:tcp:*:3000' enp5s0 3000/tcp '' "$bk" 'rule port port="3000" protocol="tcp" reject' > /dev/null \
         || echo "bsc-keeper-needs-reject-at-1"
     # Narrowing a zone in place (plan 2.7, 2.8): each change now and in the
     # saved settings, only when needed, the wide range out before a port is
@@ -5663,12 +5670,17 @@ done
        && "$zs" != *--reload* && "$zu" != *--reload* && "$zu" != *fwreach* \
        && "$zu" == *"firewall-cmd --zone=FedoraWorkstation --remove-port=5000/tcp || true"*"firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp || true"* ]] \
         && echo "zone-narrow-now-and-saved-no-reload"
+    # Its undo checks each entry after its step and fails plainly.
+    [[ "$zu" == *"_fz_is 1 $(_q "zone FedoraWorkstation (the running firewall)") port:5000/tcp --zone=FedoraWorkstation --query-port=5000/tcp"* \
+       && "$zu" == *"_fz_is 0 $(_q "zone FedoraWorkstation (the saved settings)") port:1025-65535/tcp --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp"* \
+       && "$zu" == *"$(_q "The undo did not finish")"* ]] && echo "zone-undo-checks-each-entry"
     _zone_narrow_script '1:tcp:*:22' enp5s0 'odd zone' 'port:1025-65535/tcp' '' '' > /dev/null || _zone_narrow_script '1:tcp:*:22' enp5s0 FedoraWorkstation \
         'port:1025-65535/tcp;id' '' '' > /dev/null || echo "zone-narrow-refuses-odd-arguments"
 ) > "$W/t6bsc.out" 2>&1
 for m in no-firewalld-text-parsing bsc-reject-rules bsc-create-branch bsc-use-branch bsc-keeper-before-reject bsc-two-ports-verified \
          bsc-reload-only-when-created bsc-undo-firewall-cmd-only bsc-helper-python-I bsc-rule-form-strict \
-         bsc-keeper-needs-reject-at-1 zone-narrow-now-and-saved-no-reload zone-narrow-refuses-odd-arguments; do
+         bsc-keeper-needs-reject-at-1 zone-narrow-now-and-saved-no-reload zone-narrow-refuses-odd-arguments \
+         bsc-undo-only-what-was-added zone-undo-checks-each-entry; do
     expect "$W/t6bsc.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"

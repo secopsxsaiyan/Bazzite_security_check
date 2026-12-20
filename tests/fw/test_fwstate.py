@@ -478,7 +478,7 @@ class Ways(unittest.TestCase):
         L = fw.parse_listeners("1:tcp:0.0.0.0:22")[0]
         r = fw.report(rs, host, [L], ["eth0"])[0][1]
         notes = []
-        k = fw.keepers(fw.Explainer(rs, None), L, r, notes)
+        k = fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host))
         self.assertEqual(k, ['rule priority="-2" family="ipv4" source address="192.168.1.5" port port="22" '
                              'protocol="tcp" accept limit value="1/s" burst=3'])
         self.assertEqual(notes, [])
@@ -487,8 +487,55 @@ class Ways(unittest.TestCase):
                               t.DPORT22, t.ACCEPT]])
         rs = fw.load_ruleset(doc)
         r = fw.report(rs, host, [L], ["eth0"])[0][1]
-        self.assertEqual(fw.keepers(fw.Explainer(rs, None), L, r, notes), [])
+        self.assertEqual(fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host)), [])
         self.assertEqual(len(notes), 1)
+
+    def keep(self, rules, extra=(), lan=("eth0",)):
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        rs = fw.load_ruleset(t.input_chain(rules, extra=extra))
+        host = fw.Host.from_json(t.HOST, t.RLN0)
+        L = fw.parse_listeners("1:tcp:0.0.0.0:22")[0]
+        r = fw.report(rs, host, [L], list(lan))[0][1]
+        notes = []
+        return fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host)), notes, r
+
+    def test_keeper_only_when_it_lets_in_nowhere_new(self):
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        dev, d22 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22
+        # Let in on every interface: copied.
+        k, notes, r = self.keep([[dev, d22, t.ACCEPT]])
+        self.assertEqual(r["verdict"], "limited")
+        self.assertEqual(len(k), 1)
+        self.assertEqual(notes, [])
+        # Only on eth0 (an interface in the rule, or a zone bound to it that
+        # the input chain jumps to): the copy, for ANY zone, would let it in
+        # on wl0 and any other interface too. No copy, a note.
+        for rules, extra, why in (([[t.M(t.META("iifname"), "eth0"), dev, d22, t.ACCEPT]], (),
+                                   "names an interface or address"),
+                                  ([[t.M(t.META("iifname"), "eth0"), {"jump": {"target": "home"}}]],
+                                   [("home", None, [[dev, d22, t.ACCEPT]])], "only on some interfaces")):
+            k, notes, r = self.keep(rules, extra)
+            self.assertEqual(r["verdict"], "limited")
+            self.assertEqual(k, [])
+            self.assertEqual(len(notes), 1)
+            self.assertIn(why, notes[0])
+        # Only to one of this host's addresses: the copy cannot say that.
+        k, notes, _r = self.keep([[dev, t.M(t.P("ip", "daddr"), "192.168.1.10"), d22, t.ACCEPT]])
+        self.assertEqual(k, [])
+        self.assertIn("names an interface or address", notes[0])
+
+    def test_keeper_not_made_past_another_limit(self):
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        dev, d22 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22
+        over = {"limit": {"rate": 10, "per": "second", "inv": True}}
+        # "limit rate over 10/second drop" before the device's accept: under
+        # the rate the device gets in; a copy at -2 would run before the drop.
+        for first in ([d22, over, t.DROP], [over, t.DROP], [d22, {"limit": {"rate": 10, "per": "second"}},
+                                                           {"jump": {"target": "nop"}}]):
+            k, notes, r = self.keep([first, [dev, d22, t.ACCEPT]], extra=[("nop", None, [])])
+            self.assertEqual(r["verdict"], "limited", first)
+            self.assertEqual(k, [], first)
+            self.assertIn("rate limit could not be copied exactly", notes[0])
 
     def test_keep_re(self):
         ok = 'rule priority="-2" family="ipv4" source address="10.0.0.5" port port="22" protocol="tcp" accept'

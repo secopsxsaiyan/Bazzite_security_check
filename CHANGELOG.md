@@ -55,13 +55,18 @@ All notable changes to this project are listed here. The format follows
     every zone: one reject rule per port, in every zone at once. Single
     devices your rules already let in to that port keep access (their allow
     rule, with its rate limit, is copied before the reject); a network
-    loses it unless you mark the port Expected. The firewall is reloaded
+    loses it unless you mark the port Expected. A device's rule is copied
+    only when the copy is exact: when the device gets in on any interface
+    (the copy covers every zone) and passes no other rate limit on the
+    way; otherwise the port gets manual steps, with the reason. The firewall is reloaded
     once, the first time, to add the policy; interfaces and addresses bound
     for this session only are bound again after it. Each fix checks
     afterwards that the ports are closed and nothing else changed, and
-    takes its change back otherwise. Undo removes the rules, then the
-    policy once it is empty; it fails, naming them, when a rule is still
-    there afterwards. A port reached through a forwarded port, or
+    takes its change back otherwise (a kept device that gets in somewhere
+    new counts as a change). Undo removes only the rules the fix added (a
+    rule that was there already stays), then the policy once it is empty;
+    it fails, naming them, when a rule is still there afterwards. A port
+    reached through a forwarded port, or
     one the check is not sure of, gets manual steps. The fix's list has one
     row per port; after the fix, ports left Expected count as fixed, and
     the summary says which ports were blocked and which are Expected.
@@ -71,7 +76,8 @@ All notable changes to this project are listed here. The format follows
     is added, now and after a restart, with no reload. The zone's rich
     rules, addresses, forwarded ports and connections stay as they are. The
     change is checked on the live rules afterwards and taken back when the
-    result is not what was planned. Undo puts the ranges back. A zone that
+    result is not what was planned. Undo puts the ranges back; it fails,
+    naming them, when an entry is not as it was afterwards. A zone that
     accepts everything (`trusted`), one that only a rich rule or a service
     makes wide, or one with other characters than letters, digits, `_` and
     `-` in its name is left to manual steps, said in the problem.
