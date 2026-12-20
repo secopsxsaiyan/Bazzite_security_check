@@ -554,10 +554,10 @@ these zones as they are." \
 "If these devices should reach only what you choose, move their addresses to a
 zone that opens only that (a new one, NEWZONE, with the services they need):
 firewall-cmd --permanent --new-zone=NEWZONE$(
-for z in "${few_src[@]}"; do for fsrc in ${_FWR_ZSRC[$z]}; do printf '\nfirewall-cmd --permanent --zone=%s --remove-source=%s\nfirewall-cmd --permanent --zone=NEWZONE --add-source=%s' "$(_q "$z")" "$fsrc" "$fsrc"; done; done)
+for z in "${few_src[@]}"; do for fsrc in ${_FWR_ZSRC[$z]:-}; do printf '\nfirewall-cmd --permanent --zone=%s --remove-source=%s\nfirewall-cmd --permanent --zone=NEWZONE --add-source=%s' "$(_q "$z")" "$fsrc" "$fsrc"; done; done)
 firewall-cmd --reload"
     finding_change "$(_join '; ' "${few_desc[@]}")" "their addresses in a zone that opens only what they need (manual)"
-    for z in "${few_src[@]}"; do fkeys+=("zone '${z}' sources: ${_FWR_ZSRC[$z]}"); done
+    for z in "${few_src[@]}"; do fkeys+=("zone '${z}' sources: ${_FWR_ZSRC[$z]:-}"); done
     finding_keep_key "${fkeys[@]}"
     return 0
 }

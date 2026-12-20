@@ -2195,7 +2195,8 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
     ! _fw_port_entry 99999/tcp && ! _fw_port_entry 0/tcp && ! _fw_port_entry 9000-8990/tcp && ! _fw_port_entry 65000-65536/udp \
         && ! _fw_port_entry 080/tcp && ! _fw_port_entry 80-090/tcp && ! _fw_port_entry 00080/tcp \
         && _fw_port_entry 65535/tcp && _fw_port_entry 8990-9000/tcp && _fw_port_entry 80/tcp && echo "port-entry-out-of-span-refused"
-    fw_saved="${_FW_ZONE_ALL[FedoraWorkstation]}"
+    # (set -u: the zone may not be read yet; then it is not left behind.)
+    fw_had="${_FW_ZONE_ALL[FedoraWorkstation]+x}"; fw_saved="${_FW_ZONE_ALL[FedoraWorkstation]:-}"
     # firewalld accepts loopback before any zone or rule, so a rule about
     # 127.0.0.0/8 or ::1 changes nothing. A reject or drop for it is no
     # catch-all (an inverted one still is), a wide zone with only such
@@ -2256,7 +2257,8 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
         && echo "deny-catchall-forms"
     unset '_FW_ZONE_ALL[Z2]' '_FW_ZONE_OPEN[Z2]'
     unset -f ui_checklist apply_change
-    _FW_ZONE_ALL["FedoraWorkstation"]="$fw_saved"; unset '_FW_ZONE_OPEN[FedoraWorkstation]'
+    if [[ -n "$fw_had" ]]; then _FW_ZONE_ALL["FedoraWorkstation"]="$fw_saved"; else unset '_FW_ZONE_ALL[FedoraWorkstation]'; fi
+    unset '_FW_ZONE_OPEN[FedoraWorkstation]'
 
     # sysctl files count in systemd-sysctl's order: by file name across the
     # folders, a name in /etc hiding the same name in /usr.
