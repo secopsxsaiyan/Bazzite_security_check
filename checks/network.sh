@@ -855,15 +855,18 @@ fix_firewall_zone() {
     local proto port proc key svc i p
     # A zone service of a row above is not listed again (ssh only when its
     # row is offered: otherwise the zone's ssh is listed like any other).
-    local -A done_ports=() have=()
+    # own_ports: the ports each row stands for; the zone's own port entries
+    # for them get no row of their own, and go with the row when unticked.
+    local -A done_ports=() have=() own_ports=()
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         case "${items[$i]}" in steam) have[steam-streaming]=1 ;; *) have["${items[$i]}"]=1 ;; esac
         [[ -z "${mnoports[${items[$i]}]:-}" ]] || continue
         if [[ -n "${mitem_ports[${items[$i]}]:-}" ]]; then
-            for p in ${mitem_ports[${items[$i]}]}; do done_ports["$p"]=1; done
+            own_ports["${items[$i]}"]="${mitem_ports[${items[$i]}]}"
         else
-            for p in $(_fw_item_ports "${items[$i]}"); do done_ports["$p"]=1; done
+            own_ports["${items[$i]}"]=$(_fw_item_ports "${items[$i]}")
         fi
+        for p in ${own_ports[${items[$i]}]}; do done_ports["$p"]=1; done
     done
     for z in $zones_str; do
         for svc in ${_FWR_ZSVC[$z]:-}; do
@@ -945,8 +948,10 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
 
     # The entries of each item: a ticked one's are added where the zone lacks
     # them; an unticked one's are removed where the zone has them itself (a
-    # service it allows, the same port entry). An entry of a ticked item is
-    # never removed.
+    # service it allows, the same port entry), and so are the zone's own
+    # port entries for the ports it stands for (KDE Connect's 1714-1764
+    # added by hand, next to firewalld's kdeconnect service): they got no
+    # row of their own. An entry of a ticked item is never removed.
     local -a kept=() dropped=() missing=() groups=() done_z=()
     local -A unpicked=() addset=() ents_of=()
     local t e zrm zadd rest gate_out gwhy plo phi ppr
@@ -965,7 +970,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
         for (( i = 0; i < ${#items[@]}; i += 3 )); do
             t="${items[$i]}"
             [[ -n "${unpicked[$t]:-}" ]] || continue
-            for e in ${ents_of[$t]:-}; do
+            for e in ${ents_of[$t]:-} $(for p in ${own_ports[$t]:-}; do _fw_port_entry "$p" && printf 'port:%s ' "$p"; done); do
                 [[ -z "${addset[$e]:-}" && " ${zrm} " != *" ${e} "* ]] || continue
                 case "$e" in
                     service:*) [[ " ${_FWR_ZSVC[$z]:-} " == *" ${e#service:} "* ]] || continue ;;
@@ -2038,7 +2043,7 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local id proto addr port proc pid lo label what pkey m k v pp wlab how sk
+    local id proto addr port proc pid lo label what pkey m k v vc pp wlab how sk
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=()
     local -A media=() media_root=() cids=() cwhat=() ckey=()
     # Looked up once here; _media_server_of reads it in subshells.
@@ -2055,7 +2060,11 @@ check_listening_services() {
         # devices certainly reach it (route_localnet on).
         [[ "$lo" == lo && "$v" != open && "$v" != limited ]] && continue
         # The fields come from a \x1f-separated line: \x1f is in none of them.
-        sk="${proto}"$'\x1f'"${port}"$'\x1f'"${proc}"
+        # One line per program and port, loopback or not, blocked, limited
+        # or reachable: a socket blocked on one address never hides the same
+        # program's reachable one.
+        case "$v" in closed|limited) vc="$v" ;; *) vc=reach ;; esac
+        sk="${proto}"$'\x1f'"${port}"$'\x1f'"${proc}"$'\x1f'"${lo}"$'\x1f'"${vc}"
         [[ -n "${seen[$sk]:-}" ]] && continue
         seen["$sk"]=1
         if [[ "$proc" == "systemd-resolve" && "$port" == "5355" ]]; then
@@ -2074,7 +2083,10 @@ check_listening_services() {
         fi
         [[ -n "$m" ]] && media["$m"]=1
         if label=$(_listener_known "$proc" "$port" "$proto" "$pid"); then
-            known+=("${port}/${proto} ${label}")
+            # Listed once, whatever the verdicts of its sockets.
+            sk="known"$'\x1f'"${proto}"$'\x1f'"${port}"$'\x1f'"${proc}"
+            [[ -n "${seen[$sk]:-}" ]] || known+=("${port}/${proto} ${label}")
+            seen["$sk"]=1
             continue
         fi
         case "$v" in

@@ -45,7 +45,13 @@ All notable changes to this project are listed here. The format follows
     both: a port open over either one is open. A UDP port reached only by
     multicast or broadcast (firewalld's mdns, ssdp, llmnr and ws-discovery
     services) is "may be reachable", never closed; a dormant table is left
-    out, as the kernel does.
+    out, as the kernel does. A program bound to one address is checked from
+    every address of this PC too when a forwarded port may end at it (a rule
+    for another address of this PC that sends packets to that one, also to
+    127.0.0.1 with `route_localnet` on), and a port a transparent proxy
+    (`tproxy`) may hand packets to is "may be reachable", never closed.
+    A program blocked on one address and reachable on another is listed as
+    reachable.
   - Only single devices count as limited: an address (`/32`, `/128`), one
     MAC address (a range of them is not one device), or an ipset that holds
     only single devices. A port only they
@@ -93,13 +99,19 @@ All notable changes to this project are listed here. The format follows
     naming them, when an entry is not as it was afterwards. A zone that
     accepts everything (`trusted`), one that only a rich rule or a service
     makes wide, or one with other characters than letters, digits, `_` and
-    `-` in its name is left to manual steps, said in the problem.
+    `-` in its name is left to manual steps, said in the problem. Unticking
+    an app (KDE Connect, Steam Remote Play, Sunshine, LocalSend, a media
+    server) also removes the zone's own port entries for its ports (say
+    1714-1764 added by hand next to the `kdeconnect` service). A wide range
+    is left out of the problem only when no port of it lets anyone in
+    through the zone, not only its first, middle and last port.
   - A wide zone bound to addresses counts like a connection's zone, named
     with its addresses. One bound only to single devices was set up on
     purpose: a low problem of its own, with manual steps only.
   - Ports the firewall opens that nothing uses are listed only when removing
     the entry closes the port (for a range, every port of it, up to 64
-    ports; a longer one gets manual steps); the fix removes it now and after
+    ports; a longer one gets manual steps), and not when the check is unsure
+    of the port now or after the removal; the fix removes it now and after
     a restart, with no reload, checks the ports are closed, and undo adds it
     back.
   - When the saved firewall settings differ from what runs now (a port added

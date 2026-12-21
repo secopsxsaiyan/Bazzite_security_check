@@ -21,7 +21,10 @@ then copy into tests/fw/fixtures/<leg>/<ID>/ only what the replay reads:
 case.json, observed.json, setup.log and, there and in each step<N>/,
 ruleset.json.gz, fwstate.json.gz, host.json, sysctl.json (plus the legs'
 results.tsv and versions.txt). Every case file needs its f45 fixture, every
-V1 case its f43 one (test_every_case_has_a_fixture).
+V1 case its f43 one (test_every_case_has_a_fixture), except the cases in
+AWAITING_FIXTURE: added after the last refresh, run by the CI harness
+(which judges their probes and verdicts on the spot) and recorded by the
+next refresh, which must take them off that list.
 """
 
 import gzip
@@ -64,6 +67,11 @@ MAY_BE_UNDECIDED = {
     "f45/G4": 2,    # the IPv4 path goes through what the evaluator cannot read
 }
 
+# Case files newer than the recorded fixtures (see the module docstring).
+AWAITING_FIXTURE = {
+    "B9b",          # a listener bound to the address a dnat sends to
+}
+
 
 # --- fixture replay ----------------------------------------------------------
 
@@ -101,9 +109,17 @@ class FixtureReplay(unittest.TestCase):
             with open(os.path.join(cases, name), encoding="utf-8") as f:
                 v1 = any(ln.strip() == "V1" for ln in f)
             with self.subTest(case=cid):
+                if cid in AWAITING_FIXTURE:
+                    self.assertFalse(v1, "%s: a V1 case cannot wait for its fixture" % cid)
+                    self.assertNotIn(("f45", cid), have, "%s is recorded now: take it off AWAITING_FIXTURE" % cid)
+                    continue
                 self.assertIn(("f45", cid), have)
                 if v1:
                     self.assertIn(("f43", cid), have)
+
+    def test_awaiting_cases_exist(self):
+        for cid in AWAITING_FIXTURE:
+            self.assertTrue(os.path.isfile(os.path.join(HERE, "cases", cid + ".case")), cid)
 
     def test_every_case_agrees(self):
         total = {"probes": 0, "decided": 0, "verdicts": 0, "labels": 0}
@@ -939,6 +955,76 @@ class EdgesOfThePacket(unittest.TestCase):
         # A socket bound to an address this PC does not have gets nothing.
         res = fw.report(rs, fw.Host.from_json([], RLN0), fw.parse_listeners("1:tcp:192.168.1.10:22"), ["eth0"])
         self.assertEqual(res[0][1]["verdict"], "closed")
+
+
+class BoundListenerNat(unittest.TestCase):
+    """A listener bound to one address, reached by a dnat or redirect whose
+    rule matches another destination address of this PC."""
+
+    CT_DNAT = ("in", ("filter", "input", 0, "drop"), [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])
+    LAN_DADDR = M(P("ip", "daddr"), "192.168.1.10")
+
+    def nat(self, *rules):
+        return ruleset([("pre", ("nat", "prerouting", -100, "accept"), list(rules)), self.CT_DNAT])
+
+    def test_dnat_from_another_address_to_a_bound_one(self):
+        doc = self.nat([self.LAN_DADDR, M(P("tcp", "dport"), 8080),
+                        {"dnat": {"family": "ip", "addr": "10.0.0.10", "port": 22}}])
+        self.assertEqual(verdict(doc, "1:tcp:10.0.0.10:22"), "open")
+        self.assertEqual(verdict(doc, "1:tcp:*:22"), "open")
+        # Bound to the address the rule matches (not where it sends): closed.
+        self.assertEqual(verdict(doc, "1:tcp:192.168.1.10:22"), "closed")
+
+    def test_same_port_dnat_to_a_bound_address(self):
+        doc = self.nat([self.LAN_DADDR, DPORT22, {"dnat": {"family": "ip", "addr": "10.0.0.10"}}])
+        self.assertEqual(verdict(doc, "1:tcp:10.0.0.10:22"), "open")
+
+    def test_redirect_from_a_secondary_address(self):
+        # Sent to wl0's address on eth0: redirect gives eth0's first address.
+        doc = self.nat([M(P("ip", "daddr"), "10.0.0.10"), M(P("tcp", "dport"), 8080), {"redirect": {"port": 22}}])
+        self.assertEqual(verdict(doc, "1:tcp:192.168.1.10:22"), "open")
+
+    def test_dnat_to_loopback(self):
+        doc = self.nat([self.LAN_DADDR, M(P("tcp", "dport"), 8080),
+                        {"dnat": {"family": "ip", "addr": "127.0.0.1", "port": 22}}])
+        rln1 = dict(RLN0, **{"eth0.route_localnet": "1"})
+        self.assertEqual(verdict(doc, "1:tcp:127.0.0.1:22", sysctl=rln1), "open")
+        # route_localnet off: the kernel drops a packet sent on to 127/8.
+        self.assertEqual(verdict(doc, "1:tcp:127.0.0.1:22"), "closed")
+
+    def test_unrelated_nat_keeps_a_bound_listener_decided(self):
+        # A dnat to another address of this PC; the bound one stays closed.
+        doc = self.nat([self.LAN_DADDR, M(P("tcp", "dport"), 8080),
+                        {"dnat": {"family": "ip", "addr": "192.168.1.10", "port": 22}}])
+        self.assertEqual(verdict(doc, "1:tcp:10.0.0.10:22"), "closed")
+        self.assertEqual(verdict(doc, "1:tcp:192.168.1.10:22"), "open")
+
+
+class Tproxy(unittest.TestCase):
+    def test_tproxy_to_the_port_is_never_closed(self):
+        # tcp dport 8080 tproxy to :22, and 22 itself dropped: a packet to
+        # 8080 can still reach the socket on 22.
+        doc = ruleset([("mangle", ("filter", "prerouting", -150, "accept"),
+                        [[M(P("tcp", "dport"), 8080), {"tproxy": {"family": "ip", "port": 22}}]]),
+                       ("in", ("filter", "input", 0, "accept"), [[DPORT22, DROP]])])
+        self.assertEqual(verdict(doc), "unknown")
+        self.assertEqual(verdict(doc, "1:tcp:192.168.1.10:22"), "unknown")
+        # A tproxy to another port leaves 22 decided.
+        doc = ruleset([("mangle", ("filter", "prerouting", -150, "accept"),
+                        [[M(P("tcp", "dport"), 8080), {"tproxy": {"family": "ip", "port": 3128}}]]),
+                       ("in", ("filter", "input", 0, "accept"), [[DPORT22, DROP]])])
+        self.assertEqual(verdict(doc), "closed")
+
+
+class HugeNumbers(unittest.TestCase):
+    def test_num_caps_digit_strings(self):
+        self.assertEqual(fw.num("65535"), 65535)
+        self.assertEqual(fw.num("0x1f"), 31)
+        self.assertIsNone(fw.num("9" * 5000))
+        self.assertIsNone(fw.num("0x" + "f" * 5000))
+        self.assertEqual(fw.num("08"), 8)
+        doc = input_chain([[M(P("tcp", "dport"), "9" * 5000), ACCEPT]])
+        self.assertEqual(verdict(doc), "unknown")
 
 
 

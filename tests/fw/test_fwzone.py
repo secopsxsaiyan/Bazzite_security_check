@@ -303,6 +303,146 @@ class Stale(unittest.TestCase):
             shutil.rmtree(d)
 
 
+def with_items(case, extra, allow_rules=()):
+    """A temporary copy of CASE's ruleset with nft -j items EXTRA added and
+    rules with these expression lists appended to filter_IN_public_allow:
+    (dir, path); the caller removes dir."""
+    rs = ruleset_doc(case)
+    h = 1 + max(v.get("handle", 0) for x in rs["nftables"] for v in x.values() if isinstance(v, dict))
+    for expr in allow_rules:
+        rs["nftables"].append({"rule": {"family": "inet", "table": "firewalld", "chain": "filter_IN_public_allow",
+                                        "handle": h, "expr": expr}})
+        h += 1
+    rs["nftables"].extend(extra)
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "ruleset.json")
+    with open(p, "w") as f:
+        json.dump(rs, f)
+    return d, p
+
+
+# An ingress chain that sets the packet mark, and an accept of marked
+# packets in public's allow chain: a packet may come in marked.
+INGRESS_MARK = [
+    {"table": {"family": "netdev", "name": "n", "handle": 9001}},
+    {"chain": {"family": "netdev", "table": "n", "name": "ing", "handle": 9002, "type": "filter",
+               "hook": "ingress", "prio": 0, "policy": "accept", "dev": "vh"}},
+    {"rule": {"family": "netdev", "table": "n", "chain": "ing", "handle": 9003,
+              "expr": [{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 1}}]}}]
+MARK_ACCEPT = [m({"meta": {"key": "mark"}}, 1), ACCEPT]
+
+
+class IngressMark(unittest.TestCase):
+    """--drop and the unused-entry check start their walks with the same
+    unknown mark as the live report."""
+
+    def test_drop_keeps_the_mark_unknown(self):
+        d, p = with_items("G2", INGRESS_MARK, [MARK_ACCEPT])
+        try:
+            doc = report("G2", "1:tcp:*:22,2:tcp:*:2222", zone="public", drop="port:2222/tcp",
+                         **{"ruleset-file": p})
+            self.assertTrue(doc["drop"]["ok"])
+            self.assertEqual(verdicts(doc)[2222], "unknown")
+            # Without the ingress chain the marked accept never matches.
+            d2, p2 = with_items("G2", [], [MARK_ACCEPT])
+            try:
+                doc = report("G2", "1:tcp:*:22,2:tcp:*:2222", zone="public", drop="port:2222/tcp",
+                             **{"ruleset-file": p2})
+                self.assertEqual(verdicts(doc)[2222], "closed")
+            finally:
+                shutil.rmtree(d2)
+        finally:
+            shutil.rmtree(d)
+
+    def test_without_rules_copies_the_mark(self):
+        rs = fw.load_ruleset({"nftables": [x for x in INGRESS_MARK]})
+        self.assertTrue(rs.ingress_mark)
+        self.assertTrue(fw.without_rules(rs, []).ingress_mark)
+
+    def test_not_stale_when_a_marked_packet_gets_in(self):
+        d, p = with_items("G2", INGRESS_MARK, [MARK_ACCEPT])
+        try:
+            self.assertEqual(report("G2", "1:tcp:*:22", **{"ruleset-file": p})["stale"], [])
+        finally:
+            shutil.rmtree(d)
+
+    def test_not_stale_when_the_port_is_unknown_now(self):
+        # The live walk of the entry's port is unknown with no unknown rule
+        # named (here forced): the entry is not offered for removal.
+        real = fw.evaluate_listener
+        calls = []
+
+        def unsure_now(ev, L, ifs):
+            res = real(ev, L, ifs)
+            if L.port != 2222:
+                return res
+            calls.append(L.port)
+            return dict(res, verdict="unknown", unknowns=[]) if len(calls) == 1 else res
+        fw.evaluate_listener = unsure_now
+        try:
+            self.assertEqual(report("G2", "1:tcp:*:22")["stale"], [])
+        finally:
+            fw.evaluate_listener = real
+        self.assertEqual(len(report("G2", "1:tcp:*:22")["stale"]), 1)
+
+
+class WideRangeConfirm(unittest.TestCase):
+    """A wide range is left out of the zone finding only when no port of it
+    has a way in through the zone, not only its low, middle and high ports."""
+
+    def zone_wide(self, extra_allow, extra=()):
+        d, p = with_items("Z2", extra, [])
+        try:
+            # Put the rules first in FedoraWorkstation's allow chain.
+            with open(p) as f:
+                rs = json.load(f)
+            h = 9100
+            for expr in extra_allow:
+                rs["nftables"].append({"rule": {"family": "inet", "table": "firewalld",
+                                                "chain": "filter_IN_FedoraWorkstation_allow",
+                                                "handle": h, "expr": expr}})
+                h += 1
+            with open(p, "w") as f:
+                json.dump(rs, f)
+            doc = report("Z2", "1:tcp:*:22", **{"ruleset-file": p, "mask": self.mask()})
+            z = [x for x in doc["zones"] if x["zone"] == FWZ][0]
+            return z["wide"], z["confirmed"]
+        finally:
+            shutil.rmtree(d)
+
+    def mask(self):
+        # Z2's own accept rules for the two wide ranges, left out.
+        rs = fw.load_ruleset(ruleset_doc("Z2"))
+        refs = [r.ref() for c in rs.chains.values() if c.name == "filter_IN_FedoraWorkstation_allow"
+                for r in c.rules if "1025" in json.dumps(r.expr)]
+        self.assertEqual(len(refs), 2)
+        return ",".join("%s/%s:%s:%d" % r for r in refs)
+
+    def test_inner_port_confirms_the_range(self):
+        # Only 8003/tcp is accepted: none of 1025, 33280, 65535 is.
+        inner = [m({"payload": {"protocol": "tcp", "field": "dport"}}, 8003), ACCEPT]
+        wide, ok = self.zone_wide([inner])
+        self.assertTrue(ok)
+        self.assertEqual(wide, ["1025-65535/tcp"])
+        # Nothing accepted in the range: left out, as before.
+        wide, ok = self.zone_wide([])
+        self.assertTrue(ok)
+        self.assertEqual(wide, [])
+
+    def test_too_many_port_classes_is_kept(self):
+        # More distinct ports than are checked one by one: kept (fail safe).
+        sets = [{"set": {"family": "inet", "table": "firewalld", "name": "many", "handle": 9050,
+                         "type": "inet_service", "elem": list(range(20000, 20000 + 2 * fw.CONFIRM_CLASSES, 2))}}]
+        many = [m({"payload": {"protocol": "udp", "field": "dport"}}, "@many"), {"drop": None}]
+        wide, _ok = self.zone_wide([many], sets)
+        self.assertIn("1025-65535/udp", wide)
+
+    def test_classes(self):
+        self.assertEqual(fw.port_classes([1, 2, 3, 2000, 3000], 1025, 65535), [1025, 2000, 2001, 3000, 3001])
+        self.assertEqual(fw.port_classes([], 1, 65535), [1])
+        self.assertIsNone(fw.port_classes(list(range(1, 65536)), 1, 65535, cap=10))
+
+
 class GateNarrow(unittest.TestCase):
     def gate(self, remove, add, doc=None, rdoc=None, zone=FWZ):
         st = state(doc if doc is not None else fwstate("Z2"))

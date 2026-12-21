@@ -2065,6 +2065,22 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
     fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
     ! grep -q 'pwned4' "$W/fw-script.sh" && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/fw-script.sh" \
         && ! grep -qF -- '--remove-service=dhcpv6-client' "$W/fw-script.sh" && echo "firewall-tags-checked"
+    # Unticking an app removes the zone's own port entries for its ports
+    # too (KDE Connect's 1714-1764 added by hand next to its service): they
+    # get no row of their own. Ticked, they stay.
+    ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||kdeconnect ssh|1025-65535/tcp 1714-1764/tcp 1714-1764/udp|'
+      _have() { [[ "$1" == kdeconnectd ]] || command -v "$1" > /dev/null 2>&1; }
+      apply_change() { printf '%s\n' "$1" > "$W/kdc-fw.sh"; printf '%s\n' "${CHANGE_WARN[@]}" > "$W/kdc-warn.txt"; return 1; }
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s\n' "$1" >> "$W/kdc-rows"; [[ "$1" == kdeconnect ]] || echo "$1"; shift 3; done; }
+      rm -f "$W/kdc-rows"; CHANGE_WARN=(); fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      n1=0; grep -qx kdeconnect "$W/kdc-rows" && ! grep -q '^port:1714' "$W/kdc-rows" \
+          && grep -qF -- '--remove-port=1714-1764/tcp; }' "$W/kdc-fw.sh" && grep -qF -- '--remove-port=1714-1764/udp; }' "$W/kdc-fw.sh" \
+          && grep -qF -- '--remove-service=kdeconnect; }' "$W/kdc-fw.sh" && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/kdc-fw.sh" \
+          && grep -qF 'No longer reachable from other devices: KDE Connect' "$W/kdc-warn.txt" && n1=1
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+      CHANGE_WARN=(); fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      [[ $n1 -eq 1 ]] && ! grep -qF -- '--remove-port=1714-1764/' "$W/kdc-fw.sh" && ! grep -qF -- '--remove-service=kdeconnect' "$W/kdc-fw.sh" \
+          && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/kdc-fw.sh" && echo "unticked-app-own-port-entries-removed" )
     : > "$W/fw-script.sh"
     ui_checklist() { return 1; }
     fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0; rc=$?
@@ -4383,6 +4399,21 @@ DOCKER
                       && "${F_DETAIL[0]}" == *"The firewall rules could not be read (nft: exit 1): these ports may be"* ]] \
                 && echo "unread-source-zone-listener-reachable"
         )
+        # One program on one port, blocked on its LAN address and reached on
+        # 127.0.0.1 (route_localnet on): the blocked socket does not hide
+        # the reachable one.
+        (
+            _listeners() { printf 'tcp\t192.168.1.50\t8765\tpython3\t999902\t\ntcp\t127.0.0.1\t8765\tpython3\t999902\tlo\n'; }
+            _fwr_run() {
+                printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation\n'
+                printf 'L\t1\tclosed\t0\nL\t2\topen\t0\nW\t2\tzone\tFedoraWorkstation\twlp3s0\tipv4\tany\tport 8765/tcp\n'
+            }
+            fams_run check_listening_services
+            [[ "${F_TITLE[0]:-}" == "1 service(s) can be reached from your network" \
+               && "${F_DETAIL[0]}" == *"8765/tcp  python3 (pid 999902)  on 127.0.0.1: 127.0.0.0/8 is routed to it from the network (route_localnet is on)"* \
+               && "${CHECK_NOTE[check_listening_services]:-}" == *"Listening but blocked by the firewall: 8765/tcp  python3"* ]] \
+                && echo "blocked-socket-hides-no-reachable-one"
+        )
         # Unused port entries: one row per port, removed from every zone
         # listed; one the check cannot map to its rule is left, said.
         : > "$W/fams-rows"
@@ -5537,7 +5568,8 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  kdialog-not-retried nokey-listed ssh-log-by-program pkexec-explained \
  pkexec-explain-continue pkexec-no-desktop-ok verify-still verify-gone score-now-counts-verified \
  verify-reboot-kept undo-sync-ok undo-sync-once undo-body-without-header \
- dialog-answers-not-evaluated firewall-tags-checked firewall-cancel-cancels pending-fix-not-open \
+ dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed firewall-cancel-cancels pending-fix-not-open \
+ blocked-socket-hides-no-reachable-one \
  dependent-recheck-gone gone-labelled undo-brings-back-gone \
  checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \
  sysctl-source-order undo-all-ok \

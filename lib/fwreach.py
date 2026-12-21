@@ -103,7 +103,8 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
        device (a /24 or /64 is the whole network). wide-entries: port
        entries of 1000 ports or more, spelled and ordered as 1.6 read them
        from --list-all, kept when the evaluator finds a way in through the
-       zone on the low, middle or high port (or cannot tell). wide-rich:
+       zone on some port of it (one port per class of ports the ruleset
+       matches alike), or cannot tell. wide-rich:
        the same for accept rich rules from everyone or a network ("all":
        every port). Lists are space-separated.
   E    a narrow tcp/udp port entry of the default or an active zone that
@@ -153,7 +154,12 @@ a chain it jumps to, sets the packet mark the mark is unknown from then
 on, and any other statement there that is not a match, counter, log,
 limit, verdict or jump makes the whole ruleset unsure. Chains are walked
 at the priority they run at: every nat prerouting chain at -100 (see
-NAT_PRIO).
+NAT_PRIO). tproxy is not modelled: a walk that meets one is unknown, and
+a tproxy that may hand packets to a listener's port has the ports it
+takes walked too (as a redirect's), so the listener is never closed for
+it. A listener bound to one address is walked from every address of this
+PC as well when a dnat, redirect or tproxy may hand packets to its port
+(a rule matching "ip daddr" of another address may send them to it).
 """
 
 import gzip
@@ -204,6 +210,7 @@ NOOP_STMTS = ("counter", "log", "ct helper", "ct timeout", "ct expectation", "sy
 NAT_PRIO = -100
 NAT_SRC_PRIO = 100
 STALE_RANGE_MAX = 64     # an unused port range is checked port by port up to this
+CONFIRM_CLASSES = 512    # a wide range is confirmed on at most this many ports
 CONNTRACK_PRIO = -200    # before this, ct state is not known yet
 
 
@@ -320,8 +327,10 @@ def num(v):
         return None
     if isinstance(v, int):
         return v
-    if isinstance(v, str) and re.match(r"^(0x[0-9a-fA-F]+|[0-9]+)$", v):
-        return int(v, 0)
+    # At most 20 digits: anything longer is no value nft prints, and int()
+    # of a very long digit string raises (so would int("08", 0)).
+    if isinstance(v, str) and re.match(r"^(0x[0-9a-fA-F]{1,20}|[0-9]{1,20})\Z", v):
+        return int(v[2:], 16) if v.startswith("0x") else int(v, 10)
     return None
 
 
@@ -416,6 +425,7 @@ class Ruleset(object):
         self.unsure = []          # reasons the whole ruleset is only partly known
         self.ingress_mark = False # an ingress chain may set the packet mark
         self.notes = []
+        self.numbers = None       # ruleset_numbers, once worked out
 
     def chain(self, family, table, name):
         k = (family, table, name)
@@ -661,7 +671,7 @@ class Branch(object):
     """One packet region: concrete fields plus symbolic saddr, sport and mac."""
     __slots__ = ("fam", "iif", "daddr", "l4", "dport", "odport", "saddr", "sport", "mac",
                  "mark", "dnat", "nat_done", "unc", "src_dev", "mac_dev", "rl", "trail",
-                 "pre_ct", "why", "npre", "lims", "bcast", "ucause")
+                 "pre_ct", "why", "npre", "lims", "bcast", "ucause", "routed")
 
     def copy(self):
         b = Branch()
@@ -682,6 +692,7 @@ def new_branch(fam, iif, daddr, l4, dport, saddr=None, sport=None, mac=None):
     b.lims = ()             # rules whose limit the branch passed (either side)
     b.bcast = False         # UDP on a wildcard address: broadcast and multicast too
     b.ucause = None         # why unc: "bcast" (only broadcast/multicast) or "other"
+    b.routed = False        # past routing (its destination address is final)
     return b
 
 
@@ -1388,6 +1399,7 @@ class Evaluator(object):
                 continue
             b = b.copy()
             b.npre = len(b.trail)
+            b.routed = True
             routed.append(b)
         active = routed
         for c in self.inp:
@@ -1510,7 +1522,16 @@ def nat_port(host, kind, v):
     """What a dnat/redirect statement does to the destination port:
     ("same",) it keeps it (or sends the packet to another host, where no
     local listener can get it), ("port", P) it sets P, ("unread",) it
-    cannot be told (a map, a range, a concatenated addr . port map)."""
+    cannot be told (a map, a range, a concatenated addr . port map).
+    tproxy hands the packet to a local socket on its port (or the packet's
+    own) without changing the packet."""
+    if kind == "tproxy":
+        if not isinstance(v, dict):
+            return ("unread",)
+        if v.get("port") is None:
+            return ("same",)
+        n = num(v.get("port"))
+        return ("port", n) if n is not None and 0 < n < 65536 else ("unread",)
     if not isinstance(v, dict):
         return ("same",) if kind == "redirect" and v is None else ("unread",)
     p = v.get("port")
@@ -1547,8 +1568,12 @@ def nat_port(host, kind, v):
 
 
 def dnat_sources(ev, port, l4):
-    """Original destination ports that a dnat/redirect turns into port, and
-    whether that cannot be told for sure. A nat rule whose target port is
+    """(original destination ports that a dnat/redirect/tproxy turns into
+    port, whether that cannot be told for sure, whether any such statement
+    may hand a packet to port at all: one that keeps the port, sets port or
+    cannot be read). tproxy counts as a redirect: it hands a packet sent to
+    another port to the socket without changing it (the walk of that port
+    meets the tproxy and is unknown). A nat rule whose target port is
     port, or cannot be read, must name the ports it takes in the same rule
     (a "dport ==" or "dport in" the sources can be read from); otherwise (no
     dport match, only "dport !=", a dport inside a concatenation, a dport
@@ -1557,14 +1582,15 @@ def dnat_sources(ev, port, l4):
     said to be closed or limited for it. A dnat or redirect to port in a
     base chain on the input hook (the kernel refuses one there, so nft -j
     should never list it) is unsure too."""
-    srcs, unsure = set(), False
+    srcs, unsure, reach = set(), False, False
     for c in ev.rs.chains.values():
         if c.family not in ("inet", "ip", "ip6"):
             continue
         if c.base and c.hook not in ("prerouting", "input"):
             continue
         for r in c.rules:
-            nat = [e for e in r.expr if isinstance(e, dict) and ("dnat" in e or "redirect" in e)]
+            nat = [e for e in r.expr if isinstance(e, dict) and len(e) == 1
+                   and ("dnat" in e or "redirect" in e or "tproxy" in e)]
             if not nat:
                 continue
             hits = False
@@ -1573,6 +1599,8 @@ def dnat_sources(ev, port, l4):
                 t = nat_port(ev.host, k, v)
                 if t[0] == "unread" or (t[0] == "port" and t[1] == port):
                     hits = True
+                if t[0] != "port" or t[1] == port:
+                    reach = True
             if not hits:
                 continue
             if c.base and c.hook == "input":
@@ -1610,7 +1638,7 @@ def dnat_sources(ev, port, l4):
     srcs.discard(port)
     if len(srcs) > 64:
         unsure = True
-    return sorted(srcs)[:64], unsure
+    return sorted(srcs)[:64], unsure, reach
 
 
 def candidates(host, L, fam, iif):
@@ -1645,6 +1673,22 @@ def candidates(host, L, fam, iif):
         seen.add(a)
         out.append(a)
     return out
+
+
+def start_addrs(host, L, fam, iif, nat):
+    """[(address, extra)]: the candidates, and for a listener bound to one
+    address of this PC when a dnat, redirect or tproxy may hand packets to
+    its port (nat), also every address a packet for a wildcard listener
+    could carry (extra): a rule matching "ip daddr <another address>" may
+    send it to the bound one. The walk keeps only the ways that end at the
+    bound address."""
+    base = candidates(host, L, fam, iif)
+    out = [(a, False) for a in base]
+    if not nat or L.bind is None or not base or (L.proto == "udp" and host.is_bcast(fam, L.bind)):
+        return out
+    W = Listener()
+    W.id, W.proto, W.addr, W.port, W.fams, W.bind, W.scope = L.id, L.proto, "*", L.port, L.fams, None, L.scope
+    return out + [(a, True) for a in candidates(host, W, fam, iif) if a not in base]
 
 
 def iv_text(s, fam, limit=16):
@@ -1692,14 +1736,14 @@ def evaluate_listener(ev, L, lan):
 def _evaluate_listener(ev, L, lan):
     ev.reset()
     ways, maybe, reasons, unknowns, denies = [], False, [], [], []
-    srcs, nat_unsure = dnat_sources(ev, L.port, L.proto)
+    srcs, nat_unsure, nat_any = dnat_sources(ev, L.port, L.proto)
     if nat_unsure:
         maybe = True
         reasons.append("a forwarded port could not be read")
     walked = False
     for fam in L.fams:
         for iif in lan:
-            for d in candidates(ev.host, L, fam, iif):
+            for d, extra in start_addrs(ev.host, L, fam, iif, nat_any):
                 walked = True
                 for odp in [L.port] + srcs:
                     start = new_branch(fam, iif, d, L.proto, odp)
@@ -1708,6 +1752,10 @@ def _evaluate_listener(ev, L, lan):
                     start.unc = L.bind is not None and ev.host.is_bcast(fam, d) and L.proto == "udp"
                     start.ucause = "bcast" if start.unc else None
                     for b, outcome in ev.pipeline(start):
+                        if extra and b.daddr != L.bind and (b.routed or b.nat_done):
+                            # Sent to another address for good: never the
+                            # bound listener's (nor its explanation).
+                            continue
                         if outcome == "unknown":
                             maybe = True
                             k = (b.fam, b.iif, b.why)
@@ -1715,6 +1763,8 @@ def _evaluate_listener(ev, L, lan):
                                 unknowns.append(k)
                             continue
                         if outcome == "deny" and not b.unc:
+                            if extra and b.daddr != L.bind:
+                                continue
                             k = (b.fam, b.why)
                             if k not in denies and len(denies) < 64:
                                 denies.append(k)
@@ -2336,32 +2386,77 @@ def synth_listener(proto, port):
     return L
 
 
-def entry_ports(entry):
-    """[(proto, port)] to try for a wide entry: low, middle and high port."""
+def entry_spans(entry):
+    """[(proto, lo, hi)] of a wide entry ("all": every tcp and udp port)."""
     if entry == "all":
-        return [(p, x) for p in ("tcp", "udp") for x in (1, 32768, 65535)]
+        return [(p, 1, 65535) for p in ("tcp", "udp")]
     rng, _s, proto = entry.rpartition("/")
     lo, _s, hi = rng.partition("-")
     if proto not in ("tcp", "udp") or not lo.isdigit() or not hi.isdigit():
         return []
     lo, hi = int(lo), int(hi)
-    return [(proto, x) for x in sorted(set((lo, (lo + hi) // 2, hi))) if 0 < x < 65536]
+    return [(proto, lo, hi)] if 0 < lo <= hi < 65536 else []
+
+
+def ruleset_numbers(rs):
+    """Every number from 0 to 65535 written anywhere in the ruleset's rules
+    and sets (a port, a range end, a mark, anything): two ports with none
+    of these between them are matched alike by every rule."""
+    if rs.numbers is not None:
+        return rs.numbers
+    out, todo = set(), []
+    todo.extend(r.expr for c in rs.chains.values() for r in c.rules)
+    todo.extend(x.get("elem") for x in rs.sets.values())
+    while todo:
+        v = todo.pop()
+        if isinstance(v, dict):
+            todo.extend(v.values())
+        elif isinstance(v, list):
+            todo.extend(v)
+        else:
+            n = num(v)
+            if n is not None and 0 <= n <= 65535:
+                out.add(n)
+    rs.numbers = out
+    return out
+
+
+def port_classes(numbers, lo, hi, cap=CONFIRM_CLASSES):
+    """One port per class of lo..hi: lo, and each port where a number of
+    the ruleset starts or ends a class (n, and n + 1 for "<= n" and range
+    ends). None when there are more than cap."""
+    cuts = set((lo,))
+    for n in numbers:
+        for x in (n, n + 1):
+            if lo < x <= hi:
+                cuts.add(x)
+                if len(cuts) > cap:
+                    return None
+    return sorted(cuts)
 
 
 def confirm_entry(ev, ex, z, entry, ifs):
-    """True when the evaluator finds a way in through zone z on the low,
-    middle or high port of entry, or cannot tell (fail safe)."""
-    tries = entry_ports(entry)
-    if not tries:
+    """True when the evaluator finds a way in through zone z on some port
+    of entry, or cannot tell (fail safe). Every port is matched alike to
+    the next number written in the ruleset, so one port of each such class
+    is tried; with more classes than CONFIRM_CLASSES, or an entry that
+    cannot be read, True."""
+    spans = entry_spans(entry)
+    if not spans:
         return True
-    for proto, port in tries:
-        res = evaluate_listener(ev, synth_listener(proto, port), ifs)
-        if res["unknowns"]:
+    nums = ruleset_numbers(ev.rs)
+    for proto, lo, hi in spans:
+        tries = port_classes(nums, lo, hi)
+        if tries is None:
             return True
-        for b in res["ways"]:
-            o = ex.decider_owner(b)
-            if o[0] in ("zone", "target") and o[1] == z:
+        for port in tries:
+            res = evaluate_listener(ev, synth_listener(proto, port), ifs)
+            if res["unknowns"] or res["verdict"] == "unknown":
                 return True
+            for b in res["ways"]:
+                o = ex.decider_owner(b)
+                if o[0] in ("zone", "target") and o[1] == z:
+                    return True
     return False
 
 
@@ -2685,6 +2780,9 @@ def without_rules(rs, refs):
     out = Ruleset()
     out.sets, out.nrules, out.nelems = rs.sets, rs.nrules - len(refs), rs.nelems
     out.unsure, out.notes = list(rs.unsure), list(rs.notes)
+    # An ingress chain may still set the mark: the walks start with it
+    # unknown, as in the live report.
+    out.ingress_mark = rs.ingress_mark
     for k, c in rs.chains.items():
         n = Chain(c.family, c.table, c.name)
         n.base, n.type, n.hook, n.prio, n.policy, n.order = c.base, c.type, c.hook, c.prio, c.policy, c.order
@@ -2740,7 +2838,8 @@ def stale_records(st, rs, host, ex, listeners, lan, clock, deadline, notes):
             try:
                 now = evaluate_listener(Evaluator(rs, host, clock=clock, deadline=deadline),
                                         synth_listener(proto, rng[0]), ifs)
-                if now["unknowns"] or not any(ex.decider_owner(b)[:2] == ("zone", z) for b in now["ways"]):
+                if now["unknowns"] or now["verdict"] == "unknown" \
+                        or not any(ex.decider_owner(b)[:2] == ("zone", z) for b in now["ways"]):
                     continue
                 # Closed once removed, every port of it: from every LAN
                 # interface too, not only those of this zone (another zone
