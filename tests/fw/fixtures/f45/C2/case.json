@@ -10,10 +10,14 @@
   "DESC a stray ACK to an open port (no flow before it) is not dropped as conntrack invalid: with nf_conntrack_tcp_loose=1 (the kernel default) conntrack picks it up as a new flow, the zone accepts it and the TCP stack answers RST",
   "NOTE an ACCEPT here means a RST came back: the ACK reached the TCP stack (2222 is inside FedoraWorkstation's 1025-65535)",
   "NOTE with nf_conntrack_tcp_loose=0 the same ACK would be ct state invalid and dropped before the zone; the harness leaves the default",
+  "LISTEN 1:tcp:*:2222",
   "PROBE 198.18.0.2 ack 2222 -> ACCEPT",
-  "PROBE 198.18.0.3 syn 2222 -> ACCEPT"
+  "PROBE 198.18.0.3 syn 2222 -> ACCEPT",
+  "VERDICT 1 open"
  ],
- "listen": [],
+ "listen": [
+  "1:tcp:*:2222"
+ ],
  "notes": [
   "an ACCEPT here means a RST came back: the ACK reached the TCP stack (2222 is inside FedoraWorkstation's 1025-65535)",
   "with nf_conntrack_tcp_loose=0 the same ACK would be ct state invalid and dropped before the zone; the harness leaves the default"
@@ -21,7 +25,12 @@
  "steps": 1,
  "strict": false,
  "v1": false,
- "verdict": [],
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  }
+ ],
  "versions": {
   "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
   "firewalld": "firewalld-2.5.2-1.fc45.noarch",

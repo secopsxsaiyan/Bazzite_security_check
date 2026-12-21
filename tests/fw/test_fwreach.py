@@ -32,6 +32,7 @@ lines are not those of its current case file fails too
 import gzip
 import importlib.util
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -62,15 +63,10 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 # hard limit is looser so a slow shared runner does not flake.
 FIXTURE_LIMIT = 2.0
 
-# Probes the evaluator may leave undecided (either outcome allowed), per
-# recorded case. Any other undecided probe fails: an "uncertain" answer
-# would otherwise pass every comparison.
-MAY_BE_UNDECIDED = {
-    "f45/G4": 2,    # the IPv4 path goes through what the evaluator cannot read
-}
-
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = set()
+AWAITING_FIXTURE = {
+    "F4",   # an iptables REDIRECT to a closed port, new with the rule for it
+}
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -144,7 +140,7 @@ class FixtureReplay(unittest.TestCase):
                 problems, st = replay.replay(fw, d, time.perf_counter)
                 self.assertEqual(problems, [])
                 key = "%s/%s" % (leg, cid)
-                self.assertLessEqual(st["probes"] - st["decided"], MAY_BE_UNDECIDED.get(key, 0),
+                self.assertLessEqual(st["probes"] - st["decided"], replay.MAY_BE_UNDECIDED.get(cid, 0),
                                      "%s: probes the evaluator left undecided" % key)
                 for k in total:
                     total[k] += st[k]
@@ -156,7 +152,7 @@ class FixtureReplay(unittest.TestCase):
                          % (total["probes"], total["decided"], total["verdicts"], total["labels"],
                             slow[0] * 1000, slow[1]))
         self.assertGreater(total["probes"], 450)
-        self.assertGreaterEqual(total["decided"], total["probes"] - sum(MAY_BE_UNDECIDED.values()))
+        self.assertGreaterEqual(total["decided"], total["probes"] - sum(replay.MAY_BE_UNDECIDED.values()))
         self.assertGreater(total["verdicts"], 150)
         self.assertGreaterEqual(total["labels"], 30)
 
@@ -177,6 +173,18 @@ class FixtureReplay(unittest.TestCase):
         self.assertTrue(refs)
         rs2, _h = replay.load_step(fw, d, mask=list(refs))
         self.assertEqual(fw.report(rs2, host, L, ["vh"])[0][1]["verdict"], "closed")
+
+    def test_replay_catches_an_undecided_probe(self):
+        # The harness differential judges with the same function: a probe
+        # left undecided is a problem, but for the cases that allow it.
+        d = os.path.join(FIXTURES, "f45", "G4")
+        self.assertEqual(replay.replay(fw, d)[0], [])
+        orig = replay.MAY_BE_UNDECIDED
+        replay.MAY_BE_UNDECIDED = {}
+        try:
+            self.assertEqual(replay.replay(fw, d)[0], ["2 probe(s) the evaluator left undecided (0 allowed)"])
+        finally:
+            replay.MAY_BE_UNDECIDED = orig
 
     def test_replay_catches_a_wrong_verdict(self):
         # The comparison itself must be able to fail.
@@ -717,7 +725,8 @@ class Order(unittest.TestCase):
         flt = ("f_pre", ("filter", "prerouting", -100, "accept"), [[M(P("tcp", "dport"), 2222), DROP]])
         res = verdicts(ruleset([nat, flt, inp]), "1:tcp:*:2222")[0]
         self.assertEqual(res["verdict"], "unknown")
-        self.assertIn("nat priority", res["reason"])
+        self.assertIn("same priority", res["reason"])
+        self.assertEqual({u[0][2] for u in res["unsure"]}, {"nat_pre", "f_pre"})
         # Where the order changes nothing, the verdict stands.
         flt = ("f_pre", ("filter", "prerouting", -100, "accept"), [[M(P("tcp", "dport"), 9999), DROP]])
         self.assertEqual(verdict(ruleset([nat, flt, inp]), "1:tcp:*:2222"), "open")
@@ -971,9 +980,91 @@ class EdgesOfThePacket(unittest.TestCase):
         # Two at one priority that agree either way stay decided.
         c = ruleset([("in", ("filter", "input", 0, "accept"), [[{"counter": None}]])], table="c")
         self.assertEqual(verdict({"nftables": a["nftables"] + c["nftables"][1:]}), "closed")
-        # Three at one priority: never closed.
-        d = ruleset([("in", ("filter", "input", 0, "accept"), [[{"counter": None}]])], table="d")
-        self.assertEqual(verdict({"nftables": a["nftables"] + c["nftables"][1:] + d["nftables"][1:]}), "unknown")
+        # Three at one priority: every order is walked. More than can be:
+        # never closed, and the chains are named.
+        more = [ruleset([("in", ("filter", "input", 0, "accept"), [[{"counter": None}]])], table="d%d" % i)
+                for i in range(3)]
+        doc = {"nftables": a["nftables"] + c["nftables"][1:] + more[0]["nftables"][1:]}
+        self.assertEqual(verdict(doc), "closed")
+        doc["nftables"] += more[1]["nftables"][1:] + more[2]["nftables"][1:]
+        res = verdicts(doc)[0]
+        self.assertEqual(res["verdict"], "unknown")
+        self.assertEqual({u[0][1] for u in res["unsure"]}, {"a", "c", "d0", "d1", "d2"})
+
+    @staticmethod
+    def tables(*chains):
+        """One table per (hook, prio, policy, rules)."""
+        out = [{"metainfo": {}}]
+        for i, (hook, prio, policy, rules) in enumerate(chains):
+            out += ruleset([("c", ("filter", hook, prio, policy), rules)], table="t%d" % i)["nftables"][1:]
+        return {"nftables": out}
+
+    def test_two_tied_pairs_walk_every_combination(self):
+        def mark(n):
+            return [{"mangle": {"key": META("mark"), "value": n}}]
+        is1 = M(META("mark"), 1)
+        # One pair on prerouting, one on input: only "2 then 1" and then
+        # "drop before mark 1" (one pair listed, one reversed) lets it in.
+        pre = [("prerouting", 0, "accept", [mark(1)]), ("prerouting", 0, "accept", [mark(2)])]
+        inp = [("input", 0, "accept", [mark(1)]), ("input", 0, "accept", [[is1, DROP]])]
+        for a, b in itertools.product((pre, pre[::-1]), (inp, inp[::-1])):
+            res = verdicts(self.tables(*(a + b)))[0]
+            self.assertEqual(res["verdict"], "unknown")
+            self.assertEqual(len(res["unsure"]), 4)
+        # Two pairs on one hook, at 0 and 10.
+        one = [("input", 0, "accept", [mark(1)]), ("input", 0, "accept", [mark(2)])]
+        two = [("input", 10, "accept", [mark(1)]), ("input", 10, "accept", [[is1, DROP]])]
+        for a, b in itertools.product((one, one[::-1]), (two, two[::-1])):
+            self.assertEqual(verdict(self.tables(*(a + b))), "unknown")
+        # Two pairs whose every combination agrees stay decided.
+        cnt = [[{"counter": None}]]
+        doc = self.tables(("prerouting", 0, "accept", cnt), ("prerouting", 0, "accept", [mark(1)]),
+                          ("input", 0, "accept", cnt), ("input", 0, "drop", [[DPORT22, ACCEPT]]))
+        self.assertEqual(verdict(doc), "open")
+        self.assertEqual(verdict(doc, "1:tcp:*:23"), "closed")
+
+    def test_two_nat_chains_at_one_priority(self):
+        # Both take 22: one sends it to a container, the other keeps it
+        # here. Whichever is registered first wins.
+        away = ruleset([("p", ("nat", "prerouting", -100, "accept"),
+                         [[DPORT22, {"dnat": {"family": "ip", "addr": "172.17.0.2"}}]])], table="a")
+        here = ruleset([("p", ("nat", "prerouting", -100, "accept"), [[DPORT22, {"redirect": None}]])], table="b")
+        for x, y in ((away, here), (here, away)):
+            doc = {"nftables": x["nftables"] + y["nftables"][1:]}
+            self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "unknown")
+
+    def test_ip_and_ip6_chains_are_no_tie(self):
+        # No packet meets both, and a chain without a rule changes nothing.
+        out = [{"metainfo": {}}]
+        for fam, t in (("ip", "filter"), ("ip6", "filter"), ("ip", "e1"), ("ip", "e2")):
+            rules = [[M(META("mark"), 5), ACCEPT]] if t == "filter" else []
+            out += ruleset([("INPUT", ("filter", "input", 0, "accept" if not rules else "drop"), rules)],
+                           family=fam, table=t)["nftables"][1:]
+        ev = fw.Evaluator(fw.load_ruleset({"nftables": out}), fw.Host.from_json(HOST, RLN0))
+        self.assertEqual((ev.nwalks, ev.tied, ev.tie_many), (1, [], None))
+        self.assertEqual(verdict({"nftables": out}), "closed")
+
+    def test_hook_orders(self):
+        def chain(name, typ, prio, rules=1):
+            c = fw.Chain("inet", "t", name)
+            c.base, c.type, c.hook, c.prio, c.rules = True, typ, "prerouting", prio, [None] * rules
+            return c
+        f1, f2, n1, n2 = chain("f1", "filter", -100), chain("f2", "filter", 0), chain("n1", "nat", -100), chain("n2", "nat", -90)
+        idle, idle_nat = chain("e", "filter", 0, 0), chain("en", "nat", -100, 0)
+
+        def names(*cs):
+            orders, tied = fw.hook_orders(cs)
+            return sorted("".join(c.name + " " for c in o).strip() for o in orders), sorted(c.name for c in tied)
+        self.assertEqual(names(), ([""], []))
+        self.assertEqual(names(f2, n2, n1), (["n1 n2 f2"], []))
+        # The nat block runs as one, at -100.
+        self.assertEqual(names(f2, n2, n1, f1), (["f1 n1 n2 f2", "n1 n2 f1 f2"], ["f1", "n1", "n2"]))
+        self.assertEqual(names(f2, idle), (["f2 e"], []))
+        self.assertEqual(names(f1, idle_nat, f2), (["en f1 f2"], []))
+        n2.prio = -100
+        self.assertEqual(names(n1, n2), (["n1 n2", "n2 n1"], ["n1", "n2"]))
+        many = [chain("c%d" % i, "filter", 0) for i in range(5)]
+        self.assertEqual(len(fw.hook_orders(many)[0]), fw.MAX_ORDERS + 1)
 
     def test_iif_is_an_exact_name(self):
         self.assertEqual(verdict(input_chain([[M(META("iif"), "eth0"), ACCEPT]])), "open")
@@ -1080,6 +1171,108 @@ class BoundListenerNat(unittest.TestCase):
                         {"dnat": {"family": "ip", "addr": "192.168.1.10", "port": 22}}])
         self.assertEqual(verdict(doc, "1:tcp:10.0.0.10:22"), "closed")
         self.assertEqual(verdict(doc, "1:tcp:192.168.1.10:22"), "open")
+
+
+class UnreadRewrite(unittest.TestCase):
+    """A statement outside what the tool reads, on prerouting, that takes
+    another port: it may send its packets to any port."""
+
+    D8080 = M(P("tcp", "dport"), 8080)
+    XT = {"xt": {"type": "target", "name": "REDIRECT"}}
+    CT_DNAT = ("in", ("filter", "input", 0, "drop"), [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT],
+                                                      [M(P("tcp", "dport"), 8443), ACCEPT]])
+
+    def res(self, *rules, **kw):
+        extra = kw.pop("extra", [])
+        base = ("PREROUTING", ("nat", "prerouting", -100, "accept"), list(rules))
+        return verdicts(ruleset([base, self.CT_DNAT] + extra), **kw)[0]
+
+    def test_scoped_to_another_port_is_unknown_and_named(self):
+        for stmt in (self.XT, {"payload_mangle": 1}, {"queue": {"num": 0}}, {"xt": None},
+                     {"mangle": {"key": P("tcp", "dport"), "value": 22}},
+                     {"mangle": {"key": {"payload": {"base": "th", "offset": 16, "len": 16}}, "value": 22}},
+                     {"vmap": {"key": P("tcp", "dport"), "data": "@gone"}}):
+            for spec in ("1:tcp:*:22", "1:tcp:192.168.1.10:22", "1:tcp:10.0.0.10:22"):
+                with self.subTest(stmt=stmt, spec=spec):
+                    r = self.res([self.D8080, stmt], spec=spec)
+                    self.assertEqual(r["verdict"], "unknown")
+                    self.assertEqual([u[:2] for u in r["unsure"]], [(("inet", "t", "PREROUTING", 12), "outside")])
+        doc = ruleset([("PREROUTING", ("nat", "prerouting", -100, "accept"), [[self.D8080, self.XT]]), self.CT_DNAT])
+        self.assertEqual(u_records(report_doc(doc)[0]),
+                         [["U", "1", "outside", "inet t", "PREROUTING", "12", "tcp dport 8080 xt target REDIRECT"]])
+
+    def test_behind_a_match_or_a_jump(self):
+        r = self.res([self.D8080, {"xt": {"type": "match", "name": "time"}}, self.XT])
+        self.assertEqual(r["verdict"], "unknown")
+        r = self.res([self.D8080, {"jump": {"target": "X"}}], extra=[("X", None, [[{"counter": None}, self.XT]])])
+        self.assertEqual(r["verdict"], "unknown")
+        self.assertIn(("inet", "t", "X"), [u[0][:3] for u in r["unsure"]])
+        # The dport after the statement does not limit what it takes.
+        self.assertEqual(self.res([{"frob": 1}, self.D8080, DROP])["verdict"], "unknown")
+
+    def test_what_cannot_redirect_stays_decided(self):
+        for rule in ([self.D8080, CT_MARK, DROP], [self.D8080, {"xt": {"type": "match", "name": "time"}}, ACCEPT],
+                     [self.D8080, {"xt": {"type": "target", "name": "LOG"}}], [self.D8080, {"notrack": None}],
+                     [self.D8080, {"mangle": {"key": META("mark"), "value": {"ct": {"key": "mark"}}}}],
+                     [self.D8080, {"mangle": {"key": {"ct": {"key": "mark"}}, "value": META("mark")}}],
+                     [self.D8080, {"mangle": {"key": P("ip", "dscp"), "value": 0}}],
+                     # Another protocol, or not from the LAN.
+                     [M(P("udp", "dport"), 53), self.XT], [M(META("l4proto"), "udp"), self.XT],
+                     [M(META("iifname"), "waydroid0"), self.XT], [M(META("iif"), "wg0"), self.XT]):
+            with self.subTest(rule=rule):
+                self.assertEqual(self.res(rule)["verdict"], "closed")
+        # Not on the way in at all, or on input for another port.
+        out = ("OUT", ("nat", "output", -100, "accept"), [[self.D8080, self.XT]])
+        self.assertEqual(self.res(extra=[out])["verdict"], "closed")
+        inp = ("i2", ("filter", "input", 5, "accept"), [[self.D8080, self.XT]])
+        self.assertEqual(self.res(extra=[inp])["verdict"], "closed")
+        # A port change on input does move the packet to another socket.
+        inp = ("i2", ("filter", "input", 5, "accept"),
+               [[M(P("tcp", "dport"), 8443), {"mangle": {"key": P("tcp", "dport"), "value": 22}}]])
+        self.assertEqual(self.res(extra=[inp])["verdict"], "unknown")
+
+    def test_recorded_firewalld_ruleset(self):
+        # firewalld as recorded with 2222 blocked (B1, step 2), plus an
+        # iptables REDIRECT of another port, as iptables-nft lists it.
+        d = os.path.join(FIXTURES, "f45", "B1", "step2")
+        doc = replay.load_json(os.path.join(d, "ruleset.json.gz"))
+        host = fw.Host.from_json(replay.load_json(os.path.join(d, "host.json")), RLN0)
+        L = fw.parse_listeners("1:tcp:*:2222")
+        self.assertEqual(fw.report(fw.load_ruleset(doc), host, L, ["vh"])[0][1]["verdict"], "closed")
+        doc["nftables"] += ruleset([("PREROUTING", ("nat", "prerouting", -100, "accept"),
+                                     [[self.D8080, {"counter": {"packets": 0, "bytes": 0}}, self.XT]])],
+                                   family="ip", table="nat")["nftables"][1:]
+        rs = fw.load_ruleset(doc)
+        res = fw.report(rs, host, L, ["vh"])[0][1]
+        self.assertEqual(res["verdict"], "unknown")
+        self.assertEqual({u[0][:3] for u in res["unsure"]}, {("ip", "nat", "PREROUTING")})
+        # No IPv6 packet meets it.
+        self.assertEqual(fw.report(rs, host, fw.parse_listeners("1:tcp:[::]:2222"), ["vh"])[0][1]["verdict"], "closed")
+
+
+class NatDetails(unittest.TestCase):
+    ST = {"ct": {"key": "status"}}
+
+    def test_a_redirect_that_changes_nothing_is_not_dnat(self):
+        # The kernel sets the dnat status only when the address or port
+        # changes: "ct status dnat drop" does not stop a packet to 22 a
+        # "redirect to :22" left as it was.
+        nat = ("pre", ("nat", "prerouting", -100, "accept"), [[DPORT22, {"redirect": {"port": 22}}]])
+        doc = ruleset([nat, ("in", ("filter", "input", 0, "accept"), [[M(self.ST, "dnat", "in"), DROP]])])
+        self.assertEqual(verdict(doc, "1:tcp:192.168.1.10:22"), "open")
+        doc = ruleset([nat, ("in", ("filter", "input", 0, "drop"), [[M(self.ST, "dnat", "in"), ACCEPT]])])
+        self.assertEqual(packet(doc, 4, "192.168.1.5", "192.168.1.10"), {("deny", True)})
+        self.assertEqual(packet(doc, 4, "192.168.1.5", "10.0.0.10"), {("accept", True)})
+
+    def test_redirect_of_an_address_that_is_not_ours(self):
+        # A LAN device can send a packet for any address to this PC.
+        for left, op in (("198.51.100.4", "=="), ("192.168.1.10", "!=")):
+            nat = ("pre", ("nat", "prerouting", -100, "accept"),
+                   [[M(P("ip", "daddr"), left, op), M(P("tcp", "dport"), 8080), {"redirect": {"port": 22}}]])
+            doc = ruleset([nat, ("in", ("filter", "input", 0, "drop"), [[M(self.ST, "dnat", "in"), ACCEPT]])])
+            for spec in ("1:tcp:0.0.0.0:22", "1:tcp:192.168.1.10:22"):
+                self.assertEqual(verdict(doc, spec), "open", (left, spec))
+            self.assertEqual(verdict(doc, "1:tcp:10.0.0.10:22"), "closed")
 
 
 class Tproxy(unittest.TestCase):
@@ -1300,6 +1493,34 @@ class CatchAll(unittest.TestCase):
         self.assertEqual(verdict(nv, "1:tcp:0.0.0.0:8096"), "closed")
         self.assertEqual(verdict(nv, "1:tcp:*:8096"), "open")
         self.assertEqual(verdict(ts, "1:udp:*:41641"), "open")
+        # All of them beside a recorded firewalld with 2222 blocked: chains
+        # of these tables share priorities with each other (and with an
+        # iptables table of their own), and every port stays decided.
+        d = os.path.join(FIXTURES, "f45", "B1", "step2")
+        doc = replay.load_json(os.path.join(d, "ruleset.json.gz"))
+        host = fw.Host.from_json(replay.load_json(os.path.join(d, "host.json")), RLN0)
+        spec = "1:tcp:*:2222,2:tcp:*:22,3:tcp:*:80,4:tcp:0.0.0.0:8096,5:udp:0.0.0.0:41641,6:tcp:[::]:2222"
+        want = [r["verdict"] for _L, r in fw.report(fw.load_ruleset(doc), host, fw.parse_listeners(spec), ["vh"])]
+        self.assertEqual(want[0], "closed")
+        self.assertNotIn("unknown", want)
+        mangle = ruleset([("PREROUTING", ("filter", "prerouting", -150, "accept"),
+                           # Tailscale's restore of its mark from conntrack.
+                           [[ESTABLISHED, {"xt": {"type": "target", "name": "CONNMARK"}}]])],
+                         family="ip", table="mangle")
+        for n, extra in enumerate((ts, wd, nv, mangle)):
+            extra = json.loads(json.dumps(extra))
+            for o in extra["nftables"][1:]:
+                for v in o.values():
+                    # Tables of their own, so that the chains tie.
+                    v["name" if "table" in o else "table"] += str(n)
+            doc["nftables"] += extra["nftables"][1:]
+        ev = fw.Evaluator(fw.load_ruleset(doc), host)
+        self.assertGreater(ev.nwalks, 1)
+        self.assertIsNone(ev.tie_many)
+        res = [r for _L, r in fw.report(fw.load_ruleset(doc), host, fw.parse_listeners(spec), ["vh"])]
+        want[3] = "closed"      # sent on to the container
+        self.assertEqual([r["verdict"] for r in res], want)
+        self.assertEqual([r["unsure"] for r in res], [[]] * len(want))
 
     def test_firewalld_mark_action_is_read(self):
         # firewalld's rich rule mark action: (mark & ~mask) ^ value.
@@ -1367,6 +1588,11 @@ class CatchAll(unittest.TestCase):
                 with gzip.open(os.path.join(root, "ruleset.json.gz")) as f:
                     rs = fw.load_ruleset(json.load(f))
                 self.assertEqual(rs.odd_all, [], "%s/%s" % (leg, cid))
+                # And one order: firewalld's own chains never tie.
+                ev = fw.Evaluator(rs, fw.Host.from_json(HOST, RLN0))
+                self.assertIsNone(ev.tie_many)
+                if {t for _f, t, _c in rs.chains} == {"firewalld"}:
+                    self.assertEqual(ev.nwalks, 1, "%s/%s" % (leg, cid))
                 for c in rs.chains.values():
                     for r in c.rules:
                         seen += 1

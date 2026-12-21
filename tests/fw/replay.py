@@ -13,9 +13,9 @@ step, plus case.json and observed.json for the whole case.
 For every TCP/UDP probe from the client (kinds tcp, udp and syn; not ack,
 icmp, nd or "host" probes) the evaluator's possible outcomes for that exact
 packet, with the source port the probe used, must include what was
-observed: accept vs not-accept. A probe the evaluator cannot decide (a
-branch through something it cannot evaluate, or a rate limit) allows
-either. Every VERDICT line must equal the evaluator's listener verdict.
+observed: accept vs not-accept (a rate limit allows either). A probe the evaluator cannot decide (a
+branch through something it cannot evaluate) allows either, and only as
+many of them as MAY_BE_UNDECIDED has for the case. Every VERDICT line must equal the evaluator's listener verdict.
 
 Every LABEL line (phase 3) must name what let the listener in, or for a
 closed listener what kept it out: its words, in order, must appear in one
@@ -33,6 +33,13 @@ LAN = ["vh"]
 CLIENT_MAC = "02:b5:c0:00:00:02"
 # tests/fw/srv.py listens on these, on 0.0.0.0 and on :: (IPV6_V6ONLY).
 SRV_PORTS = {22, 80, 546, 2222, 3773, 5000, 40000}
+# Probes the evaluator may leave undecided, per case ID: their path goes
+# through what it does not read, on purpose. Any other undecided probe is a
+# problem: "either outcome" would agree with everything.
+MAY_BE_UNDECIDED = {
+    "G4": 2,    # IPv4 2222 meets the xt time match
+    "F4": 2,    # 9090 meets the xt REDIRECT target
+}
 DEFAULT_DST = {4: "198.18.0.1", 6: "fd00:b5c::1"}
 
 
@@ -188,6 +195,9 @@ def replay(fw, fixdir, timer=None, require_live=False):
                 problems += compare_live(k, doc, load_json(live))
         if timer:
             stats["slowest"] = max(stats["slowest"], timer() - t0)
+    undecided, may = stats["probes"] - stats["decided"], MAY_BE_UNDECIDED.get(case.get("id"), 0)
+    if undecided > may:
+        problems.append("%d probe(s) the evaluator left undecided (%d allowed)" % (undecided, may))
     return problems, stats
 
 

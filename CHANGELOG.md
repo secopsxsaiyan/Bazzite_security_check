@@ -53,13 +53,15 @@ All notable changes to this project are listed here. The format follows
     out, as the kernel does. A program bound to one address is checked from
     every address of this PC too when a forwarded port may end at it (a rule
     for another address of this PC that sends packets to that one, also to
-    127.0.0.1 with `route_localnet` on), and a port a transparent proxy
+    127.0.0.1 with `route_localnet` on), every program also from an address
+    that is not this PC's (a device can send that here too), and a port a transparent proxy
     (`tproxy`) may hand packets to is "may be reachable", never closed.
     A program blocked on one address and reachable on another is listed as
     reachable. A program bound to one address is "may be reachable" when no
-    address of this PC could be read. Two chains on one hook at the same
-    priority (their order is not listed) are checked in both orders; a port
-    they disagree on is "may be reachable".
+    address of this PC could be read. Chains on one hook at the same
+    priority (their order is not listed) are checked in every order they may
+    run in, also when several hooks or priorities have such chains; a port
+    the orders disagree on is "may be reachable", and the chains are named.
   - The check targets a typical gaming and media Bazzite desktop: it reads
     exactly what firewalld writes, what Tailscale, Waydroid and a Podman
     media server container add, and a few plain hand-written rules (`ct
@@ -74,7 +76,10 @@ All notable changes to this project are listed here. The format follows
     may be a bridge port; a mark set there makes rules on the mark unknown,
     a drop there changes nothing the check says), and a table of a family it
     does not know: the
-    port is "may be reachable", never closed or limited, the problem names
+    port is "may be reachable", never closed or limited, also when such a
+    rule on the way in (`prerouting`) takes another port and may send its
+    packets to this one (an iptables `REDIRECT`; one that names no port
+    counts for every port), the problem names
     the rule (table, chain, rule number and what it says, odd characters
     shown as `?`), and the port fix leaves the port to manual steps with
     that reason. A wide zone counted as open only because of such a rule
@@ -97,9 +102,10 @@ All notable changes to this project are listed here. The format follows
     loses it unless you mark the port Expected. A device's rule is copied
     only when the copy is exact: when the device gets in on every interface
     (the copy covers every zone; also those with no address now, such as a
-    Wi-Fi bound to a stricter zone that is not connected) and passes no other
-    rate limit on the way; otherwise the port gets manual steps, with the reason. The firewall is reloaded
-    once, the first time, to add the policy; interfaces and addresses bound
+    Wi-Fi bound to a stricter zone that is not connected), its allow rule
+    names no address or interface of this PC, and it passes no other rate
+    limit on the way; otherwise the port gets manual steps, with the reason.
+    The firewall is reloaded once, the first time, to add the policy; interfaces and addresses bound
     for this session only are bound again after it. Each fix checks
     afterwards that the ports are closed and nothing else changed, and
     takes its change back otherwise (a kept device that gets in somewhere

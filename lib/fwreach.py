@@ -188,18 +188,24 @@ Tables flagged dormant are left out (the kernel does not hook their
 chains). A mark an ingress chain sets is unknown from then on (rules
 reading it are "unsure"), and "ct" matches before connection tracking
 (priority -200) are too. Chains are walked at the priority they run at:
-every nat prerouting chain at -100 (see NAT_PRIO); a filter chain at -100
-is walked in both orders, and when they disagree the listener is unknown.
+every nat prerouting chain at -100 (see NAT_PRIO). Chains at the same
+priority are walked in every order they may run in (hook_orders: all
+combinations over both hooks, up to MAX_ORDERS); when the orders disagree,
+or there are more, a listener is unknown and the chains are named.
 A dnat, redirect or tproxy that may hand packets to a listener's port has
 the ports it takes walked too (when it names none it can be read from,
-the rule is named), and a listener bound to one address is then walked
-from every address of this PC as well (a rule matching "ip daddr" of
-another address may send them to it).
+the rule is named), and so has any rule on prerouting with a statement
+outside what this tool reads that may rewrite the packet (rewrites: an
+iptables REDIRECT, a payload change, a queue; not a mere match, log or
+mark). A listener is then also walked from addresses that are not this
+PC's, and one bound to one address from every address of this PC (a rule
+matching "ip daddr" of another address may send them to it).
 """
 
 import gzip
 import io
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -252,6 +258,7 @@ NAT_SRC_PRIO = 100
 STALE_RANGE_MAX = 64     # an unused port range is checked port by port up to this
 CONFIRM_CLASSES = 512    # a wide range is confirmed on at most this many ports
 CONNTRACK_PRIO = -200    # before this, ct state is not known yet
+MAX_ORDERS = 24          # orders of same-priority chains walked, per family (4 chains tied)
 
 
 class Budget(Exception):
@@ -477,6 +484,8 @@ class Ruleset(object):
         self.ingress_mark = False # an ingress chain may set the packet mark
         self.notes = []
         self.numbers = None       # ruleset_numbers, once worked out
+        # The chains reachable from a base chain on each hook (classify).
+        self.on_hook = {"prerouting": set(), "input": set()}
 
     def chain(self, family, table, name):
         k = (family, table, name)
@@ -776,6 +785,8 @@ def is_mc(fam, n):
     return (n >> 28) == 0xe if fam == 4 else (n >> 120) == 0xff
 
 
+# An address of no one (documentation ranges), for foreign_addrs.
+NO_ONES = {4: "203.0.113.77", 6: "2001:db8::77"}
 MC_RANGE = {4: (0xe0000000, 0xefffffff), 6: (0xff << 120, (1 << 128) - 1)}
 
 
@@ -831,6 +842,58 @@ def eff_prio(c):
     if c.type == "nat" and c.hook == "input":
         return NAT_SRC_PRIO
     return c.prio
+
+
+def hook_orders(chains):
+    """(orders, tied) for one hook's chains, as one family's packets meet
+    them: every order they may run in (tuples; at most MAX_ORDERS + 1), and
+    the chains whose place nft -j does not tell. Two chains at one priority
+    run in the order they were registered in, which it does not list. The
+    nat chains of a hook all run at one point (NAT_PRIO, NAT_SRC_PRIO),
+    ordered among themselves by their own priority, so that whole block may
+    be tied with a filter chain at that very priority. A chain without a
+    rule does the same wherever it runs: never tied."""
+    def slots(cs, prio):
+        """[(priority, chains with rules, chains without)] in order."""
+        out = []
+        for k, g in itertools.groupby(sorted(cs, key=lambda c: (prio(c), c.order)), key=prio):
+            g = list(g)
+            out.append((k, [c for c in g if c.rules], tuple(c for c in g if not c.rules)))
+        return out
+
+    def product(parts):
+        """Every way to run the parts one after the other (each a list of
+        tuples)."""
+        got = [()]
+        for p in parts:
+            got = [a + b for a in got for b in p][:MAX_ORDERS + 1]
+        return got
+
+    def perms(units):
+        return [sum(p, ()) for p in itertools.islice(itertools.permutations(units), MAX_ORDERS + 1)]
+
+    nat, tied, parts = [c for c in chains if c.type == "nat"], [], []
+    for _k, busy, idle in slots(nat, lambda c: c.prio):
+        parts.append([o + idle for o in perms([(c,) for c in busy])])
+        if len(busy) > 1:
+            tied += busy
+    blocks = product(parts)             # the orders of the nat block, each one unit
+    at, full = eff_prio(nat[0]) if nat else None, [c for c in nat if c.rules]
+    rest = slots([c for c in chains if c.type != "nat"], eff_prio)
+    if at is not None and at not in [k for k, _b, _i in rest]:
+        rest = sorted(rest + [(at, [], ())], key=lambda x: x[0])
+    parts = []
+    for k, busy, idle in rest:
+        units = [(c,) for c in busy]
+        if k == at:
+            parts.append([o + idle for b in blocks
+                          for o in (perms(units + [b]) if full else [b + x for x in perms(units)])][:MAX_ORDERS + 1])
+            busy = busy + full if busy else busy
+        else:
+            parts.append([o + idle for o in perms(units)])
+        if len(busy) > 1:
+            tied += [c for c in busy if c not in tied]
+    return product(parts), tied
 
 
 # Statements of an ingress chain that change nothing the walk models.
@@ -933,6 +996,8 @@ OTHER_L4 = ("icmp", "icmpv6", "sctp", "dccp", "udplite", "igmp", "esp", "ah", "c
 REJECT_TYPES = (None, "icmp", "icmpv6", "icmpx", "tcp reset")
 VERDICTS = ("accept", "drop", "continue", "return")
 MARK = {"meta": {"key": "mark"}}
+META_L4 = {"meta": {"key": "l4proto"}}
+IP_PROTO = {"payload": {"protocol": "ip", "field": "protocol"}}
 
 
 def known_left(left, inner=False):
@@ -1129,33 +1194,66 @@ def _targets(v, out, depth=0):
 
 def classify(rs):
     """Rule.odd for every rule of a chain the walk can reach (see above)."""
-    todo = [c for c in rs.chains.values() if c.base and c.hook in ("prerouting", "input")
-            and c.family in ("inet", "ip", "ip6")]
-    seen = set()
-    while todo:
-        c = todo.pop()
-        k = (c.family, c.table, c.name)
-        if k in seen:
-            continue
-        seen.add(k)
-        for r in c.rules:
-            if r.bad:
-                r.odd = 0
+    for hook, seen in rs.on_hook.items():
+        todo = [c for c in rs.chains.values() if c.base and c.hook == hook
+                and c.family in ("inet", "ip", "ip6")]
+        while todo:
+            c = todo.pop()
+            k = (c.family, c.table, c.name)
+            if k in seen:
                 continue
-            r.odd = None
+            seen.add(k)
             names = set()
-            for i, e in enumerate(r.expr):
-                if r.odd is None and not known_expr(e, r, rs):
-                    r.odd = i
-                _targets(e, names)
-                for x in e.values():
-                    if isinstance(x, dict) and isinstance(x.get("data"), str) and x["data"].startswith("@"):
-                        st = rs.sets.get((r.family, r.table, x["data"][1:]))
-                        _targets(st.get("elem") if st else None, names)
-            for n in names:
-                t = rs.chains.get((c.family, c.table, n))
-                if t is not None:
-                    todo.append(t)
+            for r in c.rules:
+                r.odd = 0 if r.bad else next((i for i, e in enumerate(r.expr) if not known_expr(e, r, rs)), None)
+                for e in r.expr:
+                    _targets(e, names)
+                    for x in e.values():
+                        if isinstance(x, dict) and isinstance(x.get("data"), str) and x["data"].startswith("@"):
+                            st = rs.sets.get((r.family, r.table, x["data"][1:]))
+                            _targets(st.get("elem") if st else None, names)
+            todo.extend(rs.chains[k[:2] + (n,)] for n in names if k[:2] + (n,) in rs.chains)
+
+
+# Statements outside the known set that still cannot send a packet to another
+# port or address: everything else there may (rewrites).
+KEEPS_DEST = ("match", "reject", "log", "counter", "limit", "quota", "last", "notrack", "set", "map", "meter",
+              "ct helper", "ct timeout", "ct expectation", "ct count", "secmark", "flow", "dup")
+KEEPS_DEST_XT = ("LOG", "NFLOG", "MARK", "CONNMARK", "CT", "NOTRACK", "TCPMSS", "CHECKSUM", "CLASSIFY",
+                 "DSCP", "TOS", "TTL", "HL", "SET", "TRACE", "REJECT")
+NAT_STMTS = ("dnat", "redirect", "tproxy")
+
+
+def rewrites(rule, hook, rs):
+    """The index of the first part of a rule outside what this tool reads
+    that may send the packet to another port or address (an iptables
+    REDIRECT, a payload change, a queue, a statement it does not know), or
+    None. dnat, redirect and tproxy are read by nat_port. On the input hook
+    only a payload change counts: nothing else there moves a packet to
+    another socket."""
+    if rule.odd is None:
+        return None
+    if rule.bad:
+        return 0
+    for i, e in enumerate(rule.expr[rule.odd:], rule.odd):
+        k, v = next(iter(e.items()))
+        if k in KEEPS_DEST or k in NAT_STMTS or known_expr(e, rule, rs):
+            continue
+        if k == "mangle":
+            key = v.get("key") if isinstance(v, dict) else None
+            if isinstance(key, dict) and ("meta" in key or "ct" in key):
+                continue
+            pl = key.get("payload") if isinstance(key, dict) else None
+            if isinstance(pl, dict) and isinstance(pl.get("field"), str) and pl["field"] not in ("dport", "daddr"):
+                continue
+            return i
+        if hook == "input":
+            continue
+        if k == "xt" and isinstance(v, dict) and (v.get("type") == "match" or (
+                v.get("type") == "target" and v.get("name") in KEEPS_DEST_XT)):
+            continue
+        return i
+    return None
 
 
 # --- rules as words (for the user: what a rule outside the set says) --------
@@ -1283,6 +1381,7 @@ class Evaluator(object):
         self.deadline = deadline if deadline is not None else clock() + TIME_BUDGET
         self.frags = self.branches = 0
         self.is_cache = {}      # rhs_is of each named set, per kind
+        self.foreign = {}       # foreign_addrs, per family
         # The mark every walk starts with: unknown once an ingress chain
         # may set it (ingress_effect).
         self.start_mark = None if rs.ingress_mark else 0
@@ -1294,34 +1393,28 @@ class Evaluator(object):
                 pre.append(c)
             elif c.hook == "input":
                 inp.append(c)
-        nat = lambda c: 1 if c.type == "nat" else 0
-        # A chain at the very priority of the nat hook runs before or after
-        # it by the order they were registered in, which nft -j does not
-        # tell: both orders are walked (evaluate_listener), and when they
-        # differ the listener is unknown.
-        self.pre = sorted(pre, key=lambda c: (eff_prio(c), nat(c), c.prio, c.order))
-        tie = any(nat(c) for c in pre) and any(not nat(c) and c.prio == NAT_PRIO for c in pre)
-        self.pre_alt = sorted(pre, key=lambda c: (eff_prio(c), -nat(c), c.prio, c.order)) if tie else None
-        # nat on input only changes the source (snat, masquerade), which is
-        # not modelled: its place among the input chains changes nothing.
-        self.inp = sorted(inp, key=lambda c: (eff_prio(c), nat(c), c.prio, c.order))
-        # Two chains (not nat) on one hook at the same priority run in the
-        # order they were registered in, which nft -j does not tell either:
-        # the other order is walked too (tie_alt). Three or more may run in
-        # orders two walks do not cover: unknown (tie_many).
-        self.tie_alt, self.tie_many = None, None
-        groups = {}
-        for hook, cs in (("prerouting", pre), ("input", inp)):
-            for c in cs:
-                if not nat(c):
-                    groups.setdefault((hook, c.prio), []).append(c)
-        many = [k for k, g in groups.items() if len(g) > 2]
-        if many:
-            self.tie_many = "%d chains on the %s hook at priority %d run in an order this tool cannot read" % (
-                len(groups[many[0]]), many[0][0], many[0][1])
-        elif any(len(g) == 2 for g in groups.values()):
-            rev = lambda c: (eff_prio(c), nat(c), c.prio, -c.order)
-            self.tie_alt = (sorted(pre, key=rev), sorted(inp, key=rev))
+        # The (prerouting, input) orders the chains of each family may run
+        # in: one, but for ties (hook_orders). The walk of number self.walk
+        # takes one per family; walks 0 to nwalks - 1 take every one.
+        self.walk, self.orders = 0, {}
+        self.tied = []          # the chains whose order is not known, named
+        self.tie_many = None    # why not every order is walked
+        for fam, fams in ((4, ("inet", "ip")), (6, ("inet", "ip6"))):
+            hooks = []
+            for cs in (pre, inp):
+                orders, tied = hook_orders([c for c in cs if c.family in fams])
+                hooks.append(orders)
+                for c in tied:
+                    t = ((c.family, c.table, c.name, None), "unsure",
+                         "runs at the same priority as another chain, in an order nft does not list")
+                    if t not in self.tied:
+                        self.tied.append(t)
+            pairs = [(a, b) for a in hooks[0][:MAX_ORDERS + 1] for b in hooks[1][:MAX_ORDERS + 1]]
+            if len(pairs) > MAX_ORDERS:
+                self.tie_many = "more chains run at the same priority than every order of can be checked"
+                pairs = pairs[:1]
+            self.orders[fam] = pairs
+        self.nwalks = max(len(o) for o in self.orders.values())
 
     # bounds
     def reset(self):
@@ -1742,7 +1835,10 @@ class Evaluator(object):
             if p is None or not 0 < p < 65536:
                 return None
             nb.dport = p
-        nb.dnat = True
+        # nf_nat_setup_info sets the connection's dnat status only when the
+        # address or port really changes ("redirect" of a packet already
+        # sent to that address keeps "ct status dnat" false).
+        nb.dnat = (nb.daddr, nb.dport) != (b.daddr, b.dport)
         nb.nat_done = True
         return nb
 
@@ -1958,15 +2054,23 @@ class Evaluator(object):
                 fin.append((b, "deny"))
         return go, fin
 
+    def pipelines(self, start):
+        """pipeline(start) in every order of same-priority chains, together."""
+        try:
+            for self.walk in range(self.nwalks):
+                yield from self.pipeline(start)
+        finally:
+            self.walk = 0
+
     def pipeline(self, start):
-        """Every (branch, outcome) for a new packet: accept|deny|unknown|away."""
-        fin, active = [], [start]
-        fam_ok = ("inet", "ip") if start.fam == 4 else ("inet", "ip6")
-        for c in self.pre:
+        """Every (branch, outcome) for a new packet: accept|deny|unknown|away,
+        in the chain order self.walk stands for."""
+        fin, active = [], [start.copy()]
+        orders = self.orders[start.fam]
+        pre, inp = orders[self.walk % len(orders)]
+        for c in pre:
             if not active:
                 break
-            if c.family not in fam_ok:
-                continue
             todo, skip = [], []
             for b in active:
                 (skip if (c.type == "nat" and b.nat_done) else todo).append(b)
@@ -2001,11 +2105,9 @@ class Evaluator(object):
             b.routed = True
             routed.append(b)
         active = routed
-        for c in self.inp:
+        for c in inp:
             if not active:
                 break
-            if c.family not in fam_ok:
-                continue
             go, f = self.run_base(c, active)
             fin.extend(f)
             active = go
@@ -2014,7 +2116,8 @@ class Evaluator(object):
 
     # one concrete packet (tests and the harness)
     def packet(self, fam, iif, saddr, daddr, l4, dport, sport=None, mac=None):
-        """[(outcome, final daddr, final dport, certain)] for one packet."""
+        """[(outcome, final daddr, final dport, certain)] for one packet
+        (whatever order same-priority chains run in)."""
         self.reset()
         s = ip_int(saddr, fam)
         d = ip_int(daddr, fam)
@@ -2022,7 +2125,8 @@ class Evaluator(object):
                        IS([(sport, sport)]) if sport is not None else None,
                        IS([(mac_int(mac), mac_int(mac))]) if mac else None)
         b.mark = self.start_mark
-        return [(o, x.daddr, x.dport, not x.unc) for x, o in self.pipeline(b)]
+        sure = self.tie_many is None
+        return [(o, x.daddr, x.dport, sure and not x.unc) for x, o in self.pipelines(b)]
 
 
 # --- listeners ---------------------------------------------------------------
@@ -2166,62 +2270,80 @@ def nat_port(host, kind, v):
     return ("port", n)
 
 
-def dnat_sources(ev, port, l4):
+def never_met(ev, m, l4, lan, rule):
+    """A match no packet of protocol l4 from the LAN interfaces passes,
+    whatever its ports: another protocol ("udp dport 53" for tcp), or only
+    other interfaces."""
+    op, left, right = m.get("op", "=="), m.get("left"), m.get("right")
+    pl = left.get("payload") if isinstance(left, dict) else None
+    if isinstance(pl, dict) and pl.get("protocol") in ("tcp", "udp") + OTHER_L4 and pl["protocol"] != l4:
+        return True
+    if left in (META_L4, IP_PROTO):
+        return ev.test_val(("name", "l4proto"), l4, right, op, rule) is False
+    for key, kind in (("iifname", "iface"), ("iif", "ifexact")):
+        if left == {"meta": {"key": key}}:
+            return all(ev.test_val(kind, i, right, op, rule) is False for i in lan)
+    return False
+
+
+def dnat_sources(ev, port, l4, lan, fams=(4, 6)):
     """(original destination ports that a dnat/redirect/tproxy turns into
     port, whether that cannot be told for sure, whether any such statement
     may hand a packet to port at all: one that keeps the port, sets port or
-    cannot be read, the rules that make it unsure). tproxy counts as a redirect: it hands a packet sent to
-    another port to the socket without changing it (the walk of that port
-    meets the tproxy and is unknown). A nat rule whose target port is
-    port, or cannot be read, must name the ports it takes in the same rule
-    (a "dport ==" or "dport in" the sources can be read from); otherwise (no
-    dport match, only "dport !=", a dport inside a concatenation, a dport
-    matched in a chain that jumps to it) a packet to some other port could
-    end at this one without being walked: unsure, so the listener is never
-    said to be closed or limited for it. A dnat or redirect to port in a
-    base chain on the input hook (the kernel refuses one there, so nft -j
-    should never list it) is unsure too."""
+    cannot be read, the rules that make it unsure). tproxy counts as a
+    redirect: it hands a packet sent to another port to the socket without
+    changing it (the walk of that port meets the tproxy and is unknown), and
+    so does any statement this tool does not read that may rewrite the
+    packet (rewrites), such as an iptables REDIRECT. A rule whose target
+    port is port, or cannot be read, must name the ports it takes in the
+    same rule (a "dport ==" or "dport in" the sources can be read from);
+    otherwise (no dport match, only "dport !=", a dport inside a
+    concatenation, a dport matched in a chain that jumps to it) a packet to
+    some other port could end at this one without being walked: unsure, so
+    the listener is never said to be closed or limited for it. A dnat or
+    redirect to port in a base chain on the input hook (the kernel refuses
+    one there, so nft -j should never list it) is unsure too."""
     srcs, unsure, reach, refs = set(), False, False, []
 
     def odd(r):
         if r.ref() not in refs and len(refs) < 8:
             refs.append(r.ref())
-    for c in ev.rs.chains.values():
-        if c.family not in ("inet", "ip", "ip6"):
+    for key, c in ev.rs.chains.items():
+        if c.family not in ("inet",) + tuple("ip" if f == 4 else "ip6" for f in fams):
             continue
         if c.base and c.hook not in ("prerouting", "input"):
             continue
         for r in c.rules:
-            nat = [e for e in r.expr if isinstance(e, dict) and len(e) == 1
-                   and ("dnat" in e or "redirect" in e or "tproxy" in e)]
-            if not nat:
-                continue
-            hits = False
-            for e in nat:
+            at = []         # where in the rule the packet may be sent to port
+            for i, e in enumerate(r.expr):
                 k, v = next(iter(e.items()))
-                t = nat_port(ev.host, k, v)
-                if t[0] == "unread" or (t[0] == "port" and t[1] == port):
-                    hits = True
-                if t[0] != "port" or t[1] == port:
+                if k in NAT_STMTS:
+                    t = nat_port(ev.host, k, v)
+                    if t[0] == "unread" or (t[0] == "port" and t[1] == port):
+                        at.append(i)
+                    if t[0] != "port" or t[1] == port:
+                        reach = True
+            forbidden = bool(at) and c.base and c.hook == "input"
+            for hook, on in ev.rs.on_hook.items():
+                i = rewrites(r, hook, ev.rs) if key in on else None
+                if i is not None:
                     reach = True
-            if not hits:
+                    at.append(i)
+            if not at:
                 continue
-            if c.base and c.hook == "input":
+            if forbidden:
                 unsure = True
                 odd(r)
                 continue
-            got_any, other_l4 = False, False
-            for e in r.expr:
-                m = e.get("match") if isinstance(e, dict) else None
-                if not isinstance(m, dict) or m.get("op", "==") not in ("==", "in"):
-                    continue
+            got_any = False
+            before = [m for m in (e.get("match") for e in r.expr[:min(at)]) if isinstance(m, dict)]
+            if any(never_met(ev, m, l4, lan, r) for m in before):
+                continue
+            for m in before:
                 left = m.get("left")
                 pl = left.get("payload") if isinstance(left, dict) else None
-                if not isinstance(pl, dict) or pl.get("field") != "dport":
-                    continue
-                if pl.get("protocol") not in ("th", l4):
-                    if pl.get("protocol") in ("tcp", "udp", "sctp", "dccp", "udplite"):
-                        other_l4 = True
+                if m.get("op", "==") not in ("==", "in") or not isinstance(pl, dict) or pl.get("field") != "dport" \
+                        or pl.get("protocol") not in ("th", l4):
                     continue
                 got = ev.rhs_is(m.get("right"), "port", r)
                 if got is None:
@@ -2237,9 +2359,6 @@ def dnat_sources(ev, port, l4):
                 if len(got[0].iv) > 64:
                     unsure = True
                     odd(r)
-            if other_l4:
-                # "udp dport 53 redirect to :22": never a packet of this l4.
-                continue
             if not got_any:
                 unsure = True
                 odd(r)
@@ -2283,16 +2402,43 @@ def candidates(host, L, fam, iif):
     return out
 
 
-def start_addrs(host, L, fam, iif, nat):
-    """[(address, extra)]: the candidates, and for a listener bound to one
-    address of this PC when a dnat, redirect or tproxy may hand packets to
-    its port (nat), also every address a packet for a wildcard listener
-    could carry (extra): a rule matching "ip daddr <another address>" may
-    send it to the bound one. The walk keeps only the ways that end at the
-    bound address."""
+def foreign_addrs(ev, fam):
+    """Addresses that are not this PC's, to walk when a dnat, redirect or
+    tproxy may take a packet sent to one (a LAN device can send that to this
+    PC as if it were its router): one no rule names, and the ends of each
+    range a "daddr" match on the prerouting hook names, up to 32."""
+    if fam not in ev.foreign:
+        out = [ip_int(NO_ONES[fam], fam)]
+        for key in ev.rs.on_hook["prerouting"]:
+            for r in ev.rs.chains[key].rules:
+                for e in r.expr:
+                    m = e.get("match")
+                    left = m.get("left") if isinstance(m, dict) else None
+                    if left != {"payload": {"protocol": "ip" if fam == 4 else "ip6", "field": "daddr"}}:
+                        continue
+                    got = ev.rhs_is(m.get("right"), fam, r)
+                    out.extend(a for iv in (got[0].iv[:16] if got else ()) for a in iv)
+        out = [a for a in dict.fromkeys(out) if not ev.host.is_local(fam, a) and not ev.host.is_bcast(fam, a)
+               and a > 1]
+        ev.foreign[fam] = out[:32]
+    return ev.foreign[fam]
+
+
+def start_addrs(ev, L, fam, iif, nat):
+    """[(address, extra)]: the candidates, and when a dnat, redirect or
+    tproxy may hand packets to the listener's port (nat), also (extra) some
+    addresses that are not this PC's (foreign_addrs), and for a listener
+    bound to one address of this PC every address a packet for a wildcard
+    listener could carry: a rule matching "ip daddr <another address>" may
+    send it to the bound one. The walk keeps only the ways that end at an
+    address the listener is on."""
+    host = ev.host
     base = candidates(host, L, fam, iif)
     out = [(a, False) for a in base]
-    if not nat or L.bind is None or not base or (L.proto == "udp" and host.is_bcast(fam, L.bind)):
+    if not nat or not base or (L.bind is not None and L.proto == "udp" and host.is_bcast(fam, L.bind)):
+        return out
+    out += [(a, True) for a in foreign_addrs(ev, fam)]
+    if L.bind is None:
         return out
     W = Listener()
     W.id, W.proto, W.addr, W.port, W.fams, W.bind, W.scope = L.id, L.proto, "*", L.port, L.fams, None, L.scope
@@ -2320,30 +2466,31 @@ def evaluate_listener(ev, L, lan):
     one listener: ways are the accepting branches; unknowns (family, iif,
     rule ref) where a branch ended in something it cannot evaluate; denies
     (family, rule ref) of certain drops and rejects (for explanations).
-    With no LAN interface at all nothing can be said: unknown. When a
-    prerouting chain sits at the nat hook's own priority, both orders are
-    walked; when they do not agree, unknown."""
+    With no LAN interface at all nothing can be said: unknown. When chains
+    tie at one priority (hook_orders), every order is walked; when they do
+    not all agree, or there are too many, unknown, with the chains named."""
     if not lan:
         return {"verdict": "unknown", "ratelimited": False, "reason": "no LAN interface to check from",
                 "ways": [], "unknowns": [], "denies": [], "unsure": []}
-    res = _evaluate_listener(ev, L, lan)
-    alts = []
-    if ev.pre_alt is not None:
-        alts.append((ev.pre_alt, ev.inp, "a prerouting chain at the nat priority (-100) may run before or after nat"))
-    if ev.tie_alt is not None:
-        alts.append(ev.tie_alt + ("two chains on one hook at the same priority may run in either order",))
-    main = (ev.pre, ev.inp)
-    for pre, inp, why in alts:
-        try:
-            ev.pre, ev.inp = pre, inp
+
+    def tied(res, why, more=()):
+        unsure = list(res["unsure"])
+        for u in list(more) + ev.tied:
+            if u not in unsure:
+                unsure.append(u)
+        return dict(res, verdict="unknown", unsure=unsure[:16],
+                    reason="; ".join(x for x in (res["reason"], why) if x))
+    try:
+        ev.walk = 0
+        res = _evaluate_listener(ev, L, lan)
+        for ev.walk in range(1, ev.nwalks):
             alt = _evaluate_listener(ev, L, lan)
-        finally:
-            ev.pre, ev.inp = main
-        if alt["verdict"] != res["verdict"]:
-            res = dict(res, verdict="unknown", reason="; ".join(x for x in (res["reason"], why) if x),
-                       unsure=(res["unsure"] + [u for u in alt["unsure"] if u not in res["unsure"]])[:16])
+            if alt["verdict"] != res["verdict"]:
+                return tied(res, "chains at the same priority may run in either order", alt["unsure"])
+    finally:
+        ev.walk = 0
     if ev.tie_many and res["verdict"] in ("closed", "limited"):
-        res = dict(res, verdict="unknown", reason="; ".join(x for x in (res["reason"], ev.tie_many) if x))
+        return tied(res, ev.tie_many)
     return res
 
 
@@ -2354,7 +2501,7 @@ def _evaluate_listener(ev, L, lan):
     def named(u):
         if u is not None and u not in unsure and len(unsure) < 16:
             unsure.append(u)
-    srcs, nat_unsure, nat_any, nat_refs = dnat_sources(ev, L.port, L.proto)
+    srcs, nat_unsure, nat_any, nat_refs = dnat_sources(ev, L.port, L.proto, lan, L.fams)
     if nat_unsure:
         maybe = True
         reasons.append("a forwarded port could not be read")
@@ -2363,16 +2510,16 @@ def _evaluate_listener(ev, L, lan):
     walked = False
     for fam in L.fams:
         for iif in lan:
-            for d, extra in start_addrs(ev.host, L, fam, iif, nat_any):
+            for d, extra in start_addrs(ev, L, fam, iif, nat_any):
                 walked = True
                 for odp in [L.port] + srcs:
                     start = new_branch(fam, iif, d, L.proto, odp)
                     start.mark = ev.start_mark
-                    start.bcast = L.proto == "udp" and L.bind is None
+                    start.bcast = L.proto == "udp" and L.bind is None and not extra
                     start.unc = L.bind is not None and ev.host.is_bcast(fam, d) and L.proto == "udp"
                     start.ucause = "bcast" if start.unc else None
                     for b, outcome in ev.pipeline(start):
-                        if extra and b.daddr != L.bind and (b.routed or b.nat_done):
+                        if extra and L.bind is not None and b.daddr != L.bind and (b.routed or b.nat_done):
                             # Sent to another address for good: never the
                             # bound listener's (nor its explanation).
                             continue
@@ -3430,7 +3577,7 @@ def without_rules(rs, refs):
     out.unsure, out.notes, out.odd_all = list(rs.unsure), list(rs.notes), list(rs.odd_all)
     # An ingress chain may still set the mark: the walks start with it
     # unknown, as in the live report.
-    out.ingress_mark = rs.ingress_mark
+    out.ingress_mark, out.on_hook = rs.ingress_mark, rs.on_hook
     for k, c in rs.chains.items():
         n = Chain(c.family, c.table, c.name)
         n.base, n.type, n.hook, n.prio, n.policy, n.order = c.base, c.type, c.hook, c.prio, c.policy, c.order
@@ -4131,7 +4278,7 @@ def device_everywhere(ex, ev, L, fam, saddr, mac, lim):
     nowhere new."""
     host = ev.host
     ifs = walk_ifaces(ex, ev)
-    if ifs is None:
+    if ifs is None or ev.tie_many:
         return False
     for iif in ifs:
         for d in candidates(host, L, fam, iif):
@@ -4143,7 +4290,7 @@ def device_everywhere(ex, ev, L, fam, saddr, mac, lim):
             sports = []
             start = new_branch(fam, iif, d, L.proto, L.port, saddr, None, mac)
             start.mark = ev.start_mark
-            for x, o in ev.pipeline(start):
+            for x, o in ev.pipelines(start):
                 if lim and o == "deny" and not x.unc and x.lims:
                     # Over the rate: the copy (with the same limit) lets
                     # these fall through to the reject too.

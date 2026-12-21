@@ -1,6 +1,6 @@
 ID R5
-DESC accept and reject at the same priority -1: the kernel order decides; recorded only
-NOTE equal priorities have no defined order; the evaluator must agree with what is recorded here
+DESC accept and reject at the same priority -1: the kernel order decides; the probes are recorded only
+NOTE equal priorities have no defined order in firewalld, but it writes both rules into the zone's one filter_IN_public_pre chain, the accept first, so the port is open; the evaluator must agree with what is recorded here
 ZONE vh public
 SETUP firewall-cmd --zone=public --add-rich-rule='rule priority="-1" port port="2222" protocol="tcp" accept' && firewall-cmd --zone=public --add-rich-rule='rule priority="-1" port port="2222" protocol="tcp" reject'
 LISTEN 1:tcp:*:2222
@@ -8,3 +8,4 @@ PROBE 198.18.0.2 tcp 2222 -> ?
 PROBE 198.18.0.3 tcp 2222 -> ?
 PROBE fd00:b5c::2 tcp 2222 -> ?
 PROBE fd00:b5c::3 tcp 2222 -> ?
+VERDICT 1 open

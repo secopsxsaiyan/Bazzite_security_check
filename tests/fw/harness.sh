@@ -205,8 +205,14 @@ conf_set() {  # conf_set FILE KEY VALUE
 
 dump_state() {  # dump_state DIR
     local d=$1 dev
-    nft -j list ruleset > "$d/ruleset.json" 2> "$d/nft.err" || true
-    timeout 60 python3 -I "$HERE/dumpstate.py" "$d/fwstate.json" 2> "$d/dumpstate.err" || true
+    # A dump that fails or is empty fails the case: judging an old or empty
+    # one would prove nothing.
+    nft -j list ruleset > "$d/ruleset.json" 2> "$d/nft.err" \
+        || case_error "nft -j list ruleset failed in $(basename "$d"): $(head -c 300 "$d/nft.err" | tr '\n' ' ')"
+    [[ -s $d/ruleset.json ]] || case_error "nft -j list ruleset printed nothing in $(basename "$d")"
+    timeout 60 python3 -I "$HERE/dumpstate.py" "$d/fwstate.json" 2> "$d/dumpstate.err" \
+        || case_error "dumpstate.py failed in $(basename "$d"): $(head -c 300 "$d/dumpstate.err" | tr '\n' ' ')"
+    [[ -s $d/fwstate.json ]] || case_error "dumpstate.py wrote nothing in $(basename "$d")"
     # Live mode (plan phase 3): the helper itself, reading nft, ip and
     # firewalld's D-Bus here; replay.py compares it with the offline report
     # from the files just written.

@@ -44,13 +44,16 @@ test-ui:
 # the fixtures, and the fix and undo scripts run with stand-ins for
 # firewall-cmd and the helper (test_fwfix.py), then the zone fixes: entries
 # mapped to their rules, unused port entries, gate narrow, verify --zone and
-# the narrowing scripts (test_fwzone.py). Python and bash, no root, no
+# the narrowing scripts (test_fwzone.py), then random rulesets checked
+# against a second, packet-by-packet interpreter (test_fwmeta.py; a longer
+# search: BSC_FW_META_CASES=20000 BSC_FW_META_SEED=N). Python and bash, no root, no
 # network, no firewall touched: fine on any machine.
 test-fw-unit:
 	python3 -I tests/fw/test_fwreach.py
 	python3 -I tests/fw/test_fwstate.py
 	python3 -I tests/fw/test_fwfix.py
 	python3 -I tests/fw/test_fwzone.py
+	python3 -I tests/fw/test_fwmeta.py
 
 # Firewall harness (tests/fw/, plan section 3): a private firewalld in a
 # throwaway privileged Fedora container, real packets over a veth pair, one

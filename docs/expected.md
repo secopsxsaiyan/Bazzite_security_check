@@ -205,7 +205,9 @@ Each port gets one verdict:
   to is "may be reachable" too. A program bound to one address is checked
   from every address of this PC as well when a forwarded port may end at
   it: a rule for another address of this PC may send packets to that one
-  (also to 127.0.0.1, with `route_localnet` on). A program bound to one
+  (also to 127.0.0.1, with `route_localnet` on). Then every program is also
+  checked from an address that is not this PC's, which a device on the
+  network can send here too. A program bound to one
   address is unknown, not closed, when no address of this PC could be read.
   A program on a loopback address (127.0.0.1) is listed when `route_localnet`
   is on, or could not be read ("may be reachable"). A table that is switched
@@ -215,10 +217,11 @@ Each port gets one verdict:
   are (a drop there can only make a port less reachable, so the check may
   over-report, never under-report); a mark set there makes rules on the mark
   unknown; any other statement (a port or address rewrite, a packet type
-  change) makes every port unknown. Two chains on one hook at the same
-  priority run in an order `nft` does not show: both orders are checked,
-  and a port they disagree on is unknown (three or more: unknown unless
-  open).
+  change) makes every port unknown. Chains on one hook at the same
+  priority run in an order `nft` does not show: every order is checked (all
+  combinations, when several priorities or hooks have such chains), a port
+  they disagree on is unknown, and the chains are named. With more than 24
+  orders a port is unknown unless open.
 
 ### Rules the check does not read
 
@@ -240,7 +243,16 @@ arrive (a port knock's `add @set`, a meter, a set flagged `dynamic`: what
 it holds now says nothing about the next packet), `ip6 nexthdr` (an
 extension header may come before the transport header) and a chain that
 looks like a base chain but whose hook cannot be read. The port is then "may be reachable",
-never closed or limited, and the problem names the rule:
+never closed or limited, and the problem names the rule.
+
+A rule packets meet before routing (`prerouting`) may also send another
+port's packets to this one, as an iptables `REDIRECT` does. When it does
+something there the check does not read, every listening port may be the one
+it sends them to: "may be reachable" if a packet to a port the rule names
+gets that far, or whenever the rule names no port that can be read. A rule
+that only filters, logs, counts or marks is not counted so, and on the
+`input` hook only a change of the packet's own port or address is. The
+problem names the rule there too:
 
 ```
 - 8080/tcp  node (pid …)  on 0.0.0.0: may be reachable: rule 7 in table inet mytable, chain input (ct mark 1 accept) is outside what this tool reads
@@ -253,7 +265,8 @@ and log prefixes and comments are never shown. The port fix leaves such a
 port to manual steps and says why; a wide zone whose ranges count as open
 only because of such a rule says so too. A rule that rules the packet out
 before the part the check does not read (a `tcp dport 8080` in front of it,
-for port 22) does not change the verdict.
+for port 22) does not change the verdict, unless it may send that packet on
+to port 22 as above.
 
 The problem says who can reach each port and through what, for example:
 
