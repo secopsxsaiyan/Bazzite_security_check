@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "Z3b",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 22039
+       "sport": 59735
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 55488
+       "sport": 35124
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 44145
+       "sport": 39361
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 30655
+       "sport": 45660
       }
      ],
      "soft": [],

@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "Z3a",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 54238
+       "sport": 49060
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 47887
+       "sport": 59567
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 30389
+       "sport": 37418
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 31710
+       "sport": 37990
       }
      ],
      "soft": [],

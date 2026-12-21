@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "R4",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 43397
+       "sport": 38320
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 58600
+       "sport": 28259
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 21738
+       "sport": 53703
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 28290
+       "sport": 21870
       }
      ],
      "soft": [],

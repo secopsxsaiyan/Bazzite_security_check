@@ -221,6 +221,21 @@ count a port behind it as reachable." \
         finding_change "zone ${zn} not read" "zone checked by hand (manual)"
         finding_keep_key "zone '${z}' not read"
     done
+    # The saved settings come back at the next reload or restart: when they
+    # are not what runs now, said whatever else is found (a wide saved zone
+    # would open ports again even if nothing is reachable now).
+    if [[ ${#_FWR_DRIFT[@]} -gt 0 ]]; then
+        finding low "The saved firewall settings differ from what runs now" \
+"firewalld keeps saved settings that come back at the next reload or restart,
+and they are not what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")).
+After a restart, what other devices can reach may differ from what this
+check found." \
+"sudo firewall-cmd --runtime-to-permanent   # keep what runs now
+# or, to go back to the saved settings:
+sudo firewall-cmd --reload"
+        finding_change "saved firewall settings differ" "saved and running settings the same (manual)"
+        finding_keep_key "firewall saved settings differ"
+    fi
     return 0
 }
 
@@ -475,12 +490,27 @@ _fw_item_ports() {
     esac
 }
 
+# _fw_svc_ports NAME — the well-known ports of a firewalld service a
+# checklist item of fix_firewall_zone stands for, opened instead when this
+# firewalld lacks the service (as for KDE Connect and Steam), so a ticked
+# item never ends up closed.
+_fw_svc_ports() {
+    case "$1" in
+        ssh)           echo "22/tcp" ;;
+        samba)         echo "139/tcp 445/tcp 137/udp 138/udp" ;;
+        syncthing)     echo "22000/tcp 22000/udp 21027/udp" ;;
+        mdns)          echo "5353/udp" ;;
+        dhcpv6-client) echo "546/udp" ;;
+    esac
+}
+
 # _fw_has_service NAME — firewalld knows the predefined service NAME.
 _fw_has_service() { grep -qxF -- "$1" < <(firewall-cmd --get-services 2>/dev/null | tr ' ' '\n'); }
 
 # _fz_item_entries TAG [PORTS] — the zone entries a checklist item of
 # fix_firewall_zone stands for, space-separated: "service:NAME" (a
-# predefined service firewalld has) or "port:ENTRY" (PORTS for a media
+# predefined service firewalld has; when it has not, the service's
+# well-known ports, _fw_svc_ports) or "port:ENTRY" (PORTS for a media
 # server row, its ports as published); only entries that pass _fw_port_entry
 # or _FW_SVC_RE (anything else is never written to the root script).
 _fz_item_entries() {
@@ -497,7 +527,8 @@ _fz_item_entries() {
         jellyfin|plex|emby|navidrome|minidlna|stopped:*|other:*) for p in ${2:-}; do raw+=("port:${p}"); done ;;
         port:*) raw=("$t") ;;
         svc:*) raw=("service:${t#svc:}") ;;
-        *) if _fw_has_service "$t"; then raw=("service:${t}"); fi ;;
+        *) if _fw_has_service "$t"; then raw=("service:${t}")
+           else for p in $(_fw_svc_ports "$t"); do raw+=("port:${p}"); done; fi ;;
     esac
     for p in "${raw[@]}"; do
         case "$p" in
@@ -740,6 +771,7 @@ fix_firewall_zone() {
     # The firewall as it is now, not as the check saw it.
     _fwr_reset
     _fwr_load
+    if _fwr_refuse_unverifiable "narrowing the firewall zone"; then _fwr_reset; return 1; fi
     for z in $2; do
         [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
         if _fwr_zone_unread "$z"; then fz_left+=("zone '${z}' (it could not be read now)"); continue; fi
@@ -1100,6 +1132,7 @@ _fix_stale_entries() {
     # The firewall as it is now (asked again by the next check too).
     _fwr_reset
     _fwr_load
+    if _fwr_refuse_unverifiable "closing unused port entries"; then _fwr_reset; return 1; fi
     for t in "${_FWR_E[@]}"; do
         IFS=$'\x1f' read -r z e st why <<< "$t"
         state["${z}|${e}"]="$st"; why_of["${z}|${e}"]="$why"
@@ -1636,6 +1669,7 @@ _FWR_FWD=""
 _FWR_WHY=""
 _FWR_SPEC=""
 _FWR_LAN=""
+_FWR_LEFT=0
 
 # _fwr_run SPEC IFACES — the helper's TSV report for these sockets ("ID:proto:
 # address:port,...") and LAN interfaces (comma-separated). Nothing when it
@@ -1677,11 +1711,43 @@ _fwr_lan() {
     printf '%s' "$out"
 }
 
+# _fwr_unverifiable — why no firewall fix may change anything now (printed,
+# status 0), or status 1 when one may. Asked after _fwr_load, before the
+# person is asked anything. With no LAN interface the helper can say nothing
+# about any port, so a change could not be checked afterwards (its check
+# would fail and undo it); sockets left out of the helper's list would not
+# be compared before and after.
+_fwr_unverifiable() {
+    if [[ -z "$_FWR_LAN" ]]; then
+        printf '%s' "no network connection to other devices was found (this PC is offline, or has only VPN or virtual connections), so whether other devices can reach a port cannot be checked; connect to your network and run the fix again"
+        return 0
+    fi
+    if (( _FWR_LEFT > 0 )); then
+        printf '%s' "${_FWR_LEFT} of the listening sockets could not be checked (more than 512, or ones the check cannot read), so the change could not be checked for them"
+        return 0
+    fi
+    return 1
+}
+
+# _fwr_refuse_unverifiable WHAT — when _fwr_unverifiable has a reason, say
+# that nothing was changed (WHAT: what the fix would have done) and why, and
+# return 0; else 1.
+_fwr_refuse_unverifiable() {
+    local why note
+    why=$(_fwr_unverifiable) || return 1
+    note="Nothing was changed: ${1} was not done, because ${why}."
+    print_status "WARN" "$note"
+    [[ -n "${CURRENT_FINDING:-}" ]] && F_FIXNOTE[CURRENT_FINDING]="$note"
+    ui_msg "$note"
+    return 0
+}
+
 # _fwr_reset — forget what the helper said (after a change to the firewall,
 # and in a check run again after a fix).
 _fwr_reset() {
     _FWR_DONE=0; _FWR_LST=(); _FWR_ID=(); _FWR_V=(); _FWR_W=(); _FWR_K=(); _FWR_ONE=(); _FWR_U=(); _FWR_ZU=()
     _FWR_DRIFT=(); _FWR_NOTES=(); _FWR_ENGINE=""; _FWR_WHY=""; _FWR_SPEC=""; _FWR_LAN=""; _FWR_KEY=""; _FWR_FWD=""
+    _FWR_LEFT=0
     _FWR_ZN=(); _FWR_E=(); _FWR_DEF=""
     _FWR_ZFLAGS=(); _FWR_ZTARGET=(); _FWR_ZIF=(); _FWR_ZSRC=(); _FWR_ZSINGLE=(); _FWR_ZWIDE=()
     _FWR_ZWRICH=(); _FWR_ZSVC=(); _FWR_ZPORTS=(); _FWR_ZPROTO=()
@@ -1718,8 +1784,12 @@ _fwr_load() {
     done
     for ((sid = 1; sid <= n; sid++)); do
         IFS=$'\x1f' read -r proto addr port _ <<< "${_FWR_LST[sid]//$'\t'/$'\x1f'}"
-        # At most 512 sockets (the helper's limit); the others stay unknown.
-        (( ${#inspec[@]} < 512 )) && _fwr_spec_ok "$proto" "$addr" "$port" || continue
+        # At most 512 sockets (the helper's limit); the others stay unknown
+        # (and counted: no fix may go ahead, it could not check them).
+        if ! { (( ${#inspec[@]} < 512 )) && _fwr_spec_ok "$proto" "$addr" "$port"; }; then
+            _FWR_LEFT=$((_FWR_LEFT + 1))
+            continue
+        fi
         inspec["$sid"]=1
         spec+="${spec:+,}$(_fwr_spec_item "$sid" "$proto" "$addr" "$port")"
     done
@@ -2086,7 +2156,7 @@ _zone_shown() { printf "'%s'" "${1//[^[:graph:]]/?}"; }
 # Uses what _fwr_load keeps (called here when the run has not yet).
 _stale_port_entries() {
     _fw_running || return 0
-    local t z e st why item p lo eproto
+    local t z e st why item p lo hi eproto ap
     local app_ports="47990/tcp"
     for item in kdeconnect steam sunshine localsend; do
         app_ports+=" $(_fw_item_ports "$item")"
@@ -2094,9 +2164,16 @@ _stale_port_entries() {
     _fwr_load
     for t in "${_FWR_E[@]}"; do
         IFS=$'\x1f' read -r z e st why <<< "$t"
-        [[ "$e" =~ ^([0-9]+)(-[0-9]+)?/(tcp|udp)$ ]] || continue
-        lo="${BASH_REMATCH[1]}"; eproto="${BASH_REMATCH[3]}"
-        _ports_cover "$app_ports" "$lo" "$eproto" && continue
+        [[ "$e" =~ ^([0-9]+)(-([0-9]+))?/(tcp|udp)$ ]] || continue
+        lo=$((10#${BASH_REMATCH[1]})); hi=$((10#${BASH_REMATCH[3]:-${BASH_REMATCH[1]}})); eproto="${BASH_REMATCH[4]}"
+        # Left out only when every port of the entry is an app's: a range
+        # that only starts with one (27031-28000/udp) is still offered.
+        (( hi >= lo && hi - lo < 65536 )) || continue
+        ap=1
+        for ((p = lo; p <= hi; p++)); do
+            _ports_cover "$app_ports" "$p" "$eproto" || { ap=0; break; }
+        done
+        (( ap )) && continue
         p="${z}|${e}|${st}"
         [[ "$st" == manual ]] && p+="|${why//|//}"
         printf '%s\n' "$p"
@@ -2680,9 +2757,9 @@ _bsc_undo_script() {
         printf ' \\\n   && _bsc_l=$(_fc --permanent %s --list-%s) && [ -z "$_bsc_l" ]' "$p" "$l"
     done
     printf '%s\n' '; then' \
-        "    _fc --permanent --delete-policy=${_BSC_POLICY}" \
+        "    _fc --permanent --delete-policy=${_BSC_POLICY} || { _bsc_left=1; echo $(_q "The empty ${_BSC_POLICY} policy could not be deleted from the saved settings.") >&2; }" \
         'fi' \
-        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: the rules above are still in ${_BSC_POLICY} (or could not be checked). Remove them in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2; exit 1; }"
+        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: what is named above is still in ${_BSC_POLICY} (or could not be checked). Remove it in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2; exit 1; }"
 }
 
 # fix_close_ports "PORT/PROTO|WHAT|KEY|IDS"... — block ports for other devices
@@ -2741,6 +2818,7 @@ fix_close_ports() {
     local -A ids_of=() keep_of=() kept_addrs=()
     _fwr_reset
     _fwr_load "${order[@]}"
+    if _fwr_refuse_unverifiable "blocking ports"; then _fwr_reset; return 1; fi
     # Every socket on each port (loopback ones and "x" for no socket too).
     for id in "${!_FWR_LST[@]}"; do
         IFS=$'\x1f' read -r proto _ port _ <<< "$(_fwr_sock "$id")"

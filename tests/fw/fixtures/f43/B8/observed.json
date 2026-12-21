@@ -31,14 +31,14 @@
    "reloads": "0"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --info-policy=bsc-block",
+   "exit": "140",
+   "line": "ASSERT rc=140 firewall-cmd --permanent --info-policy=bsc-block",
    "problems": [],
    "reloads": "-"
   },
   {
    "exit": "0",
-   "line": "ASSERT [ -z \"$(firewall-cmd --policy=bsc-block --list-rich-rules)\" ]",
+   "line": "ASSERT r=$(firewall-cmd --policy=bsc-block --list-rich-rules); [ -z \"$r\" ]",
    "problems": [],
    "reloads": "-"
   },
@@ -61,14 +61,14 @@
    "reloads": "0"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --info-policy=bsc-block",
+   "exit": "140",
+   "line": "ASSERT rc=140 firewall-cmd --info-policy=bsc-block",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --info-policy=bsc-block",
+   "exit": "140",
+   "line": "ASSERT rc=140 firewall-cmd --permanent --info-policy=bsc-block",
    "problems": [],
    "reloads": "-"
   }
@@ -92,7 +92,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 30961
+       "sport": 53230
       }
      ],
      "soft": [],
@@ -111,7 +111,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 44942
+       "sport": 20488
       }
      ],
      "soft": [],
@@ -135,7 +135,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 47334
+       "sport": 28325
       }
      ],
      "soft": [],
@@ -154,7 +154,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 39415
+       "sport": 25925
       }
      ],
      "soft": [],
@@ -173,7 +173,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 44052
+       "sport": 29692
       }
      ],
      "soft": [],
@@ -197,7 +197,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 35760
+       "sport": 47683
       }
      ],
      "soft": [],
@@ -216,7 +216,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 22216
+       "sport": 31738
       }
      ],
      "soft": [],
@@ -235,7 +235,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 46018
+       "sport": 38738
       }
      ],
      "soft": [],
@@ -259,7 +259,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 55124
+       "sport": 32073
       }
      ],
      "soft": [],
@@ -278,7 +278,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 46453
+       "sport": 25330
       }
      ],
      "soft": [],
@@ -302,7 +302,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 51267
+       "sport": 49919
       }
      ],
      "soft": [],
@@ -321,7 +321,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 41871
+       "sport": 48123
       }
      ],
      "soft": [],

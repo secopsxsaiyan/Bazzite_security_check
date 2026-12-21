@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "S5c",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 37812
+       "sport": 36617
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 20696
+       "sport": 34093
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 53838
+       "sport": 27689
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 36300
+       "sport": 28944
       }
      ],
      "soft": [],

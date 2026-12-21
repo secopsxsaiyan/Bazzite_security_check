@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "R6",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 48716
+       "sport": 51895
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 45872
+       "sport": 43855
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 53667
+       "sport": 34032
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 24191
+       "sport": 32593
       }
      ],
      "soft": [],

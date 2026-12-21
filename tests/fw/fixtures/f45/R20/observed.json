@@ -19,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 46024
+       "sport": 53642
       }
      ],
      "soft": [],
@@ -38,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 59958
+       "sport": 58390
       }
      ],
      "soft": [],

@@ -2,7 +2,6 @@
  "actions": [],
  "hard": [],
  "id": "R19a",
- "note": "status and hard recomputed offline with tests/fw/replay.py after the inet reject family fix (the hard problems were the evaluator's, not the probes'); probe results are as captured",
  "soft": [],
  "status": "PASS",
  "steps": [
@@ -20,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 56848
+       "sport": 36686
       }
      ],
      "soft": [],
@@ -39,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 41173
+       "sport": 55911
       }
      ],
      "soft": [],
@@ -58,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 23207
+       "sport": 23426
       }
      ],
      "soft": [],
@@ -77,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 21560
+       "sport": 25046
       }
      ],
      "soft": [],

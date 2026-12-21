@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "Z1",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 40430
+       "sport": 51651
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 39715
+       "sport": 50014
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 24167
+       "sport": 53461
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 22957
+       "sport": 56837
       }
      ],
      "soft": [],
@@ -94,7 +95,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 56514
+       "sport": 54160
       }
      ],
      "soft": [],
@@ -113,7 +114,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 49390
+       "sport": 38290
       }
      ],
      "soft": [],
@@ -132,7 +133,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 32392
+       "sport": 20743
       }
      ],
      "soft": [],
@@ -151,7 +152,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 38701
+       "sport": 28593
       }
      ],
      "soft": [],

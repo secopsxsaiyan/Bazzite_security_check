@@ -24,7 +24,9 @@ results.tsv and versions.txt). Every case file needs its f45 fixture, every
 V1 case its f43 one (test_every_case_has_a_fixture), except the cases in
 AWAITING_FIXTURE: added after the last refresh, run by the CI harness
 (which judges their probes and verdicts on the spot) and recorded by the
-next refresh, which must take them off that list.
+next refresh, which must take them off that list. A fixture whose case.json
+lines are not those of its current case file fails too
+(test_fixtures_match_the_case_files): change a case, refresh its fixture.
 """
 
 import gzip
@@ -68,9 +70,7 @@ MAY_BE_UNDECIDED = {
 }
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = {
-    "B9b",          # a listener bound to the address a dnat sends to
-}
+AWAITING_FIXTURE = set()
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -116,6 +116,21 @@ class FixtureReplay(unittest.TestCase):
                 self.assertIn(("f45", cid), have)
                 if v1:
                     self.assertIn(("f43", cid), have)
+
+    def test_fixtures_match_the_case_files(self):
+        # A fixture records one version of its case file: when the case
+        # changes (a port, an expectation), the fixture must be refreshed,
+        # or the offline replay checks what the case no longer says.
+        check = _load("fwcheck", os.path.join(HERE, "check.py"))
+        cases = os.path.join(HERE, "cases")
+        for leg, cid, d in fixture_cases():
+            with self.subTest(case="%s/%s" % (leg, cid)):
+                path = os.path.join(cases, cid + ".case")
+                self.assertTrue(os.path.isfile(path), "%s/%s: no case file for this fixture" % (leg, cid))
+                want = check.parse_case(path)["lines"]
+                got = replay.load_json(os.path.join(d, "case.json")).get("lines")
+                self.assertEqual(got, want, "%s/%s: the fixture was recorded from another version of "
+                                 "%s.case: refresh it (see the module docstring)" % (leg, cid, cid))
 
     def test_awaiting_cases_exist(self):
         for cid in AWAITING_FIXTURE:
@@ -1292,6 +1307,140 @@ class CatchAll(unittest.TestCase):
                             self.assertEqual((cid, r.table, r.chain), ("G4", "filter", "INPUT"))
                             self.assertTrue(any("xt" in e for e in r.expr))
         self.assertGreater(seen, 10000)
+
+
+FIB_TYPE = {"fib": {"result": "type", "flags": ["daddr"]}}
+UDP1900 = M(P("udp", "dport"), 1900)
+
+
+class NeverFalselyClosed(unittest.TestCase):
+    """Shapes whose effect the walk cannot pin down: never closed/limited."""
+
+    def test_fib_local_drop_lets_broadcast_through(self):
+        # Only a unicast destination is walked; a broadcast or multicast
+        # datagram is not "local" and gets past the drop.
+        doc = input_chain([[M(FIB_TYPE, "local"), DROP], [UDP1900, ACCEPT]])
+        self.assertEqual(verdict(doc, "1:udp:*:1900"), "unknown")
+        self.assertIn(("accept", True), packet(doc, 4, "192.168.1.20", "255.255.255.255", 1900, "udp"))
+        # Not for TCP, and not for a listener bound to one unicast address.
+        self.assertEqual(verdict(input_chain([[M(FIB_TYPE, "local"), DROP], [DPORT22, ACCEPT]])), "closed")
+        self.assertEqual(verdict(doc, "1:udp:192.168.1.10:1900"), "closed")
+
+    def test_fib_not_local_accept_is_unsure_for_udp(self):
+        doc = input_chain([[M(FIB_TYPE, "local", "!="), UDP1900, ACCEPT]])
+        self.assertEqual(verdict(doc, "1:udp:*:1900"), "unknown")
+
+    def test_daddr_match_that_differs_for_broadcast(self):
+        # Every unicast address of this PC dropped, none of them broadcast.
+        doc = input_chain([[M(P("ip", "daddr"), {"set": ["192.168.1.10", "10.0.0.10"]}), DROP],
+                           [UDP1900, ACCEPT]])
+        self.assertEqual(verdict(doc, "1:udp:0.0.0.0:1900"), "unknown")
+        self.assertIn(("accept", True), packet(doc, 4, "192.168.1.20", "192.168.1.255", 1900, "udp"))
+        # The same result for every destination: decided.
+        doc = input_chain([[M(P("ip", "daddr"), {"prefix": {"addr": "0.0.0.0", "len": 0}}), DROP],
+                           [UDP1900, ACCEPT]])
+        self.assertEqual(verdict(doc, "1:udp:0.0.0.0:1900"), "closed")
+
+    def test_directed_broadcast_without_broadcast_field(self):
+        # ip -j may leave "broadcast" out (the harness's host.json does).
+        host = fw.Host.from_json(HOST, RLN0)
+        self.assertIn(fw.ip_int("192.168.1.255", 4), host.bcasts)
+        self.assertIn(fw.ip_int("10.0.0.255", 4), host.bcasts)
+        self.assertNotIn(fw.ip_int("127.255.255.255", 4), host.bcasts)
+        p2p = fw.Host.from_json([{"ifname": "x", "addr_info": [
+            {"family": "inet", "local": "10.1.1.0", "prefixlen": 31}]}])
+        self.assertEqual(p2p.bcasts, set())
+        doc = input_chain([[M(P("ip", "daddr"), "192.168.1.255"), UDP1900, ACCEPT]])
+        self.assertEqual(verdict(doc, "1:udp:*:1900"), "unknown")
+
+    def test_chain_without_a_readable_hook(self):
+        for hook in (None, 3, "absent"):
+            doc = ruleset([("pre", ("nat", hook, -100, "accept"),
+                            [[M(P("tcp", "dport"), 8080), {"dnat": {"family": "ip", "addr": "192.168.1.10",
+                                                                     "port": 22}}]]),
+                           ("in", ("filter", "input", 0, "drop"), [[M(P("tcp", "dport"), 8080), ACCEPT]])])
+            if hook == "absent":
+                del doc["nftables"][2]["chain"]["hook"]
+            with self.subTest(hook=hook):
+                rs = fw.load_ruleset(doc)
+                self.assertTrue(rs.unsure)
+                self.assertEqual(verdict(doc), "unknown")
+
+    def test_set_filled_at_run_time(self):
+        # A port knock: 1234 adds the source to @ok, @ok may then reach 22.
+        knock = [M(P("tcp", "dport"), 1234),
+                 {"set": {"op": "add", "elem": P("ip", "saddr"), "set": "@ok"}}, DROP]
+        use = [M(P("ip", "saddr"), "@ok"), DPORT22, ACCEPT]
+        for elems in ([], ["192.168.1.20"]):
+            doc = input_chain([knock, use])
+            doc["nftables"].insert(2, {"set": {"family": "inet", "table": "t", "name": "ok",
+                                               "type": "ipv4_addr", "handle": 2, "elem": elems}})
+            with self.subTest(elems=elems):
+                self.assertEqual(verdict(doc), "unknown")
+                lines, _js = report_doc(doc)
+                self.assertIn("outside", [u[2] for u in u_records(lines)])
+        # Flagged dynamic, filled by a rule we do not even see.
+        doc = input_chain([use])
+        doc["nftables"].insert(2, {"set": {"family": "inet", "table": "t", "name": "ok", "type": "ipv4_addr",
+                                           "handle": 2, "flags": ["dynamic"], "elem": []}})
+        self.assertEqual(verdict(doc), "unknown")
+        # A fixed set stays decided.
+        doc = input_chain([use])
+        doc["nftables"].insert(2, {"set": {"family": "inet", "table": "t", "name": "ok", "type": "ipv4_addr",
+                                           "handle": 2, "elem": []}})
+        self.assertEqual(verdict(doc), "closed")
+
+    def test_ip6_nexthdr_is_not_the_transport(self):
+        # A packet with an extension header first does not match "nexthdr tcp".
+        doc = input_chain([[M(P("ip6", "nexthdr"), "tcp", "!="), DPORT22, ACCEPT]])
+        self.assertEqual(verdict(doc, "1:tcp:*:22"), "unknown")
+        doc = input_chain([[M(P("ip6", "nexthdr"), "tcp"), DROP], [DPORT22, ACCEPT]], policy="drop")
+        self.assertEqual(verdict(doc), "open")      # IPv4 gets in for sure
+        self.assertEqual(verdict(doc, "1:tcp::::22"), "unknown")
+
+    def test_ct_state_plain_list_form(self):
+        lst = M({"ct": {"key": "state"}}, ["established", "related"], "in")
+        doc = input_chain([[lst, ACCEPT], [DPORT22, ACCEPT]])
+        rs = fw.load_ruleset(doc)
+        self.assertEqual([r.odd for c in rs.chains.values() for r in c.rules], [None, None])
+        self.assertEqual(verdict(doc), "open")
+        self.assertEqual(verdict(doc, "1:tcp:*:23"), "closed")
+        self.assertEqual(u_records(report_doc(doc, "1:tcp:*:23")[0]), [])
+        # "new" is in the list: a new connection gets in.
+        doc = input_chain([[M({"ct": {"key": "state"}}, ["new", "established"], "in"), ACCEPT]])
+        self.assertEqual(verdict(doc, "1:tcp:*:23"), "open")
+        # A list anywhere else is still outside what this tool reads.
+        doc = input_chain([[M(P("tcp", "dport"), [22, 23], "in"), ACCEPT]])
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_alarm_is_not_swallowed(self):
+        self.assertFalse(issubclass(fw.Alarm, Exception))
+        orig = fw.evaluate_listener
+
+        def boom(*_a, **_k):
+            raise fw.Alarm("time budget")
+        fw.evaluate_listener = boom
+        try:
+            with self.assertRaises(fw.Alarm):
+                verdicts(input_chain([[DPORT22, ACCEPT]]))
+        finally:
+            fw.evaluate_listener = orig
+
+    def test_zone_decides_by_exact_chain_name(self):
+        st = fw.FwState()
+        st.zones = {"x": {}, "x_allow": {}}
+        ex = fw.Explainer(None, st)
+        b = fw.new_branch(4, "eth0", 1, "tcp", 22)
+        b.trail = (("inet", "firewalld", "filter_IN_x_allow", 5),)
+        # filter_IN_x_allow is both x's allow chain and x_allow's own chain.
+        self.assertTrue(ex.zone_decides(b, "x"))
+        self.assertTrue(ex.zone_decides(b, "x_allow"))
+        self.assertFalse(ex.zone_decides(b, "y"))
+        b.trail = (("inet", "firewalld", "filter_IN_x", 5),)
+        self.assertTrue(ex.zone_decides(b, "x"))
+        self.assertFalse(ex.zone_decides(b, "x", target=False))
+        b.trail = (("inet", "other", "filter_IN_x_allow", 5),)
+        self.assertFalse(ex.zone_decides(b, "x"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

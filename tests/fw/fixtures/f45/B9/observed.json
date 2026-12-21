@@ -2,19 +2,19 @@
  "actions": [
   {
    "exit": "1",
-   "line": "APPLY b9 -> 1 1 still reachable",
+   "line": "APPLY b9 -> 1 1 still reachable && failed 3 && Nothing was blocked",
    "problems": [],
    "reloads": "1"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --info-policy=bsc-block",
+   "exit": "140",
+   "line": "ASSERT rc=140 firewall-cmd --permanent --info-policy=bsc-block",
    "problems": [],
    "reloads": "-"
   },
   {
    "exit": "0",
-   "line": "ASSERT [ -z \"$(firewall-cmd --policy=bsc-block --list-rich-rules)\" ]",
+   "line": "ASSERT r=$(firewall-cmd --policy=bsc-block --list-rich-rules); [ -z \"$r\" ]",
    "problems": [],
    "reloads": "-"
   }
@@ -38,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 46679
+       "sport": 54640
       }
      ],
      "soft": [],
@@ -62,7 +62,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 57855
+       "sport": 38487
       }
      ],
      "soft": [],
@@ -81,7 +81,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 39178
+       "sport": 60137
       }
      ],
      "soft": [],
@@ -100,7 +100,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 55933
+       "sport": 33247
       }
      ],
      "soft": [],
@@ -119,7 +119,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 45693
+       "sport": 41626
       }
      ],
      "soft": [],

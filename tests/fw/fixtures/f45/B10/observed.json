@@ -31,26 +31,26 @@
    "reloads": "0"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/tcp",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/tcp",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/udp",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/udp",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/udp",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/udp",
    "problems": [],
    "reloads": "-"
   },
@@ -79,26 +79,26 @@
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-service=samba-client",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --zone=FedoraWorkstation --query-service=samba-client",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client",
    "problems": [],
    "reloads": "-"
   },
@@ -164,7 +164,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 60662
+       "sport": 48966
       }
      ],
      "soft": [],
@@ -183,7 +183,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 47759
+       "sport": 47547
       }
      ],
      "soft": [],
@@ -202,7 +202,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 28363
+       "sport": 27465
       }
      ],
      "soft": [],
@@ -226,7 +226,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 47578
+       "sport": 24342
       }
      ],
      "soft": [],
@@ -245,7 +245,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 43968
+       "sport": 49279
       }
      ],
      "soft": [],
@@ -264,7 +264,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 47057
+       "sport": 32768
       }
      ],
      "soft": [],
@@ -283,7 +283,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 48878
+       "sport": 26030
       }
      ],
      "soft": [],
@@ -302,7 +302,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 42635
+       "sport": 42994
       }
      ],
      "soft": [],
@@ -321,7 +321,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 49512
+       "sport": 47435
       }
      ],
      "soft": [],
@@ -345,7 +345,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 22314
+       "sport": 39314
       }
      ],
      "soft": [],
@@ -364,7 +364,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 38134
+       "sport": 30573
       }
      ],
      "soft": [],
@@ -383,7 +383,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 35557
+       "sport": 30978
       }
      ],
      "soft": [],

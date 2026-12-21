@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "R7b",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 29250
+       "sport": 37464
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 54315
+       "sport": 39909
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 28804
+       "sport": 35592
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 54818
+       "sport": 43587
       }
      ],
      "soft": [],

@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "P3a",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 56967
+       "sport": 59134
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 23659
+       "sport": 39229
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 31842
+       "sport": 38754
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 37506
+       "sport": 24432
       }
      ],
      "soft": [],
@@ -94,7 +95,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 51034
+       "sport": 23585
       }
      ],
      "soft": [],
@@ -113,7 +114,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 28485
+       "sport": 57739
       }
      ],
      "soft": [],
@@ -132,7 +133,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 25878
+       "sport": 57815
       }
      ],
      "soft": [],
@@ -151,7 +152,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 47456
+       "sport": 27385
       }
      ],
      "soft": [],

@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "Z2",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 22425
+       "sport": 55354
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 24558
+       "sport": 40441
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 24776
+       "sport": 46379
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 41460
+       "sport": 51021
       }
      ],
      "soft": [],
@@ -94,7 +95,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 26136
+       "sport": 51315
       }
      ],
      "soft": [],
@@ -113,7 +114,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 30414
+       "sport": 56266
       }
      ],
      "soft": [],
@@ -132,7 +133,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 58815
+       "sport": 21366
       }
      ],
      "soft": [],
@@ -151,7 +152,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 21238
+       "sport": 58233
       }
      ],
      "soft": [],
@@ -170,7 +171,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 30487
+       "sport": 57465
       }
      ],
      "soft": [],
@@ -189,7 +190,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 42902
+       "sport": 53369
       }
      ],
      "soft": [],
@@ -208,7 +209,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 49885
+       "sport": 56685
       }
      ],
      "soft": [],
@@ -227,7 +228,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 36765
+       "sport": 51502
       }
      ],
      "soft": [],

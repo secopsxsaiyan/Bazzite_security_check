@@ -44,7 +44,11 @@ All notable changes to this project are listed here. The format follows
     take IPv4 too (`[::]` unless `net.ipv6.bindv6only` is 1), is checked for
     both: a port open over either one is open. A UDP port reached only by
     multicast or broadcast (firewalld's mdns, ssdp, llmnr and ws-discovery
-    services) is "may be reachable", never closed; a dormant table is left
+    services) is "may be reachable", never closed, as is a UDP port on every
+    address behind any rule on the destination (an address, or `fib daddr
+    type`) that a broadcast or multicast datagram could pass where a
+    unicast one does not; the subnet's broadcast address counts even when
+    `ip` does not list it. A dormant table is left
     out, as the kernel does. A program bound to one address is checked from
     every address of this PC too when a forwarded port may end at it (a rule
     for another address of this PC that sends packets to that one, also to
@@ -54,10 +58,14 @@ All notable changes to this project are listed here. The format follows
     reachable.
   - The check targets a typical gaming and media Bazzite desktop: it reads
     exactly what firewalld writes, what Tailscale, Waydroid and a Podman
-    media server container add, and a few plain hand-written rules. Any
+    media server container add, and a few plain hand-written rules (`ct
+    state established,related accept` in either of its JSON forms). Any
     rule a packet to a listening port can get to with other matches or
     actions (as Docker, libvirt or Kubernetes may write) is outside what it
-    reads: the
+    reads, and so are a set a rule fills as packets arrive (a port knock, a
+    meter, a set flagged dynamic), `ip6 nexthdr` (an extension header may
+    come first) and a chain that looks like a base chain but whose hook
+    cannot be read: the
     port is "may be reachable", never closed or limited, the problem names
     the rule (table, chain, rule number and what it says, odd characters
     shown as `?`), and the port fix leaves the port to manual steps with
@@ -78,7 +86,7 @@ All notable changes to this project are listed here. The format follows
     devices your rules already let in to that port keep access (their allow
     rule, with its rate limit, is copied before the reject); a network
     loses it unless you mark the port Expected. A device's rule is copied
-    only when the copy is exact: when the device gets in on any interface
+    only when the copy is exact: when the device gets in on every interface
     (the copy covers every zone) and passes no other rate limit on the
     way; otherwise the port gets manual steps, with the reason. The firewall is reloaded
     once, the first time, to add the policy; interfaces and addresses bound
@@ -89,13 +97,19 @@ All notable changes to this project are listed here. The format follows
     put back first, and kept in a file when they cannot be; what cannot be
     taken back is named). Undo removes only the rules the fix added (a
     rule that was there already stays), then the policy once it is empty;
-    it fails, naming them, when a rule is still there afterwards. A port
+    it fails, naming them, when a rule is still there afterwards or the
+    empty policy cannot be deleted. When the policy is saved but not
+    running (the fix was stopped before its reload), the fix says to restart
+    the firewall (`firewall-cmd --reload`) and run it again. A port
     reached only through a forwarded port, or one the check is not sure
     of, gets manual steps; a port open both directly and through a
     forwarded port is blocked on the direct path, and the forward gets
     manual steps. Each `firewall-cmd` in these scripts (and in their
     rollback and undo) has a 60-second limit; one that does not answer is
-    named and counts as a failure. The fix's list has one
+    named and counts as a failure. With no network connection to other
+    devices (an offline laptop), or with listening sockets the check could
+    not take (more than 512), the port, zone and unused-entry fixes change
+    nothing and say why, since they could not check the result. The fix's list has one
     row per port; after the fix, ports left Expected count as fixed, and
     the summary says which ports were blocked and which are Expected.
   - The firewall zone fix narrows the wide zone in place instead of building
@@ -106,7 +120,9 @@ All notable changes to this project are listed here. The format follows
     change is checked on the live rules afterwards and taken back when the
     result is not what was planned (an entry that cannot be put back is
     named). The zone's `ssh` service is listed like its other services
-    when no SSH server is set up here, so unticking it removes it. Undo puts the ranges back; it fails,
+    when no SSH server is set up here, so unticking it removes it. A ticked
+    SSH, Samba, Syncthing, mDNS or DHCPv6 row gets its well-known ports when
+    firewalld has no service of that name. Undo puts the ranges back; it fails,
     naming them, when an entry is not as it was afterwards. A zone that
     accepts everything (`trusted`), one that only a rich rule or a service
     makes wide, or one with other characters than letters, digits, `_` and
@@ -124,10 +140,12 @@ All notable changes to this project are listed here. The format follows
     ports; a longer one gets manual steps), and not when the check is unsure
     of the port now or after the removal; the fix removes it now and after
     a restart, with no reload, checks the ports are closed, and undo adds it
-    back.
+    back. An entry is left out as an app's (Steam, KDE Connect, ...) only
+    when every port of it is the app's.
   - When the saved firewall settings differ from what runs now (a port added
-    without `--permanent`, say), the problem says what is reachable may
-    change after a restart. The block fix then does not create its policy
+    without `--permanent`, say), the firewall check says so in a low problem
+    of its own (and the reachable-ports problem repeats it): what is
+    reachable may change after a restart. The block fix then does not create its policy
     (its reload would bring the saved settings back) and gives manual steps
     instead.
   - A connection's zone or the default zone that cannot be read is a low

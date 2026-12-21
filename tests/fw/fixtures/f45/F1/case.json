@@ -51,7 +51,7 @@
   "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
   "iproute": "iproute-7.0.0-2.fc45.x86_64",
   "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "7.0.0-1020-azure",
   "leg": "f45",
   "mode": "all",
   "nftables": "nftables-1.1.6-4.fc45.x86_64",

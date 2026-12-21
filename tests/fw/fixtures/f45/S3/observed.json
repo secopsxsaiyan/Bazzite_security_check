@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "S3",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 30688
+       "sport": 23085
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 55848
+       "sport": 25437
       }
      ],
      "soft": [],

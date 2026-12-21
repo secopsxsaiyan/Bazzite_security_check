@@ -19,14 +19,14 @@
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --zone=public --query-interface=vh",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --permanent --zone=public --query-interface=vh",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --zone=home --query-source=198.18.0.3/32",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --permanent --zone=home --query-source=198.18.0.3/32",
    "problems": [],
    "reloads": "-"
   }
@@ -50,7 +50,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 40939
+       "sport": 53773
       }
      ],
      "soft": [],
@@ -69,7 +69,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 24098
+       "sport": 60369
       }
      ],
      "soft": [],
@@ -88,7 +88,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 52629
+       "sport": 24443
       }
      ],
      "soft": [],
@@ -107,12 +107,50 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 33091
+       "sport": 54649
       }
      ],
      "soft": [],
      "sport": null,
      "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 3773 -> ACCEPT",
+     "port": 3773,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 48565
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 3773 -> REJECT",
+     "port": 3773,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 45691
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
     }
    ],
    "step": 1
@@ -131,7 +169,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 20888
+       "sport": 49253
       }
      ],
      "soft": [],
@@ -150,7 +188,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 40884
+       "sport": 60807
       }
      ],
      "soft": [],
@@ -169,7 +207,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 46450
+       "sport": 29305
       }
      ],
      "soft": [],
@@ -188,7 +226,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 56541
+       "sport": 42689
       }
      ],
      "soft": [],
@@ -207,7 +245,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 22479
+       "sport": 38310
       }
      ],
      "soft": [],
@@ -226,7 +264,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 48614
+       "sport": 48018
       }
      ],
      "soft": [],
@@ -245,7 +283,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 39727
+       "sport": 33879
       }
      ],
      "soft": [],
@@ -264,12 +302,50 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 33271
+       "sport": 43008
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 3773 -> ACCEPT",
+     "port": 3773,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 45283
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 3773 -> REJECT",
+     "port": 3773,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 37119
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
     }
    ],
    "step": 2

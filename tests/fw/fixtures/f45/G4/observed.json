@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "G4",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 46867
+       "sport": 25141
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 46923
+       "sport": 60775
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 56690
+       "sport": 27912
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 45426
+       "sport": 28969
       }
      ],
      "soft": [],

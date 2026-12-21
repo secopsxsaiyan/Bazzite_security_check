@@ -1,21 +1,22 @@
 {
  "conf": [],
  "defaultzone": "FedoraWorkstation",
- "desc": "a stray ACK (conntrack invalid) is dropped before the zone",
- "doc": "documents ct state invalid drop; with nf_conntrack_tcp_loose=1 the kernel may track it as new instead",
+ "desc": "a stray ACK to an open port (no flow before it) is not dropped as conntrack invalid: with nf_conntrack_tcp_loose=1 (the kernel default) conntrack picks it up as a new flow, the zone accepts it and the TCP stack answers RST",
+ "doc": null,
  "id": "C2",
  "label": [],
  "lines": [
   "ID C2",
-  "DESC a stray ACK (conntrack invalid) is dropped before the zone",
-  "DOC documents ct state invalid drop; with nf_conntrack_tcp_loose=1 the kernel may track it as new instead",
-  "NOTE an ACCEPT here means a RST came back: the ACK reached the TCP stack",
-  "PROBE 198.18.0.2 ack 2222 -> DROP",
+  "DESC a stray ACK to an open port (no flow before it) is not dropped as conntrack invalid: with nf_conntrack_tcp_loose=1 (the kernel default) conntrack picks it up as a new flow, the zone accepts it and the TCP stack answers RST",
+  "NOTE an ACCEPT here means a RST came back: the ACK reached the TCP stack (2222 is inside FedoraWorkstation's 1025-65535)",
+  "NOTE with nf_conntrack_tcp_loose=0 the same ACK would be ct state invalid and dropped before the zone; the harness leaves the default",
+  "PROBE 198.18.0.2 ack 2222 -> ACCEPT",
   "PROBE 198.18.0.3 syn 2222 -> ACCEPT"
  ],
  "listen": [],
  "notes": [
-  "an ACCEPT here means a RST came back: the ACK reached the TCP stack"
+  "an ACCEPT here means a RST came back: the ACK reached the TCP stack (2222 is inside FedoraWorkstation's 1025-65535)",
+  "with nf_conntrack_tcp_loose=0 the same ACK would be ct state invalid and dropped before the zone; the harness leaves the default"
  ],
  "steps": 1,
  "strict": false,
@@ -28,7 +29,7 @@
   "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
   "iproute": "iproute-7.0.0-2.fc45.x86_64",
   "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "7.0.0-1020-azure",
   "leg": "f45",
   "mode": "all",
   "nftables": "nftables-1.1.6-4.fc45.x86_64",

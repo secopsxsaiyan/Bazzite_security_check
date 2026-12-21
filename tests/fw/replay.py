@@ -78,22 +78,43 @@ def parse_probe(line):
             "port": port}
 
 
+# Outcomes: "A" accepted to a port srv.py listens on, "a" accepted to a
+# port nothing listens on (the kernel answers it: TCP reset, ICMP port
+# unreachable), "N" not accepted.
+ALL = {"A", "a", "N"}
+
+
+def observed(p, r):
+    """The outcomes one probe result is consistent with."""
+    cls = r.get("class")
+    if cls == "ACCEPT":
+        return {"A"}
+    kind = (r.get("detail") or "").split(" ")[0]
+    if cls == "REJECT" and kind in ("rst", "port-unreach"):
+        # The kernel's own answer for a port with no listener, or a reject
+        # rule of that kind: either.
+        return {"a", "N"}
+    return {"N"}
+
+
 def possible(fw, ev, p, sport):
-    """(set of "A"/"N" outcomes, decided) for one probe packet."""
+    """(set of "A"/"a"/"N" outcomes, decided) for one probe packet. Every
+    accept counts: one to a port nothing listens on must show as the
+    kernel's answer, never as a firewall's reject or drop."""
     outs = ev.packet(p["fam"], LAN[0], p["src"], p["dst"], p["l4"], p["port"],
                      sport=sport, mac=CLIENT_MAC)
     got, decided = set(), True
     for outcome, _daddr, dport, certain in outs:
         if not certain or outcome == "unknown":
             decided = False
-        if outcome == "accept" and dport in SRV_PORTS:
-            got.add("A")
+        if outcome == "accept":
+            got.add("A" if dport in SRV_PORTS else "a")
         elif outcome == "unknown":
-            got.update("AN")
+            got.update(ALL)
         else:
             got.add("N")
     if not decided:
-        got = {"A", "N"}
+        got = set(ALL)
     return got, decided
 
 
@@ -136,11 +157,10 @@ def replay(fw, fixdir, timer=None, require_live=False):
                 got, decided = possible(fw, ev, p, r.get("sport"))
                 stats["probes"] += 1
                 stats["decided"] += 1 if decided else 0
-                o = "A" if cls == "ACCEPT" else "N"
-                if o not in got:
+                if not observed(p, r) & got:
                     problems.append("step %d: %s: observed %s, evaluator says %s"
                                     % (k, pr["line"].split("->")[0].strip(), cls,
-                                       "accept" if got == {"A"} else "not accepted"))
+                                       "not accepted" if got == {"N"} else "accept"))
         if by_step.get(k):
             res = dict((L.id, r) for L, r in fw.report(rs, host, listeners, LAN))
             for text in by_step[k]:

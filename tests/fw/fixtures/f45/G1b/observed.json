@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "G1b",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 40933
+       "sport": 33389
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 36805
+       "sport": 27706
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 56822
+       "sport": 48042
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 57750
+       "sport": 25970
       }
      ],
      "soft": [],

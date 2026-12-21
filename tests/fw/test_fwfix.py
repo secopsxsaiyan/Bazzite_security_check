@@ -283,7 +283,8 @@ class Gate(unittest.TestCase):
         ok, why, _n = self.gate("use", fwstate("Z1"))
         self.assertEqual((ok, why), (False, "policy bsc-block is not in the saved settings"))
         ok, why, _n = self.gate("use", with_policy(fwstate("Z1"), permanent=good))
-        self.assertEqual((ok, why), (False, "policy bsc-block is not in the running firewall"))
+        self.assertEqual((ok, why), (False, "policy bsc-block is saved but not in the running firewall; restart the "
+                                     "firewall (sudo firewall-cmd --reload) and run the fix again"))
 
     def test_use_refuses_a_policy_changed_by_hand(self):
         good = bsc_settings([REJ2])
@@ -991,6 +992,15 @@ class Scripts(unittest.TestCase):
         self.assertIn("firewall-cmd --policy=bsc-block --query-rich-rule=" + REJ2, calls)
         self.assertIn("firewall-cmd --permanent --policy=bsc-block --query-rich-rule=" + KEEP2, calls)
 
+    def test_undo_fails_when_the_policy_cannot_be_deleted(self):
+        rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
+        self.record("t1", "p1", "t2", "p2")
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_DELPOL=1)
+        self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
+        self.assertEqual(rc, 1)
+        self.assertIn("The empty bsc-block policy could not be deleted from the saved settings.", err)
+        self.assertIn("The undo did not finish", err)
+
     def test_undo_takes_out_only_what_the_block_added(self):
         rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
         self.assertEqual(rc, 0)
@@ -1035,6 +1045,85 @@ class Scripts(unittest.TestCase):
         # The policy gone altogether: nothing left, exit 0.
         rc, calls, err = self.run_fix(u, STUB_EXISTS=1, STUB_RT_EXISTS=1, STUB_QUERY=2)
         self.assertEqual(rc, 0, err)
+
+
+class FixGuards(unittest.TestCase):
+    """The bash side of the firewall fixes, with stand-ins: nothing is run
+    as root, no firewall-cmd."""
+
+    def sh(self, body):
+        p = bash(SOURCE + body)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_no_lan_or_unlisted_sockets_refuse_before_any_change(self):
+        rc, out, _e = self.sh('_FWR_LAN=""; _FWR_LEFT=0; _fwr_unverifiable')
+        self.assertEqual(rc, 0)
+        self.assertIn("no network connection to other devices was found", out)
+        rc, out, _e = self.sh('_FWR_LAN=eth0; _FWR_LEFT=0; _fwr_unverifiable')
+        self.assertEqual((rc, out), (1, ""))
+        rc, out, _e = self.sh('_FWR_LAN=eth0; _FWR_LEFT=3; _fwr_unverifiable')
+        self.assertEqual(rc, 0)
+        self.assertIn("3 of the listening sockets could not be checked", out)
+        # Each fix stops right after reading the firewall: nothing asked,
+        # nothing written.
+        stubs = ('_fwr_reset() { :; }; _fwr_load() { _FWR_LAN=""; _FWR_LEFT=0; }; '
+                 'print_status() { echo "STATUS $*"; }; ui_msg() { :; }; '
+                 'apply_change() { echo APPLIED; }; ui_checklist() { echo ASKED; }; expected_pick() { echo ASKED; }; ')
+        for call in ('fix_firewall_zone FedoraWorkstation FedoraWorkstation eth0',
+                     '_fix_stale_entries "public|8000/tcp|stale"',
+                     'fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp node|6"'):
+            with self.subTest(call=call):
+                rc, out, err = self.sh(stubs + call)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("STATUS WARN Nothing was changed", out)
+                self.assertIn("no network connection to other devices was found", out)
+                self.assertNotIn("APPLIED", out)
+                self.assertNotIn("ASKED", out)
+
+    def test_sockets_left_out_of_the_list_are_counted(self):
+        body = ('_listeners() { printf "tcp\t0.0.0.0\t22\tsshd\t1\n"; '
+                'for ((i = 1; i <= 520; i++)); do printf "udp\t0.0.0.0\t%d\tx\t2\n" $((20000 + i)); done; }; '
+                '_fwr_run() { :; }; _lan_ifaces() { echo eth0; }; _fwr_load; '
+                'echo "$_FWR_LEFT ${_FWR_LAN}"')
+        rc, out, err = self.sh(body)
+        self.assertEqual((rc, out.split()), (0, ["9", "eth0"]), err)
+
+    def test_stale_skip_only_when_every_port_is_an_apps(self):
+        body = ('_fw_running() { return 0; }; '
+                '_fwr_load() { _FWR_E=("public"$\'\\x1f\'"27031-28000/udp"$\'\\x1f\'"stale" '
+                '"public"$\'\\x1f\'"27031-27036/udp"$\'\\x1f\'"stale" '
+                '"public"$\'\\x1f\'"27036/tcp"$\'\\x1f\'"stale" '
+                '"public"$\'\\x1f\'"8000/tcp"$\'\\x1f\'"stale"); }; _stale_port_entries')
+        rc, out, err = self.sh(body)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.split(), ["public|27031-28000/udp|stale", "public|8000/tcp|stale"])
+
+    def test_drift_is_said_by_the_firewall_check(self):
+        # Nothing wide, nothing reachable: the drift is still a problem.
+        run = ('printf "S\\tengine\\tnft\\t\\nS\\tfirewalld\\trunning\\t2.5.2\\tnftables\\tpublic\\n'
+               'Z\\tpublic\\tdefault,active\\tdefault\\tenp5s0\\t\\t0\\t\\t\\tssh\\t\\t\\n%s"')
+        base = ('source %s; _have() { return 0; }; _fw_running() { return 0; }; _lan_ifaces() { echo enp5s0; }; '
+                % os.path.join(ROOT, "lib", "features.sh"))
+        tail = '; CURRENT_CHECK=check_firewall; check_firewall; printf "%s\n" "${F_TITLE[@]}"'
+        rc, out, err = self.sh(base + "_fwr_run() { " + run % "D\\tzone public: ports\\n" + "; }" + tail)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.splitlines(), ["The saved firewall settings differ from what runs now"])
+        rc, out, err = self.sh(base + "_fwr_run() { " + run % "" + "; }" + tail)
+        self.assertEqual((rc, out.strip()), (0, ""), err)
+
+    def test_ticked_services_fall_back_to_their_ports(self):
+        body = ('_fw_has_service() { return 1; }; '
+                'for t in ssh samba syncthing mdns dhcpv6-client; do echo "$t=$(_fz_item_entries "$t")"; done')
+        rc, out, err = self.sh(body)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.splitlines(), [
+            "ssh=port:22/tcp",
+            "samba=port:139/tcp port:445/tcp port:137/udp port:138/udp",
+            "syncthing=port:22000/tcp port:22000/udp port:21027/udp",
+            "mdns=port:5353/udp",
+            "dhcpv6-client=port:546/udp"])
+        rc, out, _e = self.sh('_fw_has_service() { return 0; }; _fz_item_entries ssh')
+        self.assertEqual(out, "service:ssh")
 
 
 class Fixgen(unittest.TestCase):

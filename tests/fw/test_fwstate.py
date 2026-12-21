@@ -431,10 +431,9 @@ class Ways(unittest.TestCase):
     def test_w_records(self):
         doc = build("P1")
         w = [r for r in recs(doc, "W") if r[1] == "2"]
-        self.assertIn(["W", "2", "target", "trusted", "vh", "ipv4", "198.18.0.2/32", "target ACCEPT"], w)
-        self.assertIn(["W", "2", "zone", "FedoraWorkstation", "vh", "ipv4", "any except 198.18.0.2/32",
-                       "port range 1025-65535/tcp"], w)
-        self.assertIn(["W", "2", "zone", "FedoraWorkstation", "vh", "ipv6", "any", "port range 1025-65535/tcp"], w)
+        # Port 80, outside FedoraWorkstation's 1025-65535: only the trusted
+        # binding of 198.18.0.2 lets it in.
+        self.assertEqual(w, [["W", "2", "target", "trusted", "vh", "ipv4", "198.18.0.2/32", "target ACCEPT"]])
         self.assertEqual([r for r in recs(doc, "W") if r[1] == "1"], [])
         self.assertIn("ipv4 policy bscp rich rule", listener(doc, "1")[3])
 

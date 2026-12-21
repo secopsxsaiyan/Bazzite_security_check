@@ -188,10 +188,13 @@ Each port gets one verdict:
   that rule takes (no port named in the rule itself, a "not this port"
   match, a map of address and port). Every port is unknown when no
   interface facing a network is found (or the addresses cannot be read).
-  A UDP port on every address behind a rule on the packet type, or on a
-  multicast or broadcast destination (firewalld's mdns, ssdp, llmnr and
-  ws-discovery services), is never called closed or limited by that rule:
-  it is "may be reachable". The same goes for a UDP port bound to a
+  A UDP port on every address behind a rule on the packet type, or behind
+  any rule on the destination (an address, or `fib daddr type`) that a
+  multicast or broadcast datagram could pass where a unicast one does not
+  (firewalld's mdns, ssdp, llmnr and ws-discovery services, or `fib daddr
+  type local drop`), is never called closed or limited by that rule: it is
+  "may be reachable". The subnet's broadcast address counts even when `ip`
+  does not list it. The same goes for a UDP port bound to a
   multicast address. A port a transparent proxy (`tproxy`) may hand packets
   to is "may be reachable" too. A program bound to one address is checked
   from every address of this PC as well when a forwarded port may end at
@@ -211,11 +214,16 @@ software adds on its own (Tailscale's `ts-input`, Waydroid's rules, a
 Podman container's published port), and a few plain rules written by hand
 (`iif lo accept`, `ct state established,related accept`, `ct state invalid
 drop`, `tcp dport 22 accept`, `ip saddr 192.168.1.0/24 drop`, counter, log,
-limit, a chain's policy). Anything else a packet to a listening port can
+limit, a chain's policy; a flag list such as `established,related` in
+either of its JSON forms). Anything else a packet to a listening port can
 get to (a rule with other matches or actions, such as `ct mark`, `socket`,
 `tproxy`, `queue` or an iptables `xt` match, as Docker, libvirt or
 Kubernetes may write) is outside what it reads; their rules of the plain
-shapes above are read as usual. The port is then "may be reachable",
+shapes above are read as usual. So are a set that rules fill as packets
+arrive (a port knock's `add @set`, a meter, a set flagged `dynamic`: what
+it holds now says nothing about the next packet), `ip6 nexthdr` (an
+extension header may come before the transport header) and a chain that
+looks like a base chain but whose hook cannot be read. The port is then "may be reachable",
 never closed or limited, and the problem names the rule:
 
 ```
@@ -256,7 +264,13 @@ problem of its own, "Could not check firewall zone X", with the command
 that shows it (`firewall-cmd --zone=X --list-all`).
 
 The fix's list has one row per port, blocked in every zone at once, with
-one Expected key. After the fix the re-check counts what is left of
+one Expected key. With no interface facing a network (an offline laptop),
+or with listening sockets the check could not take (more than 512), the
+port fix, the zone fix and the unused-entry fix change nothing and say
+why: they could not check the result afterwards. When `bsc-block` is in the
+saved settings but not running (a fix stopped before its reload), the port
+fix asks you to restart the firewall (`sudo firewall-cmd --reload`) and run
+it again. After the fix the re-check counts what is left of
 Expected items as fixed and says so: "checked again: fixed (fixed: 8765/tcp
 /usr/bin/python3; Expected: 3389/tcp /usr/bin/krdpserver)".
 
@@ -265,8 +279,12 @@ Expected items as fixed and says so: "checked again: fixed (fixed: 8765/tcp
 The verdicts are for the firewall as it runs now. firewalld also has saved
 settings, which come back at the next reload or restart. When the two
 differ (a port added with `firewall-cmd --add-port` without `--permanent`,
-say), the problem says so: "The saved firewall settings differ from what
-runs now (…); after a restart, what is reachable may differ." Interfaces
+say), the firewall check says so in a low problem of its own, "The saved
+firewall settings differ from what runs now", whatever else it finds (its
+manual steps: `firewall-cmd --runtime-to-permanent` to keep what runs, or
+`--reload` to go back to the saved settings), and the reachable-ports
+problem repeats it: "The saved firewall settings differ from what runs now
+(…); after a restart, what is reachable may differ." Interfaces
 bound for this session only do not count. While they differ, the port fix
 does not create `bsc-block`, since its one reload would bring back the
 saved settings: the ports get manual steps with that reason. The policy's

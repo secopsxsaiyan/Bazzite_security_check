@@ -7,14 +7,14 @@
    "reloads": "0"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --zone=public --query-port=5000/tcp",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --zone=public --query-port=5000/tcp",
    "problems": [],
    "reloads": "-"
   },
   {
-   "exit": "0",
-   "line": "ASSERT ! firewall-cmd --permanent --zone=public --query-port=5000/tcp",
+   "exit": "1",
+   "line": "ASSERT rc=1 firewall-cmd --permanent --zone=public --query-port=5000/tcp",
    "problems": [],
    "reloads": "-"
   },
@@ -56,7 +56,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 47504
+       "sport": 45180
       }
      ],
      "soft": [],
@@ -80,7 +80,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 29451
+       "sport": 50361
       }
      ],
      "soft": [],
@@ -99,7 +99,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 54999
+       "sport": 52547
       }
      ],
      "soft": [],
@@ -118,7 +118,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 37135
+       "sport": 37938
       }
      ],
      "soft": [],
@@ -142,7 +142,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 56346
+       "sport": 23414
       }
      ],
      "soft": [],

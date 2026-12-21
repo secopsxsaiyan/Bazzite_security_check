@@ -44,7 +44,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 41951
+       "sport": 40050
       }
      ],
      "soft": [],
@@ -63,7 +63,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 28057
+       "sport": 60362
       }
      ],
      "soft": [],
@@ -82,7 +82,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 33213
+       "sport": 22527
       }
      ],
      "soft": [],
@@ -106,7 +106,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 29876
+       "sport": 40959
       }
      ],
      "soft": [],
@@ -125,7 +125,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 45001
+       "sport": 37376
       }
      ],
      "soft": [],
@@ -144,7 +144,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 51607
+       "sport": 55981
       }
      ],
      "soft": [],
@@ -163,7 +163,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 54975
+       "sport": 47934
       }
      ],
      "soft": [],
@@ -182,7 +182,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 52034
+       "sport": 27010
       }
      ],
      "soft": [],
@@ -201,7 +201,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 45847
+       "sport": 31042
       }
      ],
      "soft": [],
@@ -220,7 +220,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 59897
+       "sport": 31397
       }
      ],
      "soft": [],
@@ -239,7 +239,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 40606
+       "sport": 47945
       }
      ],
      "soft": [],

@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "Z3c",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 48095
+       "sport": 52548
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 50735
+       "sport": 60603
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 57756
+       "sport": 60129
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 39088
+       "sport": 57606
       }
      ],
      "soft": [],

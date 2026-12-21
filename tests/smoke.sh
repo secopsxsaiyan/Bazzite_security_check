@@ -600,12 +600,22 @@ echo "== 5. every fix builds valid shell commands"
     run fix_sysctl fs.protected_symlinks kernel.randomize_va_space
     run fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
     run fix_llmnr
-    # The port fix needs firewalld running and asks lib/fwreach.py (gate)
-    # whether it may go ahead; this firewall stand-in has no D-Bus answers,
-    # so both are said here (the ruleset is still the stand-in's, read by
-    # the real helper).
+    # The port fix with the real state and the real gate first: this
+    # firewall stand-in has no D-Bus answers, so firewalld cannot be read,
+    # and the fix must write nothing and say why (an "OK refused-..." line,
+    # from apply_change, fails the section).
+    F_FIXNOTE=()
+    CUR=refused-real; fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" || true
+    [[ -n "${F_FIXNOTE[0]:-}" ]] && echo "REFUSED real state: ${F_FIXNOTE[0]}"
+    # Then firewalld is said to run (the ruleset is still the stand-in's,
+    # read by the real helper), so the script is written: once with the
+    # gate refusing (nothing written, its reason given), then allowing it.
     eval "$(declare -f _fwr_run | sed '1s/^_fwr_run /_fwr_run_real /')"
     _fwr_run() { _fwr_run_real "$@" | sed 's/^S\tfirewalld\t[a-z]*\t.*/S\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation/'; }
+    _fwr_gate() { printf 'refused\tthe stand-in gate says no\n'; }
+    F_FIXNOTE=()
+    CUR=refused-gate; fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" || true
+    [[ "${F_FIXNOTE[0]:-}" == *"the stand-in gate says no"* ]] && echo "REFUSED gate"
     _fwr_gate() { printf 'ok\t%s\n' "$1"; }
     run fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" "8080/tcp|node (pid 4242, unit dev.service)|8080/tcp node|"
     run fix_close_ports "devzone|3000/tcp|node" "dev zone|1-65535/tcp|ignored"
@@ -654,6 +664,14 @@ n_ok=$(grep -c '^OK ' "$W/fix5.out" || true)
 if grep -q '^BAD ' "$W/fix5.out"; then bad "invalid fix commands:"; grep -A8 '^BAD ' "$W/fix5.out"
 else ok "all ${n_ok} fix scripts and their undo steps parse"; fi
 [[ "$n_ok" -ge 32 ]] && ok "every fix function was exercised" || { bad "only ${n_ok} fixes ran"; cat "$W/fix5.out" | head -20; }
+if grep -q '^OK refused-' "$W/fix5.out"; then bad "the port fix wrote a script it had to refuse"; grep '^OK refused-' "$W/fix5.out"
+elif grep -q '^REFUSED real state: ' "$W/fix5.out"; then ok "the port fix refuses with firewalld unread, and says why"
+else bad "the port fix gave no reason with firewalld unread"; fi
+# The gate's refusal is only reached when the stand-in's port is one the
+# fix would block (the allowed run below it wrote a script).
+if grep -q '^OK fix_close_ports' "$W/fix5.out" && ! grep -q '^REFUSED gate$' "$W/fix5.out"; then
+    bad "the port fix did not give the gate's reason when it refused"
+fi
 
 # ---------------------------------------------------------------- 5b. the malware scan
 echo "== 5b. the malware scan and ClamAV's setup"

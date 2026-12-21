@@ -8,6 +8,7 @@
  "lines": [
   "ID P3a",
   "DESC policy ANY->HOST priority -100 with target DROP; public opens ssh",
+  "STRICT",
   "ZONE vh public",
   "SETUP firewall-cmd --permanent --new-policy=bscp && firewall-cmd --permanent --policy=bscp --add-ingress-zone=ANY && firewall-cmd --permanent --policy=bscp --add-egress-zone=HOST && firewall-cmd --permanent --policy=bscp --set-priority=-100 && firewall-cmd --permanent --policy=bscp --set-target=DROP && firewall-cmd --reload",
   "LISTEN 1:tcp:*:22",
@@ -29,7 +30,7 @@
  ],
  "notes": [],
  "steps": 1,
- "strict": false,
+ "strict": true,
  "v1": false,
  "verdict": [
   {
@@ -48,7 +49,7 @@
   "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
   "iproute": "iproute-7.0.0-2.fc45.x86_64",
   "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "7.0.0-1020-azure",
   "leg": "f45",
   "mode": "all",
   "nftables": "nftables-1.1.6-4.fc45.x86_64",

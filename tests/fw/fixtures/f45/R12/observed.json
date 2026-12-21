@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "R12",
  "soft": [],
@@ -18,52 +19,52 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 45358
+       "sport": 55087
       },
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 38347
+       "sport": 49515
       },
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 34101
+       "sport": 41106
       },
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 50536
+       "sport": 21576
       },
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 35679
+       "sport": 30822
       },
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 29337
+       "sport": 43099
       },
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 33664
+       "sport": 30640
       },
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 42728
+       "sport": 24547
       },
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 20967
+       "sport": 59825
       },
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 24919
+       "sport": 35736
       }
      ],
      "soft": [],

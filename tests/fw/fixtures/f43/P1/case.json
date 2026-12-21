@@ -7,6 +7,10 @@
  "label": [
   {
    "step": 1,
+   "text": "2 198.18.0.2/32"
+  },
+  {
+   "step": 1,
    "text": "1 policy bscp"
   }
  ],
@@ -14,26 +18,32 @@
   "ID P1",
   "DESC policy ANY->HOST priority -100 drops 2222 everywhere, even for a source in trusted",
   "V1",
+  "STRICT",
+  "NOTE the control is port 80, outside FedoraWorkstation's 1025-65535: only the trusted binding of 198.18.0.2 lets it in (198.18.0.3 gets the zone's reject)",
   "SETUP firewall-cmd --permanent --new-policy=bscp && firewall-cmd --permanent --policy=bscp --add-ingress-zone=ANY && firewall-cmd --permanent --policy=bscp --add-egress-zone=HOST && firewall-cmd --permanent --policy=bscp --set-priority=-100 && firewall-cmd --permanent --policy=bscp --add-rich-rule='rule port port=\"2222\" protocol=\"tcp\" drop' && firewall-cmd --reload",
   "SETUP firewall-cmd --zone=trusted --add-source=198.18.0.2/32",
   "LISTEN 1:tcp:*:2222",
-  "LISTEN 2:tcp:*:5000",
+  "LISTEN 2:tcp:*:80",
   "PROBE 198.18.0.2 tcp 2222 -> DROP",
   "PROBE 198.18.0.3 tcp 2222 -> DROP",
   "PROBE fd00:b5c::2 tcp 2222 -> DROP",
   "PROBE fd00:b5c::3 tcp 2222 -> DROP",
-  "PROBE 198.18.0.2 tcp 5000 -> ACCEPT",
+  "PROBE 198.18.0.2 tcp 80 -> ACCEPT",
+  "PROBE 198.18.0.3 tcp 80 -> REJECT",
   "VERDICT 1 closed",
-  "VERDICT 2 open",
+  "VERDICT 2 limited",
+  "LABEL 2 198.18.0.2/32",
   "LABEL 1 policy bscp"
  ],
  "listen": [
   "1:tcp:*:2222",
-  "2:tcp:*:5000"
+  "2:tcp:*:80"
  ],
- "notes": [],
+ "notes": [
+  "the control is port 80, outside FedoraWorkstation's 1025-65535: only the trusted binding of 198.18.0.2 lets it in (198.18.0.3 gets the zone's reject)"
+ ],
  "steps": 1,
- "strict": false,
+ "strict": true,
  "v1": true,
  "verdict": [
   {
@@ -42,7 +52,7 @@
   },
   {
    "step": 1,
-   "text": "2 open"
+   "text": "2 limited"
   }
  ],
  "versions": {

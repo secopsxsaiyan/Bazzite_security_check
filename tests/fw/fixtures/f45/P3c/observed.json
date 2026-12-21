@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "P3c",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 51828
+       "sport": 50415
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 31153
+       "sport": 45101
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 36068
+       "sport": 57775
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 48538
+       "sport": 35627
       }
      ],
      "soft": [],
@@ -94,7 +95,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 51685
+       "sport": 22705
       }
      ],
      "soft": [],
@@ -113,7 +114,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 42653
+       "sport": 35905
       }
      ],
      "soft": [],
@@ -132,7 +133,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 39416
+       "sport": 34752
       }
      ],
      "soft": [],
@@ -151,7 +152,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 31632
+       "sport": 54983
       }
      ],
      "soft": [],

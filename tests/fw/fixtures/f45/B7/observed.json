@@ -14,13 +14,13 @@
   },
   {
    "exit": "0",
-   "line": "ASSERT [ -z \"$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules)\" ]",
+   "line": "ASSERT r=$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules); [ -z \"$r\" ]",
    "problems": [],
    "reloads": "-"
   },
   {
    "exit": "0",
-   "line": "ASSERT [ -z \"$(firewall-cmd --policy=bsc-block --list-rich-rules)\" ]",
+   "line": "ASSERT r=$(firewall-cmd --policy=bsc-block --list-rich-rules); [ -z \"$r\" ]",
    "problems": [],
    "reloads": "-"
   }
@@ -44,7 +44,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 33960
+       "sport": 40454
       }
      ],
      "soft": [],
@@ -63,7 +63,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 42683
+       "sport": 21655
       }
      ],
      "soft": [],
@@ -87,7 +87,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 56945
+       "sport": 60557
       }
      ],
      "soft": [],
@@ -106,7 +106,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 56318
+       "sport": 37607
       }
      ],
      "soft": [],

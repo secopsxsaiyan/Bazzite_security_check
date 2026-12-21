@@ -1,8 +1,9 @@
 {
+ "actions": [],
  "hard": [],
  "id": "L2a",
  "soft": [],
- "status": "DOC",
+ "status": "PASS",
  "steps": [
   {
    "probes": [
@@ -18,7 +19,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 35735
+       "sport": 57940
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "syn-ack",
-       "sport": 52635
+       "sport": 22359
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 34196
+       "sport": 24833
       }
      ],
      "soft": [],

@@ -1,28 +1,25 @@
 {
+ "actions": [],
  "hard": [],
  "id": "C2",
- "soft": [
-  "PROBE 198.18.0.2 ack 2222: expected DROP, got ACCEPT"
- ],
- "status": "DOC",
+ "soft": [],
+ "status": "PASS",
  "steps": [
   {
    "probes": [
     {
      "count": 1,
      "dst": "198.18.0.1",
-     "expect": "DROP",
-     "hard": [
-      "expected DROP, got ACCEPT"
-     ],
-     "line": "PROBE 198.18.0.2 ack 2222 -> DROP",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 ack 2222 -> ACCEPT",
      "port": 2222,
      "proto": "ack",
      "results": [
       {
        "class": "ACCEPT",
        "detail": "rst (reached the TCP stack)",
-       "sport": 42990
+       "sport": 23542
       }
      ],
      "soft": [],
@@ -41,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "syn-ack",
-       "sport": 56188
+       "sport": 48576
       }
      ],
      "soft": [],

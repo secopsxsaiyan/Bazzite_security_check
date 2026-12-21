@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "R16",
  "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 53776
+       "sport": 42827
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 56570
+       "sport": 29771
       }
      ],
      "soft": [],

@@ -1,4 +1,5 @@
 {
+ "actions": [],
  "hard": [],
  "id": "F2b",
  "soft": [],
@@ -18,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 36180
+       "sport": 40972
       }
      ],
      "soft": [],
@@ -37,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 38365
+       "sport": 32213
       }
      ],
      "soft": [],
@@ -56,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 22882
+       "sport": 45444
       }
      ],
      "soft": [],
@@ -75,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 47804
+       "sport": 57772
       }
      ],
      "soft": [],
@@ -94,7 +95,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 41270
+       "sport": 43030
       }
      ],
      "soft": [],
@@ -113,7 +114,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 56045
+       "sport": 24878
       }
      ],
      "soft": [],
