@@ -160,8 +160,14 @@ with no reload, and checks that every port of it is closed afterwards.
 Security Check reads the firewall as it runs. `lib/fwreach.py` evaluates
 the live nftables rules (`nft -j list ruleset`, as root) for each
 listening port, from each interface that faces a real network (not those
-of containers, VMs or VPNs), in the order the kernel uses:
-every table and chain, not only firewalld's. firewalld's settings, read over
+of containers, VMs or VPNs; one with only a link-local address counts, as
+devices on that link can reach it), in the order the kernel uses: every
+`ip`, `ip6` and `inet` table on the way in, not only firewalld's. Chains
+that packets meet before those (the ingress hook, and bridge `prerouting`
+and `input` when the network interface is a bridge port) are read as
+described below; a table of a family the check does not know makes every
+port unknown. iptables-legacy rules (not part of `nft list ruleset`) are not
+read. firewalld's settings, read over
 D-Bus, only explain the result (which zone, service, port entry or rule let
 the port in); the verdict never depends on them, and nothing reads the text
 of `firewall-cmd --list-all`. A program listening on both IPv4 and IPv6, or
@@ -199,10 +205,20 @@ Each port gets one verdict:
   to is "may be reachable" too. A program bound to one address is checked
   from every address of this PC as well when a forwarded port may end at
   it: a rule for another address of this PC may send packets to that one
-  (also to 127.0.0.1, with `route_localnet` on). A table that is switched
-  off (dormant) is left out, as the kernel does; a mark set before the firewall's own chains (on the
-  ingress hook) makes rules on the mark unknown, and any other change made
-  there makes every port unknown.
+  (also to 127.0.0.1, with `route_localnet` on). A program bound to one
+  address is unknown, not closed, when no address of this PC could be read.
+  A program on a loopback address (127.0.0.1) is listed when `route_localnet`
+  is on, or could not be read ("may be reachable"). A table that is switched
+  off (dormant) is left out, as the kernel does. In the chains packets meet
+  before the firewall's own (the ingress hook, bridge `prerouting` and
+  `input`), a `drop`, `counter`, `log` or `limit` leaves the verdicts as they
+  are (a drop there can only make a port less reachable, so the check may
+  over-report, never under-report); a mark set there makes rules on the mark
+  unknown; any other statement (a port or address rewrite, a packet type
+  change) makes every port unknown. Two chains on one hook at the same
+  priority run in an order `nft` does not show: both orders are checked,
+  and a port they disagree on is unknown (three or more: unknown unless
+  open).
 
 ### Rules the check does not read
 

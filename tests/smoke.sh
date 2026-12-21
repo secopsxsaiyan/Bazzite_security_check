@@ -600,17 +600,20 @@ echo "== 5. every fix builds valid shell commands"
     run fix_sysctl fs.protected_symlinks kernel.randomize_va_space
     run fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
     run fix_llmnr
-    # The port fix with the real state and the real gate first: this
-    # firewall stand-in has no D-Bus answers, so firewalld cannot be read,
-    # and the fix must write nothing and say why (an "OK refused-..." line,
-    # from apply_change, fails the section).
+    # The port fix with firewalld unread first: the real helper reads the
+    # stand-in's ruleset and D-Bus answers, and its firewalld line is made
+    # "unread", so the fix must write nothing and say that firewalld could
+    # not be read (an "OK refused-..." line, from apply_change, fails the
+    # section).
+    eval "$(declare -f _fwr_run | sed '1s/^_fwr_run /_fwr_run_real /')"
+    _fwr_run() { _fwr_run_real "$@" | sed 's/^S\tfirewalld\t[a-z]*\t.*/S\tfirewalld\tunread\t\t\t/'; }
     F_FIXNOTE=()
     CUR=refused-real; fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" || true
-    [[ -n "${F_FIXNOTE[0]:-}" ]] && echo "REFUSED real state: ${F_FIXNOTE[0]}"
+    [[ "${F_FIXNOTE[0]:-}" == *"(firewalld could not be read: the block is a firewalld policy)"* ]] \
+        && echo "REFUSED real state: ${F_FIXNOTE[0]}"
     # Then firewalld is said to run (the ruleset is still the stand-in's,
     # read by the real helper), so the script is written: once with the
     # gate refusing (nothing written, its reason given), then allowing it.
-    eval "$(declare -f _fwr_run | sed '1s/^_fwr_run /_fwr_run_real /')"
     _fwr_run() { _fwr_run_real "$@" | sed 's/^S\tfirewalld\t[a-z]*\t.*/S\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation/'; }
     _fwr_gate() { printf 'refused\tthe stand-in gate says no\n'; }
     F_FIXNOTE=()
@@ -666,7 +669,7 @@ else ok "all ${n_ok} fix scripts and their undo steps parse"; fi
 [[ "$n_ok" -ge 32 ]] && ok "every fix function was exercised" || { bad "only ${n_ok} fixes ran"; cat "$W/fix5.out" | head -20; }
 if grep -q '^OK refused-' "$W/fix5.out"; then bad "the port fix wrote a script it had to refuse"; grep '^OK refused-' "$W/fix5.out"
 elif grep -q '^REFUSED real state: ' "$W/fix5.out"; then ok "the port fix refuses with firewalld unread, and says why"
-else bad "the port fix gave no reason with firewalld unread"; fi
+else bad "the port fix did not say firewalld could not be read"; fi
 # The gate's refusal is only reached when the stand-in's port is one the
 # fix would block (the allowed run below it wrote a script).
 if grep -q '^OK fix_close_ports' "$W/fix5.out" && ! grep -q '^REFUSED gate$' "$W/fix5.out"; then
@@ -2120,6 +2123,13 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
     ! _fw_port_entry 99999/tcp && ! _fw_port_entry 0/tcp && ! _fw_port_entry 9000-8990/tcp && ! _fw_port_entry 65000-65536/udp \
         && ! _fw_port_entry 080/tcp && ! _fw_port_entry 80-090/tcp && ! _fw_port_entry 00080/tcp \
         && _fw_port_entry 65535/tcp && _fw_port_entry 8990-9000/tcp && _fw_port_entry 80/tcp && echo "port-entry-out-of-span-refused"
+    # A ticked range is open already only when the kept entries hold every
+    # port of it; a kept entry inside it is replaced by it, one reaching
+    # past it is not.
+    _fz_covered "47990-47999/udp 48000-48010/udp" 47998 48000 udp && ! _fz_covered "47998/udp 48000/udp" 47998 48000 udp \
+        && ! _fz_covered "47998-48000/tcp" 47998 48000 udp && _fz_inside 47998/udp 47998 48000 udp \
+        && ! _fz_inside 47990-47999/udp 47998 48000 udp && ! _fz_inside 47999/tcp 47998 48000 udp \
+        && echo "zone-ticked-range-cover-and-inside"
     unset -f ui_checklist apply_change
 
     # sysctl files count in systemd-sysctl's order: by file name across the
@@ -4538,6 +4548,32 @@ DOCKER
         [[ "${F_FIX[0]:-}" == "fix_firewall_zone work work eth0" \
            && "${F_DETAIL[0]}" == *"The fix does not change what else keeps a zone wide (change it by hand): 'work': 2000-3000/tcp (a service)."* ]] \
             && echo "wide-zone-service-range-said"
+        # A range opened twice: as a port entry and as a whole protocol,
+        # both are removed (said once, nothing left); as a port entry and by
+        # a service, the port entry is removed and the service's is said.
+        fwr_zones 'work|default,active|default|eth0||0|1-65535/tcp 1-65535/tcp|||1-65535/tcp|tcp'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_FIX[0]:-}" == "fix_firewall_zone work work eth0" && "$(_fwr_zone_wide_entries work)" == "port:1-65535/tcp protocol:tcp" \
+           && -z "$(_fwr_zone_left work)" && "${F_DETAIL[0]}" == *"zone 'work' opens 1-65535/tcp "* \
+           && "${F_DETAIL[0]}" != *"1-65535/tcp 1-65535/tcp"* && "${F_DETAIL[0]}" != *"keeps a zone wide"* ]] \
+            && echo "wide-zone-port-and-protocol-both-removed"
+        fwr_zones 'work|default,active|default|eth0||0|1025-65535/tcp 1025-65535/tcp||wide|1025-65535/tcp|'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_FIX[0]:-}" == "fix_firewall_zone work work eth0" && "$(_fwr_zone_wide_entries work)" == "port:1025-65535/tcp" \
+           && "${F_DETAIL[0]}" == *"The fix does not change what else keeps a zone wide (change it by hand): 'work': 1025-65535/tcp (a service)."* ]] \
+            && echo "wide-zone-same-range-service-said"
+        # The connections cannot be read: each zone bound to an interface is
+        # checked as if a connection used it, and that is said.
+        _lan_ifaces() { return 1; }
+        FWR_FAKE_DEF=home
+        fwr_zones 'home|default,active|default|||0|||||' 'work|active|default|eth0||0|1025-65535/tcp|||1025-65535/tcp|'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_DETAIL[0]:-}" == *"zone 'work' opens 1025-65535/tcp"* \
+           && "${CHECK_NOTE[*]}" == *"the network connections could not be read: every zone bound to an interface is checked"* ]] \
+            && echo "wide-zone-found-when-connections-unread"
     )
 
     # A zone that cannot be read: check_firewall says so (a low problem of
@@ -5026,8 +5062,9 @@ DOCKER
     )
 
     # What lib/fwreach.py says, as the listening-services check reads it: a
-    # loopback socket counts only when other devices certainly reach it
-    # (route_localnet on); a forwarded port and a socket the helper cannot
+    # loopback socket counts when other devices may reach it (route_localnet
+    # on, or not read: "unknown" is shown as may be reachable, never hidden,
+    # and left to manual steps); a forwarded port and a socket the helper cannot
     # be sure of go to manual steps; saved settings that differ are said;
     # the helper runs once for the check and the sockets it asks about. The
     # fix copies a device's accept before the block, and leaves the
@@ -5056,11 +5093,13 @@ DOCKER
         : > "$RW/fwr-calls"; _fwr_reset
         check_listening_services
         _reachable tcp 0.0.0.0 3000 && _reachable tcp 127.0.0.1 6001 && n1=$(grep -c . "$RW/fwr-calls")
-        [[ "${F_TITLE[0]}" == "3 service(s) can be reached from your network" && "${n1:-}" == 1 \
+        [[ "${F_TITLE[0]}" == "4 service(s) can be reached from your network" && "${n1:-}" == 1 \
            && "${F_DETAIL[0]}" == *"- 6000/tcp  app (pid 1)  on 127.0.0.1: 127.0.0.0/8 is routed to it from the network (route_localnet is on); from any address (zone 'public', port range 1025-65535/tcp)"* \
            && "${F_DETAIL[0]}" == *"- 3000/tcp  node (pid 3)  on 0.0.0.0: from any address (zone 'public', port range 1025-65535/tcp); from 192.168.1.20/32 (zone 'home', rich rule)"* \
            && "${F_DETAIL[0]}" == *"- 8765/tcp  web (pid 4)  on 0.0.0.0: through forwarded port 8080/tcp (zone public): remove the forward-port by hand"* \
-           && "${F_DETAIL[0]}" == *"The saved firewall settings differ from what runs now (zone public: ports)"* && "${F_DETAIL[0]}" != *6001* \
+           && "${F_DETAIL[0]}" == *"The saved firewall settings differ from what runs now (zone public: ports)"* \
+           && "${F_DETAIL[0]}" == *"- 6001/tcp  app2 (pid 2)  on 127.0.0.1: 127.0.0.0/8 may be routed to it from the network (route_localnet is on or could not be read)"* \
+           && "${F_FIX[0]}" != *6001* && "${F_AFTER[0]}" == *"6001/tcp"*"(manual)"* \
            && "${F_FIX[0]}" == *"6000/tcp"* && "${F_FIX[0]}" == *"3000/tcp"* && "${F_FIX[0]}" != *8765* \
            && "${F_AFTER[0]}" == *"8765/tcp: listen on 127.0.0.1 only (manual)"* ]] && echo "listeners-read-from-helper"
         CHANGE_WARN=()
@@ -5631,7 +5670,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
  affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
  media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-all-expected-nothing-blocked ports-blocked-by-policy-except-expected outside-rule-named-in-finding outside-rule-fix-left-to-manual zone-outside-rule-named listeners-read-from-helper port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
- odd-zone-name-left-to-manual unread-zone-noted-not-tight port-entry-out-of-span-refused wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
+ odd-zone-name-left-to-manual unread-zone-noted-not-tight port-entry-out-of-span-refused zone-ticked-range-cover-and-inside wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
  yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
  undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
  kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
@@ -5658,7 +5697,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  listeners-two-programs-one-port listeners-own-addresses-wildcard listeners-v6-wildcard-dual-stack \
  listeners-v6-wildcard-unread-dual-stack listeners-v6-wildcard-v6only fwr-load-spec-v6-bracketed \
  item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items expected-keys-suid-item-and-unrun-check expected-keys-all-for-a-new-file suid-root-file-starts-unticked \
- dashboard-review-without-fixes expected-rows-built-once unread-source-zone-listener-reachable expected-rows-key-has-items-and-check expected-rows-key-has-indexes source-zone-narrowed-in-place unused-entries-removed-except-expected unused-port-entries-from-helper wide-zone-accept-target-left-to-manual wide-zone-keys-as-1-6 wide-zone-rich-only-left-to-manual wide-zone-service-range-said zone-notes-from-helper zones-unread-without-helper; do
+ dashboard-review-without-fixes expected-rows-built-once unread-source-zone-listener-reachable expected-rows-key-has-items-and-check expected-rows-key-has-indexes source-zone-narrowed-in-place unused-entries-removed-except-expected unused-port-entries-from-helper wide-zone-accept-target-left-to-manual wide-zone-keys-as-1-6 wide-zone-rich-only-left-to-manual wide-zone-service-range-said wide-zone-port-and-protocol-both-removed wide-zone-same-range-service-said wide-zone-found-when-connections-unread zone-notes-from-helper zones-unread-without-helper; do
     expect "$W/t6.out" "$m" "$m"
 done
 # The bsc-block fix scripts (plan section 2): the text only, nothing runs.

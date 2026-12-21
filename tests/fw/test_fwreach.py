@@ -300,6 +300,14 @@ class Basics(unittest.TestCase):
         doc = input_chain([[M(P("ip", "saddr"), {"prefix": {"addr": "192.168.1.0", "len": 24}}), ACCEPT]])
         self.assertEqual(verdict(doc), "open")
 
+    def test_ipv6_single_source_is_limited_and_a_64_is_open(self):
+        doc = input_chain([[M(P("ip6", "saddr"), "fd00::5"), ACCEPT]])
+        self.assertEqual(verdict(doc, "1:tcp:[::]:22"), "limited")
+        doc = input_chain([[M(P("ip6", "saddr"), {"prefix": {"addr": "fd00::5", "len": 128}}), ACCEPT]])
+        self.assertEqual(verdict(doc, "1:tcp:[::]:22"), "limited")
+        doc = input_chain([[M(P("ip6", "saddr"), {"prefix": {"addr": "fd00::", "len": 64}}), ACCEPT]])
+        self.assertEqual(verdict(doc, "1:tcp:[::]:22"), "open")
+
     def test_mac_source_is_limited(self):
         doc = input_chain([[M(P("ether", "saddr"), "02:00:00:00:00:01"), ACCEPT]])
         self.assertEqual(verdict(doc), "limited")
@@ -916,6 +924,57 @@ class EdgesOfThePacket(unittest.TestCase):
                                             [[{"mangle": {"key": P("tcp", "dport"), "value": 22}}]])])
         self.assertEqual(verdict(doc), "unknown")
 
+    def test_bridge_and_unknown_family_chains_fall_to_the_catch_all(self):
+        # A bridge prerouting rule rewriting the port (the LAN interface may
+        # be a bridge port): the inet input chain accepts only 2222.
+        base = input_chain([[M(P("tcp", "dport"), 2222), ACCEPT]])
+        self.assertEqual(verdict(base), "closed")
+        for hook in ("prerouting", "input"):
+            for stmt in ({"mangle": {"key": P("tcp", "dport"), "value": 22}},
+                         {"mangle": {"key": {"meta": {"key": "mark"}}, "value": 5}}):
+                br = ruleset([("b", ("filter", hook, 0, "accept"), [[stmt]])], family="bridge", table="br")
+                doc = input_chain([[M(P("tcp", "dport"), 2222), ACCEPT], [M(META("mark"), 5), ACCEPT]])
+                doc["nftables"] += br["nftables"][1:]
+                self.assertEqual(verdict(doc), "unknown", (hook, stmt))
+        # A drop there only makes the port less reachable: unchanged.
+        br = ruleset([("b", ("filter", "prerouting", 0, "accept"), [[DROP]])], family="bridge", table="br")
+        doc = input_chain([[DPORT22, ACCEPT]])
+        doc["nftables"] += br["nftables"][1:]
+        self.assertEqual(verdict(doc), "open")
+        # Bridge forward and output hooks are never met on the way in.
+        br = ruleset([("b", ("filter", "forward", 0, "accept"), [[{"mangle": {"key": P("tcp", "dport"), "value": 22}}]])],
+                     family="bridge", table="br")
+        doc = input_chain([[M(P("tcp", "dport"), 2222), ACCEPT]])
+        doc["nftables"] += br["nftables"][1:]
+        self.assertEqual(verdict(doc), "closed")
+        # A base chain of a family this tool does not know: unsure, named.
+        odd = ruleset([("x", ("filter", "input", 0, "accept"), [[ACCEPT]])], family="newfam", table="nf")
+        doc = input_chain([[DROP]])
+        doc["nftables"] += odd["nftables"][1:]
+        rs = fw.load_ruleset(doc)
+        self.assertTrue(rs.unsure)
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_same_priority_chains_walk_both_orders(self):
+        # Table a's chain accepts mark 5 (policy drop); table b's chain at
+        # the same priority sets mark 5. Which runs first is not listed.
+        a = ruleset([("in", ("filter", "input", 0, "drop"), [[M(META("mark"), 5), ACCEPT]])], table="a")
+        b = ruleset([("in", ("filter", "input", 0, "accept"),
+                      [[{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 5}}]])], table="b")
+        for first, second in ((a, b), (b, a)):
+            doc = {"nftables": first["nftables"] + second["nftables"][1:]}
+            self.assertEqual(verdict(doc), "unknown")
+        # At another priority the order is known: b at -10 runs first.
+        b = ruleset([("in", ("filter", "input", -10, "accept"),
+                      [[{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 5}}]])], table="b")
+        self.assertEqual(verdict({"nftables": a["nftables"] + b["nftables"][1:]}), "open")
+        # Two at one priority that agree either way stay decided.
+        c = ruleset([("in", ("filter", "input", 0, "accept"), [[{"counter": None}]])], table="c")
+        self.assertEqual(verdict({"nftables": a["nftables"] + c["nftables"][1:]}), "closed")
+        # Three at one priority: never closed.
+        d = ruleset([("in", ("filter", "input", 0, "accept"), [[{"counter": None}]])], table="d")
+        self.assertEqual(verdict({"nftables": a["nftables"] + c["nftables"][1:] + d["nftables"][1:]}), "unknown")
+
     def test_iif_is_an_exact_name(self):
         self.assertEqual(verdict(input_chain([[M(META("iif"), "eth0"), ACCEPT]])), "open")
         self.assertEqual(verdict(input_chain([[M(META("iif"), "eth1"), ACCEPT]])), "closed")
@@ -967,8 +1026,16 @@ class EdgesOfThePacket(unittest.TestCase):
         for host in ([{"ifname": "eth0", "addr_info": []}], []):
             res = fw.report(rs, fw.Host.from_json(host, RLN0), fw.parse_listeners("1:tcp:*:22"), ["eth0"])
             self.assertEqual(res[0][1]["verdict"], "unknown")
-        # A socket bound to an address this PC does not have gets nothing.
-        res = fw.report(rs, fw.Host.from_json([], RLN0), fw.parse_listeners("1:tcp:192.168.1.10:22"), ["eth0"])
+        # A socket bound to one address, with no address read: the bind
+        # address may be one the read missed.
+        for host in ([{"ifname": "eth0", "addr_info": []}], [],
+                     [{"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1", "prefixlen": 8}]}]):
+            res = fw.report(rs, fw.Host.from_json(host, RLN0), fw.parse_listeners("1:tcp:192.168.1.10:22"),
+                            ["eth0"])
+            self.assertEqual(res[0][1]["verdict"], "unknown")
+        # Addresses were read and the bound one is not among them: closed.
+        host = [{"ifname": "eth0", "addr_info": [{"family": "inet", "local": "192.168.1.20", "prefixlen": 24}]}]
+        res = fw.report(rs, fw.Host.from_json(host, RLN0), fw.parse_listeners("1:tcp:192.168.1.10:22"), ["eth0"])
         self.assertEqual(res[0][1]["verdict"], "closed")
 
 
@@ -1353,6 +1420,24 @@ class NeverFalselyClosed(unittest.TestCase):
         doc = input_chain([[M(P("ip", "daddr"), "192.168.1.255"), UDP1900, ACCEPT]])
         self.assertEqual(verdict(doc, "1:udp:*:1900"), "unknown")
 
+    def test_broadcast_not_readable_is_never_closed(self):
+        # Neither a usable prefix length nor a broadcast address: the
+        # subnet's broadcast is not known, so a UDP port on every address
+        # is not called closed.
+        doc = input_chain([[DROP], [M(P("ip", "daddr"), "192.168.1.255"), UDP1900, ACCEPT]])
+        for a in ({"family": "inet", "local": "192.168.1.10"},
+                  {"family": "inet", "local": "192.168.1.10", "prefixlen": "24"}):
+            host = fw.Host.from_json([{"ifname": "eth0", "addr_info": [a]}], RLN0)
+            res = fw.report(fw.load_ruleset(doc), host, fw.parse_listeners("1:udp:*:1900"), ["eth0"])
+            self.assertEqual(res[0][1]["verdict"], "unknown", a)
+        host = fw.Host.from_json([{"ifname": "eth0", "addr_info": [
+            {"family": "inet", "local": "192.168.1.10", "prefixlen": 24}]}], RLN0)
+        self.assertFalse(host.bcast_unread)
+        # TCP is not sent to a broadcast address: still closed.
+        res = fw.report(fw.load_ruleset(doc), fw.Host.from_json([{"ifname": "eth0", "addr_info": [
+            {"family": "inet", "local": "192.168.1.10"}]}], RLN0), fw.parse_listeners("1:tcp:*:1900"), ["eth0"])
+        self.assertEqual(res[0][1]["verdict"], "closed")
+
     def test_chain_without_a_readable_hook(self):
         for hook in (None, 3, "absent"):
             doc = ruleset([("pre", ("nat", hook, -100, "accept"),
@@ -1441,6 +1526,16 @@ class NeverFalselyClosed(unittest.TestCase):
         self.assertFalse(ex.zone_decides(b, "x", target=False))
         b.trail = (("inet", "other", "filter_IN_x_allow", 5),)
         self.assertFalse(ex.zone_decides(b, "x"))
+
+
+class TimeBudgets(unittest.TestCase):
+    def test_budgets_fit_inside_the_alarm(self):
+        # Collecting, the shared walks and the keepers' walks one after the
+        # other, with time left for start-up and output before the alarm.
+        total = fw.COLLECT_BUDGET + fw.TIME_BUDGET + fw.KEEP_BUDGET
+        self.assertLessEqual(total + 5, fw.ALARM)
+        self.assertLessEqual(fw.CMD_TIMEOUT, fw.COLLECT_BUDGET)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

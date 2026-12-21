@@ -6,7 +6,7 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
-## [1.7.0] - 2026-12-17
+## [1.7.0] - 2026-12-21
 
 ### Added
 
@@ -29,7 +29,8 @@ All notable changes to this project are listed here. The format follows
 - **Firewall.** The firewall checks and fixes were rebuilt on what the
   firewall really does:
   - Which ports other devices can reach is read from the firewall as it
-    runs: the live nftables rules (every table, not only firewalld's), with
+    runs: the live nftables rules (every `ip`, `ip6` and `inet` table on
+    the way in, not only firewalld's; iptables-legacy rules are not read), with
     firewalld's settings, read over D-Bus, only to say which zone, service
     or rule lets a port in. Nothing reads `firewall-cmd --list-all` text any
     more. Each listening port is open, limited, closed, or "may be
@@ -55,7 +56,10 @@ All notable changes to this project are listed here. The format follows
     127.0.0.1 with `route_localnet` on), and a port a transparent proxy
     (`tproxy`) may hand packets to is "may be reachable", never closed.
     A program blocked on one address and reachable on another is listed as
-    reachable.
+    reachable. A program bound to one address is "may be reachable" when no
+    address of this PC could be read. Two chains on one hook at the same
+    priority (their order is not listed) are checked in both orders; a port
+    they disagree on is "may be reachable".
   - The check targets a typical gaming and media Bazzite desktop: it reads
     exactly what firewalld writes, what Tailscale, Waydroid and a Podman
     media server container add, and a few plain hand-written rules (`ct
@@ -64,8 +68,12 @@ All notable changes to this project are listed here. The format follows
     actions (as Docker, libvirt or Kubernetes may write) is outside what it
     reads, and so are a set a rule fills as packets arrive (a port knock, a
     meter, a set flagged dynamic), `ip6 nexthdr` (an extension header may
-    come first) and a chain that looks like a base chain but whose hook
-    cannot be read: the
+    come first), a chain that looks like a base chain but whose hook
+    cannot be read, a rewrite or packet type change on the ingress hook or
+    in a bridge table's `prerouting` or `input` chain (the network interface
+    may be a bridge port; a mark set there makes rules on the mark unknown,
+    a drop there changes nothing the check says), and a table of a family it
+    does not know: the
     port is "may be reachable", never closed or limited, the problem names
     the rule (table, chain, rule number and what it says, odd characters
     shown as `?`), and the port fix leaves the port to manual steps with
@@ -78,7 +86,8 @@ All notable changes to this project are listed here. The format follows
     home network, and anything wider counts too: such a port is open.
   - This PC can always reach itself (loopback), and no fix blocks it. A
     program on 127.0.0.0/8 counts only while `route_localnet` routes it from
-    the network (Docker without its userland proxy, k3s).
+    the network (Docker without its userland proxy, k3s), or as "may be
+    reachable" when `route_localnet` could not be read.
   - Any port can now be blocked, also one inside a range a zone opens
     (Fedora's 1025-65535), which had manual steps only before. The fix uses
     one firewall policy of this tool's own, `bsc-block`, checked before
@@ -87,8 +96,9 @@ All notable changes to this project are listed here. The format follows
     rule, with its rate limit, is copied before the reject); a network
     loses it unless you mark the port Expected. A device's rule is copied
     only when the copy is exact: when the device gets in on every interface
-    (the copy covers every zone) and passes no other rate limit on the
-    way; otherwise the port gets manual steps, with the reason. The firewall is reloaded
+    (the copy covers every zone; also those with no address now, such as a
+    Wi-Fi bound to a stricter zone that is not connected) and passes no other
+    rate limit on the way; otherwise the port gets manual steps, with the reason. The firewall is reloaded
     once, the first time, to add the policy; interfaces and addresses bound
     for this session only are bound again after it. Each fix checks
     afterwards that the ports are closed and nothing else changed, and
@@ -106,7 +116,9 @@ All notable changes to this project are listed here. The format follows
     forwarded port is blocked on the direct path, and the forward gets
     manual steps. Each `firewall-cmd` in these scripts (and in their
     rollback and undo) has a 60-second limit; one that does not answer is
-    named and counts as a failure. With no network connection to other
+    named and counts as a failure. A reload stopped that way may still
+    finish, so the rollback then takes the rules out of the running firewall
+    too, and names (and keeps on record for undo) any it cannot. With no network connection to other
     devices (an offline laptop), or with listening sockets the check could
     not take (more than 512), the port, zone and unused-entry fixes change
     nothing and say why, since they could not check the result. The fix's list has one
@@ -115,17 +127,24 @@ All notable changes to this project are listed here. The format follows
   - The firewall zone fix narrows the wide zone in place instead of building
     a zone `bazzite-desktop`: its wide port ranges and whole protocols go,
     so do its own services and port entries you untick, and what you tick
-    is added, now and after a restart, with no reload. The zone's rich
+    is added, now and after a restart, with no reload. A zone's own port
+    entry that a ticked range holds whole (47998/udp under Sunshine's
+    47998-48000/udp) is replaced by that range; one reaching past it leaves
+    the zone to manual steps, with the reason. A range opened both as a port
+    entry and as a whole protocol loses both. The zone's rich
     rules, addresses, forwarded ports and connections stay as they are. The
     change is checked on the live rules afterwards and taken back when the
     result is not what was planned (an entry that cannot be put back is
     named). The zone's `ssh` service is listed like its other services
     when no SSH server is set up here, so unticking it removes it. A ticked
-    SSH, Samba, Syncthing, mDNS or DHCPv6 row gets its well-known ports when
-    firewalld has no service of that name. Undo puts the ranges back; it fails,
+    SSH, Samba or Syncthing row gets its well-known ports when firewalld has
+    no service of that name (an mDNS or DHCPv6 row does not, as a plain port
+    entry would drop the service's multicast or link-local limit: it is
+    said to stay blocked). Undo puts the ranges back; it fails,
     naming them, when an entry is not as it was afterwards. A zone that
-    accepts everything (`trusted`), one that only a rich rule or a service
-    makes wide, or one with other characters than letters, digits, `_` and
+    accepts everything (target `ACCEPT`, as `trusted` has), one that only a
+    rich rule or a service makes wide (a service opening the same range as
+    a removed port entry is named as what is left), or one with other characters than letters, digits, `_` and
     `-` in its name is left to manual steps, said in the problem. Unticking
     an app (KDE Connect, Steam Remote Play, Sunshine, LocalSend, a media
     server) also removes the zone's own port entries for its ports (say
@@ -134,7 +153,9 @@ All notable changes to this project are listed here. The format follows
     through the zone, not only its first, middle and last port.
   - A wide zone bound to addresses counts like a connection's zone, named
     with its addresses. One bound only to single devices was set up on
-    purpose: a low problem of its own, with manual steps only.
+    purpose: a low problem of its own, with manual steps only. When the
+    network connections cannot be read, every zone bound to an interface is
+    checked as a connection's zone, and the check says so.
   - Ports the firewall opens that nothing uses are listed only when removing
     the entry closes the port (for a range, every port of it, up to 64
     ports; a longer one gets manual steps), and not when the check is unsure

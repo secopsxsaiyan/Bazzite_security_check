@@ -54,6 +54,28 @@ _ports_cover() {
     return 1
 }
 
+# _fz_covered ENTRIES LO HI PROTO — the port entries ENTRIES ("P/PROTO" or
+# "P-Q/PROTO", space-separated) hold every port of LO..HI/PROTO between them.
+_fz_covered() {
+    local e cur="$2" moved=1
+    while (( cur <= $3 && moved )); do
+        moved=0
+        for e in $1; do
+            [[ "$e" =~ ^([0-9]+)(-([0-9]+))?/([a-z]+)$ && "${BASH_REMATCH[4]}" == "$4" ]] || continue
+            if (( BASH_REMATCH[1] <= cur && ${BASH_REMATCH[3]:-${BASH_REMATCH[1]}} >= cur )); then
+                cur=$(( ${BASH_REMATCH[3]:-${BASH_REMATCH[1]}} + 1 )); moved=1
+            fi
+        done
+    done
+    (( cur > $3 ))
+}
+
+# _fz_inside ENTRY LO HI PROTO — the port entry ENTRY lies inside LO..HI/PROTO.
+_fz_inside() {
+    [[ "$1" =~ ^([0-9]+)(-([0-9]+))?/([a-z]+)$ && "${BASH_REMATCH[4]}" == "$4" ]] || return 1
+    (( BASH_REMATCH[1] >= $2 && ${BASH_REMATCH[3]:-${BASH_REMATCH[1]}} <= $3 ))
+}
+
 # _wide_ranges OPEN — port ranges of 1000 or more ports in OPEN.
 _wide_ranges() {
     local e range lo hi
@@ -158,6 +180,14 @@ count a port behind it as reachable." \
             desc+=("zone ${zs} (for devices from ${src}) ${prob}")
         fi
     done
+    # The connections' interfaces. When they cannot be read, every
+    # interface a zone is bound to counts as a connection (each such zone is
+    # checked), and that is said.
+    local lan_list
+    if ! lan_list=$(_lan_ifaces); then
+        check_note "the network connections could not be read: every zone bound to an interface is checked as if a connection used it"
+        lan_list=$(for z in "${_FWR_ZN[@]}"; do for ifc in ${_FWR_ZIF[$z]:-}; do printf '%s\n' "$ifc"; done; done | sort -u)
+    fi
     while IFS= read -r ifc; do
         [[ -n "$ifc" ]] || continue
         z=$(_fwr_zone_of "$ifc")
@@ -179,7 +209,7 @@ count a port behind it as reachable." \
                 desc+=("zone $(_zone_shown "$z") ${prob}")
             fi
         fi
-    done < <(_lan_ifaces)
+    done <<< "$lan_list"
     # New connections (the next Wi-Fi you join) get the default zone, even
     # when no connection uses it right now - for example on an offline laptop.
     local unused_default=0
@@ -268,7 +298,7 @@ _fwr_zone_problem() {
         echo "accepts all incoming connections"
         return 0
     fi
-    w="${_FWR_ZWIDE[$1]:-}"; r="${_FWR_ZWRICH[$1]:-}"
+    w=$(_fwr_zone_wide_uniq "$1"); r="${_FWR_ZWRICH[$1]:-}"
     if [[ " ${r} " == *" all "* ]]; then
         echo "accepts all incoming connections (by a rich rule)"
         return 0
@@ -283,17 +313,31 @@ _fwr_zone_problem() {
     fi
 }
 
+# _fwr_zone_wide_uniq ZONE — ZONE's wide ranges, each once (a range two
+# entries open, a port entry and a whole protocol or a service, is listed
+# once per entry in the Z record).
+_fwr_zone_wide_uniq() {
+    local e out=""
+    for e in ${_FWR_ZWIDE[$1]:-}; do
+        [[ " ${out} " == *" ${e} "* ]] || out+="${out:+ }${e}"
+    done
+    printf '%s' "$out"
+}
+
 # _fwr_zone_wide_entries ZONE — the entries narrowing ZONE removes (plan
 # 2.7): each of its own wide port entries ("port:1025-65535/tcp") and each
 # protocol it allows as a whole ("protocol:tcp") that make it wide,
-# space-separated. A wide range that only a service or a rich rule opens is
-# not one: it is left, and said (_fwr_zone_left).
+# space-separated, each once. A range opened both ways (ports=1-65535/tcp
+# and protocols=tcp) gives both entries. A wide range that only a service
+# or a rich rule opens is not one: it is left, and said (_fwr_zone_left).
 _fwr_zone_wide_entries() {
     local e out=""
-    for e in ${_FWR_ZWIDE[$1]:-}; do
+    for e in $(_fwr_zone_wide_uniq "$1"); do
         if [[ " ${_FWR_ZPORTS[$1]:-} " == *" ${e} "* ]]; then
             out+="${out:+ }port:${e}"
-        elif [[ "$e" =~ ^1-65535/([a-z]+)$ && " ${_FWR_ZPROTO[$1]:-} " == *" ${BASH_REMATCH[1]} "* ]]; then
+        fi
+        if [[ "$e" =~ ^1-65535/([a-z]+)$ && " ${_FWR_ZPROTO[$1]:-} " == *" ${BASH_REMATCH[1]} "* \
+              && " ${out} " != *" protocol:${BASH_REMATCH[1]} "* ]]; then
             out+="${out:+ }protocol:${BASH_REMATCH[1]}"
         fi
     done
@@ -302,12 +346,18 @@ _fwr_zone_wide_entries() {
 
 # _fwr_zone_left ZONE — what keeps ZONE wide once narrowed: wide ranges of
 # its services, and its accept rich rules from everyone or a network ("" for
-# none).
+# none). The Z record lists a range once per entry that opens it, so a range
+# stays when it is listed more times than narrowing removes entries for it
+# (a service opens the same range as a removed port entry).
 _fwr_zone_left() {
-    local e out="" rich="${_FWR_ZWRICH[$1]:-}"
-    for e in ${_FWR_ZWIDE[$1]:-}; do
-        [[ " $(_fwr_zone_wide_entries "$1") " == *":${e} "* ]] && continue
-        [[ "$e" =~ ^1-65535/([a-z]+)$ && " $(_fwr_zone_wide_entries "$1") " == *" protocol:${BASH_REMATCH[1]} "* ]] && continue
+    local e x n nrm rmset out="" rich="${_FWR_ZWRICH[$1]:-}"
+    rmset=" $(_fwr_zone_wide_entries "$1") "
+    for e in $(_fwr_zone_wide_uniq "$1"); do
+        n=0; nrm=0
+        for x in ${_FWR_ZWIDE[$1]:-}; do [[ "$x" == "$e" ]] && n=$((n + 1)); done
+        [[ "$rmset" == *" port:${e} "* ]] && nrm=$((nrm + 1))
+        [[ "$e" =~ ^1-65535/([a-z]+)$ && "$rmset" == *" protocol:${BASH_REMATCH[1]} "* ]] && nrm=$((nrm + 1))
+        (( n > nrm )) || continue
         out+="${out:+, }${e} (a service)"
     done
     if [[ " ${rich} " == *" all "* ]]; then
@@ -460,7 +510,7 @@ these zones as they are." \
 "If these devices should reach only what you choose, move their addresses to a
 zone that opens only that (a new one, NEWZONE, with the services they need):
 firewall-cmd --permanent --new-zone=NEWZONE$(
-for z in "${few_src[@]}"; do for fsrc in ${_FWR_ZSRC[$z]:-}; do printf '\nfirewall-cmd --permanent --zone=%s --remove-source=%s\nfirewall-cmd --permanent --zone=NEWZONE --add-source=%s' "$(_q "$z")" "$fsrc" "$fsrc"; done; done)
+for z in "${few_src[@]}"; do for fsrc in ${_FWR_ZSRC[$z]:-}; do printf '\nfirewall-cmd --permanent --zone=%s --remove-source=%s\nfirewall-cmd --permanent --zone=NEWZONE --add-source=%s' "$(_q "$z")" "$(_q "$fsrc")" "$(_q "$fsrc")"; done; done)
 firewall-cmd --reload"
     finding_change "$(_join '; ' "${few_desc[@]}")" "their addresses in a zone that opens only what they need (manual)"
     for z in "${few_src[@]}"; do fkeys+=("zone '${z}' sources: ${_FWR_ZSRC[$z]:-}"); done
@@ -493,14 +543,14 @@ _fw_item_ports() {
 # _fw_svc_ports NAME — the well-known ports of a firewalld service a
 # checklist item of fix_firewall_zone stands for, opened instead when this
 # firewalld lacks the service (as for KDE Connect and Steam), so a ticked
-# item never ends up closed.
+# item never ends up closed. Not for mdns and dhcpv6-client: their services
+# limit the destination (multicast, fe80::/64), which a plain port entry
+# would not, so without the service the row is left to manual steps.
 _fw_svc_ports() {
     case "$1" in
         ssh)           echo "22/tcp" ;;
         samba)         echo "139/tcp 445/tcp 137/udp 138/udp" ;;
         syncthing)     echo "22000/tcp 22000/udp 21027/udp" ;;
-        mdns)          echo "5353/udp" ;;
-        dhcpv6-client) echo "546/udp" ;;
     esac
 }
 
@@ -984,7 +1034,7 @@ fix_firewall_zone() {
 Everything not ticked is blocked for incoming connections (this PC can still
 connect out to anything, and games and browsing are not affected).
 Pre-selected from what is installed, how you said you use the PC and what you
-ticked before. What you tick is remembered as Expected." "${quads[@]}" || return 1
+ticked before. What you tick is remembered as Expected." "${quads[@]}" || { _fwr_reset; return 1; }
 
     # The entries of each item: a ticked one's are added where the zone lacks
     # them; an unticked one's are removed where the zone has them itself (a
@@ -994,7 +1044,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
     # row of their own. An entry of a ticked item is never removed.
     local -a kept=() dropped=() missing=() groups=() done_z=()
     local -A unpicked=() addset=() ents_of=()
-    local t e zrm zadd rest gate_out gwhy plo phi ppr
+    local t e r zrm zadd rest gate_out gwhy plo phi ppr
     for t in "${todo[@]}"; do [[ -n "$t" ]] && unpicked["$t"]=1; done
     for (( i = 0; i < ${#items[@]}; i += 3 )); do
         t="${items[$i]}"
@@ -1033,7 +1083,19 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || return
                     port:*)
                         [[ "${e#port:}" =~ ^([0-9]+)(-([0-9]+))?/([a-z]+)$ ]] || continue
                         plo="${BASH_REMATCH[1]}"; phi="${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}"; ppr="${BASH_REMATCH[4]}"
-                        _ports_cover "$rest" "$plo" "$ppr" && _ports_cover "$rest" "$phi" "$ppr" && continue ;;
+                        _fz_covered "$rest" "$plo" "$phi" "$ppr" && continue
+                        # An own entry the ticked range holds whole (own
+                        # 47998/udp, Sunshine's 47998-48000/udp) is replaced
+                        # by it (the undo puts it back): firewalld would
+                        # otherwise merge the two. One that reaches past the
+                        # range, or a ticked item's own, stays, and the gate
+                        # says why the zone is left.
+                        for r in $rest; do
+                            _fz_inside "$r" "$plo" "$phi" "$ppr" && [[ -z "${addset[port:${r}]:-}" ]] || continue
+                            [[ " ${zrm} " == *" port:${r} "* ]] || zrm+="${zrm:+ }port:${r}"
+                        done
+                        rest=$(for r in $rest; do [[ " ${zrm} " == *" port:${r} "* ]] || printf '%s ' "$r"; done)
+                        rest="${rest% }" ;;
                 esac
                 [[ " ${zadd} " == *" ${e} "* ]] || zadd+="${zadd:+ }${e}"
             done
@@ -2200,8 +2262,9 @@ check_listening_services() {
         [[ -n "$port" && "$lo" != x ]] || continue
         v=$(_fwr_verdict "$id")
         # A loopback socket is this PC's own; it counts only when other
-        # devices certainly reach it (route_localnet on).
-        [[ "$lo" == lo && "$v" != open && "$v" != limited ]] && continue
+        # devices may reach it (route_localnet on, or not read: then its
+        # verdict is unknown, shown as "may be reachable", never hidden).
+        [[ "$lo" == lo && "$v" == closed ]] && continue
         # The fields come from a \x1f-separated line: \x1f is in none of them.
         # One line per program and port, loopback or not, blocked, limited
         # or reachable: a socket blocked on one address never hides the same
@@ -2248,7 +2311,11 @@ check_listening_services() {
         # The fix's list names the media server too.
         wlab="${what}${m:+ - ${m} media server}"
         how=$(_fwr_how "$id")
-        [[ "$lo" == lo ]] && how="127.0.0.0/8 is routed to it from the network (route_localnet is on)${how:+; ${how}}"
+        if [[ "$lo" == lo && "$v" == unknown ]]; then
+            how="127.0.0.0/8 may be routed to it from the network (route_localnet is on or could not be read)${how:+; ${how}}"
+        elif [[ "$lo" == lo ]]; then
+            how="127.0.0.0/8 is routed to it from the network (route_localnet is on)${how:+; ${how}}"
+        fi
         exposed+=("${port}/${proto}  ${what}  on ${addr}${m:+ - ${m} media server}${how:+: ${how}}")
         ekeys+=("$pkey")
         pp="${port}/${proto}"
@@ -2617,7 +2684,7 @@ _bsc_block_script() {
     n=${#rules[@]}
     _fc_defs
     printf '%s\n' "_fwr() { timeout 60 python3 -I ${lib} \"\$@\"; }" \
-        "_bsc_new=0 _bsc_done=0 _bsc_rl=0 _bsc_rb=0 _bsc_bad=0 _bsc_rec=${qrec}"
+        "_bsc_new=0 _bsc_done=0 _bsc_rl=0 _bsc_rh=0 _bsc_rb=0 _bsc_bad=0 _bsc_rec=${qrec}"
     for ((i = 1; i <= n; i++)); do printf '_bsc_t%d=0 _bsc_p%d=0\n' "$i" "$i"; done
     printf '%s\n' "_bsc_before=\$(mktemp ${tmp}/bsc-before.XXXXXX)" \
         "_bsc_bind=\$(mktemp ${tmp}/bsc-bind.XXXXXX)" \
@@ -2637,7 +2704,10 @@ _bsc_block_script() {
         '        fi'
     for ((i = n; i >= 1; i--)); do
         qr=$(_q "${rules[i - 1]}")
-        printf '        [ "$_bsc_t%d" = 0 ] || { _fc %s --remove-rich-rule=%s && _bsc_t%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the running firewall")" "$qr"
+        # After a reload that was stopped (it may still finish), a rule the
+        # running firewall says it does not have is not left over; one it
+        # cannot say about is named.
+        printf '        [ "$_bsc_t%d" = 0 ] || { _fc %s --remove-rich-rule=%s && _bsc_t%d=0; } || { [ "$_bsc_rh" = 1 ] && ! _fcr %s --query-rich-rule=%s && [ "$_fc_s" = 1 ] && _bsc_t%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$p" "$qr" "$i" "$(_q "the running firewall")" "$qr"
         printf '        [ "$_bsc_p%d" = 0 ] || { _fc --permanent %s --remove-rich-rule=%s && _bsc_p%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the saved settings")" "$qr"
     done
     # The record keeps only what could not be taken back (for --undo).
@@ -2648,7 +2718,7 @@ _bsc_block_script() {
     printf '; } > "$_bsc_rec" || true\n'
     printf '%s\n' '        if [ "$_bsc_new" = 1 ]; then' \
         "            if _fc --permanent --delete-policy=${_BSC_POLICY}; then" \
-        "                echo $(_q "The new ${_BSC_POLICY} policy was taken out of the saved settings; its empty copy in the running firewall does nothing and goes away at the next reload or restart.") >&2" \
+        "                echo $(_q "The new ${_BSC_POLICY} policy was taken out of the saved settings; its empty copy in the running firewall does nothing and goes away at the next reload or restart (with any rule named above as not taken out of it).") >&2" \
         '            else' \
         "                _bsc_lft $(_q "the saved settings") $(_q "the new ${_BSC_POLICY} policy")" \
         '            fi' \
@@ -2693,7 +2763,9 @@ _bsc_block_script() {
     done
     printf '%s\n' '    _fwr bindings save "$_bsc_bind"' \
         '    _bsc_rl=1' \
-        '    _fc --reload' \
+        "    # A reload stopped by its time limit may still finish: its rules are" \
+        "    # then counted as in the running firewall (for the rollback and --undo)." \
+        "    _fc --reload || { [ \"\$_fc_hung\" = 0 ] || {$(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=1' "$i"; done) _bsc_rh=1; printf 't%d\\n'$(for ((i = 1; i <= n; i++)); do printf ' %d' "$i"; done) >> \"\$_bsc_rec\"; }; exit 1; }" \
         "    # Only now are the rules in the running firewall (for the rollback and --undo)." \
         "   $(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=1' "$i"; done)" \
         "    printf 't%d\\n'$(for ((i = 1; i <= n; i++)); do printf ' %d' "$i"; done) >> \"\$_bsc_rec\"" \
@@ -2951,9 +3023,12 @@ _fcp_block() {
         fi
     fi
     local script="" undo="" lnote="" spec="" it bsc_rec=""
+    local -a specs=()
     # The sockets the script checks: every one listening (nothing else may
-    # change), and the ports blocked that nothing listens on.
-    for it in ${_FWR_SPEC//,/ }; do
+    # change), and the ports blocked that nothing listens on. Split on
+    # commas only ("1:tcp:*:3000" is never a file name pattern).
+    IFS=, read -ra specs <<< "$_FWR_SPEC"
+    for it in "${specs[@]}"; do
         id="${it%%:*}"
         IFS=$'\x1f' read -r proto _ port _ _ lo <<< "$(_fwr_sock "$id")"
         [[ "$lo" != x || " ${ok_ports[*]} " == *" $((10#$port))/${proto} "* ]] && spec+="${spec:+,}${it}"

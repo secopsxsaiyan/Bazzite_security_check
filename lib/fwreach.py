@@ -213,7 +213,12 @@ MAX_SET_ELEMS = 1000000
 MAX_DEPTH = 64
 MAX_FRAGMENTS = 20000
 MAX_BRANCHES = 4096
-TIME_BUDGET = 20.0
+# One run's time: collecting (COLLECT_BUDGET), the walks of the report,
+# zones and unused entries (TIME_BUDGET, shared), the keepers' walks
+# (KEEP_BUDGET), and output, all inside ALARM (bash gives 60): the budgets
+# add up to 45 s, leaving 10 s for start-up and output.
+TIME_BUDGET = 15.0
+KEEP_BUDGET = 10.0
 ALARM = 55                # whole run (collection, evaluation, output); bash gives 60
 MAX_LISTENERS = 512
 MAX_SPEC = 64 * 1024
@@ -589,8 +594,9 @@ def load_ruleset(doc, mask=()):
                 if not isinstance(hook, str) or not isinstance(prio, int) or isinstance(prio, bool) \
                         or pol not in ("accept", "drop") or not isinstance(typ, str):
                     if not isinstance(hook, str) \
-                            or (hook in ("prerouting", "input") and fam in ("inet", "ip", "ip6")) \
-                            or (hook == "ingress" and fam in ("inet", "netdev")):
+                            or (hook in ("prerouting", "input") and fam in ("inet", "ip", "ip6", "bridge")) \
+                            or (hook == "ingress" and fam in ("inet", "netdev")) \
+                            or fam not in KNOWN_FAMILIES:
                         _unsure(rs, "base chain %s %s %s cannot be read" % (fam, tbl, name),
                                 (fam, tbl, name, None), "its hook, priority or policy cannot be read")
                     continue
@@ -670,10 +676,13 @@ class Host(object):
         self.addrs = addrs                      # list of (fam, int, ifname, scope)
         self.rln = route_localnet               # {ifname or "all": "0"|"1"|other}
         self.bcasts = set(bcasts)               # IPv4 interface broadcast addresses
+        # An IPv4 address (not loopback) with neither a usable prefix length
+        # nor a broadcast address: its subnet's broadcast is not known.
+        self.bcast_unread = False
 
     @classmethod
     def from_json(cls, doc, sysctl=None):
-        addrs, bc = [], set()
+        addrs, bc, unread = [], set(), False
         if not isinstance(doc, list):
             raise BadInput("host address list is not a list")
         for i in doc:
@@ -699,12 +708,17 @@ class Host(object):
                     # may still reach a socket on every address, so it is
                     # walked as a broadcast (fail safe).
                     bc.add(n | ((1 << (32 - pl)) - 1))
+                elif fam == 4 and n is not None and not is_loop4(n) and a.get("broadcast") is None \
+                        and not (isinstance(pl, int) and not isinstance(pl, bool) and pl > 30):
+                    unread = True
         rln = {}
         if isinstance(sysctl, dict):
             for k, v in sysctl.items():
                 if isinstance(k, str) and k.endswith(".route_localnet"):
                     rln[k[:-len(".route_localnet")]] = str(v)
-        return cls(addrs, rln, bc)
+        h = cls(addrs, rln, bc)
+        h.bcast_unread = unread
+        return h
 
     def is_local(self, fam, n):
         if fam == 4 and (n >> 24) == 127:
@@ -819,27 +833,48 @@ def eff_prio(c):
 # Statements of an ingress chain that change nothing the walk models.
 INGRESS_OK = ("match", "counter", "log", "limit", "quota", "accept", "drop", "continue",
               "return", "jump", "goto", "fwd", "dup")
+# The nftables table families. The walk reads ip, ip6 and inet on
+# prerouting and input; ingress_effect reads the chains of the others that
+# packets to this PC meet first; arp (no TCP or UDP) and the outgoing hooks
+# (output, postrouting, forward, egress: a drop there only makes this
+# over-report) cannot open a port. A base chain of a family not here may be
+# anything, and makes the ruleset unsure.
+KNOWN_FAMILIES = ("ip", "ip6", "inet", "arp", "bridge", "netdev")
+EARLY_HOOKS = {"netdev": ("ingress",), "inet": ("ingress",), "bridge": ("prerouting", "input")}
+
+
+def early_chain(c):
+    """c is a base chain the walk does not go through that packets to this
+    PC may meet before it (ingress, or bridge prerouting or input when the
+    LAN interface is a bridge port)."""
+    return c.base and c.hook in EARLY_HOOKS.get(c.family, ())
 
 
 def ingress_effect(rs):
     """(mark unknown, why the ruleset is unsure or None, the rules that make
-    it so [(ref, text)]) from the chains on the ingress hook (netdev or inet)
-    and every chain they jump to. They run before prerouting and are not
-    walked: a drop there only makes this over-report, but a mark they set is
-    read by later rules (the mark is then unknown), and anything else (a
-    payload or other change) is outside what this tool reads."""
-    todo = [c for c in rs.chains.values() if c.base and c.hook == "ingress"
-            and c.family in ("netdev", "inet")]
+    it so [(ref, text)]) from the chains on the ingress hook (netdev or
+    inet), on bridge prerouting and input, and every chain they jump to.
+    They run before prerouting (or, for bridge input, hand the packet up
+    to it) and are not walked: a drop there only makes this over-report,
+    but a mark they set is read by later rules (the mark is then unknown),
+    and anything else (a payload, port or pkttype change) is outside what
+    this tool reads. A base chain of a family this tool does not know is
+    outside it too."""
+    todo = [(c, c.hook) for c in rs.chains.values() if early_chain(c)]
     seen, mark, why, odd = set(), False, None, []
+    for c in sorted(rs.chains.values(), key=lambda c: c.order):
+        if c.base and c.family not in KNOWN_FAMILIES:
+            why = why or "a base chain of table family %s, which this tool does not read" % c.family
+            odd.append(((c.family, c.table, c.name, None), "a base chain of a table family this tool does not read"))
     while todo:
-        c = todo.pop()
+        c, hook = todo.pop()
         k = (c.family, c.table, c.name)
         if k in seen:
             continue
         seen.add(k)
         for r in c.rules:
             if r.bad:
-                why = why or "a rule of ingress chain %s %s %s cannot be read" % k
+                why = why or "a rule of chain %s %s %s (hook %s) cannot be read" % (k + (hook,))
                 odd.append((r.ref(), rule_text(r)))
                 continue
             for e in r.expr:
@@ -848,17 +883,17 @@ def ingress_effect(rs):
                     t = v.get("target") if isinstance(v, dict) else None
                     tc = rs.chains.get((c.family, c.table, t)) if isinstance(t, str) else None
                     if tc is None:
-                        why = why or "ingress chain %s %s %s jumps where it cannot be followed" % k
+                        why = why or "chain %s %s %s (hook %s) jumps where it cannot be followed" % (k + (hook,))
                         odd.append((r.ref(), rule_text(r)))
                         break
-                    todo.append(tc)
+                    todo.append((tc, hook))
                     continue
                 if st in INGRESS_OK:
                     continue
                 if st == "mangle" and isinstance(v, dict) and v.get("key") == {"meta": {"key": "mark"}}:
                     mark = True
                     continue
-                why = why or "ingress chain %s %s %s has a %s statement" % (k + (st,))
+                why = why or "chain %s %s %s (hook %s) has a %s statement" % (k + (hook, st))
                 odd.append((r.ref(), rule_text(r)))
                 break
     return mark, why, odd[:16]
@@ -1244,6 +1279,7 @@ class Evaluator(object):
         self.rs, self.host, self.clock = rs, host, clock
         self.deadline = deadline if deadline is not None else clock() + TIME_BUDGET
         self.frags = self.branches = 0
+        self.is_cache = {}      # rhs_is of each named set, per kind
         # The mark every walk starts with: unknown once an ingress chain
         # may set it (ingress_effect).
         self.start_mark = None if rs.ingress_mark else 0
@@ -1266,6 +1302,23 @@ class Evaluator(object):
         # nat on input only changes the source (snat, masquerade), which is
         # not modelled: its place among the input chains changes nothing.
         self.inp = sorted(inp, key=lambda c: (eff_prio(c), nat(c), c.prio, c.order))
+        # Two chains (not nat) on one hook at the same priority run in the
+        # order they were registered in, which nft -j does not tell either:
+        # the other order is walked too (tie_alt). Three or more may run in
+        # orders two walks do not cover: unknown (tie_many).
+        self.tie_alt, self.tie_many = None, None
+        groups = {}
+        for hook, cs in (("prerouting", pre), ("input", inp)):
+            for c in cs:
+                if not nat(c):
+                    groups.setdefault((hook, c.prio), []).append(c)
+        many = [k for k, g in groups.items() if len(g) > 2]
+        if many:
+            self.tie_many = "%d chains on the %s hook at priority %d run in an order this tool cannot read" % (
+                len(groups[many[0]]), many[0][0], many[0][1])
+        elif any(len(g) == 2 for g in groups.values()):
+            rev = lambda c: (eff_prio(c), nat(c), c.prio, -c.order)
+            self.tie_alt = (sorted(pre, key=rev), sorted(inp, key=rev))
 
     # bounds
     def reset(self):
@@ -1411,18 +1464,30 @@ class Evaluator(object):
         return [rhs]
 
     def rhs_is(self, rhs, kind, rule):
-        """(IS, all_single) for a numeric right side, or None."""
+        """(IS, all_single) for a numeric right side, or None. A named set's
+        is worked out once per kind (a large blocklist set is met by every
+        walk)."""
+        key = None
+        if isinstance(rhs, str) and rhs.startswith("@"):
+            key = (rule.family, rule.table, rhs[1:], kind)
+            if key in self.is_cache:
+                return self.is_cache[key]
         elems = self.rhs_list(rhs, rule)
-        if elems is None:
-            return None
-        pairs, single = [], True
-        for e in elems:
-            iv = elem_interval(e, kind)
-            if iv is None:
-                return None
-            pairs.append((iv[0], iv[1]))
-            single = single and iv[2]
-        return IS.of(pairs), single
+        out = None
+        if elems is not None:
+            pairs, single = [], True
+            for e in elems:
+                iv = elem_interval(e, kind)
+                if iv is None:
+                    pairs = None
+                    break
+                pairs.append((iv[0], iv[1]))
+                single = single and iv[2]
+            if pairs is not None:
+                out = (IS.of(pairs), single)
+        if key is not None:
+            self.is_cache[key] = out
+        return out
 
     def test_val(self, kind, value, rhs, op, rule):
         """True/False/None for a concrete value against the right side."""
@@ -2259,18 +2324,23 @@ def evaluate_listener(ev, L, lan):
         return {"verdict": "unknown", "ratelimited": False, "reason": "no LAN interface to check from",
                 "ways": [], "unknowns": [], "denies": [], "unsure": []}
     res = _evaluate_listener(ev, L, lan)
-    if ev.pre_alt is None:
-        return res
-    main = ev.pre
-    try:
-        ev.pre = ev.pre_alt
-        alt = _evaluate_listener(ev, L, lan)
-    finally:
-        ev.pre = main
-    if alt["verdict"] != res["verdict"]:
-        why = "a prerouting chain at the nat priority (-100) may run before or after nat"
-        res = dict(res, verdict="unknown", reason="; ".join(x for x in (res["reason"], why) if x),
-                   unsure=res["unsure"] + [u for u in alt["unsure"] if u not in res["unsure"]][:16])
+    alts = []
+    if ev.pre_alt is not None:
+        alts.append((ev.pre_alt, ev.inp, "a prerouting chain at the nat priority (-100) may run before or after nat"))
+    if ev.tie_alt is not None:
+        alts.append(ev.tie_alt + ("two chains on one hook at the same priority may run in either order",))
+    main = (ev.pre, ev.inp)
+    for pre, inp, why in alts:
+        try:
+            ev.pre, ev.inp = pre, inp
+            alt = _evaluate_listener(ev, L, lan)
+        finally:
+            ev.pre, ev.inp = main
+        if alt["verdict"] != res["verdict"]:
+            res = dict(res, verdict="unknown", reason="; ".join(x for x in (res["reason"], why) if x),
+                       unsure=(res["unsure"] + [u for u in alt["unsure"] if u not in res["unsure"]])[:16])
+    if ev.tie_many and res["verdict"] in ("closed", "limited"):
+        res = dict(res, verdict="unknown", reason="; ".join(x for x in (res["reason"], ev.tie_many) if x))
     return res
 
 
@@ -2325,9 +2395,15 @@ def _evaluate_listener(ev, L, lan):
                         if b.unc:
                             maybe = True
                             named(b.uwhy)
-    if not walked and L.bind is None and (L.scope is None or L.scope in lan):
+    if not walked and (L.scope is None or L.scope in lan) and (
+            L.bind is None or (not is_loopback_listener(L)
+                               and not any(f in L.fams and i != "lo" for f, _a, i, _s in ev.host.addrs))):
         # A listener on every address, and not one address of this PC to
-        # send to from the LAN: the addresses were not (all) read.
+        # send to from the LAN: the addresses were not (all) read. A
+        # listener bound to one address when no address of its family was
+        # read on any interface but lo is the same: its address may be one
+        # the read missed (closed only when addresses were read and its
+        # address is not among them).
         maybe = True
         reasons.append("no address of this PC could be read for the LAN")
     certain = [b for b in ways if not b.unc]
@@ -2340,6 +2416,12 @@ def _evaluate_listener(ev, L, lan):
         verdict = "limited"
     else:
         verdict = "closed"
+    if verdict in ("closed", "limited") and L.proto == "udp" and L.bind is None and 4 in L.fams \
+            and ev.host.bcast_unread:
+        # A datagram to the subnet's broadcast may pass where a unicast one
+        # does not, and that broadcast could not be read.
+        verdict = "unknown"
+        reasons.append("the broadcast address of an IPv4 network of this PC could not be read")
     rl = bool(certain) and all(b.rl for b in certain)
     return {"verdict": verdict, "ratelimited": rl, "reason": "; ".join(reasons), "ways": ways,
             "unknowns": unknowns, "denies": denies, "unsure": unsure}
@@ -2393,7 +2475,7 @@ def report(rs, host, listeners, lan, clock=time.monotonic, deadline=None):
 # D-Bus API; --auto-start=no so asking never starts a stopped firewalld).
 
 CMD_TIMEOUT = 10.0
-COLLECT_BUDGET = 25.0
+COLLECT_BUDGET = 20.0
 ERR_CAP = 4096
 BUS_CAP = 4 * 1024 * 1024
 MAX_BUS_CALLS = 3000
@@ -3975,13 +4057,79 @@ def copy_limit(ex, b):
     return limit_text(ex.rules.get(d))
 
 
+MAX_WALK_IFS = 64
+
+
+def _ifname_values(v, rs, fam, tbl, out, depth=0):
+    """Add to out each interface name a match right side v names (a string,
+    an anonymous set, a named set of the table)."""
+    if depth > 4:
+        return
+    if isinstance(v, str):
+        if v.startswith("@"):
+            el = (rs.sets.get((fam, tbl, v[1:])) or {}).get("elem") or []
+            for x in el if isinstance(el, list) else []:
+                _ifname_values(x, rs, fam, tbl, out, depth + 1)
+        else:
+            out.add(v)
+    elif isinstance(v, dict) and isinstance(v.get("set"), list):
+        for x in v["set"]:
+            _ifname_values(x, rs, fam, tbl, out, depth + 1)
+    elif isinstance(v, dict) and "elem" in v:
+        _ifname_values((v.get("elem") or {}).get("val") if isinstance(v.get("elem"), dict) else None,
+                       rs, fam, tbl, out, depth + 1)
+
+
+def walk_ifaces(ex, ev):
+    """Every interface a packet may come in on that the rules or firewalld
+    can tell apart: those with an address now, those a zone is bound to
+    (live or saved: a Wi-Fi bound to the drop zone that is down now), each
+    interface name a rule matches on (a wildcard "eth*" as a name it
+    matches), and OTHER_IF for the rest. None when there are more than
+    MAX_WALK_IFS (the caller does not copy then)."""
+    names = set(i for _f, _a, i, _s in ev.host.addrs)
+    st = ex.st
+    for a in st.active.values():
+        names.update(strs(a.get("interfaces")) if isinstance(a, dict) else [])
+    for zs in (st.zones, st.pzones):
+        for s in zs.values():
+            if isinstance(s, dict):
+                names.update(strs(s.get("interfaces")))
+    for c in ev.rs.chains.values():
+        for r in c.rules:
+            for e in r.expr:
+                k, v = next(iter(e.items()))
+                if k != "match" or not isinstance(v, dict):
+                    continue
+                left = v.get("left")
+                if isinstance(left, dict) and left.get("meta") in ({"key": "iifname"}, {"key": "iif"}):
+                    _ifname_values(v.get("right"), ev.rs, r.family, r.table, names)
+                if len(names) > 4 * MAX_WALK_IFS:
+                    return None
+    out = set()
+    for n in names:
+        if not isinstance(n, str):
+            continue
+        if n.endswith("*") and not n.endswith("\\*"):
+            n = (n[:-1] + "bsc0")[:15]
+        n = n.replace("\\*", "*")
+        if n != "lo" and IFACE_RE.match(n):
+            out.add(n)
+    if len(out) > MAX_WALK_IFS:
+        return None
+    return sorted(out) + [OTHER_IF]
+
+
 def device_everywhere(ex, ev, L, fam, saddr, mac, lim):
     """The device (saddr, mac) is let in to L for sure, with the limit lim,
-    on every interface (and every address of this host it may use there):
+    on every interface (walk_ifaces: also those with no address now, which
+    may get one later) and every address of this host it may use there:
     then a copy of its accept, which bsc-block holds for ANY zone, lets it in
     nowhere new."""
     host = ev.host
-    ifs = sorted(set(i for _f, _a, i, _s in host.addrs if i != "lo")) + [OTHER_IF]
+    ifs = walk_ifaces(ex, ev)
+    if ifs is None:
+        return False
     for iif in ifs:
         for d in candidates(host, L, fam, iif):
             if fam == 4 and is_loop4(d) and host.route_localnet(iif) is not True:
@@ -4242,7 +4390,7 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
     kev = None
     if rs is not None:
         try:
-            kev = Evaluator(rs, host, clock=clock, deadline=clock() + TIME_BUDGET)
+            kev = Evaluator(rs, host, clock=clock, deadline=clock() + KEEP_BUDGET)
         except Exception as e:  # never raise out of report
             notes.append("keepers: internal error: %s" % type(e).__name__)
     for L, r in results:

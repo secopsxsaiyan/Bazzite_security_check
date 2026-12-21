@@ -743,7 +743,7 @@ class Scripts(unittest.TestCase):
         s = self.block(KEEP2, REJ2)
         lines = s.splitlines()
         self.assertEqual(sum(1 for x in lines if "--reload" in x), 1)
-        rl = [i for i, x in enumerate(lines) if x.strip() == "_fc --reload"][0]
+        rl = [i for i, x in enumerate(lines) if x.strip().startswith("_fc --reload")][0]
         gc = [i for i, x in enumerate(lines) if "_fwr gate create" in x][0]
         bs = [i for i, x in enumerate(lines) if "_fwr bindings save" in x][0]
         el = lines.index("else")
@@ -942,6 +942,28 @@ class Scripts(unittest.TestCase):
         self.assertFalse([c for c in calls if "--new-policy" in c or "gate create" in c])
         self.assertIn("did not answer", err)
 
+    def test_reload_that_hangs_takes_out_runtime_rules_too(self):
+        # Stopped by its time limit, the reload may still finish: the
+        # rollback takes the rules out of the running firewall too. One it
+        # says it does not have is not left over...
+        rc, calls, err = self.hung(self.block(KEEP2, REJ2), "--reload", STUB_REMOVE=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("firewall-cmd --policy=bsc-block --remove-rich-rule=" + REJ2, calls)
+        self.assertIn("firewall-cmd --policy=bsc-block --query-rich-rule=" + REJ2, calls)
+        self.assertNotIn("Could not be taken out of the running firewall", err)
+        self.assertEqual([r for r in self.recorded() if r.startswith("t")], [])
+        # ... one it cannot say about is named, and kept on record for --undo.
+        rc, calls, err = self.hung(self.block(KEEP2, REJ2), "--reload", STUB_REMOVE=1, STUB_QUERY=0)
+        self.assertEqual(rc, 1)
+        self.assertIn("Could not be taken out of the running firewall: " + REJ2, err)
+        self.assertIn("Not everything this change added was taken back", err)
+        self.assertNotIn("Nothing was blocked", err)
+        self.assertEqual(sorted(r for r in self.recorded() if r.startswith("t")), ["t1", "t2"])
+        # Taken out without trouble: nothing left.
+        rc, calls, err = self.hung(self.block(KEEP2, REJ2), "--reload")
+        self.assertEqual(rc, 1)
+        self.assertIn("Nothing was blocked", err)
+
     def test_rollback_that_hangs_is_named(self):
         rc, calls, err = self.hung(self.block(KEEP2, REJ2), "--remove-rich-rule", STUB_VERIFY=3)
         self.assertEqual(rc, 1)
@@ -1120,8 +1142,11 @@ class FixGuards(unittest.TestCase):
             "ssh=port:22/tcp",
             "samba=port:139/tcp port:445/tcp port:137/udp port:138/udp",
             "syncthing=port:22000/tcp port:22000/udp port:21027/udp",
-            "mdns=port:5353/udp",
-            "dhcpv6-client=port:546/udp"])
+            # Their services limit the destination (multicast, fe80::/64),
+            # a port entry would not: no fallback (the row is said to stay
+            # blocked).
+            "mdns=",
+            "dhcpv6-client="])
         rc, out, _e = self.sh('_fw_has_service() { return 0; }; _fz_item_entries ssh')
         self.assertEqual(out, "service:ssh")
 

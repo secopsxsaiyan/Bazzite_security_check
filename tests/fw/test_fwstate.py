@@ -530,6 +530,13 @@ class Ways(unittest.TestCase):
             self.assertEqual(k, [])
             self.assertEqual(len(notes), 1)
             self.assertIn(why, notes[0])
+        # An interface with no address now (Wi-Fi bound to a stricter zone,
+        # not connected) that the rules drop: walked too, so no copy.
+        for name in ("wlp9s0", "wlp*"):
+            k, notes, r = self.keep([[t.M(t.META("iifname"), name), t.DROP], [dev, d22, t.ACCEPT]])
+            self.assertEqual(r["verdict"], "limited")
+            self.assertEqual(k, [], name)
+            self.assertIn("only on some interfaces", notes[0])
         # Only to one of this host's addresses: the copy cannot say that.
         k, notes, _r = self.keep([[dev, t.M(t.P("ip", "daddr"), "192.168.1.10"), d22, t.ACCEPT]])
         self.assertEqual(k, [])
