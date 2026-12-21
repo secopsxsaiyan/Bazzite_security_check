@@ -315,10 +315,102 @@ _ctr_fixable() {
 # _has_docker — Docker is installed (its command, or its service).
 _has_docker() { _have docker || [[ "$(_unit_state docker.service)" != "missing" ]]; }
 
+# _ctr_check_runs — the containers check has something to say on this PC:
+# Docker is here, or it is used for development (and the check is not left
+# out with --check or --skip).
+_ctr_check_runs() {
+    _selected check_containers || return 1
+    [[ "${USE_DEV:-0}" -eq 1 ]] || _has_docker
+}
+
+# _ctr_ps_load — what the running containers publish, as each engine lists it
+# ("NAME<TAB>PORTS"), in _CTR_OUT: docker, podman (root's) and rootless (the
+# desktop user's Podman); an engine that is not here has no entry. Asked
+# anew by each check that uses it. Call it directly, not in $(...).
+declare -gA _CTR_OUT=()
+_ctr_ps_load() {
+    _CTR_OUT=()
+    if _have docker && _unit_active docker.service; then
+        _CTR_OUT[docker]=$(timeout 20 docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    fi
+    _have podman || return 0
+    _CTR_OUT[podman]=$(timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    if [[ -n "${DESKTOP_USER:-}" ]]; then
+        _CTR_OUT[rootless]=$(_as_desktop_user timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    fi
+}
+
+# _ctr_of_port PORT PROTO [any] — the container that publishes PORT/PROTO of
+# this PC to other devices, as "ENGINE<TAB>NAME" (ENGINE as in _CTR_OUT, which
+# must be loaded): on every address, or with "any" also on one address only.
+# Status 1 when none is known (another account's rootless container, say).
+_ctr_of_port() {
+    local eng name
+    for eng in docker podman rootless; do
+        [[ -n "${_CTR_OUT[$eng]:-}" ]] || continue
+        name=$(awk -F'\t' -v port="$1" -v proto="$2" -v any="${3:-}" '
+            {
+                n = split($2, p, /, */)
+                for (i = 1; i <= n; i++) {
+                    if (p[i] !~ /->/) continue
+                    pr = p[i]; sub(/^.*\//, "", pr); if (pr !~ /^[a-z]+$/) pr = "tcp"
+                    h = p[i]; sub(/->.*/, "", h)
+                    r = h; sub(/^.*:/, "", r)
+                    a = substr(h, 1, length(h) - length(r)); sub(/:$/, "", a); gsub(/[][]/, "", a)
+                    all = (a == "" || a == "0.0.0.0" || a == "::")
+                    if (pr != proto || a ~ /^127\./ || a == "::1" || !(all || any != "")) continue
+                    m = split(r, e, "-")
+                    if (port + 0 >= e[1] + 0 && port + 0 <= e[m] + 0) { print $1; exit }
+                }
+            }' <<< "${_CTR_OUT[$eng]}" 2>/dev/null || true)
+        [[ -n "$name" ]] && { printf '%s\t%s' "$eng" "${name//[^A-Za-z0-9_.-]/}"; return 0; }
+    done
+    return 1
+}
+
+# _ctr_rootless_shown PORTS — the containers check lists a rootless container
+# with these ports (_published_all_ifaces): another device may reach one of
+# them. Each binding is judged by the firewall rule of its protocol.
+_ctr_rootless_shown() {
+    local pp
+    for pp in $1; do _reachable "${pp#*/}" "0.0.0.0" "${pp%/*}" && return 0; done
+    return 1
+}
+
+# _ctr_listed PORT PROTO ADDRESS VERDICT — the containers check lists the
+# container whose port this is (_CTR_OUT loaded): it runs, and the container
+# publishes the port on every address (ADDRESS, as ss has it, is one of
+# those). Docker's and root's Podman's are listed whatever the firewall
+# says; a rootless one when other devices may reach it, and then VERDICT
+# (_fwr_verdict of this port) must not be closed either.
+_ctr_listed() {
+    local eng name line
+    [[ "$3" == 0.0.0.0 || "$3" == :: || "$3" == "*" ]] && _ctr_check_runs || return 1
+    IFS=$'\t' read -r eng name < <(_ctr_of_port "$1" "$2") || true
+    case "${eng:-}" in
+        docker|podman) return 0 ;;
+        rootless)
+            [[ "$4" != closed ]] || return 1
+            line=$(_published_all_ifaces "${_CTR_OUT[rootless]}" | awk -F'\t' -v n="$name" '$1 == n && !d { print $3; d = 1 }')
+            _ctr_rootless_shown "$line" ;;
+        *) return 1 ;;
+    esac
+}
+
+# _ctr_for PORT PROTO — " for container NAME" (" for USER's container NAME" of
+# a rootless one: that account named it; "for a container" when it is not
+# known) after the program that forwards a container's port (_CTR_OUT loaded).
+_ctr_for() {
+    local eng="" name=""
+    IFS=$'\t' read -r eng name < <(_ctr_of_port "$1" "$2" any) || true
+    if [[ -z "$name" ]]; then printf ' for a container'
+    elif [[ "$eng" == rootless ]]; then printf " for %s's container %s" "$DESKTOP_USER" "$name"
+    else printf ' for container %s' "$name"; fi
+}
+
 check_containers() {
-    local has_docker=0 members u out
-    _has_docker && has_docker=1
-    if [[ $has_docker -eq 0 && "$USE_DEV" -ne 1 ]]; then
+    local members u out
+    if ! _ctr_check_runs; then
         mark_na "Docker is not installed (Podman and Distrobox containers are covered by the network checks)"
         return 0
     fi
@@ -369,9 +461,10 @@ for remote access instead."
     # Podman (their own firewall rules), and rootless Podman (through the
     # firewall, like any program).
     local -a pub=() rootless=() ctr_fix=()
-    local name hosts ports pp why ndocker=0
-    if _have docker && _unit_active docker.service; then
-        out=$(timeout 20 docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    local name hosts ports why ndocker=0
+    _ctr_ps_load
+    if [[ -n "${_CTR_OUT[docker]+x}" ]]; then
+        out="${_CTR_OUT[docker]}"
         while IFS=$'\t' read -r name hosts ports; do
             [[ -n "$name" ]] || continue
             ndocker=$((ndocker + 1))
@@ -382,8 +475,8 @@ for remote access instead."
             fi
         done < <(_published_all_ifaces "$out")
     fi
-    if _have podman; then
-        out=$(timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    if [[ -n "${_CTR_OUT[podman]+x}" ]]; then
+        out="${_CTR_OUT[podman]}"
         while IFS=$'\t' read -r name hosts ports; do
             [[ -n "$name" ]] || continue
             if why=$({ _ctr_fixable podman "$name" > /dev/null; } 2>&1); then
@@ -392,17 +485,11 @@ for remote access instead."
                 pub+=("podman (root) ${name}: ${hosts} (manual: ${why:-cannot be recreated by the tool})")
             fi
         done < <(_published_all_ifaces "$out")
-        if [[ -n "$DESKTOP_USER" ]]; then
-            out=$(_as_desktop_user timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+        if [[ -n "${_CTR_OUT[rootless]+x}" ]]; then
+            out="${_CTR_OUT[rootless]}"
             while IFS=$'\t' read -r name hosts ports; do
                 [[ -n "$name" ]] || continue
-                # Each binding is judged by the firewall rule of its protocol.
-                for pp in $ports; do
-                    if _reachable "${pp#*/}" "0.0.0.0" "${pp%/*}"; then
-                        rootless+=("podman (${DESKTOP_USER}) ${name}: ${hosts}")
-                        break
-                    fi
-                done
+                _ctr_rootless_shown "$ports" && rootless+=("podman (${DESKTOP_USER}) ${name}: ${hosts}")
             done < <(_published_all_ifaces "$out")
         fi
     fi

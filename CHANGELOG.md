@@ -40,6 +40,9 @@ All notable changes to this project are listed here. The format follows
     reaches it, so it cannot be blocked there; publish it on 127.0.0.1 only if
     other devices should not reach it. With the "media server" use it is
     expected.
+  - A port of a rootless container that other devices can reach is a problem
+    the port fix can block, also on a PC without Docker; no check listed it
+    there before.
   - Any single port can be blocked, also one inside the wide range Fedora's
     desktop zone opens (1025-65535). Devices you allowed one by one keep their
     access, and this PC can always reach itself.

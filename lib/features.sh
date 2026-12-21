@@ -775,10 +775,12 @@ _kept_migrate() {
                 done
                 # A short item ("8080/tcp") becomes the one item of this run
                 # it starts ("8080/tcp /usr/bin/node"); with two or more (two
-                # programs on 8080) it stays, and the problem counts.
+                # programs on 8080) it stays, and the problem counts. A
+                # container's port was never listed by an earlier version, so
+                # the item meant another program: it stays too.
                 if [[ -z "$hit" && "$p" != *" "* ]]; then
                     local one="" nm=0
-                    for q in "${curs[@]}"; do [[ "${q:0:$(( ${#p} + 1 ))}" == "$p " ]] && { one=",${q}"; nm=$((nm + 1)); }; done
+                    for q in "${curs[@]}"; do [[ "${q:0:$(( ${#p} + 1 ))}" == "$p " ]] && ! _ctr_forwarder "${q##*/}" && { one=",${q}"; nm=$((nm + 1)); }; done
                     (( nm == 1 )) && hit="$one"
                 fi
                 if [[ -n "$hit" ]]; then n2+="$hit"; changed=1; continue; fi

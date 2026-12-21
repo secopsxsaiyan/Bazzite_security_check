@@ -3503,14 +3503,26 @@ PODMAN
             && ( USE_MEDIA=1; MEDIA_UNASKED=1; CHECK_NOTE=(); check_listening_services
                  [[ "${CHECK_NOTE["check_listening_services"]}" != *"saved answers are from before"* ]] ) && echo "media-unasked-note"
         # A container's published port on the ports of a media server found
-        # here is named, with the note; other container ports are not.
+        # here is named, with the note; other container ports are not. With
+        # no containers check (no Docker, no development use) both are judged
+        # like any program's port; with it they are only pointed to there.
         _media_servers() { printf 'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin)\tctr cid:0123456789ab\n'; }
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tpasta\t5300\ntcp\t0.0.0.0\t5432\tpasta\t5300\n'; }
+        _has_docker() { return 1; }; udev="$USE_DEV"; USE_DEV=0
+        _ctr_ps_load() { _CTR_OUT=(["rootless"]=$'jelly\t0.0.0.0:8096->8096/tcp\ndb\t0.0.0.0:5432->5432/tcp'); }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=0
         check_listening_services
-        [[ "${CHECK_NOTE["check_listening_services"]}" == *"8096/tcp Container port (see the containers check) - Jellyfin media server, 5432/tcp Container port (see the containers check)"$'\n'* \
+        [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" \
+           && "${F_DETAIL[0]}" == *"- 8096/tcp  pasta (pid 5300) for ${DESKTOP_USER}'s container jelly  on 0.0.0.0 - Jellyfin media server in a container: from any address "* \
+           && "${F_DETAIL[0]}" == *"- 5432/tcp  pasta (pid 5300) for ${DESKTOP_USER}'s container db  on 0.0.0.0: from any address "* \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"containers check"* \
            && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin): keep it updated"* \
            && "${CHECK_NOTE["check_listening_services"]}" != *"runs as root"* ]] && echo "media-container-port-named"
+        USE_DEV=1
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+        check_listening_services
+        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"8096/tcp Container port (see the containers check) - Jellyfin media server, 5432/tcp Container port (see the containers check)"$'\n'* ]] \
+            && echo "media-container-port-left-to-containers-check"
         _media_servers() { :; }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         check_listening_services
@@ -3550,6 +3562,7 @@ PODMAN
         check_listening_services
         [[ "${CHECK_NOTE["check_listening_services"]}" != *"- Jellyfin media server"* ]] && ! _ctr_media_for_port 8096 tcp > /dev/null \
             && echo "media-forwarded-port-only-for-container-server"
+        USE_DEV="$udev"
         # The firewall zone fix lists each server found, ticked with the media
         # use; firewalld's service when it has one, else the ports.
         # The firewall zone fix lists each server found, ticked with the media
@@ -3607,8 +3620,8 @@ PODMAN
             && [[ "$(_media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:-)" == "8096/tcp 8920/tcp 7359/udp" \
                   && "$(_media_open_ports jellyfin ctr cid:0123456789ab)" == "8096/tcp 8920/tcp 7359/udp" \
                   && "$(_media_open_ports jellyfin unit:jellyfin.service ctr cid:0123456789ab cport:0123456789ab:9000/tcp)" == "9000/tcp 8096/tcp 8920/tcp 7359/udp" \
-                  && "$(_listener_known pasta 9000 tcp)" == "Container port (see the containers check) - Jellyfin media server" \
-                  && "$(_listener_known pasta 5432 tcp)" == "Container port (see the containers check)" ]] \
+                  && "$(_listener_known pasta 9000 tcp)" == "Jellyfin media server in a container" ]] \
+            && ! USE_MEDIA=0 _listener_known pasta 9000 tcp > /dev/null && ! _listener_known pasta 5432 tcp > /dev/null \
             && echo "media-running-container-published-ports"
         # Only the server's usual ports start ticked: a published 22/tcp
         # (-p 22:22) is in the unticked row, a wide range (-p 1025-65535:80)
@@ -5133,11 +5146,12 @@ DOCKER
         _stale_port_entries() { :; }; _has_docker() { return 1; }; _proc_owner() { echo "$U"; }
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tconmon\t5300\n'; }
         _media_servers() { printf 'jellyfin\tJellyfin runs in a container\tctr cid:0123456789ab cport:0123456789ab:8096/tcp\n'; }
+        _ctr_ps_load() { _CTR_OUT=(["podman"]=$'jellyfin\t0.0.0.0:8096->8096/tcp'); }
         fwr_fake unknown $'forward\t10.88.0.2\teth0\tipv4\tany\tport 8096/tcp'
         fwd_to="forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the rules of the firewall zone do not decide who reaches it"
         fwd_clear; check_listening_services
         [[ "${F_TITLE[*]}" == "1 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
-           && "${F_DETAIL[0]}" == *"- 8096/tcp  conmon (pid 5300)  on 0.0.0.0 - Jellyfin media server: may be reachable: ${fwd_to}"$'\n'* \
+           && "${F_DETAIL[0]}" == *"- 8096/tcp  conmon (pid 5300) for container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: may be reachable: ${fwd_to}"$'\n'* \
            && "${F_AFTER[0]}" == "only reachable from this PC, or not forwarded any more (manual)" && "${F_KEYX[0]}" == *8096* \
            && "${CHECK_NOTE["check_listening_services"]}" != *"blocked by the firewall"* ]] && echo "forwarded-container-port-not-blocked"
         USE_MEDIA=1; fwd_clear; check_listening_services
@@ -5155,6 +5169,50 @@ DOCKER
             && grep -qF "left to manual steps: 8096/tcp (it may be reachable: ${fwd_to}; publish it on 127.0.0.1 only, or remove that port forward)" "$RW/fwd-said.txt" \
             && echo "forwarded-port-not-offered-a-block"
         rm -f "$RW/fwd-fix.txt" "$RW/fwd-said.txt"
+    )
+
+    # Jellyfin in a rootless container: its port comes in as any program's
+    # does. Without the containers check and the media use it is a problem the
+    # port fix can block; Expected with the media use, or when it is marked;
+    # listed once, by the containers check, with development use or Docker.
+    (
+        FINDINGS_FILE=""; USE_SHARING=0; USE_DEV=0; USE_MEDIA=0; CURRENT_CHECK=check_listening_services
+        rl_clear() { F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=()
+                     F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); CHECK_NOTE=(); _FEATURE_SEEN=(); }
+        _stale_port_entries() { :; }; _has_docker() { return "$RL_DOCKER"; }; _proc_owner() { echo "$U"; }
+        _proc_exe() { echo /usr/libexec/podman/rootlessport; }
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\trootlessport\t5300\n'; }
+        _media_servers() { printf 'jellyfin\tJellyfin runs in a container\tctr cid:0123456789ab cport:0123456789ab:8096/tcp\n'; }
+        _ctr_ps_load() { _CTR_OUT=(["podman"]="" ["rootless"]=$'jellyfin\t0.0.0.0:8096->8096/tcp'); }
+        DESKTOP_USER="$U"; RL_DOCKER=1; fwr_fake open
+        rl_key="8096/tcp /usr/libexec/podman/rootlessport"
+        rl_clear; check_listening_services
+        [[ "${F_TITLE[*]}" == "1 service(s) can be reached from your network" && "${F_FIX[0]}" == "fix_close_ports 8096/tcp"* \
+           && "${F_DETAIL[0]}" == *"- 8096/tcp  rootlessport (pid 5300) for ${U}'s container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: from any address (zone 'FedoraWorkstation', port range 1025-65535/tcp)"$'\n'* \
+           && "${F_KEYX[0]}" == "$rl_key" && "${CHECK_NOTE["check_listening_services"]}" != *"containers check"* ]] && echo "rootless-port-is-a-problem-with-a-fix"
+        # Marked Expected, it is; an earlier version's mark of the bare port
+        # was another program's (it never listed a container's port).
+        ( STATE_DIR="$W/rl-state"; rm -rf "$STATE_DIR"; mkdir -p "$STATE_DIR"; KEPT_FILE=""; KEPT=(); log() { :; }
+          rl_head=$'check_listening_services\t# service(s) can be reached from your network'
+          printf '%s [%s]\t2026-12-01\t\t%s\n' "$rl_head" "$rl_key" "${F_SEV[0]}" > "$STATE_DIR/expected"
+          CHECK_STATUS=(["check_listening_services"]=fail); kept_load; kept_apply; r1="${F_STATE[0]}"
+          rl_clear; check_listening_services
+          printf '%s [8096/tcp]\t2026-12-01\t\t%s\n' "$rl_head" "${F_SEV[0]}" > "$STATE_DIR/expected"
+          KEPT_FILE=""; KEPT=(); kept_load; kept_apply
+          [[ "$r1" == expected && "${F_STATE[0]}" == open ]] && grep -qF '[8096/tcp]' "$STATE_DIR/expected" ) && echo "rootless-port-expected-only-when-marked"
+        USE_MEDIA=1; rl_clear; check_listening_services
+        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Jellyfin media server in a container"$'\n'* ]] \
+            && echo "rootless-media-port-expected-with-use"
+        # Development use, then Docker: one problem, of the containers check.
+        USE_MEDIA=0; rl_ok=1
+        for rl_n in 1 2; do
+            USE_DEV=$((2 - rl_n)); RL_DOCKER=$((2 - rl_n))
+            rl_clear; check_listening_services
+            [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Container port (see the containers check) - Jellyfin media server"$'\n'* ]] || rl_ok=0
+            rl_clear; CURRENT_CHECK=check_containers; check_containers; CURRENT_CHECK=check_listening_services
+            [[ "${F_TITLE[*]}" == *"1 rootless container(s) are reachable from your network"* && "${F_DETAIL[*]}" == *"- podman (${U}) jellyfin: 0.0.0.0:8096"* ]] || rl_ok=0
+        done
+        [[ $rl_ok -eq 1 ]] && echo "rootless-port-listed-once"
     )
 
     # The app install: a root-owned copy, a menu entry for everyone that
@@ -5710,7 +5768,8 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
  affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
  media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-all-expected-nothing-blocked ports-blocked-by-policy-except-expected outside-rule-named-in-finding outside-rule-fix-left-to-manual zone-outside-rule-named listeners-read-from-helper forwarded-container-port-not-blocked forwarded-media-port-expected-with-use \
- forwarded-port-left-to-the-containers-check forwarded-port-not-offered-a-block port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+ forwarded-port-left-to-the-containers-check forwarded-port-not-offered-a-block rootless-port-is-a-problem-with-a-fix \
+ rootless-port-expected-only-when-marked rootless-media-port-expected-with-use rootless-port-listed-once media-container-port-left-to-containers-check port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
  odd-zone-name-left-to-manual unread-zone-noted-not-tight port-entry-out-of-span-refused zone-ticked-range-cover-and-inside wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
  yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
  undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \

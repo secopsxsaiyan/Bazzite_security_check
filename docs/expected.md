@@ -265,6 +265,29 @@ Each port gets one verdict:
   the chains are named. With more than 24
   orders a port is unknown unless open.
 
+### Ports of a rootless container
+
+A rootless container's port is held by a program of your account
+(`rootlessport`, `pasta` or `slirp4netns`), and packets come in to it as to any
+other program. So it gets the same verdicts, and `bsc-block` can block it:
+
+```
+- 8096/tcp  rootlessport (pid …) for USER's container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: from any address (zone 'FedoraWorkstation', port range 1025-65535/tcp)
+```
+
+Its Expected key is the port with that program, whichever container it is for.
+An earlier version never listed such a port, so a mark it saved for the bare
+port number was for another program and does not cover it.
+
+Each container port is listed once. When the containers check runs (Docker is
+installed, or this PC is used for development) and lists this port, it is a
+problem of that check, and here only a note that points to it. That check lists
+ports published on every address: Docker's and root's Podman's always, those of
+your own rootless containers when other devices can reach them. In every other
+case the port is judged here: as an item of the reachable-ports problem, which
+can be marked Expected; as expected when it is a media server's and the "media
+server" use is on; or as blocked or limited.
+
 ### Ports forwarded to a container
 
 A container that root's Podman or Docker runs, and that publishes a port
@@ -276,18 +299,13 @@ decide who reaches the container, and `bsc-block` cannot stop it. The check
 says so and never calls such a port closed or limited:
 
 ```
-- 8096/tcp  conmon (pid …)  on 0.0.0.0 - Jellyfin media server: may be reachable: forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the rules of the firewall zone do not decide who reaches it
+- 8096/tcp  conmon (pid …) for container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: may be reachable: forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the rules of the firewall zone do not decide who reaches it
 ```
 
 What happens to the packets after that is not evaluated, hence "may be". When
 IPv4 is forwarded and IPv6 reaches a program here, both are said.
 
-The port is listed once. When the containers check runs (Docker is installed,
-or this PC is used for development) and lists the container, it is a problem
-of that check, and here only a note that points to it. Otherwise it is an
-item of the reachable-ports problem, which can be marked Expected as any
-other, or is expected when it is a media server's and the "media server" use
-is on. To keep other devices out, publish the port on this PC only (`-p
+Which check lists it is as for a rootless container above. To keep other devices out, publish the port on this PC only (`-p
 127.0.0.1:8096:8096`) and create the container again.
 
 ### Rules the check does not read

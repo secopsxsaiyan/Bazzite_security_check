@@ -980,17 +980,26 @@ fix_firewall_zone() {
 
     # Other services listening right now that the zone(s) let in: a socket
     # with a way in through one of them (lib/fwreach.py's W records).
-    local lpid lid lo wk wn
+    local lpid lid lo wk wn lfor ctrs=0
     for lid in "${!_FWR_LST[@]}"; do
         IFS=$'\x1f' read -r proto _ port proc lpid lo <<< "$(_fwr_sock "$lid")"
         [[ -n "$port" && -z "$lo" ]] || continue
         key="${port}/${proto}"
         [[ -n "${done_ports[$key]:-}" ]] && continue
-        _listener_known "$proc" "$port" "$proto" "$lpid" >/dev/null && { done_ports["$key"]=1; continue; }
+        if _ctr_forwarder "$proc"; then
+            # A container's port is offered as any other, except a media
+            # server's: its own row above has it.
+            _ctr_media_for_port "$port" "$proto" "$lpid" > /dev/null && { done_ports["$key"]=1; continue; }
+            (( ctrs )) || { _ctr_ps_load; ctrs=1; }
+            lfor=$(_ctr_for "$port" "$proto")
+        else
+            _listener_known "$proc" "$port" "$proto" "$lpid" >/dev/null && { done_ports["$key"]=1; continue; }
+            lfor=""
+        fi
         while IFS=$'\x1f' read -r wk wn _; do
             [[ "$wk" == zone || "$wk" == target ]] && [[ " ${zones_str} " == *" ${wn} "* ]] || continue
             done_ports["$key"]=1
-            items+=("port:${key}" "Keep ${key} open for $(_proc_label "$proc" "$lpid") (listening now - only if other devices must reach it)" off)
+            items+=("port:${key}" "Keep ${key} open for $(_proc_label "$proc" "$lpid")${lfor} (listening now - only if other devices must reach it)" off)
             short["port:${key}"]="${key} (${proc})"
             break
         done <<< "$(_fwr_ways "$lid")"
@@ -1622,8 +1631,10 @@ _media_server_of() {
 # _proc_owner PID — the account a process runs as.
 _proc_owner() { stat -c %U "/proc/$1" 2>/dev/null; }
 
-# _listener_known PROCESS PORT [PROTO [PID]] — print a friendly name for
-# expected desktop services (status 1 for anything else).
+# _listener_known PROCESS PORT [PROTO [PID [ADDRESS VERDICT]]] — print a
+# friendly name for expected desktop services (status 1 for anything else).
+# A container's port needs ADDRESS and VERDICT (_fwr_verdict), and _CTR_OUT
+# loaded, to be left to the containers check (_ctr_listed).
 _listener_known() {
     local p="$1" port="$2" proto="${3:-}" pid="${4:-}" k
     # Browsers, Electron apps (Discord, VS Code, Spotify) and Chromecast
@@ -1642,14 +1653,19 @@ _listener_known() {
         fi
         return 1
     fi
-    # A container's published port; one of a media server found in a
-    # container here (_ctr_media_for_port: "-p 9000:8096" serves 9000) is
-    # named as that server.
+    # A container's published port: the containers check's, when that check
+    # runs and lists it; one of a media server found in a container here
+    # (_ctr_media_for_port: "-p 9000:8096" serves 9000) is named as that
+    # server, and is expected when this PC is one. Any other is judged as
+    # every listening program is.
     if _ctr_forwarder "$p"; then
-        if k=$(_ctr_media_for_port "$port" "$proto" "$pid"); then
-            echo "Container port (see the containers check) - $(_media_name "$k") media server"
+        k=$(_ctr_media_for_port "$port" "$proto" "$pid") || k=""
+        if [[ -n "${5:-}" ]] && _ctr_listed "$port" "$proto" "$5" "${6:-unknown}"; then
+            echo "Container port (see the containers check)${k:+ - $(_media_name "$k") media server}"
+        elif [[ -n "$k" && "${USE_MEDIA:-0}" -eq 1 ]]; then
+            echo "$(_media_name "$k") media server in a container"
         else
-            echo "Container port (see the containers check)"
+            return 1
         fi
         return 0
     fi
@@ -2270,19 +2286,12 @@ _stale_port_entries() {
     return 0
 }
 
-# _ctr_listed ADDRESS — the containers check lists a container's port that
-# root's Podman or Docker publishes on ADDRESS: it is run (Docker is here, or
-# this PC is used for development), and it lists ports on every address.
-_ctr_listed() {
-    [[ "$1" == 0.0.0.0 || "$1" == :: || "$1" == "*" ]] && { [[ "${USE_DEV:-0}" -eq 1 ]] || _has_docker; }
-}
-
 check_listening_services() {
     if ! _have ss; then
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local id proto addr port proc pid lo label what pkey m k v vc pp wlab how sk
+    local id proto addr port proc pid lo label what pkey m k v vc pp wlab how sk cfor mlab ctrs=0
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=() outside=() sentl=()
     local -A media=() media_root=() cids=() cwhat=() ckey=()
     # Looked up once here; _media_server_of reads it in subshells.
@@ -2322,23 +2331,17 @@ check_listening_services() {
             m=$(_media_name "$k")
         fi
         [[ -n "$m" ]] && media["$m"]=1
-        if label=$(_listener_known "$proc" "$port" "$proto" "$pid"); then
-            # Listed once, whatever the verdicts of its sockets.
-            # A container's port that is sent on to it (root's Podman, not
-            # an input rule's to block) is the containers check's problem:
-            # here only where it goes is said. When that check is not run
-            # or does not list it (published on one address only), it is a
-            # problem of this one, unless it is a media server's and this PC
-            # is one.
-            how=$(_fwr_sent "$id")
-            if [[ -n "$how" ]] && _ctr_forwarder "$proc" && ! _ctr_listed "$addr"; then
-                label=""
-                [[ -n "$m" && "${USE_MEDIA:-0}" -eq 1 ]] && label="${m} media server in a container"
-            fi
-        else
-            label=""
+        cfor=""
+        if _ctr_forwarder "$proc"; then
+            # Which container it is, and whether the containers check lists
+            # it: asked once, and only when a container publishes a port.
+            (( ctrs )) || { _ctr_ps_load; ctrs=1; }
+            cfor=$(_ctr_for "$port" "$proto")
         fi
-        if [[ -n "$label" ]]; then
+        if label=$(_listener_known "$proc" "$port" "$proto" "$pid" "$addr" "$v"); then
+            # Listed once, whatever the verdicts of its sockets. A port that
+            # is sent on to the container (root's Podman): where to is said.
+            how=$(_fwr_sent "$id")
             sk="known"$'\x1f'"${proto}"$'\x1f'"${port}"$'\x1f'"${proc}"
             [[ -n "${seen[$sk]:-}" ]] || known+=("${port}/${proto} ${label}${how:+ (may be reachable: ${how})}")
             seen["$sk"]=1
@@ -2346,26 +2349,27 @@ check_listening_services() {
         fi
         case "$v" in
             closed)
-                blocked+=("${port}/${proto}  ${proc}")
+                blocked+=("${port}/${proto}  ${proc}${cfor}")
                 continue ;;
             limited)
                 # Let in only from single devices the person allowed on
                 # purpose: not a problem.
-                limited+=("${port}/${proto} ${proc} only $(_fwr_how "$id")")
+                limited+=("${port}/${proto} ${proc}${cfor} only $(_fwr_how "$id")")
                 continue ;;
         esac
         # Open, or not known for sure (may be reachable).
-        what=$(_proc_label "$proc" "$pid")
+        what="$(_proc_label "$proc" "$pid")${cfor}"
         pkey=$(_port_item "${port}/${proto}" "$pid" "$proc")
         # The fix's list names the media server too.
-        wlab="${what}${m:+ - ${m} media server}"
+        mlab="${m:+ - ${m} media server${cfor:+ in a container}}"
+        wlab="${what}${mlab}"
         how=$(_fwr_how "$id")
         if [[ "$lo" == lo && "$v" == unknown ]]; then
             how="127.0.0.0/8 may be routed to it from the network (route_localnet is on or could not be read)${how:+; ${how}}"
         elif [[ "$lo" == lo ]]; then
             how="127.0.0.0/8 is routed to it from the network (route_localnet is on)${how:+; ${how}}"
         fi
-        exposed+=("${port}/${proto}  ${what}  on ${addr}${m:+ - ${m} media server}${how:+: ${how}}")
+        exposed+=("${port}/${proto}  ${what}  on ${addr}${mlab}${how:+: ${how}}")
         ekeys+=("$pkey")
         pp="${port}/${proto}"
         # The fix blocks the port with the bsc-block policy when the helper

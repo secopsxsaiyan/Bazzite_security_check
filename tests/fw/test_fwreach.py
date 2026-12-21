@@ -64,9 +64,7 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = {
-    "F5",   # a port published by a container (dnat to another address)
-}
+AWAITING_FIXTURE = set()
 
 
 # --- fixture replay ----------------------------------------------------------

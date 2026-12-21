@@ -1286,14 +1286,18 @@ class FixGuards(unittest.TestCase):
 
 
 class ForwardedPorts(unittest.TestCase):
-    """A port a container publishes (netavark's dnat of it), from the real
+    """A port a container publishes: root's (netavark's dnat of it) or a
+    rootless one's (a program of the account forwards it), from the real
     helper on a synthetic ruleset through both checks that may list it."""
 
     CID = "0123456789abcdef" * 4
 
-    def run_checks(self, listeners, body, zone_lets_in=False, media=0, dev=0):
-        rules = [[t.M(t.P("tcp", "dport"), 8096), t.ACCEPT]] if zone_lets_in else []
-        doc = t.ruleset([
+    def run_checks(self, listeners, body, zone_lets_in=False, media=0, dev=0, user=None, rules=None, skip=""):
+        """user: what the desktop user's "podman ps" says (rootless: then
+        root's says nothing, and no packet is forwarded)."""
+        if rules is None:
+            rules = [[t.M(t.P("tcp", "dport"), 8096), t.ACCEPT]] if zone_lets_in else []
+        doc = t.input_chain(rules) if user is not None else t.ruleset([
             t.dnat_chain([t.M(t.FIB_TYPE, "local"), {"jump": {"target": "NETAVARK-HOSTPORT-DNAT"}}]),
             ("NETAVARK-HOSTPORT-DNAT", None, [[t.M(t.P("tcp", "dport"), 8096), t.to("10.88.0.2", 8096)]]),
             ("in", ("filter", "input", 0, "drop"), rules)], table="netavark")
@@ -1305,16 +1309,19 @@ class ForwardedPorts(unittest.TestCase):
             # Nothing of the PC's own is asked: root's Podman is a stand-in,
             # and what may change something, or ask for a password, fails.
             os.mkdir(os.path.join(d, "bin"))
-            podman = "#!/bin/bash\n[ \"$1\" = ps ] && printf 'jellyfin\\t0.0.0.0:8096->8096/tcp\\n'\n"
+            podman = "#!/bin/bash\n[ \"$1\" = ps ] || exit 1\n" + (
+                "printf 'jellyfin\\t0.0.0.0:8096->8096/tcp\\n'\n" if user is None else "")
             for name in ("podman", "docker", "systemctl", "sudo", "pkexec", "run0", "su", "runuser", "firewall-cmd",
                          "busctl", "nft"):
                 with open(os.path.join(d, "bin", name), "w") as f:
                     f.write(podman if name == "podman" else "#!/bin/bash\necho \"%s was run\" >&2; exit 1\n" % name)
                 os.chmod(os.path.join(d, "bin", name), 0o755)
             script = SOURCE + """
-for f in features wizard; do source "$1/lib/$f.sh"; done; source "$1/checks/devgaming.sh"
+for f in features wizard runner; do source "$1/lib/$f.sh"; done; source "$1/checks/devgaming.sh"
 set -u
-D=$2 CID=$3 USE_MEDIA=$5 USE_DEV=$6 UI_MODE=none USE_SHARING=0 MEDIA_UNASKED=0 DESKTOP_USER="" RUN_LOG=/dev/null FINDINGS_FILE=""
+D=$2 CID=$3 USE_MEDIA=$5 USE_DEV=$6 UI_MODE=none USE_SHARING=0 MEDIA_UNASKED=0 DESKTOP_USER="${7:+gamer}" RUN_LOG=/dev/null FINDINGS_FILE=""
+CTR_USER=$7; _as_desktop_user() { [[ "$*" == *"podman ps"* ]] && printf '%b' "$CTR_USER"; }
+[[ -z "$8" ]] || SKIP_CHECKS=("$8")
 _listeners() { printf '%b' "$LISTENERS"; }
 LISTENERS=$4
 _lan_ifaces() { echo eth0; }
@@ -1328,7 +1335,8 @@ print_status() { :; }; ui_msg() { :; }; ui_item() { printf '%s' "$1"; }
 show() { local i; for i in "${!F_TITLE[@]}"; do printf 'TITLE %s\nDETAIL %s\nMANUAL %s\nAFTER %s\nFIX %s\nKEY %s\n' "${F_TITLE[i]}" "${F_DETAIL[i]}" "${F_MANUAL[i]}" "${F_AFTER[i]:-}" "${F_FIX[i]:-}" "${F_KEYX[i]:-}"; done
          printf 'NOTE %s\n' "${CHECK_NOTE[@]}"; }
 """ + body
-            p = subprocess.run(["bash", "-c", script, "bash", ROOT, d, self.CID, listeners, str(media), str(dev)],
+            p = subprocess.run(["bash", "-c", script, "bash", ROOT, d, self.CID, listeners, str(media), str(dev),
+                                user or "", skip],
                                capture_output=True, text=True, timeout=60,
                                env={"PATH": os.path.join(d, "bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
                                     "LC_ALL": "C"})
@@ -1350,7 +1358,8 @@ show() { local i; for i in "${!F_TITLE[@]}"; do printf 'TITLE %s\nDETAIL %s\nMAN
         out, err = self.run_checks(self.CONMON, self.LISTEN)
         self.assertEqual(err, "")
         self.assertIn("TITLE 1 service(s) can be reached from your network", out)
-        self.assertIn("- 8096/tcp  conmon (pid 1)  on 0.0.0.0 - Jellyfin media server: may be reachable: "
+        self.assertIn("- 8096/tcp  conmon (pid 1) for container jellyfin  on 0.0.0.0 - Jellyfin media server in a "
+                      "container: may be reachable: "
                       + self.SENT + "\n", out)
         self.assertIn('choose "Media server" in the setup', out)
         self.assertIn("FIX \nKEY 8096/tcp", out)
@@ -1376,10 +1385,86 @@ show() { local i; for i in "${!F_TITLE[@]}"; do printf 'TITLE %s\nDETAIL %s\nMAN
         self.assertEqual(err, "")
         self.assertIn("TITLE 1 container(s) are reachable from your network", out)
         self.assertIn("- podman (root) jellyfin: 0.0.0.0:8096", out)
-        # Published on one address only: the containers check leaves it out.
+        # Left out with --skip, or published on one address only: that check
+        # does not list it, so it is a problem here.
+        out, err = self.run_checks(self.CONMON, self.LISTEN, dev=1, skip="check_containers")
+        self.assertEqual(err, "")
+        self.assertIn("- 8096/tcp  conmon (pid 1) for container jellyfin  on 0.0.0.0", out)
         out, err = self.run_checks(self.CONMON.replace("0.0.0.0", "192.168.1.10"), self.LISTEN, dev=1)
         self.assertEqual(err, "")
-        self.assertIn("- 8096/tcp  conmon (pid 1)  on 192.168.1.10 - Jellyfin media server: may be reachable", out)
+        self.assertIn("- 8096/tcp  conmon (pid 1) for container jellyfin  on 192.168.1.10 - Jellyfin media server in a "
+                      "container: may be reachable", out)
+
+    USER = "jellyfin\\t0.0.0.0:8096->8096/tcp, 192.168.1.10:9000-9002->80-82/tcp\\ndb\\t0.0.0.0:5432->5432/tcp\\n"
+    ROOTLESS = "tcp\\t0.0.0.0\\t8096\\trootlessport\\t1\\n"
+    LET = [[t.M(t.P("tcp", "dport"), {"range": [1025, 65535]}), t.ACCEPT]]
+
+    def test_rootless_media_server(self):
+        # Its port comes in as any program's does: open, a problem the port
+        # fix can block, in the name of the container.
+        out, err = self.run_checks(self.ROOTLESS, self.LISTEN, user=self.USER, rules=self.LET)
+        self.assertEqual(err, "")
+        self.assertIn("TITLE 1 service(s) can be reached from your network", out)
+        self.assertIn("- 8096/tcp  rootlessport (pid 1) for gamer's container jellyfin  on 0.0.0.0 - Jellyfin media "
+                      "server in a container: from any address (", out)
+        self.assertIn('choose "Media server" in the setup', out)
+        self.assertRegex(out, r"FIX fix_close_ports 8096/tcp.*jellyfin")
+        self.assertIn("KEY 8096/tcp rootlessport", out)
+        self.assertNotIn("see the containers check", out)
+        # With the media use: expected, and no word of a check not run.
+        out, err = self.run_checks(self.ROOTLESS, self.LISTEN, user=self.USER, rules=self.LET, media=1)
+        self.assertEqual(err, "")
+        self.assertIn("NOTE Expected: 8096/tcp Jellyfin media server in a container\n", out)
+        self.assertNotIn("TITLE", out)
+
+    def test_rootless_listed_once_by_the_containers_check(self):
+        for media in (0, 1):
+            out, err = self.run_checks(self.ROOTLESS, self.LISTEN, user=self.USER, rules=self.LET, dev=1, media=media)
+            self.assertEqual(err, "")
+            self.assertIn("Expected: 8096/tcp Container port (see the containers check) - Jellyfin media server\n", out)
+            self.assertNotIn("TITLE", out)
+        out, err = self.run_checks(self.ROOTLESS, self.CTRS, user=self.USER, rules=self.LET, dev=1)
+        self.assertEqual(err, "")
+        self.assertIn("rootless container(s) are reachable from your network", out)
+        self.assertIn("- podman (gamer) jellyfin: 0.0.0.0:8096\n", out)
+        # That check left out, or a port it does not list (on one address,
+        # another account's container): a problem here.
+        for spec, skip, name in ((self.ROOTLESS, "check_containers", "gamer's container jellyfin"),
+                                 (self.ROOTLESS.replace("0.0.0.0", "192.168.1.10").replace("8096", "9001"), "",
+                                  "gamer's container jellyfin"),
+                                 (self.ROOTLESS.replace("8096", "7000"), "", "a container")):
+            out, err = self.run_checks(spec, self.LISTEN, user=self.USER, rules=self.LET, dev=1, skip=skip)
+            self.assertEqual(err, "")
+            self.assertIn("rootlessport (pid 1) for " + name + "  on ", out)
+            self.assertIn("FIX fix_close_ports", out)
+
+    def test_rootless_blocked_or_limited(self):
+        for dev in (0, 1):
+            out, err = self.run_checks(self.ROOTLESS.replace("8096", "5432"), self.LISTEN, user=self.USER, rules=[],
+                                       dev=dev)
+            self.assertEqual(err, "")
+            self.assertIn("NOTE Listening but blocked by the firewall: 5432/tcp  rootlessport for gamer's container db\n",
+                          out)
+            self.assertNotIn("TITLE", out)
+        one = [[t.M(t.P("ip", "saddr"), "192.168.1.20"), t.ACCEPT]]
+        out, err = self.run_checks(self.ROOTLESS.replace("8096", "5432").replace("rootlessport", "pasta"), self.LISTEN,
+                                   user=self.USER, rules=one)
+        self.assertEqual(err, "")
+        self.assertIn("Limited by your firewall rules: 5432/tcp pasta for gamer's container db only from 192.168.1.20/32",
+                      out)
+        self.assertNotIn("TITLE", out)
+
+    def test_container_of_a_port(self):
+        ps = ("a\\t0.0.0.0:8000-8010->80-90/tcp, 0.0.0.0:8000->1/udp\\nb\\t:::9000->90/tcp\\nc\\t127.0.0.1:7000->7/tcp, "
+              "[::1]:7001->7/tcp\\nd\\t10.0.0.5:6000->6/tcp\\ne\\t5000->5/tcp\\nf\\t4000/tcp\\n")
+        body = """_ctr_ps_load
+for x in "8005 tcp" "8001 udp" "8000 udp" "9000 tcp" "7000 tcp any" "7001 tcp any" "6000 tcp" "6000 tcp any" "5000 tcp" "4000 tcp"; do
+    printf '%s=' "$x"; _ctr_of_port $x | tr '\t' ' ' || true; echo; done"""
+        out, err = self.run_checks("", body, user=ps)
+        self.assertEqual(err, "")
+        self.assertEqual(out.splitlines(), ["8005 tcp=rootless a", "8001 udp=", "8000 udp=rootless a", "9000 tcp=rootless b",
+                                            "7000 tcp any=", "7001 tcp any=", "6000 tcp=", "6000 tcp any=rootless d",
+                                            "5000 tcp=rootless e", "4000 tcp="])
 
     def test_port_no_container_check_lists(self):
         # Another program holds the port that is forwarded: a problem of
