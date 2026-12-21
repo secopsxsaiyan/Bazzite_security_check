@@ -1104,5 +1104,194 @@ class HarnessJudge(unittest.TestCase):
                 self.assertEqual(check.cmd_summary(t), 0)
 
 
+# --- the catch-all: rules outside what this tool reads ------------------------
+
+def report_doc(doc, spec="1:tcp:*:22"):
+    """build_report on a synthetic ruleset: (TSV lines, JSON listeners)."""
+    with tempfile.TemporaryDirectory() as t:
+        paths = {}
+        for name, data in (("rs", doc), ("host", HOST), ("sysctl", RLN0)):
+            paths[name] = os.path.join(t, name + ".json")
+            with open(paths[name], "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        rep = fw.build_report({"listeners": spec, "lan": "eth0", "ruleset-file": paths["rs"],
+                               "host-file": paths["host"], "sysctl-file": paths["sysctl"]}, rich=False)
+    return fw.report_tsv(rep).splitlines(), fw.report_json(rep)["listeners"]
+
+
+def u_records(lines):
+    return [ln.split("\t") for ln in lines if ln.startswith("U\t")]
+
+
+CT_MARK = M({"ct": {"key": "mark"}}, 1)
+ESTABLISHED = M({"ct": {"key": "state"}}, {"set": ["established", "related"]}, "in")
+
+
+class CatchAll(unittest.TestCase):
+    def test_other_table_rule_is_unknown_and_named(self):
+        doc = input_chain([[M(META("iifname"), "lo"), ACCEPT], [CT_MARK, ACCEPT]])
+        lines, js = report_doc(doc)
+        self.assertIn("L\t1\tunknown\t0", lines)
+        self.assertEqual(u_records(lines), [["U", "1", "outside", "inet t", "in", "12", "ct mark 1 accept"]])
+        self.assertEqual(js[0]["outside"][0]["handle"], "12")
+        # Said once: not again as an "unknown" way.
+        self.assertFalse([ln for ln in lines if ln.startswith("W\t1\tunknown")])
+
+    def test_firewalld_table_rule_is_named_too(self):
+        doc = ruleset([("filter_INPUT", ("filter", "input", 10, "accept"),
+                        [[ESTABLISHED, ACCEPT], [M({"socket": {"key": "transparent"}}, 1), ACCEPT],
+                         [DPORT22, REJECT]])], table="firewalld")
+        lines, _js = report_doc(doc)
+        self.assertIn("L\t1\tunknown\t0", lines)
+        self.assertEqual(u_records(lines), [["U", "1", "outside", "inet firewalld", "filter_INPUT", "12",
+                                             "socket transparent 1 accept"]])
+
+    def test_odd_part_after_a_match_that_rules_the_packet_out(self):
+        # "tcp dport 8080 ct mark 1 accept": port 22 never gets to the odd
+        # part, so 22 stays decided; 8080 does not.
+        doc = input_chain([[M(P("tcp", "dport"), 8080), CT_MARK, ACCEPT]])
+        self.assertEqual(verdict(doc), "closed")
+        self.assertEqual(verdict(doc, "1:tcp:*:8080"), "unknown")
+
+    def test_odd_statement_after_an_accept_path(self):
+        # An odd statement on the way to a drop: the drop is not certain.
+        doc = input_chain([[DPORT22, {"notrack": None}, DROP], [DPORT22, ACCEPT]], policy="drop")
+        r = verdicts(doc)[0]
+        self.assertEqual(r["verdict"], "unknown")
+        self.assertEqual([u[1] for u in r["unsure"]], ["outside"])
+
+    def test_hand_written_shapes_stay_decided(self):
+        rules = [
+            [M(META("iif"), "lo"), ACCEPT],
+            [ESTABLISHED, ACCEPT],
+            [M({"ct": {"key": "state"}}, "invalid"), DROP],
+            [{"vmap": {"key": {"ct": {"key": "state"}},
+                       "data": {"set": [["established", ACCEPT], ["invalid", DROP]]}}}],
+            [M(P("ip", "saddr"), {"prefix": {"addr": "203.0.113.0", "len": 24}}), {"counter": None}, DROP],
+            [M(P("udp", "dport"), 53), ACCEPT],
+            [M(META("l4proto"), "ipv6-icmp"), ACCEPT],
+            [M(P("tcp", "dport"), {"set": [22, 80]}), {"log": {"prefix": "x"}},
+             {"limit": {"rate": 5, "per": "minute"}}, ACCEPT],
+        ]
+        rs = fw.load_ruleset(input_chain(rules))
+        self.assertEqual([r.odd for c in rs.chains.values() for r in c.rules], [None] * len(rules))
+        self.assertEqual(verdict(input_chain(rules)), "open")
+        self.assertEqual(verdict(input_chain(rules[:7])), "closed")
+
+    def test_gaming_and_media_software_shapes_stay_decided(self):
+        cgnat = {"prefix": {"addr": "100.64.0.0", "len": 10}}
+        # Tailscale's ts-input (nftables and iptables-nft modes alike).
+        ts = ruleset([("ts-input", ("filter", "input", 0, "accept"), [
+            [M(META("iifname"), "lo"), M(P("ip", "saddr"), "100.101.102.103"), {"counter": None}, {"return": None}],
+            [M(META("iifname"), "tailscale0", "!="), M(P("ip", "saddr"), cgnat), {"counter": None}, DROP],
+            [M(META("iifname"), "tailscale0"), {"counter": None}, ACCEPT],
+            [M(P("udp", "dport"), 41641), {"counter": None}, ACCEPT]])], family="ip", table="filter")
+        # Waydroid (iptables-nft): DNS and DHCP from its bridge.
+        wd = ruleset([("INPUT", ("filter", "input", 0, "accept"), [
+            [M(META("iifname"), "waydroid0"), M(META("l4proto"), "udp"), M(P("udp", "dport"), 53),
+             {"counter": {"packets": 0, "bytes": 0}}, ACCEPT],
+            [M(META("iifname"), "waydroid0"), M(META("l4proto"), "udp"), M(P("udp", "dport"), 67),
+             {"counter": {"packets": 0, "bytes": 0}}, ACCEPT]])], family="ip", table="filter")
+        # podman/netavark: a published port of a media server container.
+        nv = ruleset([
+            ("PREROUTING", ("nat", "prerouting", -100, "accept"),
+             [[M({"fib": {"result": "type", "flags": ["daddr"]}}, "local"),
+               {"jump": {"target": "NETAVARK-HOSTPORT-DNAT"}}]]),
+            ("NETAVARK-HOSTPORT-DNAT", None,
+             [[M(P("tcp", "dport"), 8096), {"jump": {"target": "nv_dnat"}}]]),
+            ("NETAVARK-HOSTPORT-SETMARK", None,
+             [[{"mangle": {"key": META("mark"), "value": {"|": [META("mark"), 8192]}}}]]),
+            ("nv_dnat", None,
+             [[M(P("ip", "saddr"), {"prefix": {"addr": "10.88.0.0", "len": 16}}), M(P("tcp", "dport"), 8096),
+               {"jump": {"target": "NETAVARK-HOSTPORT-SETMARK"}}],
+              [M(P("tcp", "dport"), 8096), {"dnat": {"family": "ip", "addr": "10.88.0.2", "port": 8096}}]]),
+            ("INPUT", ("filter", "input", 0, "accept"),
+             [[M(P("ip", "saddr"), {"prefix": {"addr": "10.88.0.0", "len": 16}}),
+               M(META("l4proto"), {"set": ["tcp", "udp"]}), M(P("th", "dport"), 53), ACCEPT]])],
+            family="inet", table="netavark")
+        for doc in (ts, wd, nv):
+            rs = fw.load_ruleset(doc)
+            self.assertEqual([r.odd for c in rs.chains.values() for r in c.rules if r.odd is not None], [])
+        self.assertEqual(verdict(wd), "open")
+        # IPv4 to 8096 is forwarded away to the container (IPv6 is not:
+        # "dnat ip" skips it, and nothing else stops it).
+        self.assertEqual(verdict(nv, "1:tcp:0.0.0.0:8096"), "closed")
+        self.assertEqual(verdict(nv, "1:tcp:*:8096"), "open")
+        self.assertEqual(verdict(ts, "1:udp:*:41641"), "open")
+
+    def test_firewalld_mark_action_is_read(self):
+        # firewalld's rich rule mark action: (mark & ~mask) ^ value.
+        doc = ruleset([
+            ("mangle_PRE", ("filter", "prerouting", -140, "accept"),
+             [[DPORT22, {"mangle": {"key": META("mark"),
+                                    "value": {"^": [{"&": [META("mark"), 0xffff00ff]}, 0x100]}}}]]),
+            ("in", ("filter", "input", 0, "drop"), [[M(META("mark"), 0x100), ACCEPT]])], table="firewalld")
+        self.assertEqual(verdict(doc), "open")
+        self.assertEqual(verdict(doc, "1:tcp:*:23"), "closed")
+
+    def test_ingress_statement_named_for_every_listener(self):
+        doc = ruleset([("in", ("filter", "input", 0, "drop"), []),
+                       ("ing", ("filter", "ingress", 0, "accept"),
+                        [[{"payload_mangle": None}]])])
+        doc["nftables"][-1]["rule"]["expr"] = [{"mangle": {"key": P("ip", "daddr"), "value": "192.168.1.10"}}]
+        lines, _js = report_doc(doc, "1:tcp:*:22,2:udp:*:53")
+        self.assertIn("L\t1\tunknown\t0", lines)
+        self.assertIn("L\t2\tunknown\t0", lines)
+        u = u_records(lines)
+        self.assertEqual([x[1] for x in u], ["1", "2"])
+        self.assertEqual(u[0][2:6], ["outside", "inet t", "ing", "12"])
+        self.assertEqual(u[0][6], "ip daddr set 192.168.1.10")
+
+    def test_mark_from_ingress_is_named_unsure(self):
+        doc = ruleset([("in", ("filter", "input", 0, "drop"), [[M(META("mark"), 1), ACCEPT]]),
+                       ("ing", ("filter", "ingress", 0, "accept"),
+                        [[{"mangle": {"key": META("mark"), "value": 1}}]])])
+        lines, _js = report_doc(doc)
+        self.assertIn("L\t1\tunknown\t0", lines)
+        self.assertEqual(u_records(lines), [["U", "1", "unsure", "inet t", "in", "12", "meta mark 1 accept"]])
+
+    def test_display_text_is_cleaned(self):
+        doc = input_chain([[CT_MARK, M(META("iifname"), 'e\tvil"$(rm -rf /)\u00e9'),
+                            {"log": {"prefix": "secret text"}}, ACCEPT]])
+        lines, _js = report_doc(doc)
+        u = u_records(lines)
+        self.assertEqual(len(u), 1)
+        self.assertEqual(u[0][6], "ct mark 1 iifname e?vil???rm?-rf?/?? log accept")
+        self.assertNotIn("secret", "\n".join(lines))
+        self.assertTrue(all(" " <= ch <= "~" for ch in u[0][6]))
+        # Long rules are cut.
+        long = input_chain([[M(P("tcp", "dport"), {"set": list(range(1, 50))}), CT_MARK] + [{"counter": None}] * 40
+                           + [ACCEPT]])
+        u = u_records(report_doc(long, "1:tcp:*:1")[0])
+        self.assertLessEqual(len(u[0][6]), fw.TEXT_MAX)
+        self.assertTrue(u[0][6].endswith("..."))
+
+    def test_unreadable_document_part_is_named(self):
+        doc = input_chain([[DPORT22, ACCEPT]])
+        doc["nftables"].append({"add": {"rule": {}}})
+        lines, _js = report_doc(doc, "1:tcp:*:23")
+        self.assertIn("L\t1\tunknown\t0", lines)
+        self.assertEqual(u_records(lines), [["U", "1", "outside", "-", "-", "-", "ruleset has a add command"]])
+
+    def test_stock_fixtures_are_all_known_shapes(self):
+        # Every rule of every recorded firewalld ruleset is one this tool
+        # reads; the only exception is G4's iptables-nft xt match, put there
+        # on purpose.
+        seen = 0
+        for leg, cid, d in fixture_cases():
+            for root, _dirs, files in os.walk(d):
+                if "ruleset.json.gz" not in files:
+                    continue
+                with gzip.open(os.path.join(root, "ruleset.json.gz")) as f:
+                    rs = fw.load_ruleset(json.load(f))
+                self.assertEqual(rs.odd_all, [], "%s/%s" % (leg, cid))
+                for c in rs.chains.values():
+                    for r in c.rules:
+                        seen += 1
+                        if r.odd is not None:
+                            self.assertEqual((cid, r.table, r.chain), ("G4", "filter", "INPUT"))
+                            self.assertTrue(any("xt" in e for e in r.expr))
+        self.assertGreater(seen, 10000)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

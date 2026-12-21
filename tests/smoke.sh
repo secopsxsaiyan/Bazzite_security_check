@@ -1771,7 +1771,8 @@ printf 'secret\n' > "$W/rootsecret"; chmod 600 "$W/rootsecret"
     # fwr_zones RECORD... — a stand-in for lib/fwreach.py (in the subshell
     # that calls it) that reports these zones: each RECORD is a Z record's
     # fields joined by "|" (zone|flags|target|interfaces|sources|single|
-    # wide|wide-rich|services|ports|protocols), or "E|zone|entry|state|why";
+    # wide|wide-rich|services|ports|protocols), "E|zone|entry|state|why" or
+    # "U|zone:NAME|kind|table|chain|handle|rule";
     # FWR_FAKE_DEF is the default zone. gate narrow says ok.
     fwr_zones() {
         FWR_FAKE_Z=("$@")
@@ -1779,7 +1780,7 @@ printf 'secret\n' > "$W/rootsecret"; chmod 600 "$W/rootsecret"
             local z
             printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\t%s\n' "${FWR_FAKE_DEF:-FedoraWorkstation}"
             for z in "${FWR_FAKE_Z[@]}"; do
-                if [[ "$z" == E\|* ]]; then printf '%s\n' "${z//|/$'\t'}"; else printf 'Z\t%s\n' "${z//|/$'\t'}"; fi
+                if [[ "$z" == [EU]\|* ]]; then printf '%s\n' "${z//|/$'\t'}"; else printf 'Z\t%s\n' "${z//|/$'\t'}"; fi
             done
         }
         _fwr_gate_narrow() { printf 'ok\tnarrow\n'; }
@@ -2081,6 +2082,18 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
       CHANGE_WARN=(); fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
       [[ $n1 -eq 1 ]] && ! grep -qF -- '--remove-port=1714-1764/' "$W/kdc-fw.sh" && ! grep -qF -- '--remove-service=kdeconnect' "$W/kdc-fw.sh" \
           && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/kdc-fw.sh" && echo "unticked-app-own-port-entries-removed" )
+    # A wide zone counted as open only because of a rule outside what the
+    # helper reads: the finding names that rule.
+    ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||ssh|1025-65535/tcp|' \
+          'U|zone:FedoraWorkstation|outside|ip filter|INPUT|5|tcp dport 2222 xt match time counter drop'
+      _have() { return 0; }
+      _fw_running() { return 0; }
+      _lan_ifaces() { echo enp5s0; }
+      F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=(); CURRENT_CHECK=check_firewall
+      check_firewall
+      [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" \
+         && "${F_DETAIL[0]}" == *"Firewall rules this tool does not read decide what the wide ranges let in, so they count as open: zone 'FedoraWorkstation': rule 5 in table ip filter, chain INPUT (tcp dport 2222 xt match time counter drop) is outside what this tool reads."* ]] \
+          && echo "zone-outside-rule-named" )
     : > "$W/fw-script.sh"
     ui_checklist() { return 1; }
     fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0; rc=$?
@@ -3879,6 +3892,25 @@ DOCKER
               && grep -qF -- '_fwr gate create || exit 1' "$KS/ports-fix.txt" && grep -qF -- '--closed 3000/tcp --before' "$KS/ports-fix.txt" \
               && ! grep -q '8080/tcp\|port=\\"8080' "$KS/ports-fix.txt" && ! grep -q -- '--zone=' "$KS/ports-fix.txt" \
               && bash -n <(sed '/^--$/d' "$KS/ports-fix.txt") ) && echo "ports-blocked-by-policy-except-expected"
+        # A port that may be reachable only because of a firewall rule the
+        # helper does not read: the finding names the rule (table, chain,
+        # handle, what it says), and the fix leaves the port to manual
+        # steps, saying why.
+        ( FWR_FAKE_EXTRA=$'U\t1\toutside\tinet bsctest\tinput\t7\tct mark 1 accept\n'
+          fwr_fake unknown $'zone\tFedoraWorkstation\teth0\tipv4\tany\tport range 1025-65535/tcp (maybe)'
+          _listeners() { printf 'tcp\t0.0.0.0\t3000\tnode\t4000\n'; }
+          F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); F_FIX=(); F_AFTER=(); CHECK_NOTE=(); _FEATURE_SEEN=()
+          check_listening_services
+          [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
+             && "${F_DETAIL[0]}" == *"3000/tcp  node"*": may be reachable: rule 7 in table inet bsctest, chain input (ct mark 1 accept) is outside what this tool reads"* \
+             && "${F_DETAIL[0]}" == *"3000/tcp: may be reachable because of firewall rules this tool"*"The fix leaves these ports to manual"* \
+             && "${F_AFTER[0]}" == *"3000/tcp: firewall rules this tool does not read, checked by hand (manual)"* ]] \
+              && echo "outside-rule-named-in-finding"
+          ui_checklist() { :; }
+          : > "$KS/ports-fix.txt"; F_FIXNOTE=(); CURRENT_FINDING=0
+          ! fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|1" && [[ ! -s "$KS/ports-fix.txt" ]] \
+              && [[ "${F_FIXNOTE[0]:-}" == *"left to manual steps: 3000/tcp (it may be reachable: rule 7 in table inet bsctest, chain input (ct mark 1 accept) is outside what this tool reads)"* ]] \
+              && echo "outside-rule-fix-left-to-manual" )
         unset -f firewall-cmd
         # A re-check after a fix does not find what is left only of Expected
         # items: the fix is checked as working.
@@ -5580,7 +5612,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  fix-args-kept repo-section-not-run fix-umask-022 fix-after-note-shown fix-after-note-in-report \
  fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
  affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
- media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-all-expected-nothing-blocked ports-blocked-by-policy-except-expected listeners-read-from-helper port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+ media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-all-expected-nothing-blocked ports-blocked-by-policy-except-expected outside-rule-named-in-finding outside-rule-fix-left-to-manual zone-outside-rule-named listeners-read-from-helper port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
  odd-zone-name-left-to-manual unread-zone-noted-not-tight port-entry-out-of-span-refused wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
  yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
  undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \

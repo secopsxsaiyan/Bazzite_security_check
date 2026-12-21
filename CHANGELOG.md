@@ -52,6 +52,17 @@ All notable changes to this project are listed here. The format follows
     (`tproxy`) may hand packets to is "may be reachable", never closed.
     A program blocked on one address and reachable on another is listed as
     reachable.
+  - The check targets a typical gaming and media Bazzite desktop: it reads
+    exactly what firewalld writes, what Tailscale, Waydroid and a Podman
+    media server container add, and a few plain hand-written rules. Any
+    rule a packet to a listening port can get to with other matches or
+    actions (as Docker, libvirt or Kubernetes may write) is outside what it
+    reads: the
+    port is "may be reachable", never closed or limited, the problem names
+    the rule (table, chain, rule number and what it says, odd characters
+    shown as `?`), and the port fix leaves the port to manual steps with
+    that reason. A wide zone counted as open only because of such a rule
+    says so.
   - Only single devices count as limited: an address (`/32`, `/128`), one
     MAC address (a range of them is not one device), or an ipset that holds
     only single devices. A port only they

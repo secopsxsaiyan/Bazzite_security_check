@@ -456,9 +456,12 @@ class Ways(unittest.TestCase):
         L = fw.parse_listeners("1:tcp:0.0.0.0:22")[0]
         r = fw.report(rs, fw.Host.from_json(t.HOST, t.RLN0), [L], ["eth0"])[0][1]
         self.assertEqual(r["verdict"], "unknown")
-        w = fw.way_records(fw.Explainer(rs, None), L, r)
-        self.assertEqual([(x["kind"], x["name"], x["what"]) for x in w],
-                         [("unknown", "table inet t", "a rule it cannot evaluate")])
+        ex = fw.Explainer(rs, None)
+        # Outside what this tool reads: named by its own record (U), not
+        # again as an "unknown" way.
+        self.assertEqual(fw.way_records(ex, L, r), [])
+        self.assertEqual([(u["kind"], u["table"], u["chain"], u["text"]) for u in fw.unsure_records(ex, r["unsure"])],
+                         [("outside", "inet t", "in", "tcp dport 22 queue")])
 
     def test_keepers(self):
         k = [r[2] for r in recs(build("S5c"), "K")]

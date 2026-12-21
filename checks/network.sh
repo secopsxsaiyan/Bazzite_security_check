@@ -375,6 +375,14 @@ _fw_wide_finding() {
     done
     [[ ${#manw[@]} -gt 0 ]] && mannote="The fix leaves these zones alone (manual steps): $(_join '; ' "${manw[@]}")."
     [[ ${#leftw[@]} -gt 0 ]] && leftnote="The fix does not change what else keeps a zone wide (change it by hand): $(_join '; ' "${leftw[@]}")."
+    # Wide ranges counted as open only because rules this tool does not
+    # read decide what gets through: named.
+    local -a outw=()
+    for z in "${bad_zones[@]}"; do
+        [[ -n "${_FWR_ZU[$z]:-}" ]] && outw+=("zone $(_zone_shown "$z"): $(_fwr_outside_text "${_FWR_ZU[$z]}")")
+    done
+    [[ ${#outw[@]} -gt 0 ]] && leftnote+="${leftnote:+
+}Firewall rules this tool does not read decide what the wide ranges let in, so they count as open: $(_join '; ' "${outw[@]}")."
     [[ ${#fzones[@]} -gt 0 ]] && fw_fixable=1
     (( fw_fixable )) && fixfn=(fix_firewall_zone "$def" "${fzones[*]}" "${fifaces[@]}")
     [[ -n "$man" ]] || man=$'\n'"firewall-cmd --zone=ZONE --remove-port=1025-65535/tcp && firewall-cmd --permanent --zone=ZONE --remove-port=1025-65535/tcp"
@@ -1586,6 +1594,14 @@ _listener_known() {
 #   _FWR_W[ID]     its ways in (W records without "W" and the ID), one a line
 #   _FWR_K[ID]     the accept of each single device that keeps access when
 #                  the port is blocked (K records), one a line
+#   _FWR_U[ID]     for an "unknown" socket, each rule that made it so (U
+#                  records: kind, table, chain, handle, what the rule says,
+#                  split by \x1f), one a line: "outside" a rule outside what
+#                  the helper reads (it targets a typical gaming and media
+#                  PC: firewalld and what Tailscale, Waydroid or podman add),
+#                  "unsure" one that reads what is not known at that point;
+#                  _FWR_ZU[Z] the same for a zone whose wide ranges were
+#                  counted as open only because of such rules
 #   _FWR_DRIFT     what differs between the running firewall and the saved
 #                  settings (D records); _FWR_NOTES the helper's notes
 #   _FWR_KEY       the sockets (and ports) it was asked about
@@ -1609,7 +1625,7 @@ _listener_known() {
 #   _FWR_E         unused port entries (E records): "ZONE<US>ENTRY<US>stale"
 #                  (removing it closes the port) or "...<US>manual<US>WHY"
 declare -ga _FWR_LST=() _FWR_DRIFT=() _FWR_NOTES=() _FWR_ZN=() _FWR_E=()
-declare -gA _FWR_ID=() _FWR_V=() _FWR_W=() _FWR_K=() _FWR_ONE=()
+declare -gA _FWR_ID=() _FWR_V=() _FWR_W=() _FWR_K=() _FWR_ONE=() _FWR_U=() _FWR_ZU=()
 declare -gA _FWR_ZFLAGS=() _FWR_ZTARGET=() _FWR_ZIF=() _FWR_ZSRC=() _FWR_ZSINGLE=() _FWR_ZWIDE=()
 declare -gA _FWR_ZWRICH=() _FWR_ZSVC=() _FWR_ZPORTS=() _FWR_ZPROTO=()
 _FWR_DEF=""
@@ -1664,7 +1680,7 @@ _fwr_lan() {
 # _fwr_reset — forget what the helper said (after a change to the firewall,
 # and in a check run again after a fix).
 _fwr_reset() {
-    _FWR_DONE=0; _FWR_LST=(); _FWR_ID=(); _FWR_V=(); _FWR_W=(); _FWR_K=(); _FWR_ONE=()
+    _FWR_DONE=0; _FWR_LST=(); _FWR_ID=(); _FWR_V=(); _FWR_W=(); _FWR_K=(); _FWR_ONE=(); _FWR_U=(); _FWR_ZU=()
     _FWR_DRIFT=(); _FWR_NOTES=(); _FWR_ENGINE=""; _FWR_WHY=""; _FWR_SPEC=""; _FWR_LAN=""; _FWR_KEY=""; _FWR_FWD=""
     _FWR_ZN=(); _FWR_E=(); _FWR_DEF=""
     _FWR_ZFLAGS=(); _FWR_ZTARGET=(); _FWR_ZIF=(); _FWR_ZSRC=(); _FWR_ZSINGLE=(); _FWR_ZWIDE=()
@@ -1678,7 +1694,7 @@ _fwr_reset() {
 # as a socket on every address ("x"). Call it directly, not in $(...), so
 # the answer is kept.
 _fwr_load() {
-    local line proto addr port proc pid lo n=0 pp spec="" sid lst z
+    local line proto addr port proc pid lo n=0 pp spec="" sid lst z u
     local -a rec=()
     local -A have=() inspec=()
     lst=$(_listeners lo)
@@ -1732,6 +1748,15 @@ _fwr_load() {
                 case "${rec[2]:-}" in open|limited|closed|unknown) _FWR_V["${rec[1]}"]="${rec[2]}" ;; *) _FWR_V["${rec[1]}"]=unknown ;; esac ;;
             W) [[ -n "${inspec[${rec[1]:-x}]:-}" ]] && _FWR_W["${rec[1]}"]+="${line#W$'\t'"${rec[1]}"$'\t'}"$'\n' ;;
             K) [[ -n "${inspec[${rec[1]:-x}]:-}" ]] && _FWR_K["${rec[1]}"]+="${rec[2]:-}"$'\n' ;;
+            U)
+                [[ "${rec[2]:-}" =~ ^(outside|unsure)$ ]] || continue
+                u="${rec[2]}"$'\x1f'"${rec[3]:-}"$'\x1f'"${rec[4]:-}"$'\x1f'"${rec[5]:-}"$'\x1f'"${rec[6]:-}"$'\n'
+                if [[ "${rec[1]:-}" == zone:?* ]]; then
+                    z="${rec[1]#zone:}"
+                    [[ "${_FWR_ZU[$z]:-}" == *"$u"* ]] || _FWR_ZU["$z"]+="$u"
+                elif [[ -n "${inspec[${rec[1]:-x}]:-}" ]]; then
+                    _FWR_U["${rec[1]}"]+="$u"
+                fi ;;
             D) _FWR_DRIFT+=("${rec[1]:-}") ;;
             N) _FWR_NOTES+=("${rec[1]:-}") ;;
         esac
@@ -1744,6 +1769,41 @@ _fwr_load() {
 _fwr_ways() {
     local w="${_FWR_W[$1]:-}"
     printf '%s' "${w//$'\t'/$'\x1f'}"
+}
+
+# _fwr_outside_text RECORDS — U records (as _FWR_U keeps them) in words,
+# "; "-joined: "rule 12 in table inet foo, chain input (ct mark 1 accept)
+# is outside what this tool reads". At most 3 are named, then "and N more".
+_fwr_outside_text() {
+    local kind tbl ch h txt part n=0 more=0
+    local -a parts=()
+    while IFS=$'\x1f' read -r kind tbl ch h txt; do
+        [[ -n "$kind" ]] || continue
+        if (( n >= 3 )); then more=$((more + 1)); continue; fi
+        n=$((n + 1))
+        if [[ "$tbl" == - ]]; then
+            part="part of the firewall rules (${txt})"
+        else
+            part="rule${h:+ }${h#-} in table ${tbl}, chain ${ch}"
+            [[ "$h" == - ]] && part="table ${tbl}, chain ${ch}"
+            [[ "$ch" == - ]] && part="table ${tbl}"
+            [[ -n "$txt" && "$txt" != - ]] && part+=" (${txt})"
+        fi
+        if [[ "$kind" == unsure ]]; then
+            part+=" depends on something this tool cannot know there"
+        else
+            part+=" is outside what this tool reads"
+        fi
+        parts+=("$part")
+    done <<< "$1"
+    (( more )) && parts+=("and ${more} more")
+    _join '; ' "${parts[@]}"
+}
+
+# _fwr_outside ID — why socket ID may be reachable, by the rules that made
+# the helper unsure (_fwr_outside_text); empty when none is named.
+_fwr_outside() {
+    _fwr_outside_text "${_FWR_U[$1]:-}"
 }
 
 # _fwr_sock ID — socket ID's fields (see _FWR_LST), split by \x1f.
@@ -1811,9 +1871,15 @@ _fwr_how() {
         seenp["$part"]=1
         parts+=("$part")
     done <<< "$(_fwr_ways "$id")"
-    # Not sure, and no way above says why: said once.
-    if [[ "$(_fwr_verdict "$id")" == unknown && " ${parts[*]} " != *" maybe "* ]]; then
-        parts=("may be reachable: some firewall rules cannot be evaluated" "${parts[@]}")
+    # Not sure: the rules that made it so, named (U records); or, when
+    # none is and no way above says why, said once.
+    if [[ "$(_fwr_verdict "$id")" == unknown ]]; then
+        own=$(_fwr_outside "$id")
+        if [[ -n "$own" ]]; then
+            parts=("may be reachable: ${own}" "${parts[@]}")
+        elif [[ " ${parts[*]} " != *" maybe "* ]]; then
+            parts=("may be reachable: some firewall rules cannot be evaluated" "${parts[@]}")
+        fi
     fi
     _join '; ' "${parts[@]}"
 }
@@ -2044,7 +2110,7 @@ check_listening_services() {
         return 0
     fi
     local id proto addr port proc pid lo label what pkey m k v vc pp wlab how sk
-    local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=()
+    local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=() outside=()
     local -A media=() media_root=() cids=() cwhat=() ckey=()
     # Looked up once here; _media_server_of reads it in subshells.
     _media_servers > /dev/null
@@ -2121,6 +2187,8 @@ check_listening_services() {
         if [[ "$_FWR_FWD" != running ]] || ! _fwr_blockable "$id" || [[ -n "$(_fwr_dnat "$id")" ]]; then
             [[ " ${manual[*]} " == *" ${pp} "* ]] || manual+=("$pp")
         fi
+        # May be reachable because of rules the helper does not read.
+        [[ "$v" == unknown && -n "${_FWR_U[$id]:-}" && " ${outside[*]} " != *" ${pp} "* ]] && outside+=("$pp")
     done
     for pp in "${corder[@]}"; do
         close+=("${pp}|${cwhat[$pp]}|${ckey[$pp]}|${cids[$pp]}")
@@ -2161,6 +2229,13 @@ choose \"Media server\" in the setup (or --use media) and it is listed as expect
 The firewall rules could not be read${_FWR_WHY:+ (${_FWR_WHY})}: these ports may be
 reachable, and the fix does not block them."
         fi
+        if [[ ${#outside[@]} -gt 0 ]]; then
+            mtext+="
+$(_join ', ' "${outside[@]}"): may be reachable because of firewall rules this tool
+does not read (named above; it reads firewalld and what gaming and media software
+such as Tailscale, Waydroid or Podman adds). The fix leaves these ports to manual
+steps: check those rules, or make the program listen on 127.0.0.1 only."
+        fi
         if [[ ${#_FWR_DRIFT[@]} -gt 0 ]]; then
             mtext+="
 The saved firewall settings differ from what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")); after a restart, what is reachable may differ."
@@ -2190,6 +2265,7 @@ A forwarded port: remove its forward-port from the zone (Firewall app)." \
         else
             after="listening on 127.0.0.1 only, or blocked by the firewall (manual)"
         fi
+        [[ ${#outside[@]} -gt 0 ]] && after+="; $(_join ', ' "${outside[@]}"): firewall rules this tool does not read, checked by hand (manual)"
         finding_change "reachable: $(_join ', ' "${eports[@]}")" "$after" "$warn"
         local -a aff=() cports=()
         local c
@@ -2715,9 +2791,9 @@ _fcp_block() {
     # Each port to block, decided by what the helper says now: open and sure
     # of every way in is blocked; closed (or only single devices) is said;
     # anything else is left to manual steps, with the reason.
-    local nopen nlim nunsure nfwd nnote
+    local nopen nlim nunsure nfwd nnote nout
     for e in "${_fb_todo[@]}"; do
-        nopen=0; nlim=0; nunsure=0; nfwd=0; nnote=""
+        nopen=0; nlim=0; nunsure=0; nfwd=0; nnote=""; nout=""
         for id in ${_fb_ids[$e]:-}; do
             v=$(_fwr_verdict "$id")
             [[ -n "$(_fwr_dnat "$id")" ]] && nfwd=1
@@ -2728,7 +2804,8 @@ _fcp_block() {
                     # Open only through a forwarded port, or a way the
                     # helper is not sure of: not blocked by the fix.
                     if _fwr_blockable "$id"; then nopen=1; else nunsure=1; fi ;;
-                *) nunsure=1 ;;
+                *) nunsure=1
+                   [[ -n "$nout" ]] || nout=$(_fwr_outside "$id") ;;
             esac
             # A device the helper could not copy would lose its access.
             for line in "${_FWR_NOTES[@]}"; do
@@ -2737,6 +2814,8 @@ _fcp_block() {
         done
         if [[ "$_FWR_ENGINE" != nft ]]; then
             lmanual+=("${e} (the firewall rules could not be read${_FWR_WHY:+: ${_FWR_WHY}})")
+        elif [[ -n "$nout" ]]; then
+            lmanual+=("${e} (it may be reachable: ${nout})")
         elif (( nunsure && nfwd && ! nopen )); then
             lmanual+=("${e} (reached through a forwarded port: remove the forward-port by hand)")
         elif (( nunsure )); then

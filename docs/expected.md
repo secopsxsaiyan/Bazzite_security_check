@@ -201,6 +201,36 @@ Each port gets one verdict:
   ingress hook) makes rules on the mark unknown, and any other change made
   there makes every port unknown.
 
+### Rules the check does not read
+
+The check targets a typical gaming and media Bazzite desktop. It reads
+exactly what firewalld writes (its zones and policies, services such as
+ssh, mdns, ssdp, kdeconnect and steam-streaming, Sunshine's, Jellyfin's or
+Plex's ports, rich rules, forwarded ports, marks), what gaming and media
+software adds on its own (Tailscale's `ts-input`, Waydroid's rules, a
+Podman container's published port), and a few plain rules written by hand
+(`iif lo accept`, `ct state established,related accept`, `ct state invalid
+drop`, `tcp dport 22 accept`, `ip saddr 192.168.1.0/24 drop`, counter, log,
+limit, a chain's policy). Anything else a packet to a listening port can
+get to (a rule with other matches or actions, such as `ct mark`, `socket`,
+`tproxy`, `queue` or an iptables `xt` match, as Docker, libvirt or
+Kubernetes may write) is outside what it reads; their rules of the plain
+shapes above are read as usual. The port is then "may be reachable",
+never closed or limited, and the problem names the rule:
+
+```
+- 8080/tcp  node (pid …)  on 0.0.0.0: may be reachable: rule 7 in table inet mytable, chain input (ct mark 1 accept) is outside what this tool reads
+```
+
+The rule is shown roughly as `nft list ruleset` shows it (find it with
+`nft -a list chain inet mytable input`); names and values with other
+characters than letters, digits and `_ . : / @ + * -` show those as `?`,
+and log prefixes and comments are never shown. The port fix leaves such a
+port to manual steps and says why; a wide zone whose ranges count as open
+only because of such a rule says so too. A rule that rules the packet out
+before the part the check does not read (a `tcp dport 8080` in front of it,
+for port 22) does not change the verdict.
+
 The problem says who can reach each port and through what, for example:
 
 ```

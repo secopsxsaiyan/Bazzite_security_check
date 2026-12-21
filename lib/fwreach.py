@@ -94,6 +94,7 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
   W  <id>  zone|policy|table|dnat|target|unknown  <name>  <iface>
      <ipv4|ipv6>  <sources>  <what>
   K  <id>  <rich rule that keeps a single device's access>
+  U  <id>|zone:<zone>  outside|unsure  <table>  <chain>  <handle>  <rule>
   N  <note>
 
   Z    the default zone and every active zone. flags: default, active,
@@ -119,6 +120,15 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
        it), from where ("any", "any except ...", addresses, "mac ...").
   K    for each single device that has access now, its accept as a rich
        rule at priority -2, for the bsc-block policy (plan section 2).
+  U    for an "unknown" listener (or a zone whose wide ranges were kept
+       because the walk was unsure), each rule that made it so: "outside"
+       (outside what this tool reads, see below) or "unsure" (it reads
+       what is not known at that point). table is "FAMILY NAME", "-" for
+       a part of the ruleset with none; handle "-" for none; rule is what
+       it says, roughly as nft lists it, names and values shown with
+       anything but letters, digits and _ . : / @ + * - as "?" (log
+       prefixes and comments are never shown), 120 characters at most.
+       Such an "unknown" W way is not repeated as a W record.
 
   open     some accepted region is wider than a single device, or the port
            is reached through a forwarded port (DNAT)
@@ -136,30 +146,49 @@ Bounds (each makes the listeners affected "unknown", never "closed"): 16 MiB
 of input, 100 000 rules, 1 000 000 set elements, jump depth 64, 20 000
 region fragments and 4 096 branches per listener, 20 s in total.
 
-Not modelled, on purpose: established flows (only new connections are
-evaluated), IPv4 rp_filter (it can only make this over-report), and the
-reverse-path "fib saddr ... oif missing" test, which is taken as false: a
-real LAN device has a route back. Packets are walked as unicast: for a
-UDP listener on a wildcard address a "meta pkttype" match, a "fib daddr
-type" match that names broadcast or multicast, and a destination address
+What it reads (the catch-all): the tool targets a typical gaming and
+media Bazzite desktop. It reads exactly a known set of rule shapes: every
+shape firewalld writes on the input path of its own table (zones,
+policies, services such as ssh, mdns, ssdp, kdeconnect, steam-streaming,
+Sunshine's or Jellyfin's ports, rich rules, forward ports, marks,
+rpfilter), what gaming and media software adds on its own (Tailscale's
+ts-input, Waydroid's iptables-nft rules, a podman/netavark port forward
+for a media server container), and a few plain hand-written ones (see
+classify). Anything else in a chain the walk can reach (other matches or
+statements, as Docker, libvirt, Kubernetes or a hand-written table may
+use: tproxy, queue, xt, socket, ct mark, a nat map, ...) is outside what it
+reads: a
+packet that gets to such a part of a rule (past the parts before it that
+rule the packet out) may meet anything there, so the listener is
+"unknown" ("may be reachable"), never closed or limited, and the rule is
+named in a U record (table, chain, handle, what it says). The same for an
+ingress chain statement other than a match, counter, log, limit, verdict,
+jump or mark, and for parts of the ruleset that cannot be read: every
+listener is then at best "unknown", with the cause named.
+
+Within what it reads, some things stay unsure on purpose, named as
+"unsure" (U) or a "maybe" way: established flows are not evaluated (only
+new connections); IPv4 rp_filter is not (it can only make this
+over-report); the reverse-path "fib saddr ... oif missing" test is taken
+as false (a real LAN device has a route back). Packets are walked as
+unicast: for a UDP listener on a wildcard address a "meta pkttype" match,
+a "fib daddr type" match naming broadcast or multicast, and a destination
 match whose right side holds a multicast address, 255.255.255.255 or an
 interface broadcast address may also go the other way, never with
-certainty (so mDNS, SSDP, LLMNR and WS-Discovery rules make the port
-"unknown", not "closed"). A UDP listener bound to a multicast or broadcast
-address is walked with that destination, never with certainty. Tables
-flagged dormant are left out (the kernel does not hook their chains); a
-table whose flags cannot be read makes the whole ruleset unsure. Chains
-on the ingress hook (netdev or inet) are not walked: when one of them, or
-a chain it jumps to, sets the packet mark the mark is unknown from then
-on, and any other statement there that is not a match, counter, log,
-limit, verdict or jump makes the whole ruleset unsure. Chains are walked
-at the priority they run at: every nat prerouting chain at -100 (see
-NAT_PRIO). tproxy is not modelled: a walk that meets one is unknown, and
-a tproxy that may hand packets to a listener's port has the ports it
-takes walked too (as a redirect's), so the listener is never closed for
-it. A listener bound to one address is walked from every address of this
-PC as well when a dnat, redirect or tproxy may hand packets to its port
-(a rule matching "ip daddr" of another address may send them to it).
+certainty (mDNS, SSDP, LLMNR and WS-Discovery rules make the port
+"unknown", not "closed"); a UDP listener bound to a multicast or
+broadcast address is walked with that destination, never with certainty.
+Tables flagged dormant are left out (the kernel does not hook their
+chains). A mark an ingress chain sets is unknown from then on (rules
+reading it are "unsure"), and "ct" matches before connection tracking
+(priority -200) are too. Chains are walked at the priority they run at:
+every nat prerouting chain at -100 (see NAT_PRIO); a filter chain at -100
+is walked in both orders, and when they disagree the listener is unknown.
+A dnat, redirect or tproxy that may hand packets to a listener's port has
+the ports it takes walked too (when it names none it can be read from,
+the rule is named), and a listener bound to one address is then walked
+from every address of this PC as well (a rule matching "ip daddr" of
+another address may send them to it).
 """
 
 import gzip
@@ -406,11 +435,14 @@ class Chain(object):
 
 
 class Rule(object):
-    __slots__ = ("family", "table", "chain", "handle", "expr", "bad")
+    __slots__ = ("family", "table", "chain", "handle", "expr", "bad", "odd")
 
     def __init__(self, family, table, chain, handle, expr, bad=False):
         self.family, self.table, self.chain, self.handle = family, table, chain, handle
         self.expr, self.bad = expr, bad
+        # The index of its first part outside what this tool reads (see
+        # classify), or None: set once the ruleset is loaded.
+        self.odd = 0 if bad else None
 
     def ref(self):
         return (self.family, self.table, self.chain, self.handle)
@@ -423,6 +455,9 @@ class Ruleset(object):
         self.chains, self.sets = {}, {}
         self.nrules, self.nelems = 0, 0
         self.unsure = []          # reasons the whole ruleset is only partly known
+        # What makes it so, named: [(ref, text)], ref (family, table, chain,
+        # handle) with "" for what has none (a part of the document).
+        self.odd_all = []
         self.ingress_mark = False # an ingress chain may set the packet mark
         self.notes = []
         self.numbers = None       # ruleset_numbers, once worked out
@@ -437,6 +472,16 @@ class Ruleset(object):
 
 def _s(v):
     return v if isinstance(v, str) and 0 < len(v) <= 256 else None
+
+
+NOREF = ("", "", "", None)
+
+
+def _unsure(rs, why, ref=NOREF, text=None):
+    """The whole ruleset is only partly known, for why; named by ref (and
+    text, what it is) when there is a table or chain to name."""
+    rs.unsure.append(why)
+    rs.odd_all.append((ref, text or why))
 
 
 def load_ruleset(doc, mask=()):
@@ -455,7 +500,7 @@ def load_ruleset(doc, mask=()):
     dormant = set()
     for o in items:
         if not isinstance(o, dict) or len(o) != 1:
-            rs.unsure.append("malformed ruleset entry")
+            _unsure(rs, "malformed ruleset entry")
             continue
         kind, v = next(iter(o.items()))
         if kind == "table":
@@ -466,7 +511,9 @@ def load_ruleset(doc, mask=()):
                 fl = [fl]
             fam, name = (_s(v.get("family")), _s(v.get("name"))) if isinstance(v, dict) else (None, None)
             if not (fam and name) or not isinstance(fl, list) or not all(isinstance(x, str) for x in fl):
-                rs.unsure.append("the flags of a table cannot be read")
+                _unsure(rs, "the flags of a table cannot be read",
+                        (fam or "", name or "", "", None) if fam and name else NOREF,
+                        "its flags cannot be read" if fam and name else None)
             elif "dormant" in fl:
                 dormant.add((fam, name))
             continue
@@ -474,7 +521,7 @@ def load_ruleset(doc, mask=()):
                     "limit", "ct timeout", "ct expectation", "secmark", "synproxy"):
             continue
         if not isinstance(v, dict):
-            rs.unsure.append("malformed %s" % kind)
+            _unsure(rs, "malformed %s" % kind)
             continue
         fam, tbl = _s(v.get("family")), _s(v.get("table"))
         if kind in ("set", "map"):
@@ -493,7 +540,7 @@ def load_ruleset(doc, mask=()):
         if kind == "chain":
             name = _s(v.get("name"))
             if not (fam and tbl and name):
-                rs.unsure.append("malformed chain")
+                _unsure(rs, "malformed chain")
                 continue
             c = rs.chain(fam, tbl, name)
             if "hook" in v:
@@ -503,14 +550,15 @@ def load_ruleset(doc, mask=()):
                         or pol not in ("accept", "drop") or not isinstance(typ, str):
                     if (hook in ("prerouting", "input") and fam in ("inet", "ip", "ip6")) \
                             or (hook == "ingress" and fam in ("inet", "netdev")):
-                        rs.unsure.append("base chain %s %s %s cannot be read" % (fam, tbl, name))
+                        _unsure(rs, "base chain %s %s %s cannot be read" % (fam, tbl, name),
+                                (fam, tbl, name, None), "its hook, priority or policy cannot be read")
                     continue
                 c.base, c.hook, c.prio, c.type, c.policy = True, hook, prio, typ, pol
             continue
         if kind == "rule":
             ch = _s(v.get("chain"))
             if not (fam and tbl and ch):
-                rs.unsure.append("rule without a chain")
+                _unsure(rs, "rule without a chain")
                 continue
             h = v.get("handle")
             expr = v.get("expr", [])
@@ -523,7 +571,7 @@ def load_ruleset(doc, mask=()):
             rs.nrules += 1
             continue
         if kind in ("element", "add", "insert", "delete", "replace", "create", "flush"):
-            rs.unsure.append("ruleset has a %s command" % kind)
+            _unsure(rs, "ruleset has a %s command" % kind)
             continue
         # Unknown object types cannot change chains we do not see.
     for k in [k for k in rs.chains if (k[0], k[1]) in dormant]:
@@ -531,14 +579,17 @@ def load_ruleset(doc, mask=()):
         del rs.chains[k]
     if dormant:
         rs.notes.append("dormant tables left out: %s" % ", ".join("%s %s" % t for t in sorted(dormant)))
-    rs.ingress_mark, why = ingress_effect(rs)
+    rs.ingress_mark, why, odd = ingress_effect(rs)
     if why:
+        # Named: the ingress rules outside what this tool reads.
         rs.unsure.append(why)
+        rs.odd_all.extend(odd)
     if any(isinstance(o, dict) and "rule" in o for o in items):
         for e in (r for c in rs.chains.values() for r in c.rules):
             if any("xt" in x for x in e.expr):
                 rs.notes.append("the ruleset has iptables-nft (xt) expressions; their effect is unknown")
                 break
+    classify(rs)
     return rs
 
 
@@ -671,7 +722,7 @@ class Branch(object):
     """One packet region: concrete fields plus symbolic saddr, sport and mac."""
     __slots__ = ("fam", "iif", "daddr", "l4", "dport", "odport", "saddr", "sport", "mac",
                  "mark", "dnat", "nat_done", "unc", "src_dev", "mac_dev", "rl", "trail",
-                 "pre_ct", "why", "npre", "lims", "bcast", "ucause", "routed")
+                 "pre_ct", "why", "npre", "lims", "bcast", "ucause", "routed", "uwhy")
 
     def copy(self):
         b = Branch()
@@ -693,6 +744,7 @@ def new_branch(fam, iif, daddr, l4, dport, saddr=None, sport=None, mac=None):
     b.bcast = False         # UDP on a wildcard address: broadcast and multicast too
     b.ucause = None         # why unc: "bcast" (only broadcast/multicast) or "other"
     b.routed = False        # past routing (its destination address is final)
+    b.uwhy = None           # (rule ref, "outside"|"unsure"): what first made it unsure
     return b
 
 
@@ -713,14 +765,15 @@ INGRESS_OK = ("match", "counter", "log", "limit", "quota", "accept", "drop", "co
 
 
 def ingress_effect(rs):
-    """(mark unknown, why the ruleset is unsure or None) from the chains on
-    the ingress hook (netdev or inet) and every chain they jump to. They run
-    before prerouting and are not walked: a drop there only makes this
-    over-report, but a mark they set is read by later rules, and anything
-    else (a payload or other change) is not modelled."""
+    """(mark unknown, why the ruleset is unsure or None, the rules that make
+    it so [(ref, text)]) from the chains on the ingress hook (netdev or inet)
+    and every chain they jump to. They run before prerouting and are not
+    walked: a drop there only makes this over-report, but a mark they set is
+    read by later rules (the mark is then unknown), and anything else (a
+    payload or other change) is outside what this tool reads."""
     todo = [c for c in rs.chains.values() if c.base and c.hook == "ingress"
             and c.family in ("netdev", "inet")]
-    seen, mark, why = set(), False, None
+    seen, mark, why, odd = set(), False, None, []
     while todo:
         c = todo.pop()
         k = (c.family, c.table, c.name)
@@ -730,6 +783,7 @@ def ingress_effect(rs):
         for r in c.rules:
             if r.bad:
                 why = why or "a rule of ingress chain %s %s %s cannot be read" % k
+                odd.append((r.ref(), rule_text(r)))
                 continue
             for e in r.expr:
                 st, v = next(iter(e.items()))
@@ -738,8 +792,9 @@ def ingress_effect(rs):
                     tc = rs.chains.get((c.family, c.table, t)) if isinstance(t, str) else None
                     if tc is None:
                         why = why or "ingress chain %s %s %s jumps where it cannot be followed" % k
-                    else:
-                        todo.append(tc)
+                        odd.append((r.ref(), rule_text(r)))
+                        break
+                    todo.append(tc)
                     continue
                 if st in INGRESS_OK:
                     continue
@@ -747,7 +802,367 @@ def ingress_effect(rs):
                     mark = True
                     continue
                 why = why or "ingress chain %s %s %s has a %s statement" % (k + (st,))
-    return mark, why
+                odd.append((r.ref(), rule_text(r)))
+                break
+    return mark, why, odd[:16]
+
+
+# --- the catch-all: the rule shapes this tool reads --------------------------
+#
+# The tool targets a typical gaming and media Bazzite desktop. It reads
+# exactly a known set of rule shapes: every shape firewalld writes on the
+# input path of its own table (inet firewalld: zones, policies, services,
+# ports, rich rules, forward ports, marks, rpfilter), the rules gaming and
+# media software adds on its own (Tailscale's ts-input, Waydroid's and
+# libvirt-style iptables-nft "iifname X udp dport 53 accept" rules, podman's
+# netavark port forwards: dnat to one address, "meta mark set mark | 0x2000",
+# "fib daddr type local jump ..."), and a few plain hand-written ones
+# ("iif lo accept", "ct state established,related accept", "ct state
+# invalid drop", "tcp dport 22 accept", "ip saddr 192.168.1.0/24 drop", a
+# vmap on these, counter, log, limit, a base chain's policy). Each rule of a
+# chain the walk can reach (from a base chain on prerouting or input) is
+# classified once, when the ruleset is loaded: Rule.odd is the index of its
+# first part outside the set. A packet its parts before that one rule out
+# is not affected; one that gets there may meet anything, so it is
+# "unknown" there (a leaf), and what follows is only "maybe". A listener is
+# then never closed or limited for that rule, and the rule is named (U
+# records): table, chain, handle and what it says.
+
+KNOWN_META = ("iifname", "iif", "oifname", "oif", "nfproto", "l4proto", "protocol", "pkttype", "mark")
+KNOWN_PAYLOAD = {"ip": ("saddr", "daddr", "protocol"), "ip6": ("saddr", "daddr", "nexthdr"),
+                 "tcp": ("dport", "sport"), "udp": ("dport", "sport"), "th": ("dport", "sport"),
+                 "ether": ("saddr",)}
+# Headers a TCP or UDP packet never has: any match on them is false.
+OTHER_L4 = ("icmp", "icmpv6", "sctp", "dccp", "udplite", "igmp", "esp", "ah", "comp", "gre")
+REJECT_TYPES = (None, "icmp", "icmpv6", "icmpx", "tcp reset")
+VERDICTS = ("accept", "drop", "continue", "return")
+MARK = {"meta": {"key": "mark"}}
+
+
+def known_left(left, inner=False):
+    """The left side of a match is one this tool reads exactly."""
+    if not isinstance(left, dict) or len(left) != 1:
+        return False
+    k, v = next(iter(left.items()))
+    if k == "concat":
+        return not inner and isinstance(v, list) and 0 < len(v) <= 8 \
+            and all(known_left(c, True) for c in v)
+    if not isinstance(v, dict):
+        return False
+    if k == "meta":
+        return set(v) == {"key"} and v["key"] in KNOWN_META
+    if k == "payload":
+        p, f = v.get("protocol"), v.get("field")
+        return set(v) == {"protocol", "field"} and (p in OTHER_L4 or f in KNOWN_PAYLOAD.get(p, ()))
+    if k == "ct":
+        key = v.get("key")
+        if key in ("state", "status", "direction"):
+            return set(v) == {"key"}
+        return key == "proto-dst" and v.get("dir") in (None, "original") and set(v) <= {"key", "dir"}
+    if k == "fib":
+        fl, res = v.get("flags"), v.get("result")
+        if set(v) != {"flags", "result"} or not isinstance(fl, list) or not all(isinstance(x, str) for x in fl):
+            return False
+        fl = set(fl)
+        if res == "type":
+            return "daddr" in fl and fl <= {"daddr", "iif"}
+        return res in ("oif", "oifname") and "saddr" in fl and fl <= {"saddr", "mark", "iif"}
+    return False
+
+
+def known_value(v, rule, rs, depth=0):
+    """A right side (or set element) this tool reads: a literal, prefix,
+    range, concatenation, anonymous set, or a named set it has the
+    elements of."""
+    if depth > 4:
+        return False
+    if isinstance(v, (bool, int)):
+        return True
+    if isinstance(v, str):
+        if v.startswith("@"):
+            st = rs.sets.get((rule.family, rule.table, v[1:]))
+            return st is not None and st.get("elem") is not None
+        return len(v) <= 256
+    if not isinstance(v, dict) or len(v) != 1:
+        return False
+    k, x = next(iter(v.items()))
+    if k == "set":
+        if isinstance(x, list):
+            return all(known_value(e, rule, rs, depth + 1) for e in x)
+        return isinstance(x, (str, int)) and not isinstance(x, bool)
+    if k == "prefix":
+        return isinstance(x, dict) and set(x) == {"addr", "len"} and isinstance(x["addr"], str)
+    if k == "range":
+        return isinstance(x, list) and len(x) == 2 and all(isinstance(e, (str, int)) for e in x)
+    if k == "concat":
+        return isinstance(x, list) and all(known_value(e, rule, rs, depth + 1) for e in x)
+    if k == "elem":
+        return isinstance(x, dict) and known_value(x.get("val"), rule, rs, depth + 1)
+    return False
+
+
+def known_mark(v, depth=0):
+    """A value "meta mark set" may take: a number, the mark, or & | ^ of
+    those (firewalld's mark action, netavark's "mark | 0x2000")."""
+    if num(v) is not None:
+        return True
+    if v == MARK:
+        return True
+    if depth < 4 and isinstance(v, dict) and len(v) == 1:
+        op, a = next(iter(v.items()))
+        return op in ("&", "|", "^") and isinstance(a, list) and len(a) == 2 \
+            and all(known_mark(x, depth + 1) for x in a)
+    return False
+
+
+def mark_value(v, cur, depth=0):
+    """The mark "meta mark set v" gives when it is cur now (None: unknown)."""
+    n = num(v)
+    if n is not None:
+        return n & 0xffffffff
+    if v == MARK:
+        return cur
+    if depth < 4 and isinstance(v, dict) and len(v) == 1:
+        op, a = next(iter(v.items()))
+        if op in ("&", "|", "^") and isinstance(a, list) and len(a) == 2:
+            x, y = mark_value(a[0], cur, depth + 1), mark_value(a[1], cur, depth + 1)
+            if x is None or y is None:
+                return None
+            return {"&": x & y, "|": x | y, "^": x ^ y}[op] & 0xffffffff
+    return None
+
+
+def known_verdict(k, v, rule, rs):
+    if k in VERDICTS:
+        return v is None
+    if k in ("jump", "goto"):
+        t = v.get("target") if isinstance(v, dict) else None
+        return isinstance(t, str) and (rule.family, rule.table, t) in rs.chains
+    return False
+
+
+def known_expr(e, rule, rs):
+    """One part of a rule is in the known set."""
+    k, v = next(iter(e.items()))
+    if k == "match":
+        if not isinstance(v, dict) or set(v) - {"op", "left", "right"}:
+            return False
+        op, left = v.get("op", "=="), v.get("left")
+        if not known_left(left) or not known_value(v.get("right"), rule, rs):
+            return False
+        if op in ("==", "!=", "in"):
+            return True
+        # Comparisons only on a concrete number.
+        return op in ("<", ">", "<=", ">=") and (left == MARK or (
+            "payload" in left and left["payload"].get("field") == "dport"))
+    if k in VERDICTS or k in ("jump", "goto"):
+        return known_verdict(k, v, rule, rs)
+    if k == "counter":
+        return v is None or isinstance(v, (dict, str))
+    if k == "log":
+        return v is None or isinstance(v, dict)
+    if k == "limit":
+        return isinstance(v, dict) and set(v) <= {"rate", "per", "burst", "inv", "rate_unit", "burst_unit"}
+    if k == "ct helper":
+        return isinstance(v, str)
+    if k == "reject":
+        return v is None or (isinstance(v, dict) and set(v) <= {"type", "expr"} and v.get("type") in REJECT_TYPES)
+    if k == "mangle":
+        return isinstance(v, dict) and v.get("key") == MARK and known_mark(v.get("value"))
+    if k == "dnat":
+        # To one address (and port) given in the rule: a port forward.
+        if not isinstance(v, dict) or not set(v) <= {"addr", "port", "family"} or not v:
+            return False
+        if "addr" in v and not isinstance(v["addr"], str):
+            return False
+        return "port" not in v or num(v["port"]) is not None
+    if k == "redirect":
+        return v is None or (isinstance(v, dict) and set(v) == {"port"} and num(v["port"]) is not None)
+    if k in ("snat", "masquerade"):
+        # They change only the source (and only in nat chains): nothing modelled.
+        return True
+    if k == "vmap":
+        if not isinstance(v, dict) or not known_left(v.get("key")):
+            return False
+        data = v.get("data")
+        if isinstance(data, str) and data.startswith("@"):
+            st = rs.sets.get((rule.family, rule.table, data[1:]))
+            elems = st.get("elem") if st is not None else None
+        else:
+            elems = data.get("set") if isinstance(data, dict) else None
+        if not isinstance(elems, list):
+            return False
+        for x in elems:
+            if not (isinstance(x, list) and len(x) == 2 and known_value(x[0], rule, rs)
+                    and isinstance(x[1], dict) and len(x[1]) == 1):
+                return False
+            vk, vv = next(iter(x[1].items()))
+            if not known_verdict(vk, vv, rule, rs):
+                return False
+        return True
+    return False
+
+
+def _targets(v, out, depth=0):
+    """Every chain name a jump or goto in v names (also in a vmap)."""
+    if depth > 16:
+        return
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if k in ("jump", "goto") and isinstance(x, dict) and isinstance(x.get("target"), str):
+                out.add(x["target"])
+            else:
+                _targets(x, out, depth + 1)
+    elif isinstance(v, list):
+        for x in v:
+            _targets(x, out, depth + 1)
+
+
+def classify(rs):
+    """Rule.odd for every rule of a chain the walk can reach (see above)."""
+    todo = [c for c in rs.chains.values() if c.base and c.hook in ("prerouting", "input")
+            and c.family in ("inet", "ip", "ip6")]
+    seen = set()
+    while todo:
+        c = todo.pop()
+        k = (c.family, c.table, c.name)
+        if k in seen:
+            continue
+        seen.add(k)
+        for r in c.rules:
+            if r.bad:
+                r.odd = 0
+                continue
+            r.odd = None
+            names = set()
+            for i, e in enumerate(r.expr):
+                if r.odd is None and not known_expr(e, r, rs):
+                    r.odd = i
+                _targets(e, names)
+                for x in e.values():
+                    if isinstance(x, dict) and isinstance(x.get("data"), str) and x["data"].startswith("@"):
+                        st = rs.sets.get((r.family, r.table, x["data"][1:]))
+                        _targets(st.get("elem") if st else None, names)
+            for n in names:
+                t = rs.chains.get((c.family, c.table, n))
+                if t is not None:
+                    todo.append(t)
+
+
+# --- rules as words (for the user: what a rule outside the set says) --------
+
+DISP_BAD = re.compile(r"[^A-Za-z0-9_.:/@+*-]")
+TEXT_MAX = 120
+
+
+def disp(v, n=40):
+    """A name or value from the ruleset, shown: anything but letters,
+    digits and _ . : / @ + * - becomes "?" (so text from this PC can never
+    look like something else), cut to n characters."""
+    t = DISP_BAD.sub("?", str(v))
+    return t if len(t) <= n else t[:n] + "..."
+
+
+def left_text(l):
+    if not isinstance(l, dict) or len(l) != 1:
+        return "?"
+    k, v = next(iter(l.items()))
+    if k == "concat" and isinstance(v, list):
+        return " . ".join(left_text(x) for x in v[:8])
+    if not isinstance(v, dict):
+        return disp(k)
+    if k == "meta":
+        key = disp(v.get("key"))
+        return key if key in ("iifname", "oifname", "iif", "oif") else "meta " + key
+    if k == "payload":
+        if "protocol" in v:
+            return "%s %s" % (disp(v.get("protocol")), disp(v.get("field")))
+        return "@%s,%s,%s" % (disp(v.get("base")), disp(v.get("offset")), disp(v.get("len")))
+    if k == "ct":
+        return "ct %s%s" % ((disp(v.get("dir")) + " ") if v.get("dir") else "", disp(v.get("key")))
+    if k == "fib":
+        fl = v.get("flags") if isinstance(v.get("flags"), list) else []
+        return "fib %s %s" % (" . ".join(disp(x) for x in fl[:4]), disp(v.get("result")))
+    for sub in ("key", "name", "option", "field"):
+        if isinstance(v.get(sub), (str, int)):
+            return "%s %s" % (disp(k), disp(v[sub]))
+    return disp(k)
+
+
+def value_text(v, depth=0):
+    if depth > 4:
+        return "..."
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, str)):
+        return disp(v)
+    if isinstance(v, list) and len(v) == 2:
+        right = expr_text(v[1]) if isinstance(v[1], dict) and len(v[1]) == 1 else value_text(v[1], depth + 1)
+        return "%s : %s" % (value_text(v[0], depth + 1), right)
+    if not isinstance(v, dict) or len(v) != 1:
+        return "?"
+    k, x = next(iter(v.items()))
+    if k == "set":
+        if isinstance(x, list):
+            items = [value_text(e, depth + 1) for e in x[:4]] + (["..."] if len(x) > 4 else [])
+            return "{ %s }" % ", ".join(items)
+        return value_text(x, depth + 1)
+    if k == "prefix" and isinstance(x, dict):
+        return "%s/%s" % (value_text(x.get("addr"), depth + 1), value_text(x.get("len"), depth + 1))
+    if k == "range" and isinstance(x, list) and len(x) == 2:
+        return "%s-%s" % (value_text(x[0], depth + 1), value_text(x[1], depth + 1))
+    if k == "elem" and isinstance(x, dict):
+        return value_text(x.get("val"), depth + 1)
+    if k == "concat" and isinstance(x, list):
+        return " . ".join(value_text(e, depth + 1) for e in x[:8])
+    if k in ("&", "|", "^") and isinstance(x, list) and len(x) == 2:
+        return "%s %s %s" % (value_text(x[0], depth + 1), k, value_text(x[1], depth + 1))
+    if k == "map" and isinstance(x, dict):
+        return "%s map %s" % (left_text(x.get("key")), value_text(x.get("data"), depth + 1))
+    return left_text(v)
+
+
+def expr_text(e):
+    """One part of a rule, roughly as nft lists it."""
+    if not isinstance(e, dict) or len(e) != 1:
+        return "?"
+    k, v = next(iter(e.items()))
+    if k == "match" and isinstance(v, dict):
+        op = v.get("op", "==")
+        op = "" if op in ("==", "in") else " " + disp(op)
+        return "%s%s %s" % (left_text(v.get("left")), op, value_text(v.get("right")))
+    if k in ("jump", "goto"):
+        return "%s %s" % (k, disp(v.get("target") if isinstance(v, dict) else "?"))
+    if k == "reject" and isinstance(v, dict):
+        return "reject with %s" % " ".join(disp(v[x]) for x in ("type", "expr") if isinstance(v.get(x), str))
+    if k == "limit" and isinstance(v, dict):
+        return "limit rate %s%s/%s" % ("over " if v.get("inv") else "", disp(v.get("rate")), disp(v.get("per")))
+    if k in ("dnat", "snat") and isinstance(v, dict):
+        a, p = v.get("addr"), v.get("port")
+        a = value_text(a) if a is not None else ""
+        return "%s to %s%s" % (k, a, (":" + value_text(p)) if p is not None else "")
+    if k in ("redirect", "tproxy") and isinstance(v, dict):
+        p = v.get("port")
+        return "%s to %s:%s" % (k, value_text(v.get("addr")) if v.get("addr") is not None else "",
+                                value_text(p) if p is not None else "")
+    if k == "mangle" and isinstance(v, dict):
+        return "%s set %s" % (left_text(v.get("key")), value_text(v.get("value")))
+    if k == "vmap" and isinstance(v, dict):
+        return "%s vmap %s" % (left_text(v.get("key")), value_text(v.get("data")))
+    if k == "xt" and isinstance(v, dict):
+        return "xt %s %s" % (disp(v.get("type")), disp(v.get("name")))
+    # log prefixes and comments are text from this PC: never shown.
+    return disp(k)
+
+
+def rule_text(rule):
+    """What a rule says, short, for the user (cleaned, see disp)."""
+    if rule is None:
+        return ""
+    if rule.bad:
+        return "a rule that cannot be read"
+    t = " ".join(expr_text(e) for e in rule.expr[:16]) + (" ..." if len(rule.expr) > 16 else "")
+    return t if len(t) <= TEXT_MAX else t[:TEXT_MAX - 3] + "..."
 
 
 class Evaluator(object):
@@ -791,13 +1206,18 @@ class Evaluator(object):
         if self.frags > MAX_FRAGMENTS:
             raise Budget("too many region fragments")
 
-    def fork(self, b):
+    def fork(self, b, rule=None, kind="outside"):
+        """Two unsure copies of b; rule (kind "outside": a rule outside what
+        this tool reads, "unsure": one that reads what is not known at that
+        point) is named as what made them so, unless something did before."""
         self.branches += 1
         if self.branches > MAX_BRANCHES:
             raise Budget("too many branches")
         x, y = b.copy(), b.copy()
         x.unc = y.unc = True
         x.ucause = y.ucause = "other"
+        if b.uwhy is None and rule is not None:
+            x.uwhy = y.uwhy = (rule.ref(), kind)
         return x, y
 
     # left-hand sides
@@ -828,7 +1248,7 @@ class Evaluator(object):
             if key == "pkttype":
                 return ("val", ("name", "pkttype"), "unicast")
             if key == "mark":
-                return ("val", "num", b.mark) if b.mark is not None else ("unknown",)
+                return ("val", "num", b.mark) if b.mark is not None else ("unknown", "unsure")
             return ("unknown",)
         if k == "payload" and isinstance(v, dict):
             proto, fld = v.get("protocol"), v.get("field")
@@ -861,7 +1281,8 @@ class Evaluator(object):
         if k == "ct" and isinstance(v, dict):
             key = v.get("key")
             if b.pre_ct:
-                return ("unknown",)
+                # Before connection tracking (priority -200) there is no state yet.
+                return ("unknown", "unsure")
             if key == "state":
                 return ("val", "flags", {"new"})
             if key == "status":
@@ -1005,7 +1426,7 @@ class Evaluator(object):
     def match(self, m, b, rule):
         """[(branch, matched)] for one match expression."""
         if not isinstance(m, dict):
-            return self.unknown_split(b)
+            return self.unknown_split(b, rule)
         op, left, rhs = m.get("op", "=="), m.get("left"), m.get("right")
         if isinstance(left, dict) and "concat" in left:
             return self.match_concat(left["concat"], rhs, op, b, rule)
@@ -1013,11 +1434,11 @@ class Evaluator(object):
         if f[0] == "never":
             return [(b, False)]
         if f[0] == "unknown":
-            return self.unknown_split(b)
+            return self.unknown_split(b, rule, f[1] if len(f) > 1 else "outside")
         if f[0] == "val":
             t = self.test_val(f[1], f[2], rhs, op, rule)
             if t is None:
-                return self.unknown_split(b)
+                return self.unknown_split(b, rule)
             if (f[1] == ("name", "pkttype") and b.l4 != "tcp") or (b.bcast and self.bcast_rhs(f, rhs, rule)):
                 # Only unicast is walked, but a UDP socket on a wildcard
                 # address gets broadcast and multicast datagrams too: the
@@ -1036,7 +1457,7 @@ class Evaluator(object):
         s = self.rhs_is(rhs, f[2], rule)
         parts = self.split(b, f[1], s, op) if s is not None else None
         if parts is None:
-            return self.unknown_split(b)
+            return self.unknown_split(b, rule)
         out = []
         if parts[0] is not None:
             out.append((parts[0], True))
@@ -1064,37 +1485,40 @@ class Evaluator(object):
         """Concatenation lookups (saddr . iifname, saddr . th dport, ...): at
         most one symbolic part; the concrete parts filter the elements."""
         if not isinstance(comps, list) or op not in ("==", "in", "!="):
-            return self.unknown_split(b)
+            return self.unknown_split(b, rule)
         fields = [self.field(c, b, rule) for c in comps]
-        if any(f[0] == "unknown" for f in fields) \
-                or (b.l4 != "tcp" and any(f[0] == "val" and f[1] == ("name", "pkttype") for f in fields)) \
+        unk = [f for f in fields if f[0] == "unknown"]
+        if unk:
+            return self.unknown_split(b, rule, unk[0][1] if len(unk[0]) > 1 else "outside")
+        if (b.l4 != "tcp" and any(f[0] == "val" and f[1] == ("name", "pkttype") for f in fields)) \
                 or (b.bcast and any(f[0] == "val" and f[1] in (4, 6, ("name", "fibtype")) for f in fields)):
-            return self.unknown_split(b)
+            # Broadcast or multicast inside a concatenation: not walked.
+            return self.unknown_split(b, rule, "unsure")
         if any(f[0] == "never" for f in fields):
             return [(b, False)]
         syms = [i for i, f in enumerate(fields) if f[0] == "sym"]
         if len(syms) > 1:
-            return self.unknown_split(b)
+            return self.unknown_split(b, rule)
         elems = self.rhs_list(rhs, rule)
         if elems is None:
-            return self.unknown_split(b)
+            return self.unknown_split(b, rule)
         pairs, single, hit = [], True, False
         for e in elems:
             if isinstance(e, dict) and "elem" in e and isinstance(e["elem"], dict):
                 e = e["elem"].get("val")
             parts = e.get("concat") if isinstance(e, dict) else None
             if not isinstance(parts, list) or len(parts) != len(fields):
-                return self.unknown_split(b)
+                return self.unknown_split(b, rule)
             ok, sym_iv = True, None
             for f, p in zip(fields, parts):
                 if f[0] == "sym":
                     sym_iv = elem_interval(p, f[2])
                     if sym_iv is None:
-                        return self.unknown_split(b)
+                        return self.unknown_split(b, rule)
                     continue
                 t = self.test_val(f[1], f[2], {"set": [p]}, "==", rule)
                 if t is None:
-                    return self.unknown_split(b)
+                    return self.unknown_split(b, rule)
                 ok = ok and t
             if not ok:
                 continue
@@ -1114,8 +1538,8 @@ class Evaluator(object):
             out.append((parts[1], False))
         return out
 
-    def unknown_split(self, b):
-        x, y = self.fork(b)
+    def unknown_split(self, b, rule=None, kind="outside"):
+        x, y = self.fork(b, rule, kind)
         return [(x, True), (y, False)]
 
     # statements
@@ -1160,12 +1584,22 @@ class Evaluator(object):
         """(fall-through branches, [(branch, action, rule)])."""
         cont, out = [], []
         if rule.bad:
-            x, y = self.fork(b)
+            x, y = self.fork(b, rule)
             return [y], [(x, "unknown", rule)]
         live = [(b, False)]
-        for e in rule.expr:
+        for i, e in enumerate(rule.expr):
             if not live:
                 break
+            if i == rule.odd:
+                # The catch-all: this part is outside what this tool reads.
+                # A packet that gets here may meet anything: unknown, named
+                # (and what the walk makes of it from here is only "maybe").
+                nl = []
+                for lb, lim in live:
+                    x, y = self.fork(lb, rule)
+                    out.append((x, "unknown", rule))
+                    nl.append((y, lim))
+                live = nl
             k, v = next(iter(e.items()))
             if k == "match":
                 nl = []
@@ -1222,7 +1656,7 @@ class Evaluator(object):
                     if isinstance(nb, str):
                         skipped.append((lb, lim))
                     elif nb is None:
-                        x, y = self.fork(lb)
+                        x, y = self.fork(lb, rule)
                         out.append((x, "unknown", rule))
                         cont.append(y)
                     else:
@@ -1231,12 +1665,11 @@ class Evaluator(object):
             elif k in ("snat", "masquerade"):
                 out.extend((lb, "accept", rule) for lb, _l in live)
                 live = []
-            elif k == "mangle" and isinstance(v, dict) and v.get("key") == {"meta": {"key": "mark"}}:
-                n = num(v.get("value"))
+            elif k == "mangle" and isinstance(v, dict) and v.get("key") == MARK:
                 nl = []
                 for lb, lim in live:
                     lb = lb.copy()
-                    lb.mark = n
+                    lb.mark = mark_value(v.get("value"), lb.mark)
                     nl.append((lb, lim))
                 live = nl
             elif k == "vmap":
@@ -1250,7 +1683,7 @@ class Evaluator(object):
                 # what follows is only "maybe".
                 nl = []
                 for lb, lim in live:
-                    x, y = self.fork(lb)
+                    x, y = self.fork(lb, rule)
                     if not (k == "xt" and isinstance(v, dict) and v.get("type") == "match"):
                         out.append((x, "unknown", rule))
                     else:
@@ -1278,7 +1711,7 @@ class Evaluator(object):
             pairs.append(e)
         for lb, _l in live:
             if elems is None:
-                x, y = self.fork(lb)
+                x, y = self.fork(lb, rule)
                 out.append((x, "unknown", rule))
                 cont.append(y)
                 continue
@@ -1571,7 +2004,7 @@ def dnat_sources(ev, port, l4):
     """(original destination ports that a dnat/redirect/tproxy turns into
     port, whether that cannot be told for sure, whether any such statement
     may hand a packet to port at all: one that keeps the port, sets port or
-    cannot be read). tproxy counts as a redirect: it hands a packet sent to
+    cannot be read, the rules that make it unsure). tproxy counts as a redirect: it hands a packet sent to
     another port to the socket without changing it (the walk of that port
     meets the tproxy and is unknown). A nat rule whose target port is
     port, or cannot be read, must name the ports it takes in the same rule
@@ -1582,7 +2015,11 @@ def dnat_sources(ev, port, l4):
     said to be closed or limited for it. A dnat or redirect to port in a
     base chain on the input hook (the kernel refuses one there, so nft -j
     should never list it) is unsure too."""
-    srcs, unsure, reach = set(), False, False
+    srcs, unsure, reach, refs = set(), False, False, []
+
+    def odd(r):
+        if r.ref() not in refs and len(refs) < 8:
+            refs.append(r.ref())
     for c in ev.rs.chains.values():
         if c.family not in ("inet", "ip", "ip6"):
             continue
@@ -1605,6 +2042,7 @@ def dnat_sources(ev, port, l4):
                 continue
             if c.base and c.hook == "input":
                 unsure = True
+                odd(r)
                 continue
             got_any, other_l4 = False, False
             for e in r.expr:
@@ -1622,23 +2060,27 @@ def dnat_sources(ev, port, l4):
                 got = ev.rhs_is(m.get("right"), "port", r)
                 if got is None:
                     unsure = True
+                    odd(r)
                     continue
                 got_any = True
                 for lo, hi in got[0].iv[:64]:
                     srcs.add(lo)
                     if hi != lo:
                         unsure = True
+                        odd(r)
                 if len(got[0].iv) > 64:
                     unsure = True
+                    odd(r)
             if other_l4:
                 # "udp dport 53 redirect to :22": never a packet of this l4.
                 continue
             if not got_any:
                 unsure = True
+                odd(r)
     srcs.discard(port)
     if len(srcs) > 64:
         unsure = True
-    return sorted(srcs)[:64], unsure, reach
+    return sorted(srcs)[:64], unsure, reach, refs
 
 
 def candidates(host, L, fam, iif):
@@ -1717,7 +2159,7 @@ def evaluate_listener(ev, L, lan):
     walked; when they do not agree, unknown."""
     if not lan:
         return {"verdict": "unknown", "ratelimited": False, "reason": "no LAN interface to check from",
-                "ways": [], "unknowns": [], "denies": []}
+                "ways": [], "unknowns": [], "denies": [], "unsure": []}
     res = _evaluate_listener(ev, L, lan)
     if ev.pre_alt is None:
         return res
@@ -1729,17 +2171,24 @@ def evaluate_listener(ev, L, lan):
         ev.pre = main
     if alt["verdict"] != res["verdict"]:
         why = "a prerouting chain at the nat priority (-100) may run before or after nat"
-        res = dict(res, verdict="unknown", reason="; ".join(x for x in (res["reason"], why) if x))
+        res = dict(res, verdict="unknown", reason="; ".join(x for x in (res["reason"], why) if x),
+                   unsure=res["unsure"] + [u for u in alt["unsure"] if u not in res["unsure"]][:16])
     return res
 
 
 def _evaluate_listener(ev, L, lan):
     ev.reset()
-    ways, maybe, reasons, unknowns, denies = [], False, [], [], []
-    srcs, nat_unsure, nat_any = dnat_sources(ev, L.port, L.proto)
+    ways, maybe, reasons, unknowns, denies, unsure = [], False, [], [], [], []
+
+    def named(u):
+        if u is not None and u not in unsure and len(unsure) < 16:
+            unsure.append(u)
+    srcs, nat_unsure, nat_any, nat_refs = dnat_sources(ev, L.port, L.proto)
     if nat_unsure:
         maybe = True
         reasons.append("a forwarded port could not be read")
+        for ref in nat_refs:
+            named((ref, "outside"))
     walked = False
     for fam in L.fams:
         for iif in lan:
@@ -1758,6 +2207,7 @@ def _evaluate_listener(ev, L, lan):
                             continue
                         if outcome == "unknown":
                             maybe = True
+                            named(b.uwhy or ((b.why, "outside") if b.why and b.why[3] != "policy" else None))
                             k = (b.fam, b.iif, b.why)
                             if k not in unknowns and len(unknowns) < 64:
                                 unknowns.append(k)
@@ -1776,6 +2226,7 @@ def _evaluate_listener(ev, L, lan):
                         ways.append(b)
                         if b.unc:
                             maybe = True
+                            named(b.uwhy)
     if not walked and L.bind is None and (L.scope is None or L.scope in lan):
         # A listener on every address, and not one address of this PC to
         # send to from the LAN: the addresses were not (all) read.
@@ -1793,7 +2244,7 @@ def _evaluate_listener(ev, L, lan):
         verdict = "closed"
     rl = bool(certain) and all(b.rl for b in certain)
     return {"verdict": verdict, "ratelimited": rl, "reason": "; ".join(reasons), "ways": ways,
-            "unknowns": unknowns, "denies": denies}
+            "unknowns": unknowns, "denies": denies, "unsure": unsure}
 
 
 def way_json(b):
@@ -1825,8 +2276,12 @@ def report(rs, host, listeners, lan, clock=time.monotonic, deadline=None):
         except Exception as e:  # never raise out of report
             res = {"verdict": "unknown", "ratelimited": False,
                    "reason": "internal error: %s" % type(e).__name__, "ways": []}
-        if rs.unsure and res["verdict"] in ("closed", "limited"):
-            res = dict(res, verdict="unknown", reason=rs.unsure[0])
+        if rs.unsure and res["verdict"] != "open":
+            # The whole ruleset is only partly known: never closed or
+            # limited, and what makes it so is named.
+            got = list(res.get("unsure") or [])
+            res = dict(res, verdict="unknown", reason=rs.unsure[0] if res["verdict"] != "unknown" else res.get("reason") or rs.unsure[0],
+                       unsure=got + [(ref, "outside", text) for ref, text in rs.odd_all[:8]])
         out.append((L, res))
     return out
 
@@ -2435,14 +2890,19 @@ def port_classes(numbers, lo, hi, cap=CONFIRM_CLASSES):
     return sorted(cuts)
 
 
-def confirm_entry(ev, ex, z, entry, ifs):
+def confirm_entry(ev, ex, z, entry, ifs, why=None):
     """True when the evaluator finds a way in through zone z on some port
     of entry, or cannot tell (fail safe). Every port is matched alike to
     the next number written in the ruleset, so one port of each such class
     is tried; with more classes than CONFIRM_CLASSES, or an entry that
-    cannot be read, True."""
+    cannot be read, True. why gets the rules that made it unsure (the
+    listeners' "unsure")."""
     spans = entry_spans(entry)
     if not spans:
+        return True
+    if ev.rs.unsure:
+        if why is not None:
+            why.extend((ref, "outside", text) for ref, text in ev.rs.odd_all[:8])
         return True
     nums = ruleset_numbers(ev.rs)
     for proto, lo, hi in spans:
@@ -2452,6 +2912,8 @@ def confirm_entry(ev, ex, z, entry, ifs):
         for port in tries:
             res = evaluate_listener(ev, synth_listener(proto, port), ifs)
             if res["unknowns"] or res["verdict"] == "unknown":
+                if why is not None:
+                    why.extend(res.get("unsure") or [])
                 return True
             for b in res["ways"]:
                 o = ex.decider_owner(b)
@@ -2480,7 +2942,7 @@ def zone_records(st, ev, ex, lan, notes):
         act = st.active.get(z) or {}
         rec = {"zone": z, "flags": flags, "target": "", "ifaces": act.get("interfaces", []),
                "sources": act.get("sources", []), "single": False, "wide": [], "wide_rich": [],
-               "services": [], "ports": [], "protocols": [], "confirmed": False}
+               "services": [], "ports": [], "protocols": [], "confirmed": False, "unsure": []}
         out.append(rec)
         if not isinstance(s, dict):
             continue
@@ -2497,9 +2959,13 @@ def zone_records(st, ev, ex, lan, notes):
         if ev is not None and (wide or wrich):
             ifs = zone_eval_ifaces(st, z, lan)
             try:
-                wide = [e for e in wide if confirm_entry(ev, ex, z, e, ifs)]
-                wrich = [e for e in wrich if confirm_entry(ev, ex, z, e, ifs)]
+                why = []
+                wide = [e for e in wide if confirm_entry(ev, ex, z, e, ifs, why)]
+                wrich = [e for e in wrich if confirm_entry(ev, ex, z, e, ifs, why)]
                 rec["confirmed"] = True
+                for u in why:
+                    if u not in rec["unsure"] and len(rec["unsure"]) < 8:
+                        rec["unsure"].append(u)
             except (Budget, RecursionError):
                 notes.append("zone %s: the wide ranges were not confirmed (time or size bound)" % zname(z))
         rec["wide"], rec["wide_rich"] = wide, wrich
@@ -2779,7 +3245,7 @@ def without_rules(rs, refs):
     refs = set(refs)
     out = Ruleset()
     out.sets, out.nrules, out.nelems = rs.sets, rs.nrules - len(refs), rs.nelems
-    out.unsure, out.notes = list(rs.unsure), list(rs.notes)
+    out.unsure, out.notes, out.odd_all = list(rs.unsure), list(rs.notes), list(rs.odd_all)
     # An ingress chain may still set the mark: the walks start with it
     # unknown, as in the live report.
     out.ingress_mark = rs.ingress_mark
@@ -3279,13 +3745,37 @@ def way_records(ex, L, res):
                     "sources": src, "single": g["single"], "certain": certain,
                     "what": what if certain else (what + " (maybe)").strip(),
                     "label": label, "rule": g["e"]["rule"]})
+    named = set(u[0] for u in res.get("unsure") or [])
     for fam, iif, ref in (res.get("unknowns") or [])[:16]:
+        if ref in named:
+            continue        # said by its U record
         name = ex.unknown_name(ref)
         out.append({"kind": "unknown", "name": name, "iface": iif, "family": "ipv%d" % fam,
                     "sources": "any", "single": False, "certain": False,
                     "what": "a rule it cannot evaluate", "label": "ipv%d unknown %s" % (fam, name),
                     "rule": None})
     return out
+
+
+def unsure_records(ex, unsure):
+    """What made a listener (or a zone) unsure, named: [{"kind", "table",
+    "chain", "handle", "text"}]. kind "outside": a rule (or part of the
+    ruleset) outside what this tool reads; "unsure": a rule that reads what
+    is not known at that point (a mark an ingress chain may set, the
+    connection state before connection tracking, a broadcast)."""
+    out, seen = [], set()
+    for u in unsure or []:
+        ref, kind = u[0], u[1]
+        if not isinstance(ref, tuple) or len(ref) != 4 or (ref, kind) in seen:
+            continue
+        seen.add((ref, kind))
+        text = u[2] if len(u) > 2 else rule_text(ex.rules.get(ref) if ex is not None else None)
+        fam, table, chain, handle = ref
+        out.append({"kind": kind, "table": ("%s %s" % (disp(fam), disp(table, 64))) if table else "-",
+                    "chain": disp(chain, 64) if chain else "-",
+                    "handle": str(handle) if isinstance(handle, int) else "-",
+                    "text": text or "-"})
+    return out[:16]
 
 
 # --- keepers (single devices that keep access when a port is blocked) --------
@@ -3641,6 +4131,8 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
             notes.append("keepers: internal error: %s" % type(e).__name__)
     for L, r in results:
         try:
+            if rs is not None and r["verdict"] == "unknown":
+                r = dict(r, named=unsure_records(ex, r.get("unsure")))
             ways = way_records(ex, L, r) if rs is not None else []
             keep = keepers(ex, L, r, notes, kev) if rs is not None else []
             denied = sorted(set(ex.deny_label(f, ref) for f, ref in r.get("denies") or []))
@@ -3660,15 +4152,21 @@ def report_json(doc):
     return {"engine": {"state": doc["engine"], "reason": doc["reason"]},
             "firewalld": {"state": st.state, "reason": st.reason, "version": st.version,
                           "backend": st.backend, "default_zone": st.default_zone},
-            "zones": doc["zones"], "drift": [drift_text(d) for d in doc["drift"]],
+            "zones": [dict(z, unsure=unsure_records(doc.get("ex"), z.get("unsure"))) for z in doc["zones"]],
+            "drift": [drift_text(d) for d in doc["drift"]],
             "stale": doc.get("stale") or [], "drop": doc.get("drop"),
             "listeners": [{"id": L.id, "proto": L.proto, "addr": L.addr, "port": L.port,
                            "verdict": r["verdict"], "ratelimited": r["ratelimited"],
                            "reason": r["reason"], "ways": [way_json(b) for b in r["ways"][:256]],
                            "explain": ways, "keepers": keep, "denied_by": denied,
-                           "sig": listener_sig(r)}
+                           "outside": r.get("named") or [], "sig": listener_sig(r)}
                           for L, r, ways, keep, denied in doc["listeners"]],
             "notes": doc["notes"]}
+
+
+def u_line(scope, u):
+    return "\t".join(["U", scope, u["kind"], clean(u["table"]), clean(u["chain"]), clean(u["handle"]),
+                      clean(u["text"])])
 
 
 def report_tsv(doc):
@@ -3691,6 +4189,10 @@ def report_tsv(doc):
             lists.append(text)
         lines.append("\t".join(["Z", zname(z["zone"]), ",".join(flags), clean(z["target"]),
                                 lists[0], lists[1], "1" if z["single"] else "0"] + lists[2:]))
+        # The wide ranges kept only because the walk was unsure: why.
+        if z.get("wide") or z.get("wide_rich"):
+            for u in unsure_records(doc.get("ex"), z.get("unsure")):
+                lines.append(u_line("zone:" + zname(z["zone"]), u))
     for e in doc.get("stale") or []:
         lines.append("\t".join(["E", zname(e["zone"]), clean(e["entry"]), e["state"], clean(e["why"])]))
     if doc.get("drop") and not doc["drop"]["ok"]:
@@ -3704,6 +4206,8 @@ def report_tsv(doc):
                                     w["family"], clean(w["sources"]), clean(w["what"])]))
         for k in keep:
             lines.append("\t".join(["K", L.id, clean(k)]))
+        for u in r.get("named") or []:
+            lines.append(u_line(L.id, u))
     for n in doc["notes"]:
         lines.append("\t".join(["N", clean(n)]))
     return "\n".join(lines) + "\n"
