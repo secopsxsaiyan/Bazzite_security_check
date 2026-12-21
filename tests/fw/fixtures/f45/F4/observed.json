@@ -1,0 +1,116 @@
+{
+ "actions": [
+  {
+   "exit": "0",
+   "line": "ASSERT grep -q '\"xt\"' < <(nft -j list table ip nat)",
+   "problems": [],
+   "reloads": "-"
+  }
+ ],
+ "hard": [],
+ "id": "F4",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 9090 -> ACCEPT",
+     "port": 9090,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 37675
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 9090 -> ACCEPT",
+     "port": 9090,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 55981
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 22 -> REJECT",
+     "port": 22,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 54851
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 80 -> REJECT",
+     "port": 80,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 53698
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 22 -> REJECT",
+     "port": 22,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 56752
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

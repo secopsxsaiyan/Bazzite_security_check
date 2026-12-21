@@ -555,6 +555,52 @@ class Ways(unittest.TestCase):
             self.assertEqual(k, [], first)
             self.assertIn("rate limit could not be copied exactly", notes[0])
 
+    def test_keeper_and_connection_states(self):
+        # What gets to bsc-block is new or untracked (see the next test): a
+        # copy carries a state match only when it lets both through.
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        dev, d22, state = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22, {"ct": {"key": "state"}}
+        both = {"set": ["new", "untracked"]}
+        for m in (t.M(state, both), t.M(state, both, "in"), t.M(state, ["new", "untracked"], "in"),
+                  t.M(state, "invalid", "!="), t.M(state, {"set": ["established", "invalid"]}, "!=")):
+            k, notes, r = self.keep([[dev, d22, m, t.ACCEPT]])
+            self.assertEqual((r["verdict"], len(k), notes), ("limited", 1, []), m)
+        for m in (t.M(state, "new", "in"), t.M(state, {"set": ["new", "established"]}), t.M(state, "untracked", "!="),
+                  {"vmap": {"key": state, "data": {"set": [["new", t.ACCEPT], ["invalid", t.DROP]]}}}):
+            k, notes, r = self.keep([[dev, d22, m] + ([t.ACCEPT] if "match" in m else [])])
+            self.assertEqual((r["verdict"], k), ("limited", []), m)
+            self.assertEqual(notes, ["listener 1: a device's allow rule also names a connection state a copy "
+                                     "cannot carry"], m)
+
+    def test_firewalld_gives_its_policies_only_new_connections(self):
+        # In every recorded ruleset of both firewalld versions: established
+        # connections are accepted and invalid ones dropped before the jump
+        # to the zones and policies (bsc-block's -32768 is an order among
+        # those), and an accept from one source has no state match.
+        blocks = accepts = 0
+        for leg in ("f43", "f45"):
+            for root, _dirs, files in os.walk(os.path.join(HERE, "fixtures", leg)):
+                if "ruleset.json.gz" not in files:
+                    continue
+                with gzip.open(os.path.join(root, "ruleset.json.gz")) as f:
+                    rules = [o["rule"] for o in json.load(f)["nftables"] if "rule" in o]
+                rules = [r for r in rules if r["table"] == "firewalld"]
+                top = [json.dumps(r["expr"]) for r in rules if r["chain"] == "filter_INPUT"]
+                into = [i for i, x in enumerate(top) if '"jump"' in x and '"dnat"' not in x]
+                self.assertEqual(len(into), 1, root)
+                for word in ("established", "invalid"):
+                    self.assertLess([i for i, x in enumerate(top) if word in x][-1], into[0], root)
+                for r in rules:
+                    x = json.dumps(r["expr"])
+                    if '"filter_IN_policy_bsc-block"' in x:
+                        blocks += 1
+                        self.assertNotEqual(r["chain"], "filter_INPUT")
+                    if '"saddr"' in x and r["expr"][-1] == {"accept": None}:
+                        accepts += 1
+                        self.assertNotIn('"state"', x)
+        self.assertGreater(blocks, 10)
+        self.assertGreater(accepts, 20)
+
     def test_keep_re(self):
         ok = 'rule priority="-2" family="ipv4" source address="10.0.0.5" port port="22" protocol="tcp" accept'
         self.assertTrue(fw.KEEP_RE.match(ok))

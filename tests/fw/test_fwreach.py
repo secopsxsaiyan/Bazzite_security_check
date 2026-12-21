@@ -65,7 +65,7 @@ FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
 AWAITING_FIXTURE = {
-    "F4",   # an iptables REDIRECT to a closed port, new with the rule for it
+    "F5",   # a port published by a container (dnat to another address)
 }
 
 
@@ -360,7 +360,7 @@ class Basics(unittest.TestCase):
         away = ("pre", ("nat", "prerouting", -100, "accept"),
                 [[DPORT22, {"dnat": {"addr": "172.17.0.2", "port": 22, "family": "ip"}}]])
         doc = ruleset([away, ("in", ("filter", "input", 0, "accept"), [])])
-        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "closed")
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "unknown")       # sent on (class Forwarded)
 
     def test_unreadable_nat_target_is_unknown(self):
         nat = ("pre", ("nat", "prerouting", -100, "accept"),
@@ -435,6 +435,10 @@ class Basics(unittest.TestCase):
                 [{"dnat": {"addr": "172.17.0.2", "port": 22, "family": "ip"}}],      # another host
                 [M(META("iifname"), "eth0"), {"redirect": {"port": 2222}}],          # another port
                 [{"redirect": None}]])                                                # the port kept
+        res = verdicts(self.fwd(pre))[0]
+        self.assertEqual((res["verdict"], res["local"], res["unsure"]), ("unknown", "closed", []))
+        self.assertTrue(res["forwards"])                                              # to that host
+        pre[2][1].insert(0, M(P("tcp", "dport"), 80))
         self.assertEqual(verdict(self.fwd(pre)), "closed")
         out = ("out", ("nat", "output", -100, "accept"), [[{"redirect": {"port": 22}}]])
         self.assertEqual(verdict(self.fwd(out)), "closed")
@@ -1488,9 +1492,10 @@ class CatchAll(unittest.TestCase):
             rs = fw.load_ruleset(doc)
             self.assertEqual([r.odd for c in rs.chains.values() for r in c.rules if r.odd is not None], [])
         self.assertEqual(verdict(wd), "open")
-        # IPv4 to 8096 is forwarded away to the container (IPv6 is not:
-        # "dnat ip" skips it, and nothing else stops it).
-        self.assertEqual(verdict(nv, "1:tcp:0.0.0.0:8096"), "closed")
+        # IPv4 to 8096 is forwarded to the container: the listener itself
+        # gets none of it, yet the port is not closed (IPv6 is not
+        # forwarded: "dnat ip" skips it, and nothing else stops it).
+        self.assertEqual(verdict(nv, "1:tcp:0.0.0.0:8096"), "unknown")
         self.assertEqual(verdict(nv, "1:tcp:*:8096"), "open")
         self.assertEqual(verdict(ts, "1:udp:*:41641"), "open")
         # All of them beside a recorded firewalld with 2222 blocked: chains
@@ -1518,7 +1523,9 @@ class CatchAll(unittest.TestCase):
         self.assertGreater(ev.nwalks, 1)
         self.assertIsNone(ev.tie_many)
         res = [r for _L, r in fw.report(fw.load_ruleset(doc), host, fw.parse_listeners(spec), ["vh"])]
-        want[3] = "closed"      # sent on to the container
+        want[3] = "unknown"     # sent on to the container, and said so
+        self.assertEqual([(b.fam, fw.ip_str(b.daddr, 4), b.dport) for b in res[3]["forwards"]],
+                         [(4, "10.88.0.2", 8096)] * len(res[3]["forwards"]))
         self.assertEqual([r["verdict"] for r in res], want)
         self.assertEqual([r["unsure"] for r in res], [[]] * len(want))
 
@@ -1578,8 +1585,8 @@ class CatchAll(unittest.TestCase):
 
     def test_stock_fixtures_are_all_known_shapes(self):
         # Every rule of every recorded firewalld ruleset is one this tool
-        # reads; the only exception is G4's iptables-nft xt match, put there
-        # on purpose.
+        # reads; the only exceptions are two iptables-nft rules put there on
+        # purpose: G4's xt match and F4's xt REDIRECT.
         seen = 0
         for leg, cid, d in fixture_cases():
             for root, _dirs, files in os.walk(d):
@@ -1597,7 +1604,8 @@ class CatchAll(unittest.TestCase):
                     for r in c.rules:
                         seen += 1
                         if r.odd is not None:
-                            self.assertEqual((cid, r.table, r.chain), ("G4", "filter", "INPUT"))
+                            self.assertIn((cid, r.table, r.chain),
+                                          (("G4", "filter", "INPUT"), ("F4", "nat", "PREROUTING")))
                             self.assertTrue(any("xt" in e for e in r.expr))
         self.assertGreater(seen, 10000)
 
@@ -1606,8 +1614,223 @@ FIB_TYPE = {"fib": {"result": "type", "flags": ["daddr"]}}
 UDP1900 = M(P("udp", "dport"), 1900)
 
 
+def dnat_chain(*rules, prio=-100, name="pre"):
+    return (name, ("nat", "prerouting", prio, "accept"), list(rules))
+
+
+def to(addr, port=None, fam="ip"):
+    v = {"addr": addr, "family": fam}
+    if port is not None:
+        v["port"] = port
+    return {"dnat": v}
+
+
+class Forwarded(unittest.TestCase):
+    """A listener's own port sent on to another address (a container that
+    publishes it): never closed or limited, and where it goes is said."""
+
+    JELLY = M(P("tcp", "dport"), 8096)
+
+    def ways(self, doc, spec):
+        lines, js = report_doc(doc, spec)
+        return [ln.split("\t")[2:] for ln in lines if ln.startswith("W\t1\t")], lines, js[0]
+
+    def test_published_container_port_is_not_closed(self):
+        doc = ruleset([dnat_chain([self.JELLY, to("10.88.0.2", 8096)]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        ways, lines, js = self.ways(doc, "1:tcp:0.0.0.0:8096")
+        self.assertIn("L\t1\tunknown\t0", lines)
+        self.assertEqual(ways, [["forward", "10.88.0.2", "eth0", "ipv4", "any", "port 8096/tcp"]])
+        self.assertEqual(u_records(lines), [])          # nothing here is unread
+        self.assertEqual(js["explain"][0]["label"], "ipv4 forwarded to 10.88.0.2 port 8096/tcp")
+        # The container's own port may be another one.
+        doc = ruleset([dnat_chain([M(P("tcp", "dport"), 9000), to("10.88.0.2", 8096)]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        self.assertEqual(self.ways(doc, "1:tcp:0.0.0.0:9000")[0],
+                         [["forward", "10.88.0.2", "eth0", "ipv4", "any", "port 8096/tcp"]])
+        # The container's port on this PC is not what is forwarded.
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:8096"), "closed")
+        # Nor is another port, nor another protocol.
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "closed")
+        self.assertEqual(verdict(doc, "1:udp:0.0.0.0:9000"), "closed")
+
+    def test_ipv4_forwarded_ipv6_to_the_local_socket(self):
+        doc = ruleset([dnat_chain([self.JELLY, to("10.88.0.2", 8096)]),
+                       ("in", ("filter", "input", 0, "accept"), [])])
+        ways, lines, _js = self.ways(doc, "1:tcp:*:8096")
+        self.assertIn("L\t1\topen\t0", lines)
+        self.assertEqual(sorted((w[0], w[3]) for w in ways), [("forward", "ipv4"), ("table", "ipv6")])
+        # The local socket blocked over IPv6: still not closed.
+        doc = ruleset([dnat_chain([self.JELLY, to("10.88.0.2", 8096)]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        self.assertEqual(verdict(doc, "1:tcp:*:8096"), "unknown")
+        self.assertEqual(verdict(doc, "1:tcp:[::]:8096"), "closed")
+        # Forwarded over IPv6 too.
+        doc = ruleset([dnat_chain([self.JELLY, to("fd17::2", 8096, "ip6")]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        self.assertEqual(self.ways(doc, "1:tcp:[::]:8096")[0],
+                         [["forward", "fd17::2", "eth0", "ipv6", "any", "port 8096/tcp"]])
+
+    def test_only_some_sources_or_interfaces_forwarded(self):
+        one = M(P("ip", "saddr"), "192.168.1.5")
+        doc = ruleset([dnat_chain([one, self.JELLY, to("10.88.0.2")]),
+                       ("in", ("filter", "input", 0, "drop"), [[M(P("ip", "saddr"), "192.168.1.6"), ACCEPT]])])
+        ways, lines, _js = self.ways(doc, "1:tcp:0.0.0.0:8096")
+        self.assertIn("L\t1\tunknown\t0", lines)       # one device limited, one forwarded
+        self.assertEqual(sorted((w[0], w[4]) for w in ways),
+                         [("forward", "192.168.1.5/32"), ("table", "192.168.1.6/32")])
+        doc = ruleset([dnat_chain([M(META("iifname"), "wl0"), self.JELLY, to("10.88.0.2")]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:8096"), "closed")
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:8096", lan=("eth0", "wl0")), "unknown")
+
+    def test_only_packets_to_the_listener_count(self):
+        # What is sent to another address of this PC, or through it, is not
+        # this listener's.
+        doc = ruleset([dnat_chain([M(P("ip", "daddr"), "10.0.0.10"), self.JELLY, to("10.88.0.2")]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        self.assertEqual(verdict(doc, "1:tcp:192.168.1.10:8096"), "closed")
+        self.assertEqual(verdict(doc, "1:tcp:10.0.0.10:8096"), "unknown")
+        doc = ruleset([dnat_chain([M(P("ip", "daddr"), "198.51.100.4"), self.JELLY, to("10.88.0.2")]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:8096"), "closed")
+
+    def test_dropped_before_the_forward_is_closed(self):
+        doc = ruleset([("raw", ("filter", "prerouting", -300, "accept"), [[self.JELLY, DROP]]),
+                       dnat_chain([self.JELLY, to("10.88.0.2")]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:8096"), "closed")
+
+    def test_a_forward_does_not_keep_a_wide_zone_entry(self):
+        # The zone's wide range lets nothing in (dropped earlier): that a
+        # port in it is forwarded is not the zone's doing.
+        doc = ruleset([dnat_chain([self.JELLY, to("10.88.0.2")]),
+                       ("in", ("filter", "input", 0, "drop"), [])])
+        rs = fw.load_ruleset(doc)
+        ev = fw.Evaluator(rs, fw.Host.from_json(HOST, RLN0))
+        why = []
+        self.assertFalse(fw.confirm_entry(ev, fw.Explainer(rs, fw.FwState()), "public", "8000-8100/tcp",
+                                          ["eth0"], why))
+        self.assertEqual(why, [])
+
+    def test_a_forward_that_changes_is_seen_by_verify(self):
+        a = verdicts(ruleset([dnat_chain([self.JELLY, to("10.88.0.2")]),
+                              ("in", ("filter", "input", 0, "drop"), [])]), "1:tcp:0.0.0.0:8096")[0]
+        b = verdicts(ruleset([dnat_chain([self.JELLY, to("10.88.0.3")]),
+                              ("in", ("filter", "input", 0, "drop"), [])]), "1:tcp:0.0.0.0:8096")[0]
+        self.assertNotEqual(fw.listener_sig(a), fw.listener_sig(b))
+
+
+class BareStar(unittest.TestCase):
+    """nft -j writes a set's catch-all element as "*": outside what this
+    tool reads, whatever the key; never taken as a name."""
+
+    def test_vmaps(self):
+        for key, first, other in (({"ct": {"key": "state"}}, "established", "invalid"),
+                                  (META("l4proto"), "udp", "sctp"), (META("iif"), "lo", "wl0"),
+                                  (META("iifname"), "lo", "wl0"), (META("nfproto"), "arp", "x"),
+                                  (P("tcp", "dport"), 80, 81), (P("ip", "saddr"), "10.1.1.1", "10.1.1.2"),
+                                  (META("pkttype"), "broadcast", "multicast"), (META("mark"), 5, 6)):
+            star = {"vmap": {"key": key, "data": {"set": [[first, DROP], [other, DROP], ["*", ACCEPT]]}}}
+            with self.subTest(key=key):
+                doc = input_chain([[star]])
+                self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "unknown")
+                u = u_records(report_doc(doc, "1:tcp:0.0.0.0:22")[0])
+                self.assertEqual([x[2] for x in u], ["outside"])
+                self.assertIn("* : accept", u[0][6])
+                # Without it, the same map stays decided.
+                star["vmap"]["data"]["set"].pop()
+                self.assertEqual(verdict(input_chain([[star]]), "1:tcp:0.0.0.0:22"), "closed")
+
+    def test_catch_all_first_and_with_attributes(self):
+        doc = input_chain([[{"vmap": {"key": META("iifname"), "data": {"set": [["*", DROP], ["eth0", ACCEPT]]}}}]])
+        self.assertEqual(verdict(doc), "unknown")
+        star = {"elem": {"val": "*", "counter": {"packets": 0, "bytes": 0}}}
+        doc = input_chain([[M(META("l4proto"), {"set": ["udp", star]}), ACCEPT]])
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_sets_named_and_anonymous(self):
+        self.assertEqual(verdict(input_chain([[M(META("l4proto"), {"set": ["udp", "*"]}), ACCEPT]])), "unknown")
+        self.assertEqual(verdict(input_chain([[M(META("l4proto"), {"set": ["udp", "*"]}, "!="), DROP]],
+                                             policy="accept")), "unknown")
+        for typ, left, elems in (("inet_proto", META("l4proto"), ["udp", "*"]),
+                                 ("ifname", META("iifname"), ["wl0", "*"]),
+                                 ("ipv4_addr", P("ip", "saddr"), ["10.1.1.1", {"elem": {"val": "*", "timeout": 5}}])):
+            sets = [{"name": "s", "type": typ, "elem": elems}]
+            doc = ruleset([("in", ("filter", "input", 0, "drop"), [[M(left, "@s"), ACCEPT]])], sets)
+            with self.subTest(typ=typ):
+                self.assertEqual(verdict(doc), "unknown")
+                self.assertEqual([x[2] for x in u_records(report_doc(doc)[0])], ["outside"])
+
+    def test_named_map(self):
+        doc = input_chain([[{"vmap": {"key": META("iifname"), "data": "@m"}}]])
+        doc["nftables"].insert(2, {"map": {"family": "inet", "table": "t", "name": "m", "type": "ifname",
+                                           "map": "verdict", "handle": 2, "elem": [["lo", ACCEPT], ["*", ACCEPT]]}})
+        self.assertEqual(verdict(doc), "unknown")
+        self.assertEqual([x[2] for x in u_records(report_doc(doc)[0])], ["outside"])
+
+    def test_catch_all_in_a_concatenation(self):
+        doc = input_chain([[M({"concat": [META("iifname"), P("tcp", "dport")]},
+                              {"set": [{"concat": ["*", 22]}]}), ACCEPT]])
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_a_forward_behind_one_is_not_ruled_out(self):
+        # "udp or anything" passes TCP: 9090 may be sent to 22.
+        doc = ruleset([dnat_chain([M(META("l4proto"), {"set": ["udp", "*"]}), M(P("th", "dport"), 9090),
+                                   {"redirect": {"port": 22}}]),
+                       ("in", ("filter", "input", 0, "drop"), [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])])
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_interface_wildcards_stay_read(self):
+        doc = input_chain([[M(META("iifname"), {"set": ["vir*", "eth*"]}), DPORT22, ACCEPT]])
+        self.assertEqual(verdict(doc), "open")
+        doc = input_chain([[M(META("iifname"), "vir*"), DPORT22, ACCEPT]])
+        self.assertEqual(verdict(doc), "closed")
+
+
+class TiedOrders(unittest.TestCase):
+    def test_orders_that_let_in_other_devices_are_not_one_result(self):
+        # Limited in both orders, but .2 gets in only when "b" runs first.
+        a = ("a", ("filter", "input", 0, "drop"),
+             [[M(P("ip", "saddr"), "192.168.1.3"), ACCEPT],
+              [M(META("mark"), 1), M(P("ip", "saddr"), "192.168.1.2"), ACCEPT]])
+        b = ("b", ("filter", "input", 0, "accept"),
+             [[M(P("ip", "saddr"), "192.168.1.2"), {"mangle": {"key": META("mark"), "value": 1}}]])
+        for chains in ([a, b], [b, a]):
+            lines, _js = report_doc(ruleset(chains), "1:tcp:0.0.0.0:22")
+            self.assertIn("L\t1\tunknown\t0", lines)
+            self.assertEqual([(u[2], u[4]) for u in u_records(lines)], [("unsure", x[0]) for x in chains])
+
+    def test_orders_that_split_the_same_devices_differently_agree(self):
+        net = M(P("ip", "saddr"), {"set": ["192.168.1.2", "192.168.1.3"]})
+        a = ("a", ("filter", "input", 0, "drop"), [[net, ACCEPT]])
+        b = ("b", ("filter", "input", 0, "accept"),
+             [[M(P("ip", "saddr"), "192.168.1.2"), {"mangle": {"key": META("mark"), "value": 1}}]])
+        doc = ruleset([a, b])
+        self.assertEqual(verdict(doc, "1:tcp:0.0.0.0:22"), "limited")
+        self.assertEqual(u_records(report_doc(doc, "1:tcp:0.0.0.0:22")[0]), [])
+
+
 class NeverFalselyClosed(unittest.TestCase):
     """Shapes whose effect the walk cannot pin down: never closed/limited."""
+
+    def test_socket_on_a_broadcast_address_that_was_not_read(self):
+        doc = input_chain([], policy="accept")
+        L = fw.parse_listeners("1:udp:192.168.1.255:5353")
+
+        def ask(info, spec=L, rules=doc):
+            host = fw.Host.from_json([{"ifname": "eth0", "addr_info": [info]}], RLN0)
+            return fw.report(fw.load_ruleset(rules), host, spec, ["eth0"])[0][1]
+        base = {"family": "inet", "local": "192.168.1.10"}
+        self.assertEqual(ask(dict(base, prefixlen=24))["verdict"], "unknown")
+        res = ask(base)
+        self.assertEqual(res["verdict"], "unknown")
+        self.assertIn("broadcast address", res["reason"])
+        # Its own address, loopback and TCP are no broadcast.
+        for spec in ("1:tcp:192.168.1.255:5353", "1:udp:127.0.0.1:5353"):
+            self.assertEqual(ask(base, fw.parse_listeners(spec))["verdict"], "closed", spec)
+        self.assertEqual(ask(base, fw.parse_listeners("1:udp:192.168.1.10:5353"), input_chain([]))["verdict"],
+                         "closed")
 
     def test_fib_local_drop_lets_broadcast_through(self):
         # Only a unicast destination is walked; a broadcast or multicast

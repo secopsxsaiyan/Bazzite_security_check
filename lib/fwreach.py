@@ -94,7 +94,7 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
   E  <zone>  <port entry>  stale|manual  <why>
   D  <what differs between runtime and saved settings>
   L  <id>  open|limited|closed|unknown  <ratelimited:0|1>
-  W  <id>  zone|policy|table|dnat|target|unknown  <name>  <iface>
+  W  <id>  zone|policy|table|dnat|target|forward|unknown  <name>  <iface>
      <ipv4|ipv6>  <sources>  <what>
   K  <id>  <rich rule that keeps a single device's access>
   U  <id>|zone:<zone>  outside|unsure  <table>  <chain>  <handle>  <rule>
@@ -121,6 +121,13 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
   W    each way in for the L before it: what let it in (from the chain and
        firewalld's settings; a label only, the verdict never depends on
        it), from where ("any", "any except ...", addresses, "mac ...").
+       "forward" is no way in to the listener itself: packets sent to its
+       own port are sent on (DNAT) to another address, name (a container
+       that publishes the port, or another device), what the port there
+       ("port 8096/tcp"). What happens to them after that is not
+       evaluated, so L is then at best "unknown", never closed or limited
+       ("open" when the listener itself is reached too, as over IPv6).
+       A " (maybe)" at the end of what: not for sure.
   K    for each single device that has access now, its accept as a rich
        rule at priority -2, for the bsc-block policy (plan section 2).
   U    for an "unknown" listener (or a zone whose wide ranges were kept
@@ -138,7 +145,8 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
   limited  accepted only from single devices (one address or one MAC)
   closed   no branch accepts
   unknown  nothing certain wider than a single device, but some branch
-           may accept (an expression it cannot evaluate, a bound hit)
+           may accept (an expression it cannot evaluate, a bound hit), or
+           the port is sent on to another address (W forward)
 
 JSON output (--format json) carries the same plus, for each way in, the
 region and the accepting rules (family, table, chain, handle), a label per
@@ -190,8 +198,11 @@ reading it are "unsure"), and "ct" matches before connection tracking
 (priority -200) are too. Chains are walked at the priority they run at:
 every nat prerouting chain at -100 (see NAT_PRIO). Chains at the same
 priority are walked in every order they may run in (hook_orders: all
-combinations over both hooks, up to MAX_ORDERS); when the orders disagree,
-or there are more, a listener is unknown and the chains are named.
+combinations over both hooks, up to MAX_ORDERS); when the orders disagree
+(on the verdict, or on which devices they let in), a listener is unknown
+and the chains are named; so is one closed or limited in the first order
+when there are more. A set's catch-all element
+(nft -j: "*") is outside what this tool reads.
 A dnat, redirect or tproxy that may hand packets to a listener's port has
 the ports it takes walked too (when it names none it can be read from,
 the rule is named), and so has any rule on prerouting with a statement
@@ -471,6 +482,23 @@ class Rule(object):
         return (self.family, self.table, self.chain, self.handle)
 
 
+def catch_all(v, depth=0):
+    """v, a match's right side or a set or map element, is or holds a bare
+    "*": a set's catch-all element, as nft -j writes it (never a name, nor
+    an interface wildcard, which has letters before its "*"). It matches
+    when no other element does; that is not modelled."""
+    if v == "*":
+        return True
+    if depth > 4 or not isinstance(v, dict):
+        return False
+    if isinstance(v.get("elem"), dict):
+        return catch_all(v["elem"].get("val"), depth + 1)
+    for k in ("concat", "set"):
+        if isinstance(v.get(k), list):
+            return any(catch_all(e, depth + 1) for e in v[k])
+    return False
+
+
 class Ruleset(object):
     """The parsed ruleset: chains and sets keyed by (family, table, name)."""
 
@@ -580,6 +608,8 @@ def load_ruleset(doc, mask=()):
                 rs.nelems += len(elems)
                 if rs.nelems > MAX_SET_ELEMS:
                     raise BadInput("more than %d set elements" % MAX_SET_ELEMS)
+                if any(catch_all(e[0] if isinstance(e, list) and e else e) for e in elems):
+                    elems = None        # not read: every rule that uses it is named
             if fam and tbl and name:
                 fl = v.get("flags", [])
                 fl = [fl] if isinstance(fl, str) else fl
@@ -1043,7 +1073,7 @@ def known_value(v, rule, rs, depth=0):
         if v.startswith("@"):
             st = rs.sets.get((rule.family, rule.table, v[1:]))
             return st is not None and st.get("elem") is not None
-        return len(v) <= 256
+        return len(v) <= 256 and v != "*"       # see catch_all
     if not isinstance(v, dict) or len(v) != 1:
         return False
     k, x = next(iter(v.items()))
@@ -1544,9 +1574,12 @@ class Evaluator(object):
         return s["elem"]
 
     def rhs_list(self, rhs, rule):
-        """The right side as a list of elements, or None."""
+        """The right side as a list of elements, or None (also with a
+        catch-all element among them)."""
         if isinstance(rhs, str) and rhs.startswith("@"):
             return self.set_elems(rhs, rule)
+        if catch_all(rhs):
+            return None
         if isinstance(rhs, list):
             # Only a flag list gets here (is_flag_list): any of them.
             return rhs if all(isinstance(e, str) for e in rhs) else None
@@ -2461,42 +2494,77 @@ def iv_text(s, fam, limit=16):
     return ",".join(parts)
 
 
+def accepts(res):
+    """What a result lets in for sure (and sends on), in a form that does not
+    depend on how the walk split the regions: per family, interface, address,
+    forwarded-from port and rate limit, the set of sources. A group split on
+    more than one of source address, source port and MAC is kept as its
+    parts: two such sets may be the same and compare as different, never the
+    other way round."""
+    groups = {}
+    for b in res["ways"]:
+        if not b.unc:
+            groups.setdefault((b.fam, b.iif, b.daddr, b.odport if b.dnat else None, bool(b.rl)), []).append(b)
+    for b in res.get("forwards") or []:
+        groups.setdefault((b.fam, b.iif, b.daddr, b.dport, "forward", b.unc), []).append(b)
+    out = {}
+    for k, bs in groups.items():
+        full = (IS([FULL[k[0]]]), FULL_SPORT, IS([MAC_FULL]))
+        parts = set((b.saddr, b.sport, b.mac) for b in bs)
+        split = [i for i in range(3) if any(p[i] != full[i] for p in parts)]
+        if full in parts:
+            out[k] = full
+        elif len(split) == 1:
+            i = split[0]
+            out[k] = (i, IS.of([iv for p in parts for iv in p[i].iv]))
+        else:
+            out[k] = parts
+    return out
+
+
 def evaluate_listener(ev, L, lan):
-    """{"verdict", "ratelimited", "reason", "ways", "unknowns", "denies"} for
-    one listener: ways are the accepting branches; unknowns (family, iif,
-    rule ref) where a branch ended in something it cannot evaluate; denies
-    (family, rule ref) of certain drops and rejects (for explanations).
-    With no LAN interface at all nothing can be said: unknown. When chains
-    tie at one priority (hook_orders), every order is walked; when they do
-    not all agree, or there are too many, unknown, with the chains named."""
+    """{"verdict", "ratelimited", "reason", "ways", "forwards", "local",
+    "unknowns", "denies"} for one listener: ways are the accepting branches;
+    forwards those sent to its port and on to another address (DNAT), which
+    make a verdict of closed or limited "unknown"; local the verdict without
+    them; unknowns (family, iif, rule ref) where a branch ended in something
+    it cannot evaluate; denies (family, rule ref) of certain drops and
+    rejects (for explanations). With no LAN interface at all nothing can be
+    said: unknown. When chains tie at one priority (hook_orders), every
+    order is walked; when they do not all let the same devices in, or there
+    are too many, unknown, with the chains named."""
     if not lan:
         return {"verdict": "unknown", "ratelimited": False, "reason": "no LAN interface to check from",
-                "ways": [], "unknowns": [], "denies": [], "unsure": []}
+                "local": "unknown", "ways": [], "unknowns": [], "denies": [], "unsure": []}
 
     def tied(res, why, more=()):
         unsure = list(res["unsure"])
         for u in list(more) + ev.tied:
             if u not in unsure:
                 unsure.append(u)
-        return dict(res, verdict="unknown", unsure=unsure[:16],
+        return dict(res, verdict="unknown", local="unknown", unsure=unsure[:16],
                     reason="; ".join(x for x in (res["reason"], why) if x))
     try:
         ev.walk = 0
         res = _evaluate_listener(ev, L, lan)
         for ev.walk in range(1, ev.nwalks):
             alt = _evaluate_listener(ev, L, lan)
-            if alt["verdict"] != res["verdict"]:
+            if alt["verdict"] != res["verdict"] or accepts(alt) != accepts(res):
                 return tied(res, "chains at the same priority may run in either order", alt["unsure"])
     finally:
         ev.walk = 0
-    if ev.tie_many and res["verdict"] in ("closed", "limited"):
-        return tied(res, ev.tie_many)
+    if ev.tie_many:
+        if res["local"] in ("closed", "limited"):
+            return tied(res, ev.tie_many)
+        # Open in the one order walked: still said to be open (it is never
+        # less than that by mistake), but its ways in may not be all.
+        return dict(res, unsure=(res["unsure"] + ev.tied)[:16])
     return res
 
 
 def _evaluate_listener(ev, L, lan):
     ev.reset()
-    ways, maybe, reasons, unknowns, denies, unsure = [], False, [], [], [], []
+    ways, maybe, reasons, unknowns, denies, unsure, forwards = [], False, [], [], [], [], []
 
     def named(u):
         if u is not None and u not in unsure and len(unsure) < 16:
@@ -2529,6 +2597,13 @@ def _evaluate_listener(ev, L, lan):
                             k = (b.fam, b.iif, b.why)
                             if k not in unknowns and len(unknowns) < 64:
                                 unknowns.append(k)
+                            continue
+                        if outcome == "away":
+                            # Its own port, sent on to another address (a
+                            # container that publishes it): not the
+                            # listener's, but not closed either.
+                            if b.dnat and not extra and odp == L.port:
+                                forwards.append(b)
                             continue
                         if outcome == "deny" and not b.unc:
                             if extra and b.daddr != L.bind:
@@ -2566,15 +2641,22 @@ def _evaluate_listener(ev, L, lan):
         verdict = "limited"
     else:
         verdict = "closed"
-    if verdict in ("closed", "limited") and L.proto == "udp" and L.bind is None and 4 in L.fams \
-            and ev.host.bcast_unread:
+    if verdict in ("closed", "limited") and L.proto == "udp" and 4 in L.fams and ev.host.bcast_unread \
+            and (L.bind is None or not (ev.host.is_local(4, L.bind) or ev.host.is_bcast(4, L.bind))):
         # A datagram to the subnet's broadcast may pass where a unicast one
-        # does not, and that broadcast could not be read.
+        # does not, and that broadcast could not be read: a socket on every
+        # address gets it, and one on an address that is not this PC's may
+        # be bound to that very broadcast.
         verdict = "unknown"
         reasons.append("the broadcast address of an IPv4 network of this PC could not be read")
     rl = bool(certain) and all(b.rl for b in certain)
-    return {"verdict": verdict, "ratelimited": rl, "reason": "; ".join(reasons), "ways": ways,
-            "unknowns": unknowns, "denies": denies, "unsure": unsure}
+    local = verdict
+    if forwards and verdict in ("closed", "limited"):
+        # Where it goes from there (the forward hook, the other device) is
+        # not evaluated: it may be reachable.
+        verdict = "unknown"
+    return {"verdict": verdict, "local": local, "ratelimited": rl, "reason": "; ".join(reasons), "ways": ways,
+            "forwards": forwards, "unknowns": unknowns, "denies": denies, "unsure": unsure}
 
 
 def way_json(b):
@@ -2630,6 +2712,7 @@ ERR_CAP = 4096
 BUS_CAP = 4 * 1024 * 1024
 MAX_BUS_CALLS = 3000
 MAX_NAMES = 256
+MAX_BOUND = 1024                # interfaces, and sources, bound to one zone (read_bindings)
 FWD_BUS = "org.fedoraproject.FirewallD1"
 FWD_ROOT = "/org/fedoraproject/FirewallD1"
 FWD_CONF = FWD_ROOT + "/config"
@@ -3241,7 +3324,7 @@ def confirm_entry(ev, ex, z, entry, ifs, why=None):
             return True
         for port in tries:
             res = evaluate_listener(ev, synth_listener(proto, port), ifs)
-            if res["unknowns"] or res["verdict"] == "unknown":
+            if res["unknowns"] or res["local"] == "unknown":
                 if why is not None:
                     why.extend(res.get("unsure") or [])
                 return True
@@ -4070,7 +4153,7 @@ def sources_text(fam, saddr, mac, mac_dev):
 
 def way_records(ex, L, res):
     """W records for one listener: ways grouped by what let them in, with
-    their source regions joined."""
+    their source regions joined; then where its port is sent on to."""
     groups, order = {}, []
     for b in res.get("ways") or []:
         e = ex.way(b, L)
@@ -4093,6 +4176,21 @@ def way_records(ex, L, res):
                     "sources": src, "single": g["single"], "certain": certain,
                     "what": what if certain else (what + " (maybe)").strip(),
                     "label": label, "rule": g["e"]["rule"]})
+    sent = {}
+    for b in res.get("forwards") or []:
+        g = sent.setdefault((b.iif, b.fam, b.daddr, b.dport, b.mac_dev, not b.unc), ([], [], []))
+        g[0].extend(b.saddr.iv)
+        g[1].extend(b.mac.iv)
+        g[2].append(b.src_dev or b.mac_dev)
+    for (iif, fam, daddr, dport, mac_dev, certain), g in list(sent.items())[:16]:
+        src, narrow = sources_text(fam, IS.of(g[0]), IS.of(g[1]), mac_dev)
+        what = "port %d/%s" % (dport, L.proto)
+        out.append({"kind": "forward", "name": ip_str(daddr, fam), "iface": iif, "family": "ipv%d" % fam,
+                    "sources": src, "single": all(g[2]), "certain": certain,
+                    "what": what if certain else what + " (maybe)",
+                    "label": "ipv%d %sforwarded to %s %s" % (fam, (src + " ") if narrow else "",
+                                                             ip_str(daddr, fam), what),
+                    "rule": None})
     named = set(u[0] for u in res.get("unsure") or [])
     for fam, iif, ref in (res.get("unknowns") or [])[:16]:
         if ref in named:
@@ -4154,14 +4252,15 @@ def limit_text(rule):
 OTHER_IF = "bsc-other0"
 
 # What a deciding rule may match on for its copy to be exact: the source, the
-# port and protocol, the family and the connection state. Anything else
-# (the destination address, an interface, a mark, fib, ...) a copy at
-# priority -2 in bsc-block (from ANY zone) cannot carry.
+# port and protocol and the family. Anything else (the destination address,
+# an interface, a mark, fib, ...) a copy at priority -2 in bsc-block (from
+# ANY zone) cannot carry. For the connection state see state_carried.
 COPY_FIELDS = (("payload", "ip", "saddr"), ("payload", "ip6", "saddr"), ("payload", "ether", "saddr"),
                ("payload", "tcp", "dport"), ("payload", "udp", "dport"), ("payload", "th", "dport"),
                ("payload", "tcp", "sport"), ("payload", "udp", "sport"), ("payload", "th", "sport"),
                ("meta", "l4proto"), ("meta", "nfproto"), ("meta", "protocol"),
-               ("payload", "ip", "protocol"), ("ct", "state"))
+               ("payload", "ip", "protocol"))
+CT_STATE = {"ct": {"key": "state"}}
 
 
 def _copy_field(left):
@@ -4172,26 +4271,44 @@ def _copy_field(left):
         return False
     if k == "payload":
         return (k, v.get("protocol"), v.get("field")) in COPY_FIELDS
-    if k == "ct" and v.get("dir") is not None:
-        return False
     return (k, v.get("key")) in COPY_FIELDS
 
 
+def state_carried(m):
+    """A copy without this "ct state" match lets nothing more in. firewalld
+    accepts established and related connections and drops invalid ones
+    before any zone or policy, so only new and untracked ones get to
+    bsc-block: the match must let both through."""
+    right = m.get("right")
+    if isinstance(right, dict):
+        right = right.get("set")
+    right = [right] if isinstance(right, str) else right
+    if not isinstance(right, list) or not all(isinstance(x, str) for x in right):
+        return False
+    if m.get("op", "==") in ("==", "in"):
+        return {"new", "untracked"} <= set(right)
+    return m.get("op") == "!=" and not {"new", "untracked", "*"} & set(right)
+
+
 def rule_qualified(rule):
-    """The rule matches on something a copy cannot carry (or cannot be read)."""
+    """What the rule matches on that a copy cannot carry, in words, or None."""
     if rule is None:
-        return True
+        return "a match that cannot be read"
     for e in rule.expr:
         k, v = next(iter(e.items()))
-        if k != "match":
+        if k not in ("match", "vmap"):
             continue
         if not isinstance(v, dict):
-            return True
-        left = v.get("left")
+            return "a match that cannot be read"
+        left = v.get("left" if k == "match" else "key")
+        if left == CT_STATE:
+            if k == "vmap" or not state_carried(v):
+                return "a connection state"
+            continue
         comps = left.get("concat") if isinstance(left, dict) and "concat" in left else [left]
         if not isinstance(comps, list) or not all(_copy_field(c) for c in comps):
-            return True
-    return False
+            return "a connection state" if isinstance(comps, list) and CT_STATE in comps else "an interface or address"
+    return None
 
 
 def copy_limit(ex, b):
@@ -4332,9 +4449,9 @@ def keepers(ex, L, res, notes, ev):
         if lim is None:
             note("listener %s: a device's rate limit could not be copied exactly" % L.id)
             continue
-        if rule_qualified(ex.rules.get(decider(b))):
-            note("listener %s: a device's allow rule also names an interface or address a copy cannot carry"
-                 % L.id)
+        also = rule_qualified(ex.rules.get(decider(b)))
+        if also is not None:
+            note("listener %s: a device's allow rule also names %s a copy cannot carry" % (L.id, also))
             continue
         if b.mac_dev:
             vals = [("mac", x) for lo, hi in b.mac.iv for x in range(lo, min(hi, lo + 64) + 1)]
@@ -4918,10 +5035,17 @@ def listener_sig(res):
     walk split the regions (a rule for another port that matches on the
     source first splits them, a reload renumbers the rules): per family,
     interface, address, forwarded-from port, certainty and rate limit, the
-    union of the source addresses, MACs and source ports accepted."""
+    union of the source addresses, MACs and source ports accepted (and the
+    same for what is sent on to another address: "forward ADDRESS")."""
     groups = {}
     for b in res.get("ways") or []:
         k = (b.fam, b.iif, ip_str(b.daddr, b.fam), b.odport if b.dnat else None, not b.unc, bool(b.rl))
+        g = groups.setdefault(k, ([], [], []))
+        g[0].extend(b.saddr.iv)
+        g[1].extend(b.mac.iv)
+        g[2].extend(b.sport.iv)
+    for b in res.get("forwards") or []:
+        k = (b.fam, b.iif, "forward " + ip_str(b.daddr, b.fam), b.dport, not b.unc, False)
         g = groups.setdefault(k, ([], [], []))
         g[0].extend(b.saddr.iv)
         g[1].extend(b.mac.iv)
@@ -5085,8 +5209,9 @@ def verify_check(before, doc, closed, known=(), policy=None, zone=None):
                         labels = []
                 probs[3].append("%s is still reachable%s" % (name, (": " + "; ".join(labels[:4])) if labels else ""))
             elif maybe:
-                probs[5].append("%s: cannot tell whether it is closed%s"
-                                % (name, (" (%s)" % clean(r["reason"])) if r.get("reason") else ""))
+                fwd = sorted(set(ip_str(b.daddr, b.fam) for b in r.get("forwards") or []))
+                why = "; ".join(x for x in (r.get("reason"), fwd and "it is forwarded to " + ", ".join(fwd[:4])) if x)
+                probs[5].append("%s: cannot tell whether it is closed%s" % (name, (" (%s)" % clean(why)) if why else ""))
             direct = [b for b in r.get("ways") or [] if not (b.dnat and b.odport != L.port)]
             for k in keeps:
                 if not any(_kept(b, k) for b in direct):
@@ -5210,17 +5335,23 @@ def source_ok(s):
 
 def read_bindings(collector):
     """{zone: {"interfaces": [...], "sources": [...]}} bound now; BadInput
-    when firewalld cannot be asked."""
+    when firewalld cannot be asked, or there is more than is kept: what is
+    not saved could not be bound again after a reload."""
     a = collector.bus(FWD_ROOT, FWD_BUS + ".zone", "getActiveZones")
     if "error" in a:
         raise BadInput(a["error"])
     d = answer(a)
     if not isinstance(d, dict):
         raise BadInput("no answer from firewalld")
+    if len(d) > MAX_NAMES:
+        raise BadInput("too many active zones (more than %d)" % MAX_NAMES)
     out = {}
-    for z, v in list(d.items())[:MAX_NAMES]:
-        if isinstance(z, str) and isinstance(v, dict):
-            out[z] = {"interfaces": strs(v.get("interfaces"))[:1024], "sources": strs(v.get("sources"))[:1024]}
+    for z, v in d.items():
+        if not isinstance(z, str) or not isinstance(v, dict):
+            raise BadInput("its answer cannot be read")
+        out[z] = {"interfaces": strs(v.get("interfaces")), "sources": strs(v.get("sources"))}
+        if any(len(x) > MAX_BOUND for x in out[z].values()):
+            raise BadInput("too many interfaces or sources bound to a zone (more than %d)" % MAX_BOUND)
     return out
 
 
@@ -5270,7 +5401,7 @@ def cmd_bindings(what, path, collector=None, run=None, out=None):
     try:
         now = read_bindings(collector)
     except BadInput as e:
-        out.write("bindings: firewalld cannot be asked: %s\n" % clean(e))
+        out.write("bindings: what is bound to each zone cannot be read from firewalld: %s\n" % clean(e))
         return 1
     if what == "save":
         write_private(path, json.dumps({"format": 1, "zones": now}, sort_keys=True) + "\n")

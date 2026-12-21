@@ -1,0 +1,6 @@
+success
+success
++ firewall-cmd --zone=public --remove-service=ssh
+success
++ firewall-cmd --direct --add-rule ipv4 nat PREROUTING 0 -p tcp --dport 9090 -j REDIRECT --to-ports 22
+success

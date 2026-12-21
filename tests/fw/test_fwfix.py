@@ -639,13 +639,42 @@ class Bindings(unittest.TestCase):
         self.assertEqual(len(probs), 6)
         self.assertTrue(fw.source_ok("fd00:b5c::/64") and fw.source_ok("10.0.0.5"))
 
+    def test_too_many_bindings_are_refused_not_cut(self):
+        # What is not saved could not be bound again after the reload: the
+        # script stops at "bindings save", before it.
+        many = [{"z%d" % i: {"interfaces": [], "sources": []} for i in range(fw.MAX_NAMES + 1)}]
+        for key in ("interfaces", "sources"):
+            z = {"interfaces": [], "sources": []}
+            z[key] = ["10.%d.%d.1" % (i // 250, i % 250) for i in range(fw.MAX_BOUND + 1)]
+            many.append({"home": z})
+        d = tempfile.mkdtemp()
+        try:
+            f = os.path.join(d, "bind")
+            for zones in many:
+                out = io.StringIO()
+                self.assertEqual(fw.cmd_bindings("save", f, collector=FakeBus(zones), out=out), 1)
+                self.assertIn("too many", out.getvalue())
+                self.assertFalse(os.path.exists(f))
+            # At the bounds: all of them, saved.
+            zones = {"home": {"interfaces": [], "sources": many[2]["home"]["sources"][:-1]}}
+            self.assertEqual(fw.cmd_bindings("save", f, collector=FakeBus(zones), out=io.StringIO()), 0)
+            with open(f) as fh:
+                self.assertEqual(json.load(fh)["zones"], zones)
+        finally:
+            shutil.rmtree(d)
+
+        class Odd(object):
+            def bus(self, *a):
+                return {"type": "a{sa{sas}}", "data": [{"home": "x"}]}
+        self.assertEqual(fw.cmd_bindings("save", "/nonexistent/x", collector=Odd(), out=io.StringIO()), 1)
+
     def test_firewalld_not_answering(self):
         class Dead(object):
             def bus(self, *a):
                 return {"error": "no owner"}
         out = io.StringIO()
         self.assertEqual(fw.cmd_bindings("save", "/nonexistent/x", collector=Dead(), out=out), 1)
-        self.assertIn("firewalld cannot be asked: no owner", out.getvalue())
+        self.assertIn("cannot be read from firewalld: no owner", out.getvalue())
 
     def test_save_never_writes_through_a_link(self):
         d = tempfile.mkdtemp()
@@ -671,8 +700,16 @@ case "$*" in
     "--info-policy=bsc-block") exit "${STUB_RT_EXISTS:-0}" ;;
     *--query-rich-rule=*) exit "${STUB_QUERY:-1}" ;;
     *--remove-rich-rule=*) exit "${STUB_REMOVE:-0}" ;;
-    *--list-*) exit 0 ;;
-    "--reload") exit "${STUB_RELOAD:-0}" ;;
+    *--list-*|*--query-masquerade)
+        # STUB_LIST_FAIL: one that fails; STUB_LIST_HAS: one with an entry.
+        [ -z "${STUB_LIST_FAIL:-}" ] || case "$*" in *"$STUB_LIST_FAIL") exit 252 ;; esac
+        [ -z "${STUB_LIST_HAS:-}" ] || case "$*" in *"$STUB_LIST_HAS") echo entry; exit 0 ;; esac
+        case "$*" in *--query-masquerade) exit 1 ;; esac
+        exit 0 ;;
+    "--reload")
+        # STUB_KILL: the script that called it gets this signal meanwhile.
+        [ -z "${STUB_KILL:-}" ] || kill -s "$STUB_KILL" "$PPID"
+        exit "${STUB_RELOAD:-0}" ;;
     "--permanent --new-policy=bsc-block") exit "${STUB_NEWPOL:-0}" ;;
     "--permanent --delete-policy=bsc-block") exit "${STUB_DELPOL:-0}" ;;
 esac
@@ -695,6 +732,8 @@ mode = sys.argv[1]
 if mode == "report":
     sys.stdout.write("{}\n")
 code = {"gate": "STUB_GATE", "verify": "STUB_VERIFY"}.get(mode)
+if sys.argv[1:3] == ["bindings", "save"]:
+    code = "STUB_SAVE"
 if sys.argv[1:3] == ["bindings", "restore"]:
     code = "STUB_RESTORE"
     # STUB_RESTORE_ONCE: a file; the first restore fails (and makes it).
@@ -934,17 +973,60 @@ class Scripts(unittest.TestCase):
         self.assertTrue(calls[rl + 1].startswith("fwreach bindings restore "))
         self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
 
-    def test_reload_failure_takes_out_no_runtime_rule(self):
+    def test_bindings_not_saved_stops_before_the_reload(self):
+        rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_SAVE=1)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("firewall-cmd --reload", calls)
+        self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
+        self.assertIn("Nothing was blocked", err)
+
+    def test_reload_failure_claims_no_runtime_rule(self):
         # The rules reach the running firewall only with the reload: when
-        # it fails, the rollback takes them out of the saved settings only.
+        # firewalld says it failed and has no such policy, the rollback
+        # takes them out of the saved settings only, and does not say it
+        # could not take them out of the running firewall.
+        for gone in (140, 252):
+            rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_RELOAD=1, STUB_RT_EXISTS=gone,
+                                          STUB_QUERY=gone)
+            self.assertEqual(rc, 1)
+            self.assertEqual([c for c in calls if "--remove-rich-rule=" in c],
+                             ["firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + REJ2,
+                              "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + KEEP2])
+            self.assertNotIn("Could not be taken out", err)
+            self.assertIn("Nothing was blocked", err)
+            self.assertEqual(self.recorded(), [])
+        # The policy is there all the same: its rules are taken out.
         rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_RELOAD=1)
         self.assertEqual(rc, 1)
-        self.assertEqual([c for c in calls if "--remove-rich-rule=" in c],
-                         ["firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + REJ2,
-                          "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + KEEP2])
-        self.assertNotIn("Could not be taken out", err)
+        self.assertIn("firewall-cmd --policy=bsc-block --remove-rich-rule=" + REJ2, calls)
         self.assertIn("Nothing was blocked", err)
         self.assertEqual(self.recorded(), [])
+        # No answer to that question: each rule is asked about and named.
+        rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_RELOAD=1, STUB_RT_EXISTS=2, STUB_REMOVE=1,
+                                      STUB_QUERY=2)
+        self.assertEqual(rc, 1)
+        self.assertIn("Could not be taken out of the running firewall: " + REJ2, err)
+
+    def test_stopped_during_the_reload(self):
+        # The script is stopped while firewall-cmd --reload runs: the rules
+        # may be in the running firewall already. Its rollback takes them
+        # out, and with no answer they stay on record for --undo.
+        for sig in ("TERM", "HUP"):
+            rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_KILL=sig)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(any(c.startswith("fwreach verify") for c in calls))
+            self.assertIn("firewall-cmd --policy=bsc-block --remove-rich-rule=" + REJ2, calls)
+            self.assertIn("firewall-cmd --policy=bsc-block --remove-rich-rule=" + KEEP2, calls)
+            self.assertEqual(self.recorded(), [])
+        rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_KILL="TERM", STUB_REMOVE=1, STUB_QUERY=140,
+                                      STUB_RT_EXISTS=140)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual([x for x in self.recorded() if x[0] == "t"], ["t1", "t2"])
+        self.assertNotIn("Nothing was blocked", err)
+        # Stopped so hard that no rollback runs: the record says both.
+        rc, calls, _e = self.run_fix(self.block(KEEP2, REJ2), STUB_KILL="KILL")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(sorted(self.recorded()), ["p1", "p2", "t1", "t2"])
 
     def hung(self, script, hang, **env):
         """run_fix with firewall-cmd calls holding HANG stopped by timeout."""
@@ -1052,6 +1134,29 @@ class Scripts(unittest.TestCase):
         self.assertIn("The empty bsc-block policy could not be deleted from the saved settings.", err)
         self.assertIn("The undo did not finish", err)
 
+    def test_undo_is_not_finished_when_a_list_fails(self):
+        rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
+        lists = ("rich-rules", "ports", "source-ports", "services", "protocols", "icmp-blocks", "forward-ports")
+        for what in ["--list-" + x for x in lists] + ["--query-masquerade"]:
+            with self.subTest(what=what):
+                self.record("t1", "p1", "t2", "p2")
+                rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_LIST_FAIL=what)
+                self.assertEqual(rc, 1)
+                self.assertNotIn("firewall-cmd --permanent --delete-policy=bsc-block", calls)
+                self.assertIn("Could not tell whether the bsc-block policy is empty", err)
+                self.assertIn("The undo did not finish", err)
+                # Something of someone else's in it: the policy stays, done.
+                rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_LIST_HAS=what)
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn("firewall-cmd --permanent --delete-policy=bsc-block", calls)
+        # Whether the policy is there at all is not answered.
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=252)
+        self.assertEqual(rc, 1)
+        self.assertIn("The undo did not finish", err)
+        # Gone already: done.
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=140)
+        self.assertEqual(rc, 0, err)
+
     def test_undo_takes_out_only_what_the_block_added(self):
         rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
         self.assertEqual(rc, 0)
@@ -1094,7 +1199,7 @@ class Scripts(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("Could not tell whether this is out of the running firewall: " + REJ2, err)
         # The policy gone altogether: nothing left, exit 0.
-        rc, calls, err = self.run_fix(u, STUB_EXISTS=1, STUB_RT_EXISTS=1, STUB_QUERY=2)
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=140, STUB_RT_EXISTS=140, STUB_QUERY=140)
         self.assertEqual(rc, 0, err)
 
 
@@ -1178,6 +1283,163 @@ class FixGuards(unittest.TestCase):
             "dhcpv6-client="])
         rc, out, _e = self.sh('_fw_has_service() { return 0; }; _fz_item_entries ssh')
         self.assertEqual(out, "service:ssh")
+
+
+class ForwardedPorts(unittest.TestCase):
+    """A port a container publishes (netavark's dnat of it), from the real
+    helper on a synthetic ruleset through both checks that may list it."""
+
+    CID = "0123456789abcdef" * 4
+
+    def run_checks(self, listeners, body, zone_lets_in=False, media=0, dev=0):
+        rules = [[t.M(t.P("tcp", "dport"), 8096), t.ACCEPT]] if zone_lets_in else []
+        doc = t.ruleset([
+            t.dnat_chain([t.M(t.FIB_TYPE, "local"), {"jump": {"target": "NETAVARK-HOSTPORT-DNAT"}}]),
+            ("NETAVARK-HOSTPORT-DNAT", None, [[t.M(t.P("tcp", "dport"), 8096), t.to("10.88.0.2", 8096)]]),
+            ("in", ("filter", "input", 0, "drop"), rules)], table="netavark")
+        d = tempfile.mkdtemp()
+        try:
+            for name, data in (("rs", doc), ("host", t.HOST), ("sysctl", t.RLN0)):
+                with open(os.path.join(d, name), "w") as f:
+                    json.dump(data, f)
+            # Nothing of the PC's own is asked: root's Podman is a stand-in,
+            # and what may change something, or ask for a password, fails.
+            os.mkdir(os.path.join(d, "bin"))
+            podman = "#!/bin/bash\n[ \"$1\" = ps ] && printf 'jellyfin\\t0.0.0.0:8096->8096/tcp\\n'\n"
+            for name in ("podman", "docker", "systemctl", "sudo", "pkexec", "run0", "su", "runuser", "firewall-cmd",
+                         "busctl", "nft"):
+                with open(os.path.join(d, "bin", name), "w") as f:
+                    f.write(podman if name == "podman" else "#!/bin/bash\necho \"%s was run\" >&2; exit 1\n" % name)
+                os.chmod(os.path.join(d, "bin", name), 0o755)
+            script = SOURCE + """
+for f in features wizard; do source "$1/lib/$f.sh"; done; source "$1/checks/devgaming.sh"
+set -u
+D=$2 CID=$3 USE_MEDIA=$5 USE_DEV=$6 UI_MODE=none USE_SHARING=0 MEDIA_UNASKED=0 DESKTOP_USER="" RUN_LOG=/dev/null FINDINGS_FILE=""
+_listeners() { printf '%b' "$LISTENERS"; }
+LISTENERS=$4
+_lan_ifaces() { echo eth0; }
+_fwr_run() { python3 -I "$ROOT/lib/fwreach.py" report --listeners "$1" --lan "$2" --ruleset-file "$D/rs" --host-file "$D/host" --sysctl-file "$D/sysctl" | sed 's/^S\tfirewalld\t.*/S\tfirewalld\trunning\t2.5.2\tnftables\tpublic/'; }
+ROOT=$1
+_media_servers() { printf 'jellyfin\tthe container jellyfin\tctr cid:%s cport:%s:8096/tcp\n' "$CID" "$CID"; }
+_proc_what() { :; }; _proc_exe() { printf '%s' "$2"; }; _stale_port_entries() { :; }
+_have() { [[ "$1" == podman || "$1" == ss ]]; }; _unit_active() { return 1; }; _unit_state() { echo missing; }
+_ctr_fixable() { echo "not by the tool" >&2; return 1; }
+print_status() { :; }; ui_msg() { :; }; ui_item() { printf '%s' "$1"; }
+show() { local i; for i in "${!F_TITLE[@]}"; do printf 'TITLE %s\nDETAIL %s\nMANUAL %s\nAFTER %s\nFIX %s\nKEY %s\n' "${F_TITLE[i]}" "${F_DETAIL[i]}" "${F_MANUAL[i]}" "${F_AFTER[i]:-}" "${F_FIX[i]:-}" "${F_KEYX[i]:-}"; done
+         printf 'NOTE %s\n' "${CHECK_NOTE[@]}"; }
+""" + body
+            p = subprocess.run(["bash", "-c", script, "bash", ROOT, d, self.CID, listeners, str(media), str(dev)],
+                               capture_output=True, text=True, timeout=60,
+                               env={"PATH": os.path.join(d, "bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+                                    "LC_ALL": "C"})
+            return p.stdout, p.stderr
+        finally:
+            shutil.rmtree(d)
+
+    CONMON = "tcp\\t0.0.0.0\\t8096\\tconmon\\t1\\n"
+    SENT = ("forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the rules of the firewall "
+            "zone do not decide who reaches it")
+
+    LISTEN = "CURRENT_CHECK=check_listening_services; check_listening_services; show"
+    CTRS = "CURRENT_CHECK=check_containers; check_containers; show"
+
+    def test_podman_media_server(self):
+        # conmon holds the published port. No Docker, not used for
+        # development: the containers check is not run, so the port is
+        # listed here, with where it goes; never as blocked.
+        out, err = self.run_checks(self.CONMON, self.LISTEN)
+        self.assertEqual(err, "")
+        self.assertIn("TITLE 1 service(s) can be reached from your network", out)
+        self.assertIn("- 8096/tcp  conmon (pid 1)  on 0.0.0.0 - Jellyfin media server: may be reachable: "
+                      + self.SENT + "\n", out)
+        self.assertIn('choose "Media server" in the setup', out)
+        self.assertIn("FIX \nKEY 8096/tcp", out)
+        self.assertNotIn("Listening but blocked", out)
+        self.assertNotIn("see the containers check", out)
+        self.assertNotIn("TITLE", self.run_checks(self.CONMON, self.CTRS)[0])
+        # With the media use it is expected, as a server without a container.
+        out, err = self.run_checks(self.CONMON, self.LISTEN, media=1)
+        self.assertEqual(err, "")
+        self.assertIn("Expected: 8096/tcp Jellyfin media server in a container (may be reachable: " + self.SENT + ")", out)
+        self.assertNotIn("TITLE", out)
+        self.assertNotIn("blocked", out)
+
+    def test_one_problem_when_the_containers_check_lists_it(self):
+        for media in (0, 1):
+            out, err = self.run_checks(self.CONMON, self.LISTEN, media=media, dev=1)
+            self.assertEqual(err, "")
+            self.assertIn("Expected: 8096/tcp Container port (see the containers check) - Jellyfin media server "
+                          "(may be reachable: " + self.SENT + ")", out)
+            self.assertNotIn("blocked", out)
+            self.assertNotIn("TITLE", out)
+        out, err = self.run_checks(self.CONMON, self.CTRS, dev=1)
+        self.assertEqual(err, "")
+        self.assertIn("TITLE 1 container(s) are reachable from your network", out)
+        self.assertIn("- podman (root) jellyfin: 0.0.0.0:8096", out)
+        # Published on one address only: the containers check leaves it out.
+        out, err = self.run_checks(self.CONMON.replace("0.0.0.0", "192.168.1.10"), self.LISTEN, dev=1)
+        self.assertEqual(err, "")
+        self.assertIn("- 8096/tcp  conmon (pid 1)  on 192.168.1.10 - Jellyfin media server: may be reachable", out)
+
+    def test_port_no_container_check_lists(self):
+        # Another program holds the port that is forwarded: a problem of
+        # its own, with manual steps only, that can be marked Expected.
+        out, err = self.run_checks(self.CONMON.replace("conmon", "node"),
+                                   self.LISTEN)
+        self.assertEqual(err, "")
+        self.assertIn("- 8096/tcp  node (pid 1)  on 0.0.0.0: may be reachable: " + self.SENT + "\n", out)
+        self.assertIn("8096/tcp: this PC forwards the port to a container or another device", out)
+        self.assertIn("publish the container's port on\n127.0.0.1 only", out)
+        self.assertIn("AFTER only reachable from this PC, or not forwarded any more (manual)", out)
+        self.assertIn("FIX \nKEY 8096/tcp", out)       # no fix; its Expected key
+        self.assertNotIn("Listening but blocked", out)
+
+    def test_ipv4_forwarded_ipv6_let_in_here(self):
+        out, err = self.run_checks(self.CONMON.replace("conmon", "node").replace("0.0.0.0", "*"),
+                                   self.LISTEN, zone_lets_in=True)
+        self.assertEqual(err, "")
+        self.assertIn("on *: from any address (table inet netavark, a rule there); may also be reachable: " + self.SENT, out)
+        self.assertIn("FIX \n", out)                   # the block would not stop the forwarded part
+
+    def test_fix_leaves_it_to_manual_steps(self):
+        out, err = self.run_checks(self.CONMON.replace("conmon", "node"), """
+expected_pick() { local -n _r=$1; _r=(8096/tcp); }
+apply_change() { echo APPLIED; }
+print_status() { echo "STATUS $*"; }
+fix_close_ports "8096/tcp|node (pid 1)|8096/tcp node|1"; echo "rc $?" """)
+        self.assertEqual(err, "")
+        self.assertIn("left to manual steps: 8096/tcp (it may be reachable: " + self.SENT, out)
+        self.assertNotIn("Already closed", out)
+        self.assertNotIn("APPLIED", out)
+        self.assertIn("rc 1", out)
+
+    def test_verify(self):
+        # A recorded firewalld with a container's port forwarded beside it.
+        rs = ruleset_doc("Z1")
+        rs["nftables"] += t.ruleset([t.dnat_chain([t.M(t.P("tcp", "dport"), 8096), t.to("10.88.0.2", 8096)])],
+                                    table="netavark")["nftables"][1:]
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "rs"), "w") as f:
+                json.dump(rs, f)
+            a = dict(args("Z1", "1:tcp:0.0.0.0:8096"), **{"ruleset-file": os.path.join(d, "rs")})
+            doc = fw.build_report(a, rich=False)
+        b4 = json.loads(json.dumps(fw.report_json(doc)))
+        self.assertEqual(b4["listeners"][0]["verdict"], "unknown")
+        # Unchanged is unchanged; no longer forwarded is a change.
+        self.assertEqual(fw.verify_check(b4, doc, []), (0, []))
+        gone = fw.build_report(args("Z1", "1:tcp:0.0.0.0:8096"), rich=False)
+        self.assertEqual(fw.verify_check(b4, gone, [])[0], 4)
+        # A block of it can never be said to have worked.
+        code, lines = fw.verify_check(b4, doc, [(8096, "tcp")])
+        self.assertEqual(code, 5)
+        self.assertIn("8096/tcp: cannot tell whether it is closed (it is forwarded to 10.88.0.2)", lines)
+        # Opening its port in a zone (the media server ticked) is no doubt.
+        _c, lines = fw.verify_check(b4, doc, [], zone=("public", [], [("port", "8096/tcp")]))
+        self.assertFalse([x for x in lines if "cannot tell" in x], lines)
+
+    def test_reachable_for_other_checks(self):
+        out, _e = self.run_checks(self.CONMON, "_reachable tcp 0.0.0.0 8096 && echo YES; _reachable tcp 0.0.0.0 22 || echo NO")
+        self.assertEqual(out.split(), ["YES", "NO"])
 
 
 class Fixgen(unittest.TestCase):

@@ -1686,7 +1686,10 @@ _listener_known() {
 #                  (the port fix asks about those too), tab-separated
 #   _FWR_ID[KEY]   the first ID of "proto|address|port"
 #   _FWR_V[ID]     open, limited (single devices only), closed or unknown
-#   _FWR_W[ID]     its ways in (W records without "W" and the ID), one a line
+#   _FWR_W[ID]     its ways in (W records without "W" and the ID), one a line;
+#                  kind "forward": the port is sent on to another address (a
+#                  container that publishes it, or another device) before
+#                  any zone rule: never "closed" or "limited" then
 #   _FWR_K[ID]     the accept of each single device that keeps access when
 #                  the port is blocked (K records), one a line
 #   _FWR_U[ID]     for an "unknown" socket, each rule that made it so (U
@@ -1969,9 +1972,10 @@ _fwr_owner() {
 # _fwr_how ID — who can reach socket ID and through what, for its line in
 # the finding: "from any address (zone 'FedoraWorkstation', port range
 # 1025-65535/tcp); through forwarded port 8080/tcp (zone public): remove the
-# forward-port by hand". Ways the helper could not be sure of say "maybe".
+# forward-port by hand". Ways the helper could not be sure of say "maybe";
+# a port sent on to a container or another device says so (_fwr_sent).
 _fwr_how() {
-    local id="$1" kind name ifc fam src wh part own mby
+    local id="$1" kind name ifc fam src wh part own mby sent
     local -a parts=()
     local -A seenp=()
     if [[ "$_FWR_ENGINE" != nft ]]; then
@@ -1979,7 +1983,7 @@ _fwr_how() {
         return 0
     fi
     while IFS=$'\x1f' read -r kind name ifc fam src wh; do
-        [[ -n "$kind" ]] || continue
+        [[ -n "$kind" && "$kind" != forward ]] || continue
         # A way the helper is not sure of ("... (maybe)").
         mby=""
         if [[ "$wh" == *"(maybe)" ]]; then
@@ -2006,29 +2010,49 @@ _fwr_how() {
         seenp["$part"]=1
         parts+=("$part")
     done <<< "$(_fwr_ways "$id")"
+    sent=$(_fwr_sent "$id")
+    [[ -n "$sent" ]] && parts+=("may $( (( ${#parts[@]} )) && printf 'also ')be reachable: ${sent}")
     # Not sure: the rules that made it so, named (U records); or, when
-    # none is and no way above says why, said once.
+    # none is and nothing above says why, said once.
     if [[ "$(_fwr_verdict "$id")" == unknown ]]; then
         own=$(_fwr_outside "$id")
         if [[ -n "$own" ]]; then
             parts=("may be reachable: ${own}" "${parts[@]}")
-        elif [[ " ${parts[*]} " != *" maybe "* ]]; then
+        elif [[ -z "$sent" && " ${parts[*]} " != *" maybe "* ]]; then
             parts=("may be reachable: some firewall rules cannot be evaluated" "${parts[@]}")
         fi
     fi
     _join '; ' "${parts[@]}"
 }
 
+# _fwr_sent ID — where the packets sent to socket ID's port go instead (the
+# helper's W records of kind forward), in words; empty when nowhere. They
+# are not input to this PC any more, so no zone rule and no policy for this
+# PC (bsc-block) decides about them.
+_fwr_sent() {
+    local kind name src wh part
+    local -a to=()
+    while IFS=$'\x1f' read -r kind name _ _ src wh; do
+        [[ "$kind" == forward ]] || continue
+        part="${name} (${wh% (maybe)}$([[ "$src" == any ]] || printf ', for %s' "$src"))"
+        [[ $'\n'"$(printf '%s\n' "${to[@]}")"$'\n' == *$'\n'"${part}"$'\n'* ]] || to+=("$part")
+    done <<< "$(_fwr_ways "$1")"
+    [[ ${#to[@]} -gt 0 ]] || return 0
+    printf 'forwarded to a container or another device at %s, so the rules of the firewall zone do not decide who reaches it' "$(_join ' and ' "${to[@]}")"
+}
+
 # _fwr_blockable ID — socket ID is open and the bsc-block fix can close it:
 # the helper read the ruleset and is sure of every way in (none "maybe",
 # none it could not evaluate), and at least one way is not a forwarded port
-# (firewalld lets those in before any policy: removed by hand).
+# (firewalld lets those in before any policy: removed by hand). Not when
+# (some of) its packets are sent on to another address: the policy would
+# not stop those.
 _fwr_blockable() {
     local kind wh direct=0
     [[ "$(_fwr_verdict "$1")" == open ]] || return 1
     while IFS=$'\x1f' read -r kind _ _ _ _ wh; do
         [[ -n "$kind" ]] || continue
-        [[ "$kind" == unknown || "$wh" == *"(maybe)" ]] && return 1
+        [[ "$kind" == unknown || "$kind" == forward || "$wh" == *"(maybe)" ]] && return 1
         [[ "$kind" == dnat ]] || direct=1
     done <<< "$(_fwr_ways "$1")"
     (( direct ))
@@ -2246,13 +2270,20 @@ _stale_port_entries() {
     return 0
 }
 
+# _ctr_listed ADDRESS — the containers check lists a container's port that
+# root's Podman or Docker publishes on ADDRESS: it is run (Docker is here, or
+# this PC is used for development), and it lists ports on every address.
+_ctr_listed() {
+    [[ "$1" == 0.0.0.0 || "$1" == :: || "$1" == "*" ]] && { [[ "${USE_DEV:-0}" -eq 1 ]] || _has_docker; }
+}
+
 check_listening_services() {
     if ! _have ss; then
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
     local id proto addr port proc pid lo label what pkey m k v vc pp wlab how sk
-    local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=() outside=()
+    local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=() outside=() sentl=()
     local -A media=() media_root=() cids=() cwhat=() ckey=()
     # Looked up once here; _media_server_of reads it in subshells.
     _media_servers > /dev/null
@@ -2293,8 +2324,23 @@ check_listening_services() {
         [[ -n "$m" ]] && media["$m"]=1
         if label=$(_listener_known "$proc" "$port" "$proto" "$pid"); then
             # Listed once, whatever the verdicts of its sockets.
+            # A container's port that is sent on to it (root's Podman, not
+            # an input rule's to block) is the containers check's problem:
+            # here only where it goes is said. When that check is not run
+            # or does not list it (published on one address only), it is a
+            # problem of this one, unless it is a media server's and this PC
+            # is one.
+            how=$(_fwr_sent "$id")
+            if [[ -n "$how" ]] && _ctr_forwarder "$proc" && ! _ctr_listed "$addr"; then
+                label=""
+                [[ -n "$m" && "${USE_MEDIA:-0}" -eq 1 ]] && label="${m} media server in a container"
+            fi
+        else
+            label=""
+        fi
+        if [[ -n "$label" ]]; then
             sk="known"$'\x1f'"${proto}"$'\x1f'"${port}"$'\x1f'"${proc}"
-            [[ -n "${seen[$sk]:-}" ]] || known+=("${port}/${proto} ${label}")
+            [[ -n "${seen[$sk]:-}" ]] || known+=("${port}/${proto} ${label}${how:+ (may be reachable: ${how})}")
             seen["$sk"]=1
             continue
         fi
@@ -2336,6 +2382,8 @@ check_listening_services() {
         fi
         # May be reachable because of rules the helper does not read.
         [[ "$v" == unknown && -n "${_FWR_U[$id]:-}" && " ${outside[*]} " != *" ${pp} "* ]] && outside+=("$pp")
+        # Sent on to a container or another device: no input rule stops it.
+        [[ -n "$(_fwr_sent "$id")" && " ${sentl[*]} " != *" ${pp} "* ]] && sentl+=("$pp")
     done
     for pp in "${corder[@]}"; do
         close+=("${pp}|${cwhat[$pp]}|${ckey[$pp]}|${cids[$pp]}")
@@ -2354,7 +2402,7 @@ check_listening_services() {
     fi
     if [[ ${#exposed[@]} -gt 0 ]]; then
         local -a eports=() fixargs=()
-        local e after warn="" mtext=""
+        local e after warn="" mtext="" sent_steps=""
         # A media server is meant to be reached: without the media use, say
         # how to list it as expected; with it, this is not one of its ports.
         if [[ "${exposed[*]}" == *" media server"* ]]; then
@@ -2383,6 +2431,15 @@ does not read (named above; it reads firewalld and what gaming and media softwar
 such as Tailscale, Waydroid or Podman adds). The fix leaves these ports to manual
 steps: check those rules, or make the program listen on 127.0.0.1 only."
         fi
+        if [[ ${#sentl[@]} -gt 0 ]]; then
+            mtext+="
+$(_join ', ' "${sentl[@]}"): this PC forwards the port to a container or another device
+before the rules of a firewall zone are asked, so neither the zone nor this fix can
+block it (manual steps)."
+            sent_steps="
+A port forwarded to a container or another device: publish the container's port on
+127.0.0.1 only (-p 127.0.0.1:PORT:PORT), or remove that port forward."
+        fi
         if [[ ${#_FWR_DRIFT[@]} -gt 0 ]]; then
             mtext+="
 The saved firewall settings differ from what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")); after a restart, what is reachable may differ."
@@ -2403,15 +2460,19 @@ expect to be used from this PC only.${mtext}" \
 'ports: [\"127.0.0.1:5432:5432\"]' in a compose file), stop it if you don't need it,
 or block the port in the firewall: the fix adds a reject rule for it to the
 firewall policy bsc-block (see 'firewall-cmd --info-policy=bsc-block').
-A forwarded port: remove its forward-port from the zone (Firewall app)." \
+A forwarded port: remove its forward-port from the zone (Firewall app).${sent_steps}" \
             "${fixargs[@]}"
         if [[ ${#close[@]} -gt 0 && ${#manual[@]} -eq 0 ]]; then
             after="blocked by the firewall, except the ports you tick as Expected; programs on this PC still reach them"
         elif [[ ${#close[@]} -gt 0 ]]; then
             after="firewall blocks the ports it can, except those you tick as Expected; $(_join ', ' "${manual[@]}"): listen on 127.0.0.1 only (manual)"
+        elif [[ "${manual[*]}" == "${sentl[*]}" ]]; then
+            after="only reachable from this PC, or not forwarded any more (manual)"
         else
             after="listening on 127.0.0.1 only, or blocked by the firewall (manual)"
         fi
+        [[ ${#sentl[@]} -gt 0 && "${close[*]:-}${manual[*]}" != "${sentl[*]}" ]] \
+            && after+="; $(_join ', ' "${sentl[@]}"): published on 127.0.0.1 only, or not forwarded any more (manual)"
         [[ ${#outside[@]} -gt 0 ]] && after+="; $(_join ', ' "${outside[@]}"): firewall rules this tool does not read, checked by hand (manual)"
         finding_change "reachable: $(_join ', ' "${eports[@]}")" "$after" "$warn"
         local -a aff=() cports=()
@@ -2655,7 +2716,9 @@ _bsc_rec_ok() {
 # and the firewall reloaded once, with the bindings kept ("gate create").
 # Then "verify"; on any failure an EXIT trap takes back, in reverse order,
 # exactly what this run added (and a policy it created; after the reload,
-# first the zone bindings, kept next to REC when they cannot be put back),
+# first the zone bindings, kept next to REC when they cannot be put back;
+# the rules count as in the running firewall from before the reload on, so
+# a script stopped during it leaves none behind unsaid),
 # names what it could not take back, and the script exits 1; the record
 # then names only what could not be taken back.
 # Status 1 (nothing printed) when any argument is refused.
@@ -2705,12 +2768,18 @@ _bsc_block_script() {
         "                echo $(_q "The zone bindings from before the reload could not be put back, nor kept: bind your interfaces and addresses to their zones again in the Firewall app (firewall-config), or restart the firewall.") >&2" \
         '            fi' \
         '        fi'
+    # _bsc_rh: 1 from the reload on, until it is known how it ended; 2 when
+    # firewall-cmd said it failed. Then a running firewall without the policy
+    # (INVALID_POLICY 140; NOT_RUNNING 252) has none of its rules.
+    printf '%s\n' "        if [ \"\$_bsc_rh\" = 2 ] && ! _fcr --info-policy=${_BSC_POLICY}; then" \
+        "            case \$_fc_s in 140|252)$(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=0' "$i"; done) ;; esac" \
+        '        fi'
     for ((i = n; i >= 1; i--)); do
         qr=$(_q "${rules[i - 1]}")
-        # After a reload that was stopped (it may still finish), a rule the
-        # running firewall says it does not have is not left over; one it
-        # cannot say about is named.
-        printf '        [ "$_bsc_t%d" = 0 ] || { _fc %s --remove-rich-rule=%s && _bsc_t%d=0; } || { [ "$_bsc_rh" = 1 ] && ! _fcr %s --query-rich-rule=%s && [ "$_fc_s" = 1 ] && _bsc_t%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$p" "$qr" "$i" "$(_q "the running firewall")" "$qr"
+        # After a reload that was stopped (it may still finish) or failed, a
+        # rule the running firewall says it does not have is not left over;
+        # one it cannot say about is named.
+        printf '        [ "$_bsc_t%d" = 0 ] || { _fc %s --remove-rich-rule=%s && _bsc_t%d=0; } || { [ "$_bsc_rh" != 0 ] && ! _fcr %s --query-rich-rule=%s && [ "$_fc_s" = 1 ] && _bsc_t%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$p" "$qr" "$i" "$(_q "the running firewall")" "$qr"
         printf '        [ "$_bsc_p%d" = 0 ] || { _fc --permanent %s --remove-rich-rule=%s && _bsc_p%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the saved settings")" "$qr"
     done
     # The record keeps only what could not be taken back (for --undo).
@@ -2737,7 +2806,7 @@ _bsc_block_script() {
         '    exit "$_bsc_rc"' \
         '}' \
         'trap _bsc_end EXIT' \
-        '# What this run adds is recorded before it is added (for --undo); the first time, its rules reach the running firewall only with the reload.' \
+        '# What this run adds is recorded before it is added (for --undo).' \
         'mkdir -p -- "$(dirname -- "$_bsc_rec")"' \
         ': > "$_bsc_rec"' \
         "_fwr report ${args} --format json > \"\$_bsc_before\"" \
@@ -2764,14 +2833,15 @@ _bsc_block_script() {
     for ((i = 1; i <= n; i++)); do
         printf '    _bsc_p%d=1; echo p%d >> "$_bsc_rec"; _fc --permanent %s --add-rich-rule=%s\n' "$i" "$i" "$p" "$(_q "${rules[i - 1]}")"
     done
-    printf '%s\n' '    _fwr bindings save "$_bsc_bind"' \
+    printf '%s\n' '    _fwr bindings save "$_bsc_bind" || exit 1' \
         '    _bsc_rl=1' \
-        "    # A reload stopped by its time limit may still finish: its rules are" \
-        "    # then counted as in the running firewall (for the rollback and --undo)." \
-        "    _fc --reload || { [ \"\$_fc_hung\" = 0 ] || {$(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=1' "$i"; done) _bsc_rh=1; printf 't%d\\n'$(for ((i = 1; i <= n; i++)); do printf ' %d' "$i"; done) >> \"\$_bsc_rec\"; }; exit 1; }" \
-        "    # Only now are the rules in the running firewall (for the rollback and --undo)." \
-        "   $(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=1' "$i"; done)" \
+        "    # From here on the rules may be in the running firewall, however the" \
+        "    # reload ends (stopped by its time limit, it may still finish): on" \
+        "    # record first, for the rollback and --undo." \
+        "   $(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=1' "$i"; done) _bsc_rh=1" \
         "    printf 't%d\\n'$(for ((i = 1; i <= n; i++)); do printf ' %d' "$i"; done) >> \"\$_bsc_rec\"" \
+        '    _fc --reload || { [ "$_fc_hung" = 1 ] || _bsc_rh=2; exit 1; }' \
+        '    _bsc_rh=0' \
         "    _fwr bindings restore \"\$_bsc_bind\" || { echo $(_q "Some interfaces or addresses were not bound to their zone again after the reload (see above): bind them by hand, or restart the firewall.") >&2; exit 1; }" \
         '    _bsc_rb=1' \
         'fi' \
@@ -2788,7 +2858,9 @@ _bsc_block_script() {
 # left in the running firewall does nothing and goes away at the next
 # reload. Each rule taken out is asked about afterwards, now and in the
 # saved settings: one still there (or that cannot be told) is named, and
-# the undo exits 1. Without the record it changes nothing and exits 1.
+# the undo exits 1, as it does when it cannot be told whether the policy is
+# empty. A policy that holds something else stays (that is not the block's).
+# Without the record it changes nothing and exits 1.
 _bsc_undo_script() {
     local u_rec="$1" i n p="--policy=${_BSC_POLICY}" qr l
     shift
@@ -2827,13 +2899,24 @@ _bsc_undo_script() {
         printf 'if _bsc_added t%d; then _bsc_gone %s %s; fi\n' "$i" "$(_q "the running firewall")" "$qr"
         printf 'if _bsc_added p%d; then _bsc_gone %s %s --permanent; fi\n' "$i" "$(_q "the saved settings")" "$qr"
     done
-    printf 'if _fcr --permanent --info-policy=%s' "$_BSC_POLICY"
-    for l in rich-rules ports services protocols forward-ports; do
-        printf ' \\\n   && _bsc_l=$(_fc --permanent %s --list-%s) && [ -z "$_bsc_l" ]' "$p" "$l"
+    # Empty: every list of it answers, with nothing (its forwards, source
+    # ports and all: BSC_EMPTY in lib/fwreach.py), and it does not masquerade.
+    printf '%s\n' '_bsc_e=1' \
+        '# _bsc_empty LIST — status 0 when that list of the saved policy is empty or not; _bsc_e=0 when not, 2 when it did not answer.' \
+        '_bsc_empty() {' \
+        "    if _bsc_l=\$(_fc --permanent ${p} \"--list-\$1\"); then [ -z \"\$_bsc_l\" ] || [ \"\$_bsc_e\" = 2 ] || _bsc_e=0; else _bsc_e=2; fi" \
+        '}' \
+        "if _fcr --permanent --info-policy=${_BSC_POLICY}; then"
+    for l in rich-rules ports source-ports services protocols icmp-blocks forward-ports; do
+        printf '    _bsc_empty %s\n' "$l"
     done
-    printf '%s\n' '; then' \
-        "    _fc --permanent --delete-policy=${_BSC_POLICY} || { _bsc_left=1; echo $(_q "The empty ${_BSC_POLICY} policy could not be deleted from the saved settings.") >&2; }" \
-        'fi' \
+    printf '%s\n' "    if _fcr --permanent ${p} --query-masquerade; then [ \"\$_bsc_e\" = 2 ] || _bsc_e=0; elif [ \"\$_fc_s\" != 1 ]; then _bsc_e=2; fi" \
+        '    if [ "$_bsc_e" = 1 ]; then' \
+        "        _fc --permanent --delete-policy=${_BSC_POLICY} || { _bsc_left=1; echo $(_q "The empty ${_BSC_POLICY} policy could not be deleted from the saved settings.") >&2; }" \
+        '    fi' \
+        '# No such policy (INVALID_POLICY): nothing to delete.' \
+        'elif [ "$_fc_s" != 140 ]; then _bsc_e=2; fi' \
+        "[ \"\$_bsc_e\" != 2 ] || { _bsc_left=1; echo $(_q "Could not tell whether the ${_BSC_POLICY} policy is empty: it was not deleted from the saved settings.") >&2; }" \
         "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: what is named above is still in ${_BSC_POLICY} (or could not be checked). Remove it in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2; exit 1; }"
 }
 
@@ -2944,12 +3027,13 @@ _fcp_block() {
     # Each port to block, decided by what the helper says now: open and sure
     # of every way in is blocked; closed (or only single devices) is said;
     # anything else is left to manual steps, with the reason.
-    local nopen nlim nunsure nfwd nnote nout
+    local nopen nlim nunsure nfwd nnote nout nsent
     for e in "${_fb_todo[@]}"; do
-        nopen=0; nlim=0; nunsure=0; nfwd=0; nnote=""; nout=""
+        nopen=0; nlim=0; nunsure=0; nfwd=0; nnote=""; nout=""; nsent=""
         for id in ${_fb_ids[$e]:-}; do
             v=$(_fwr_verdict "$id")
             [[ -n "$(_fwr_dnat "$id")" ]] && nfwd=1
+            [[ -n "$nsent" ]] || nsent=$(_fwr_sent "$id")
             case "$v" in
                 closed) ;;
                 limited) nlim=1 ;;
@@ -2969,6 +3053,8 @@ _fcp_block() {
             lmanual+=("${e} (the firewall rules could not be read${_FWR_WHY:+: ${_FWR_WHY}})")
         elif [[ -n "$nout" ]]; then
             lmanual+=("${e} (it may be reachable: ${nout})")
+        elif [[ -n "$nsent" ]]; then
+            lmanual+=("${e} (it may be reachable: ${nsent}; publish it on 127.0.0.1 only, or remove that port forward)")
         elif (( nunsure && nfwd && ! nopen )); then
             lmanual+=("${e} (reached through a forwarded port: remove the forward-port by hand)")
         elif (( nunsure )); then

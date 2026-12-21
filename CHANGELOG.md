@@ -26,159 +26,33 @@ All notable changes to this project are listed here. The format follows
 - Reports have an "Expected (not counted)" section.
 - An open port shows the program behind it: name, process ID, and its
   service, Flatpak app or container when that can be told.
-- **Firewall.** The firewall checks and fixes were rebuilt on what the
-  firewall really does:
-  - Which ports other devices can reach is read from the firewall as it
-    runs: the live nftables rules (every `ip`, `ip6` and `inet` table on
-    the way in, not only firewalld's; iptables-legacy rules are not read), with
-    firewalld's settings, read over D-Bus, only to say which zone, service
-    or rule lets a port in. Nothing reads `firewall-cmd --list-all` text any
-    more. Each listening port is open, limited, closed, or "may be
-    reachable" when a rule cannot be evaluated, the rules cannot be read
-    or no interface facing a network is found (one with only an IPv6
-    link-local address counts); a port is never called closed when that is
-    not sure. Each one says who
-    can reach it and through what ("from any address except 10.0.0.0/8
-    (zone 'FedoraWorkstation', port range 1025-65535/tcp)"), also through a
-    zone bound to addresses (Fedora Server's for 10.0.0.0/8) or a forwarded
-    port. A program on both IPv4 and IPv6, or on an IPv6 address that may
-    take IPv4 too (`[::]` unless `net.ipv6.bindv6only` is 1), is checked for
-    both: a port open over either one is open. A UDP port reached only by
-    multicast or broadcast (firewalld's mdns, ssdp, llmnr and ws-discovery
-    services) is "may be reachable", never closed, as is a UDP port on every
-    address behind any rule on the destination (an address, or `fib daddr
-    type`) that a broadcast or multicast datagram could pass where a
-    unicast one does not; the subnet's broadcast address counts even when
-    `ip` does not list it. A dormant table is left
-    out, as the kernel does. A program bound to one address is checked from
-    every address of this PC too when a forwarded port may end at it (a rule
-    for another address of this PC that sends packets to that one, also to
-    127.0.0.1 with `route_localnet` on), every program also from an address
-    that is not this PC's (a device can send that here too), and a port a transparent proxy
-    (`tproxy`) may hand packets to is "may be reachable", never closed.
-    A program blocked on one address and reachable on another is listed as
-    reachable. A program bound to one address is "may be reachable" when no
-    address of this PC could be read. Chains on one hook at the same
-    priority (their order is not listed) are checked in every order they may
-    run in, also when several hooks or priorities have such chains; a port
-    the orders disagree on is "may be reachable", and the chains are named.
-  - The check targets a typical gaming and media Bazzite desktop: it reads
-    exactly what firewalld writes, what Tailscale, Waydroid and a Podman
-    media server container add, and a few plain hand-written rules (`ct
-    state established,related accept` in either of its JSON forms). Any
-    rule a packet to a listening port can get to with other matches or
-    actions (as Docker, libvirt or Kubernetes may write) is outside what it
-    reads, and so are a set a rule fills as packets arrive (a port knock, a
-    meter, a set flagged dynamic), `ip6 nexthdr` (an extension header may
-    come first), a chain that looks like a base chain but whose hook
-    cannot be read, a rewrite or packet type change on the ingress hook or
-    in a bridge table's `prerouting` or `input` chain (the network interface
-    may be a bridge port; a mark set there makes rules on the mark unknown,
-    a drop there changes nothing the check says), and a table of a family it
-    does not know: the
-    port is "may be reachable", never closed or limited, also when such a
-    rule on the way in (`prerouting`) takes another port and may send its
-    packets to this one (an iptables `REDIRECT`; one that names no port
-    counts for every port), the problem names
-    the rule (table, chain, rule number and what it says, odd characters
-    shown as `?`), and the port fix leaves the port to manual steps with
-    that reason. A wide zone counted as open only because of such a rule
-    says so.
-  - Only single devices count as limited: an address (`/32`, `/128`), one
-    MAC address (a range of them is not one device), or an ipset that holds
-    only single devices. A port only they
-    can reach is a note, not a problem. A /24 or an IPv6 /64 is your whole
-    home network, and anything wider counts too: such a port is open.
-  - This PC can always reach itself (loopback), and no fix blocks it. A
-    program on 127.0.0.0/8 counts only while `route_localnet` routes it from
-    the network (Docker without its userland proxy, k3s), or as "may be
-    reachable" when `route_localnet` could not be read.
-  - Any port can now be blocked, also one inside a range a zone opens
-    (Fedora's 1025-65535), which had manual steps only before. The fix uses
-    one firewall policy of this tool's own, `bsc-block`, checked before
-    every zone: one reject rule per port, in every zone at once. Single
-    devices your rules already let in to that port keep access (their allow
-    rule, with its rate limit, is copied before the reject); a network
-    loses it unless you mark the port Expected. A device's rule is copied
-    only when the copy is exact: when the device gets in on every interface
-    (the copy covers every zone; also those with no address now, such as a
-    Wi-Fi bound to a stricter zone that is not connected), its allow rule
-    names no address or interface of this PC, and it passes no other rate
-    limit on the way; otherwise the port gets manual steps, with the reason.
-    The firewall is reloaded once, the first time, to add the policy; interfaces and addresses bound
-    for this session only are bound again after it. Each fix checks
-    afterwards that the ports are closed and nothing else changed, and
-    takes its change back otherwise (a kept device that gets in somewhere
-    new counts as a change; after the reload, the session's bindings are
-    put back first, and kept in a file when they cannot be; what cannot be
-    taken back is named). Undo removes only the rules the fix added (a
-    rule that was there already stays), then the policy once it is empty;
-    it fails, naming them, when a rule is still there afterwards or the
-    empty policy cannot be deleted. When the policy is saved but not
-    running (the fix was stopped before its reload), the fix says to restart
-    the firewall (`firewall-cmd --reload`) and run it again. A port
-    reached only through a forwarded port, or one the check is not sure
-    of, gets manual steps; a port open both directly and through a
-    forwarded port is blocked on the direct path, and the forward gets
-    manual steps. Each `firewall-cmd` in these scripts (and in their
-    rollback and undo) has a 60-second limit; one that does not answer is
-    named and counts as a failure. A reload stopped that way may still
-    finish, so the rollback then takes the rules out of the running firewall
-    too, and names (and keeps on record for undo) any it cannot. With no network connection to other
-    devices (an offline laptop), or with listening sockets the check could
-    not take (more than 512), the port, zone and unused-entry fixes change
-    nothing and say why, since they could not check the result. The fix's list has one
-    row per port; after the fix, ports left Expected count as fixed, and
-    the summary says which ports were blocked and which are Expected.
-  - The firewall zone fix narrows the wide zone in place instead of building
-    a zone `bazzite-desktop`: its wide port ranges and whole protocols go,
-    so do its own services and port entries you untick, and what you tick
-    is added, now and after a restart, with no reload. A zone's own port
-    entry that a ticked range holds whole (47998/udp under Sunshine's
-    47998-48000/udp) is replaced by that range; one reaching past it leaves
-    the zone to manual steps, with the reason. A range opened both as a port
-    entry and as a whole protocol loses both. The zone's rich
-    rules, addresses, forwarded ports and connections stay as they are. The
-    change is checked on the live rules afterwards and taken back when the
-    result is not what was planned (an entry that cannot be put back is
-    named). The zone's `ssh` service is listed like its other services
-    when no SSH server is set up here, so unticking it removes it. A ticked
-    SSH, Samba or Syncthing row gets its well-known ports when firewalld has
-    no service of that name (an mDNS or DHCPv6 row does not, as a plain port
-    entry would drop the service's multicast or link-local limit: it is
-    said to stay blocked). Undo puts the ranges back; it fails,
-    naming them, when an entry is not as it was afterwards. A zone that
-    accepts everything (target `ACCEPT`, as `trusted` has), one that only a
-    rich rule or a service makes wide (a service opening the same range as
-    a removed port entry is named as what is left), or one with other characters than letters, digits, `_` and
-    `-` in its name is left to manual steps, said in the problem. Unticking
-    an app (KDE Connect, Steam Remote Play, Sunshine, LocalSend, a media
-    server) also removes the zone's own port entries for its ports (say
-    1714-1764 added by hand next to the `kdeconnect` service). A wide range
-    is left out of the problem only when no port of it lets anyone in
-    through the zone, not only its first, middle and last port.
-  - A wide zone bound to addresses counts like a connection's zone, named
-    with its addresses. One bound only to single devices was set up on
-    purpose: a low problem of its own, with manual steps only. When the
-    network connections cannot be read, every zone bound to an interface is
-    checked as a connection's zone, and the check says so.
-  - Ports the firewall opens that nothing uses are listed only when removing
-    the entry closes the port (for a range, every port of it, up to 64
-    ports; a longer one gets manual steps), and not when the check is unsure
-    of the port now or after the removal; the fix removes it now and after
-    a restart, with no reload, checks the ports are closed, and undo adds it
-    back. An entry is left out as an app's (Steam, KDE Connect, ...) only
-    when every port of it is the app's.
-  - When the saved firewall settings differ from what runs now (a port added
-    without `--permanent`, say), the firewall check says so in a low problem
-    of its own (and the reachable-ports problem repeats it): what is
-    reachable may change after a restart. The block fix then does not create its policy
-    (its reload would bring the saved settings back) and gives manual steps
-    instead.
-  - A connection's zone or the default zone that cannot be read is a low
-    problem of its own ("Could not check firewall zone ..."), with the
-    command to look at it, instead of being taken as one that opens
-    nothing.
+- **Firewall.** The firewall checks and fixes now go by what the running
+  firewall really lets in ([how it works](https://github.com/secopsxsaiyan/Bazzite_security_check/blob/v1.7.0/docs/expected.md#who-can-reach-a-port)):
+  - Each open port says who can reach it and through what, for example "from
+    any address (zone 'FedoraWorkstation', port range 1025-65535/tcp)".
+  - A port only single devices can reach, because you allowed them, is a note
+    and not a problem.
+  - When the check cannot be sure, it says a port "may be reachable" and
+    names the firewall rule behind it. It does not call such a port closed,
+    and leaves it to manual steps.
+  - A port that Podman sends on to a container, such as Jellyfin on 8096, is
+    said to be forwarded, and where to. The firewall zone does not decide who
+    reaches it, so it cannot be blocked there; publish it on 127.0.0.1 only if
+    other devices should not reach it. With the "media server" use it is
+    expected.
+  - Any single port can be blocked, also one inside the wide range Fedora's
+    desktop zone opens (1025-65535). Devices you allowed one by one keep their
+    access, and this PC can always reach itself.
+  - The firewall zone fix closes the wide port ranges of the zone you have and
+    opens only what you tick. It no longer builds a zone of its own, and
+    nothing is reloaded.
+  - Port entries that nothing uses are listed, and removed, only when that
+    really closes the port.
+  - Every firewall fix checks the result, takes its change back when it is not
+    as planned, and can be undone with `--undo`. It changes nothing while the
+    PC is offline, since the result could not be checked.
+  - Firewall settings that will be different after a restart, and a zone that
+    cannot be read, are now said as low problems of their own.
 - What a fix leaves to do by hand is kept with its problem in the report
   also when the fix failed or was skipped.
 - In the window, a problem's title and other text from the PC is spoken

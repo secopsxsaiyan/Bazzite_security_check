@@ -46,7 +46,7 @@ firewall range was checked.
 
 | Check | Problem | Items | Fix | Item list |
 | --- | --- | --- | --- | --- |
-| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. Every other port is blocked by this tool's firewall policy `bsc-block`, in every zone at once, also a port inside a range a zone opens (Fedora's 1025-65535). A port reached only through a forwarded port, or one the check is not sure about, is left to manual steps; a port open both directly and through a forwarded port is blocked on the direct path, and the forward gets manual steps. |
+| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. Every other port is blocked by this tool's firewall policy `bsc-block`, in every zone at once, also a port inside a range a zone opens (Fedora's 1025-65535). A port reached only through a forwarded port, or one the check is not sure about, is left to manual steps; a port open both directly and through a forwarded port is blocked on the direct path, and the forward gets manual steps. A port this PC sends on to a container or another device gets manual steps too (see "Ports forwarded to a container"). |
 | Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** An entry is listed only when removing it closes the port. The fix removes it from its zone, now and in the saved settings, with no reload. |
 | Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. The fix narrows each wide zone in place (no new zone, no reload): its wide port ranges and whole protocols go, so do its own services and port entries left unticked (an unticked app's own ports too, such as 1714-1764 added by hand for KDE Connect), and what is ticked is added, now and in the saved settings. A wide range counts unless no port of it lets anyone in through the zone. The change is checked on the live rules afterwards and taken back when the result is not what was planned. Its rich rules, sources, forwarded ports and connections stay as they are. A zone that accepts everything (target ACCEPT), one made wide only by a service or a rich rule, or one with other characters in its name is left to manual steps, said in the problem. |
 | Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem. Another address or a wider zone counts again. |
@@ -116,8 +116,10 @@ your other policies for that device and port; the fix says so before it is
 applied. A copy is made only when it is exact: the device must get in on
 every interface (the policy is for every zone, so a copy of a rule for one
 zone or interface would let it in on the others too), its rule must not
-also name an address of this PC or an interface, and it must pass no other
-rate limit on the way. Otherwise the port gets manual steps, with the
+also name an address of this PC, an interface, or a connection state that
+leaves out new or untracked connections, and it must pass no other
+rate limit on the way. The interfaces with no address now count too, such as
+a Wi-Fi bound to a stricter zone that is not connected. Otherwise the port gets manual steps, with the
 reason. A network that had access, even a home /24, loses it; mark the
 port Expected to keep it. The item's row says "devices your rules allow
 (10.0.0.5) keep access".
@@ -137,8 +139,20 @@ back what it added and says why. Undo (`--undo`) removes exactly the rules
 it added (it keeps a record of them; a rule that was there already stays),
 now and in the saved settings, then the policy once it is empty, using
 `firewall-cmd` only. When a rule is still there afterwards (or that cannot
-be told), the undo names it and fails. A port's rule can also be removed from the policy
+be told), the undo names it and fails; so it does when it cannot tell
+whether the policy is empty, or cannot delete it. A policy that holds
+something this tool did not add stays. A port's rule can also be removed from the policy
 `bsc-block` in the Firewall app (firewall-config).
+
+The session's interfaces and addresses are saved before the reload (with
+more than 256 zones in use, or 1024 of them in one zone, nothing is
+reloaded or changed) and put back first when the change is taken back; when
+they cannot be, they are kept in a file that is named. Each `firewall-cmd` in
+these scripts, their rollback and their undo has a 60-second limit; one that
+does not answer is named and counts as a failure. The rules count as in the
+running firewall from before the reload on, so when the fix is stopped
+during it, the rollback (or `--undo`) takes them out there too; what cannot
+be taken out is named.
 
 These ports are not blocked this way; they get manual steps with the reason:
 
@@ -146,6 +160,9 @@ These ports are not blocked this way; they get manual steps with the reason:
   any policy): remove the forward-port by hand. When the port is also open
   directly, the direct way is blocked and only the forward is left to these
   steps;
+- a port this PC sends on to a container or another device: the policy is
+  for connections to this PC, and those are not (see "Ports forwarded to a
+  container" below);
 - a port the check is not sure about ("may be reachable", below);
 - every port, when the firewall rules could not be read.
 
@@ -153,7 +170,29 @@ A port entry that nothing listens on ("The firewall opens N port(s) that
 nothing uses") is listed only when removing it closes the port (for a
 range, every port in it; a range of more than 64 ports gets manual steps).
 Its fix removes the entry from its zone, now and in the saved settings,
-with no reload, and checks that every port of it is closed afterwards.
+with no reload, and checks that every port of it is closed afterwards. An
+entry is left out as an app's (Steam, KDE Connect, ...) only when every port
+of it is the app's.
+
+## How the firewall zone fix narrows a zone
+
+The fix changes the wide zone itself: its wide port ranges and whole
+protocols go, so do its own services and port entries you untick, and what
+you tick is added, now and in the saved settings, with no reload.
+
+- A port entry of the zone that a ticked range holds whole (47998/udp under
+  Sunshine's 47998-48000/udp) is replaced by that range; one that reaches
+  past it leaves the zone to manual steps, with the reason.
+- The zone's `ssh` service is listed like its other services when no SSH
+  server is set up here, so unticking it removes it.
+- A ticked SSH, Samba or Syncthing row gets its well-known ports when
+  firewalld has no service of that name. An mDNS or DHCPv6 row does not: a
+  plain port entry would drop the service's multicast or link-local limit, so
+  it is said to stay blocked.
+- When the network connections cannot be read, every zone bound to an
+  interface is checked as a connection's zone, and the check says so.
+- An entry that cannot be put back when the change is taken back, or undone,
+  is named, and the undo then fails.
 
 ## Who can reach a port
 
@@ -187,7 +226,8 @@ Each port gets one verdict:
   rich rule)") and is not an item of the problem.
 - **closed**: no rule lets it in.
 - **unknown**: nothing lets everyone in for sure, but a rule the check
-  cannot evaluate might. It is never shown as closed: it reads "may be
+  cannot evaluate might, or the port is sent on to a container or another
+  device (see "Ports forwarded to a container"). It is never shown as closed: it reads "may be
   reachable", counts as reachable, and the fix does not touch it. Every
   port is unknown when the rules cannot be read. So is a port another port
   may be forwarded or redirected to when the check cannot tell which ports
@@ -201,7 +241,8 @@ Each port gets one verdict:
   type local drop`), is never called closed or limited by that rule: it is
   "may be reachable". The subnet's broadcast address counts even when `ip`
   does not list it. The same goes for a UDP port bound to a
-  multicast address. A port a transparent proxy (`tproxy`) may hand packets
+  multicast address, or to an address that may be a broadcast address the
+  check could not read. A port a transparent proxy (`tproxy`) may hand packets
   to is "may be reachable" too. A program bound to one address is checked
   from every address of this PC as well when a forwarded port may end at
   it: a rule for another address of this PC may send packets to that one
@@ -220,8 +261,34 @@ Each port gets one verdict:
   change) makes every port unknown. Chains on one hook at the same
   priority run in an order `nft` does not show: every order is checked (all
   combinations, when several priorities or hooks have such chains), a port
-  they disagree on is unknown, and the chains are named. With more than 24
+  they disagree on (the verdict, or which devices get in) is unknown, and
+  the chains are named. With more than 24
   orders a port is unknown unless open.
+
+### Ports forwarded to a container
+
+A container that root's Podman or Docker runs, and that publishes a port
+(Jellyfin with `-p 8096:8096`), gets its packets through a forward: the
+engine's own firewall rules send what comes in for 8096 on to the container's
+address, before any rule of a firewall zone. The program listening on 8096
+here (`conmon`) gets none of it. So whatever the zone says about 8096 does not
+decide who reaches the container, and `bsc-block` cannot stop it. The check
+says so and never calls such a port closed or limited:
+
+```
+- 8096/tcp  conmon (pid …)  on 0.0.0.0 - Jellyfin media server: may be reachable: forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the rules of the firewall zone do not decide who reaches it
+```
+
+What happens to the packets after that is not evaluated, hence "may be". When
+IPv4 is forwarded and IPv6 reaches a program here, both are said.
+
+The port is listed once. When the containers check runs (Docker is installed,
+or this PC is used for development) and lists the container, it is a problem
+of that check, and here only a note that points to it. Otherwise it is an
+item of the reachable-ports problem, which can be marked Expected as any
+other, or is expected when it is a media server's and the "media server" use
+is on. To keep other devices out, publish the port on this PC only (`-p
+127.0.0.1:8096:8096`) and create the container again.
 
 ### Rules the check does not read
 
@@ -240,7 +307,8 @@ get to (a rule with other matches or actions, such as `ct mark`, `socket`,
 Kubernetes may write) is outside what it reads; their rules of the plain
 shapes above are read as usual. So are a set that rules fill as packets
 arrive (a port knock's `add @set`, a meter, a set flagged `dynamic`: what
-it holds now says nothing about the next packet), `ip6 nexthdr` (an
+it holds now says nothing about the next packet), a set or map with a
+catch-all element (`*`; an interface name such as `virbr*` is read), `ip6 nexthdr` (an
 extension header may come before the transport header) and a chain that
 looks like a base chain but whose hook cannot be read. The port is then "may be reachable",
 never closed or limited, and the problem names the rule.

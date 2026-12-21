@@ -312,11 +312,14 @@ _ctr_fixable() {
     return 1
 }
 
+# _has_docker — Docker is installed (its command, or its service).
+_has_docker() { _have docker || [[ "$(_unit_state docker.service)" != "missing" ]]; }
+
 check_containers() {
     local has_docker=0 members u out
-    { _have docker || [[ "$(_unit_state docker.service)" != "missing" ]]; } && has_docker=1
+    _has_docker && has_docker=1
     if [[ $has_docker -eq 0 && "$USE_DEV" -ne 1 ]]; then
-        mark_na "Docker is not installed (Podman/Distrobox run rootless and are covered by the network checks)"
+        mark_na "Docker is not installed (Podman and Distrobox containers are covered by the network checks)"
         return 0
     fi
 

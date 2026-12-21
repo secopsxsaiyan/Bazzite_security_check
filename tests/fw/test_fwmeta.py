@@ -6,12 +6,17 @@
 
 Each case is a small ruleset made from the shapes the evaluator reads: base
 chains on prerouting (filter and nat) and input, often at the same priority,
-with jumps, gotos, returns, marks, redirects and dnats between ports, drops,
-accepts and verdict maps. Three properties are checked:
+with jumps, gotos, returns, marks, redirects, dnats between ports and to a
+container's address, drops, accepts, limits, concatenations, MAC matches,
+named sets and maps, and verdict maps on ports, names and states, with and
+without a catch-all element ("*"). Four properties are checked:
 
   order   whatever order same-priority chains run in, a port a LAN packet
           can reach is never "closed", nor "limited" when a device no rule
-          names can reach it (and "open" is never said of one none can)
+          names can reach it (and "open" is never said of one none can);
+          every device that gets in is in a way in that is listed
+  sent    a port whose packets are sent on to another address in some order
+          is never "closed" or "limited", and that address is listed
   unread  one part of a rule is replaced by one the evaluator does not read.
           That part may still do what the original did, so what a packet can
           reach in the original ruleset stays the truth; and an "unknown"
@@ -69,7 +74,11 @@ HOST = [
 RLN0 = {"all.route_localnet": "0", "eth0.route_localnet": "0", "wl0.route_localnet": "0"}
 LOCAL = {4: ("192.168.1.10", "10.0.0.10"), 6: ("fd00::10",)}
 FOREIGN = {4: "198.51.100.4", 6: "2001:db8::4"}     # an address rules may name, not this PC's
-SINGLE = {4: "192.168.1.5", 6: "fd00::5"}           # the one device rules may name
+# The single devices rules may name (by address, or the first by its MAC).
+SINGLE = {4: ("192.168.1.5", "192.168.1.6"), 6: ("fd00::5", "fd00::6")}
+OTHER = {4: ("192.168.1.77", "10.9.9.9"), 6: ("fd00::77", "fd99::9")}       # devices no rule names
+MACS = {"192.168.1.5": "02:00:00:00:00:05", "fd00::5": "02:00:00:00:00:05"}
+OTHER_MAC = "02:00:00:00:00:99"
 NETS = {4: ("192.168.1.0", 24), 6: ("fd00::", 64)}
 PORT = 22
 OTHERS = (8080, 9090, 2222)
@@ -83,13 +92,19 @@ class Pkt(object):
     def __init__(self, fam, saddr, daddr, l4, dport):
         self.fam, self.saddr, self.daddr, self.l4, self.dport = fam, saddr, daddr, l4, dport
         self.odport, self.mark, self.nat, self.status, self.ct = dport, 0, False, set(), False
+        self.mac = MACS.get(saddr, OTHER_MAC)
 
 
 class Kernel(object):
     def __init__(self, doc):
-        self.base, self.rules = [], {}
+        self.base, self.rules, self.sets = [], {}, {}
+        self.over = False       # packets are over the rate of every limit
+        self.limits = '"limit"' in json.dumps(doc)
         for o in doc["nftables"]:
-            if "chain" in o:
+            if "set" in o or "map" in o:
+                x = o.get("set") or o["map"]
+                self.sets[(x["family"], x["table"], x["name"])] = x["elem"]
+            elif "chain" in o:
                 c = o["chain"]
                 self.rules[(c["family"], c["table"], c["name"])] = []
                 if "hook" in c:
@@ -113,11 +128,16 @@ class Kernel(object):
         """The packet's value for the left side of a match; None: the
         expression ends the rule (no such header, no conntrack entry)."""
         k, v = next(iter(left.items()))
+        if k == "concat":
+            vals = tuple(Kernel.value(x, p) for x in v)
+            return None if None in vals else vals
         if k == "meta":
-            return {"iifname": "eth0", "mark": p.mark, "l4proto": p.l4,
+            return {"iifname": "eth0", "iif": "eth0", "mark": p.mark, "l4proto": p.l4,
                     "nfproto": "ipv4" if p.fam == 4 else "ipv6"}[v["key"]]
         if k == "payload":
             pr, f = v["protocol"], v["field"]
+            if pr == "ether":
+                return p.mac
             if pr in ("ip", "ip6"):
                 return {"saddr": p.saddr, "daddr": p.daddr}[f] if (pr == "ip") == (p.fam == 4) else None
             return p.dport if pr in ("th", p.l4) else None
@@ -130,10 +150,15 @@ class Kernel(object):
         assert k == "fib", k
         return "local" if p.daddr in LOCAL[p.fam] else "unicast"
 
-    @staticmethod
-    def same(val, right):
+    def same(self, val, right, tbl):
+        if isinstance(right, str) and right.startswith("@"):
+            return any(self.same(val, x, tbl) for x in self.sets[tbl + (right[1:],)])
         if isinstance(right, dict) and "set" in right:
-            return any(Kernel.same(val, x) for x in right["set"])
+            return any(self.same(val, x, tbl) for x in right["set"])
+        if right == "*":        # the catch-all element: anything
+            return True
+        if isinstance(right, dict) and "concat" in right:
+            return all(self.same(a, b, tbl) for a, b in zip(val, right["concat"]))
         if isinstance(right, dict) and "range" in right:
             return right["range"][0] <= val <= right["range"][1]
         if isinstance(right, dict) and "prefix" in right:
@@ -162,13 +187,19 @@ class Kernel(object):
                 k, v = next(iter(e.items()))
                 if k == "match":
                     val = self.value(v["left"], p)
-                    if val is None or self.same(val, v["right"]) == (v["op"] == "!="):
+                    if val is None or self.same(val, v["right"], key[:2]) == (v["op"] == "!="):
+                        break
+                    continue
+                if k == "limit":
+                    if self.over:
                         break
                     continue
                 if k == "vmap":
-                    val = self.value(v["key"], p)
-                    k, v = next((next(iter(act.items())) for x, act in v["data"]["set"]
-                                 if val is not None and self.same(val, x)), ("break", None))
+                    val, data = self.value(v["key"], p), v["data"]
+                    elems = self.sets[key[:2] + (data[1:],)] if isinstance(data, str) else data["set"]
+                    # The catch-all element only when no other one matches.
+                    k, v = next((next(iter(act.items())) for x, act in sorted(elems, key=lambda e: e[0] == "*")
+                                 if val is not None and self.same(val, x, key[:2])), ("break", None))
                     if k == "break":
                         break
                 if k == "counter":
@@ -182,6 +213,8 @@ class Kernel(object):
                     return "accept"
                 if k in ("accept", "drop", "reject"):
                     return "accept" if k == "accept" else "drop"
+                if k == "continue":     # on to the next rule
+                    break
                 if k == "return":
                     return None
                 got = self.chain(key[:2] + (v["target"],), p)
@@ -190,36 +223,42 @@ class Kernel(object):
         return None
 
     def reaches(self, pre, inp, p):
-        """(address, port) the packet is delivered to, or None."""
+        """(address, port, here) the packet is delivered to (not here: sent
+        on to another address), or None."""
         for hook, cs in (("prerouting", pre), ("input", inp)):
             if hook == "input" and p.daddr not in LOCAL[p.fam]:
-                return None
+                return (p.daddr, p.dport, False) if p.nat else None
             for c in cs:
                 if c["type"] == "nat" and p.nat:
                     continue
                 p.ct = hook == "input" or c["type"] == "nat" or c["prio"] > -200
                 if (self.chain((c["family"], c["table"], c["name"]), p) or c["policy"]) == "drop":
                     return None
-        return p.daddr, p.dport
+        return p.daddr, p.dport, True
 
     def truth(self, spec):
-        """"open", "limited" or "closed": whether some packet gets to the
-        listener in some order, and from a device no rule names."""
+        """(verdict, who, sent): "open", "limited" or "closed": whether some
+        packet gets to the listener in some order, and from a device no rule
+        names; who: the (family, address, MAC) that do; sent: the (family,
+        address, port) its own packets are sent on to."""
         _i, l4, rest = spec.split(":", 2)
         addr = rest.rsplit(":", 1)[0]
-        got = "closed"
+        who, sent = set(), set()
         for fam in {"*": (4, 6), "[::]": (6,)}.get(addr, (4,)):
             for pre, inp in itertools.product(self.orders("prerouting", fam), self.orders("input", fam)):
-                for d in LOCAL[fam] + (FOREIGN[fam], "203.0.113.200" if fam == 4 else "2001:db8::200"):
-                    for port in (PORT,) + OTHERS + (5555,):
-                        for s in (SINGLE[fam], "192.168.1.77" if fam == 4 else "fd00::77",
-                                  "10.9.9.9" if fam == 4 else "fd99::9"):
-                            to = self.reaches(pre, inp, Pkt(fam, s, d, l4, port))
-                            if to and to[1] == PORT and addr in ("*", "0.0.0.0", "[::]", to[0]):
-                                if s != SINGLE[fam]:
-                                    return "open"
-                                got = "limited"
-        return got
+                for d, port, s, self.over in itertools.product(
+                        LOCAL[fam] + (FOREIGN[fam], "203.0.113.200" if fam == 4 else "2001:db8::200"),
+                        (PORT,) + OTHERS + (5555,), SINGLE[fam] + OTHER[fam], (False, True)[:1 + self.limits]):
+                    to = self.reaches(pre, inp, Pkt(fam, s, d, l4, port))
+                    if to is None:
+                        continue
+                    if not to[2]:
+                        if port == PORT and d in LOCAL[fam] and addr in ("*", "0.0.0.0", "[::]", d):
+                            sent.add((fam,) + to[:2])
+                    elif to[1] == PORT and addr in ("*", "0.0.0.0", "[::]", to[0]):
+                        who.add((fam, s, MACS.get(s, OTHER_MAC)))
+        verdict = "closed" if not who else "limited" if all(w[1] in SINGLE[w[0]] for w in who) else "open"
+        return verdict, who, sent
 
 
 # --- the generator -----------------------------------------------------------
@@ -236,10 +275,70 @@ def META(key):
     return {"meta": {"key": key}}
 
 
-def gen_match(R):
+# Keys whose values are names: (left side, its values here, other values).
+NAMES = ((META("l4proto"), "tcp", ("udp", "ipv6-icmp")), (META("iifname"), "eth0", ("lo", "wl0", "vir*")),
+         (META("iif"), "eth0", ("lo", "wl0")), (META("nfproto"), "ipv4", ("ipv6",)),
+         ({"ct": {"key": "state"}}, "new", ("established", "invalid")))
+
+
+def gen_names(R, star=0.3):
+    """(left side, elements): a set on a name-like key, perhaps with "*"."""
+    left, here, others = R.choice(NAMES)
+    elems = [x for x in (here,) + others if R.random() < 0.5] or [others[0]]
+    return left, elems + (["*"] if R.random() < star else [])
+
+
+def gen_sets(R, fam, table, handle):
+    """Named sets and maps of a table: (the objects, matches and maps that
+    use them)."""
+    out, use = [], []
+
+    def add(kind, elems, **kw):
+        name = "%s%d" % (kind[0], len(out))
+        out.append({kind: dict({"family": fam, "table": table, "name": name, "handle": handle, "elem": elems}, **kw)})
+        return "@" + name
+    for _x in range(R.choice((0, 0, 1, 2))):
+        pick = R.randrange(4)
+        if pick == 0:
+            f = R.choice((4, 4, 6))
+            elems = R.choice((list(SINGLE[f]), [SINGLE[f][0]], [{"prefix": {"addr": NETS[f][0], "len": NETS[f][1]}}]))
+            use.append(M(P("ip" if f == 4 else "ip6", "saddr"),
+                         add("set", elems, type="ipv%d_addr" % f), R.choice(("==", "==", "!="))))
+        elif pick == 1:
+            use.append(M(P("tcp", "dport"), add("set", R.sample((PORT,) + OTHERS, 2), type="inet_service"),
+                         R.choice(("==", "!="))))
+        elif pick == 2:
+            left, elems = gen_names(R)
+            use.append(M(left, add("set", elems, type="x"), "in" if "ct" in left else "=="))
+        else:
+            left, elems = gen_names(R)
+            use.append({"vmap": {"key": left, "data": add("map", gen_verdicts(R, elems, ()), type="x", map="verdict")}})
+    return out, use
+
+
+def gen_verdicts(R, elems, subs):
+    return [[x, R.choice(({"accept": None}, {"drop": None}, {"accept": None}, {"continue": None}))
+             if not subs or R.random() < 0.6 else {R.choice(("jump", "goto")): {"target": R.choice(subs)}}] for x in elems]
+
+
+def gen_match(R, use=()):
     f = R.choice((4, 4, 4, 6))
     ip = "ip" if f == 4 else "ip6"
-    pick = R.randrange(17)
+    named = [u for u in use if "match" in u]
+    if named and R.random() < 0.3:
+        return copy.deepcopy(R.choice(named))
+    pick = R.randrange(21)
+    if pick == 17:
+        return M(P("ether", "saddr"), MACS[SINGLE[4][0]], R.choice(("==", "==", "!=")))
+    if pick == 18:
+        left, elems = gen_names(R)
+        return M(left, {"set": elems}, R.choice(("==", "!=")))
+    if pick == 19:
+        one = [{"concat": [R.choice(SINGLE[f]), R.choice((PORT,) + OTHERS)]} for _x in range(2)]
+        return M({"concat": [P(ip, "saddr"), P("tcp", "dport")]}, {"set": one})
+    if pick == 20:
+        return M({"concat": [META("iifname"), P("tcp", "dport")]},
+                 {"set": [{"concat": [R.choice(("eth0", "wl0", "*") if R.random() < 0.3 else ("eth0", "wl0")), PORT]}]})
     if pick < 6:
         left = P(R.choice(("tcp", "tcp", "tcp", "th", "udp")), "dport")
         port = R.choice((PORT, PORT) + OTHERS)
@@ -247,7 +346,7 @@ def gen_match(R):
                  R.choice(("==", "==", "==", "!=")))
     if pick < 8:
         net = {"prefix": {"addr": NETS[f][0], "len": NETS[f][1]}}
-        return M(P(ip, "saddr"), R.choice((SINGLE[f], SINGLE[f], net)), R.choice(("==", "==", "!=")))
+        return M(P(ip, "saddr"), R.choice(SINGLE[f] + ({"set": list(SINGLE[f])}, net)), R.choice(("==", "==", "!=")))
     if pick == 8:
         return M(P(ip, "daddr"), R.choice(LOCAL[f] + (FOREIGN[f],)), R.choice(("==", "==", "!=")))
     if pick < 11:
@@ -273,7 +372,7 @@ def gen_action(R, nat, subs):
             return R.choice(({"redirect": {"port": port}}, {"redirect": {"port": port}}, {"redirect": None}))
         f = R.choice((4, 4, 6))
         v = {"family": "ip" if f == 4 else "ip6",
-             "addr": R.choice(LOCAL[f] + ("172.17.0.2" if f == 4 else "fd17::2",))}
+             "addr": R.choice(LOCAL[f] + ("172.17.0.2" if f == 4 else "fd17::2",) * 3)}
         if R.random() < 0.8:
             v["port"] = port
         return {"dnat": v}
@@ -284,27 +383,36 @@ def gen_action(R, nat, subs):
     return R.choice(({"accept": None}, {"accept": None}, {"drop": None}, {"reject": None}, {"return": None}))
 
 
-def gen_rule(R, nat, subs, lets=False):
+def gen_rule(R, nat, subs, lets=False, use=()):
     """A random rule; lets: the one a policy drop chain lets something in by."""
     if lets:
         f = R.choice((4, 4, 6))
         return [R.choice((M(META("mark"), R.choice((1, 2, 3))), M(META("mark"), R.choice((1, 2, 3))),
-                          M(P("ip" if f == 4 else "ip6", "saddr"), SINGLE[f]),
+                          M(P("ip" if f == 4 else "ip6", "saddr"), R.choice(SINGLE[f])),
                           M({"ct": {"key": "status"}}, "dnat", "in"), M(P("tcp", "dport"), PORT))), {"accept": None}]
     if not nat and R.random() < 0.2:
         # The marks chains hand each other: what the order decides.
-        return [M(META("mark"), R.choice((0, 1, 2)))] * R.choice((0, 0, 1)) + [
+        return R.choice(([], [], [M(META("mark"), R.choice((0, 1, 2)))],
+                         [M(P("ip", "saddr"), R.choice(SINGLE[4]))])) + [
             {"mangle": {"key": META("mark"), "value": R.choice((1, 2))}}]
     if R.random() < 0.08:
         ports = R.sample((PORT,) + OTHERS, 2)
         acts = [R.choice(({"accept": None}, {"drop": None}))
                 if not subs or R.random() < 0.5 else {"jump": {"target": R.choice(subs)}} for _x in ports]
         return [{"vmap": {"key": P("tcp", "dport"), "data": {"set": [list(x) for x in zip(ports, acts)]}}}]
-    expr = [gen_match(R) for _x in range(R.choice((0, 1, 1, 1, 2)))]
+    maps = [u for u in use if "vmap" in u]
+    if R.random() < 0.1:
+        if maps and R.random() < 0.5:
+            return [copy.deepcopy(R.choice(maps))]
+        left, elems = gen_names(R)
+        return [{"vmap": {"key": left, "data": {"set": gen_verdicts(R, elems, subs)}}}]
+    expr = [gen_match(R, use) for _x in range(R.choice((0, 1, 1, 1, 2)))]
     if nat and R.random() < 0.6:
         expr.append(M(P("tcp", "dport"), R.choice((PORT,) + OTHERS + OTHERS)))
     if R.random() < 0.2:
         expr.append({"counter": {"packets": 0, "bytes": 0}})
+    if R.random() < 0.06:
+        expr.append({"limit": {"rate": 5, "per": "minute"}})
     return expr + [gen_action(R, nat, subs)]
 
 
@@ -314,6 +422,8 @@ def gen_ruleset(R):
     for t in range(R.choice((1, 2, 2, 3))):
         fam, name = R.choice(("inet", "inet", "ip", "ip6")), "t%d" % t
         out.append({"table": {"family": fam, "name": name, "handle": t + 1}})
+        sets, use = gen_sets(R, fam, name, h)
+        out += sets
         chains = []                             # (name, nat, base, chains it may jump to)
         for nat in (False, True):
             subs = []
@@ -335,7 +445,7 @@ def gen_ruleset(R):
             out.append({"chain": dict({"family": fam, "table": name, "name": cn, "handle": h}, **(base or {}))})
             h += 1
         for cn, nat, base, subs in chains:
-            exprs = [gen_rule(R, nat, subs) for _x in range(R.choice((0, 1, 1, 2, 3)))]
+            exprs = [gen_rule(R, nat, subs, use=use) for _x in range(R.choice((0, 1, 1, 2, 3)))]
             if base and base["policy"] == "drop":
                 exprs.append(gen_rule(R, nat, subs, lets=True))
             for expr in exprs:
@@ -363,22 +473,37 @@ def ask(doc, spec):
 
 
 def named(res, spec):
-    """An unknown verdict names a rule or chain. (A UDP port on every
-    address may be unknown only because a broadcast datagram may pass where
-    a unicast one does not: that is said as a way in, "maybe".)"""
-    return res["unsure"] or (spec.startswith("1:udp:0.0.0.0") and any(b.unc for b in res["ways"]))
+    """An unknown verdict names a rule or chain, or the address the port is
+    sent on to. (A UDP port on every address may be unknown only because a
+    broadcast datagram may pass where a unicast one does not: that is said
+    as a way in, "maybe".)"""
+    return res["unsure"] or (res["forwards"] and res["local"] != "unknown") or (spec.startswith("1:udp:0.0.0.0") and any(b.unc for b in res["ways"]))
+
+
+def unlisted(res, who, sent):
+    """What gets in, or is sent on, and is in no way listed (nothing is
+    said to be listed in full where the walk was not sure)."""
+    if res["unsure"] or res["unknowns"]:
+        return None
+    for fam, s, mac in sorted(who):
+        a, m = fw.ip_int(s, fam), fw.mac_int(mac)
+        if not any(b.fam == fam and b.saddr.has(a) and b.mac.has(m) for b in res["ways"]):
+            return "%s (%s) gets in, not listed" % (s, mac)
+    have = set((b.fam, fw.ip_str(b.daddr, b.fam), b.dport) for b in res["forwards"])
+    return "sent on to %s, not listed" % sorted(sent - have) if sent - have else None
 
 
 class Metamorphic(unittest.TestCase):
     def test_never_falsely_closed(self):
         R = random.Random(SEED)
         seen = {"closed": 0, "limited": 0, "open": 0, "unknown": 0}
-        masked = added = tied = 0
+        masked = added = tied = forwarded = 0
         rank = {"closed": 0, "limited": 1, "open": 2}
         for n in range(CASES):
             doc, spec = gen_ruleset(R), R.choice(SPECS)
-            truth, res = Kernel(doc).truth(spec), ask(doc, spec)
+            (truth, who, sent), res = Kernel(doc).truth(spec), ask(doc, spec)
             v = res["verdict"]
+            forwarded += bool(sent)
             seen[v] += 1
             where = "case %d of seed %d: %s, but packets say %s\n" % (n, SEED, v, truth)
             tied += v == "unknown" and "same priority" in res["reason"]
@@ -386,10 +511,15 @@ class Metamorphic(unittest.TestCase):
                 self.assertTrue(named(res, spec), where + "no rule named\n" + show(doc, spec))
             elif rank[v] < rank[truth] or (v == "open" and truth == "closed"):
                 self.fail(where + show(doc, spec))
+            if sent and v in ("closed", "limited"):
+                self.fail(where + "sent on to %s\n" % sorted(sent) + show(doc, spec))
+            miss = unlisted(res, who, sent)
+            if miss:
+                self.fail(where + miss + "\n" + show(doc, spec))
             rules = rules_of(doc)
             if not rules:
                 continue
-            if truth != "closed":
+            if truth != "closed" or sent:
                 # One part of one rule, not read any more.
                 d2 = copy.deepcopy(doc)
                 r = R.choice(rules_of(d2))
@@ -400,7 +530,7 @@ class Metamorphic(unittest.TestCase):
                 masked += v == "unknown"
                 if v == "unknown":
                     self.assertTrue(named(res, spec), "case %d: no rule named\n%s" % (n, show(d2, spec)))
-                elif rank[v] < rank[truth]:
+                elif rank[v] < rank[truth] or (sent and v != "open"):
                     self.fail("case %d of seed %d, handle %s part %d unread: %s, but packets may say %s\n%s"
                               % (n, SEED, r["handle"], i, v, truth, show(d2, spec)))
             # A rule it does not read, anywhere.
@@ -412,15 +542,16 @@ class Metamorphic(unittest.TestCase):
             d3["nftables"].insert(at + R.choice((0, 1)), {"rule": new})
             v = ask(d3, spec)["verdict"]
             added += v == "unknown" and before != "unknown"
-            if v in ("closed", "limited") and (before in ("open", "unknown") or rank[v] < rank[truth]):
+            if v in ("closed", "limited") and (sent or before in ("open", "unknown") or rank[v] < rank[truth]):
                 self.fail("case %d of seed %d, rule 9999 added: %s, was %s, packets say %s\n%s"
                           % (n, SEED, v, before, truth, show(d3, spec)))
-        sys.stderr.write("\n  random rulesets: %d (%s); unknown for a tie %d, for a part not read %d, for a rule "
-                         "added %d\n" % (CASES, ", ".join("%s %d" % x for x in sorted(seen.items())), tied, masked, added))
+        sys.stderr.write("\n  random rulesets: %d (%s); sent on %d; unknown for a tie %d, for a part not read %d, for "
+                         "a rule added %d\n" % (CASES, ", ".join("%s %d" % x for x in sorted(seen.items())), forwarded,
+                                                tied, masked, added))
         # The run must have met each kind, or it proves nothing.
         for k, share in (("closed", 10), ("limited", 200), ("open", 10)):
             self.assertGreaterEqual(seen[k], CASES // share, k)
-        for k, share in ((tied, 500), (masked, 50), (added, 50)):
+        for k, share in ((tied, 500), (masked, 50), (added, 50), (forwarded, 100)):
             self.assertGreaterEqual(k, CASES // share)
 
 
