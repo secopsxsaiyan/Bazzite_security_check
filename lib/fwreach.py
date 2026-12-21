@@ -21,6 +21,7 @@ and a cap on its output. With --ruleset-file it reads only the files named
 
     fwreach.py report --listeners SPEC --lan IFACES [--format tsv|json]
                       [--ruleset-file F] [--host-file F] [--sysctl-file F]
+                      [--proc-root DIR]
                       [--fwstate-file F] [--mask T:C:H,...]
                       [--zone ZONE --drop ENTRIES]
 
@@ -34,6 +35,8 @@ and a cap on its output. With --ruleset-file it reads only the files named
   --mask  evaluate as if these rules were absent: TABLE:CHAIN:HANDLE, where
           TABLE is "family/name" or just "name"
   --fwstate-file  firewalld's state as tests/fw/dumpstate.py writes it
+  --proc-root  read route_localnet under DIR/proc (the tool passes its
+          test-only AUDIT_ROOT file-read prefix; never set on a real PC)
   --drop  evaluate as if ZONE had not these entries (their rules left out):
           ENTRIES is "port:P[-Q]/PROTO,protocol:NAME,service:NAME,..."; when
           they cannot be mapped to their rules, the JSON's "drop" says why
@@ -4254,11 +4257,14 @@ def clean_list(items):
     return clean(" ".join(str(x) for x in items[:ZLIST_MAX + 1]), cut=False)
 
 
-def read_route_localnet(lan):
+def read_route_localnet(lan, root=""):
+    """route_localnet of "all" and each LAN interface, from /proc (under
+    root, the tests' file-read prefix, when given). A file that cannot be
+    read is left out: unknown."""
     out = {}
     for ifn in ["all"] + list(lan):
         try:
-            with open("/proc/sys/net/ipv4/conf/%s/route_localnet" % ifn, "rb") as f:
+            with open("%s/proc/sys/net/ipv4/conf/%s/route_localnet" % (root, ifn), "rb") as f:
                 out[ifn + ".route_localnet"] = f.read(8).decode("ascii", "replace").strip()
         except OSError:
             pass
@@ -4282,7 +4288,10 @@ def load_inputs(args, lan, mask, collector):
         if args.get("sysctl-file"):
             sysctl = parse_json_bytes(read_capped(args["sysctl-file"], 1024 * 1024))
         else:
-            sysctl = read_route_localnet(lan)
+            root = args.get("proc-root") or ""
+            if root and (not root.startswith("/") or "/../" in root + "/"):
+                raise BadInput("--proc-root must be an absolute path")
+            sysctl = read_route_localnet(lan, root.rstrip("/"))
         if live:
             status, out, _e = collector.cmd(["nft", "-j", "list", "ruleset"])
             if status != 0:
@@ -5149,7 +5158,7 @@ def cmd_bindings(what, path, collector=None, run=None, out=None):
 # --- command line -----------------------------------------------------------
 
 OPTS = {"listeners", "lan", "format", "ruleset-file", "host-file", "sysctl-file", "fwstate-file", "mask",
-        "zone", "drop"}
+        "zone", "drop", "proc-root"}
 VERIFY_OPTS = OPTS | {"closed", "before", "known-dnat", "policy", "removed", "added"}
 GATE_OPTS = {"policy", "ruleset-file", "fwstate-file", "zone", "remove", "add"}
 

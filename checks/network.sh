@@ -1737,7 +1737,10 @@ _FWR_LEFT=0
 # address:port,...") and LAN interfaces (comma-separated). Nothing when it
 # fails: the callers treat that as "could not be read".
 _fwr_run() {
-    timeout 60 python3 -I "${SCRIPT_DIR}/lib/fwreach.py" report --listeners "$1" --lan "$2" 2>> "${RUN_LOG:-/dev/null}" || true
+    # route_localnet is read under AUDIT_ROOT, like the tool's other /proc
+    # reads (empty on a real PC: the real /proc).
+    timeout 60 python3 -I "${SCRIPT_DIR}/lib/fwreach.py" report --listeners "$1" --lan "$2" \
+        ${AUDIT_ROOT:+--proc-root "$AUDIT_ROOT"} 2>> "${RUN_LOG:-/dev/null}" || true
 }
 
 # _fwr_gate create|use — the helper's plan-time check that the bsc-block fix

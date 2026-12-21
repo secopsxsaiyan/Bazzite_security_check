@@ -123,7 +123,8 @@ mk /sys/kernel/security/lockdown <<< '[none] integrity confidentiality'
 mk /proc/sys/kernel/kexec_load_disabled <<< '0'
 for kv in kernel/randomize_va_space=2 fs/protected_hardlinks=1 fs/protected_symlinks=0 fs/protected_regular=2 \
           fs/protected_fifos=1 kernel/unprivileged_bpf_disabled=2 net/ipv4/tcp_syncookies=1 \
-          net/ipv4/conf/all/accept_source_route=0; do
+          net/ipv4/conf/all/accept_source_route=0 net/ipv4/conf/all/route_localnet=0 \
+          net/ipv4/conf/enp5s0/route_localnet=0; do
     mk "/proc/sys/${kv%=*}" <<< "${kv#*=}"
 done
 mkdir -p "$FX/sys/firmware/efi" "$FX/sys/devices/system/cpu/vulnerabilities"
@@ -225,9 +226,10 @@ tcp   LISTEN 0 4096 127.0.0.1:2375 0.0.0.0:* users:(("dockerd",pid=5100,fd=6))
 tcp   LISTEN 0 4096 0.0.0.0:2376 0.0.0.0:* users:(("dockerd",pid=5100,fd=7))
 S
 EOF
-# "ip -j addr show" is what lib/fwreach.py reads. Its answer leaves out lo:
-# this PC's own enp5s0 has no route_localnet file here, so 127.0.0.1 on it
-# would only be "maybe" (a real PC has the file).
+# "ip -j addr show" is what lib/fwreach.py reads. Its answer leaves out lo.
+# enp5s0's route_localnet (0) is in the fixture tree's /proc, which the
+# helper reads under AUDIT_ROOT (the runner has no enp5s0: read from the
+# real /proc it would be unknown, and 127.0.0.1 "may be reachable").
 stub ip << 'EOF'
 #!/bin/bash
 if [[ "$1" == -j ]]; then

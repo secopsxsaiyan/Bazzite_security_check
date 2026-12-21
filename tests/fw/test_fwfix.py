@@ -223,6 +223,35 @@ def gz_case(case, leg="f45"):
 
 # --- gate --------------------------------------------------------------------
 
+class ProcRoot(unittest.TestCase):
+    """route_localnet read under a file-read prefix (the tool's AUDIT_ROOT
+    in the smoke test), and from the real /proc without one."""
+
+    def test_route_localnet_under_a_prefix(self):
+        d = tempfile.mkdtemp()
+        try:
+            for ifn, v in (("all", "0"), ("eth0", "1")):
+                os.makedirs(os.path.join(d, "proc/sys/net/ipv4/conf", ifn))
+                with open(os.path.join(d, "proc/sys/net/ipv4/conf", ifn, "route_localnet"), "w") as f:
+                    f.write(v + "\n")
+            self.assertEqual(fw.read_route_localnet(["eth0", "wl0"], d),
+                             {"all.route_localnet": "0", "eth0.route_localnet": "1"})
+            # Not there (wl0): left out, so unknown.
+            h = fw.Host.from_json([], fw.read_route_localnet(["eth0", "wl0"], d))
+            self.assertIs(h.route_localnet("eth0"), True)
+            self.assertIsNone(h.route_localnet("wl0"))
+            # Through report's options: a relative prefix is refused.
+            a = args("P1")
+            del a["sysctl-file"]
+            doc = fw.build_report(dict(a, **{"proc-root": d}), rich=False)
+            self.assertEqual(doc["engine"], "nft")
+            doc = fw.build_report(dict(a, **{"proc-root": "rel/dir"}), rich=False)
+            self.assertNotEqual(doc["engine"], "nft")
+        finally:
+            shutil.rmtree(d)
+        self.assertIn("proc-root", fw.OPTS)
+
+
 class Gate(unittest.TestCase):
     def gate(self, mode, doc, rs=None):
         return fw.gate_check(mode, state(doc), rs if rs is not None else ruleset_doc("Z1"))
