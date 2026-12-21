@@ -981,6 +981,7 @@ fix_firewall_zone() {
     # Other services listening right now that the zone(s) let in: a socket
     # with a way in through one of them (lib/fwreach.py's W records).
     local lpid lid lo wk wn lfor ctrs=0
+    local -A ctr_rows=()        # rows of a container's port that is no media server's
     for lid in "${!_FWR_LST[@]}"; do
         IFS=$'\x1f' read -r proto _ port proc lpid lo <<< "$(_fwr_sock "$lid")"
         [[ -n "$port" && -z "$lo" ]] || continue
@@ -1001,6 +1002,7 @@ fix_firewall_zone() {
             done_ports["$key"]=1
             items+=("port:${key}" "Keep ${key} open for $(_proc_label "$proc" "$lpid")${lfor} (listening now - only if other devices must reach it)" off)
             short["port:${key}"]="${key} (${proc})"
+            [[ -z "$lfor" ]] || ctr_rows["port:${key}"]=1
             break
         done <<< "$(_fwr_ways "$lid")"
     done
@@ -1018,7 +1020,9 @@ fix_firewall_zone() {
         [[ -n "$fkey" ]] || continue
         # A media server whose container publishes no ports stays unticked,
         # even when the media use is on: ticking it opens ports it may not own.
-        [[ -z "${mnoports[${items[$i]}]:-}" ]] || continue
+        # Nor is another container's port ticked for having a number a
+        # feature in use has (8096 while Jellyfin serves 9000).
+        [[ -z "${mnoports[${items[$i]}]:-}" && -z "${ctr_rows[${items[$i]}]:-}" ]] || continue
         fst=$(feature_status "$fkey"); fwhy=""; [[ "$fst" == *$'\t'* ]] && fwhy="${fst#*$'\t'}"
         case "${fst%%$'\t'*}" in
             in) items[i + 1]=$(ui_item "${items[$((i + 1))]}" "" high "Untick it and other devices can no longer use ${FEATURE_NAME[$fkey]} (in use here: ${fwhy})."); items[i + 2]=on ;;
