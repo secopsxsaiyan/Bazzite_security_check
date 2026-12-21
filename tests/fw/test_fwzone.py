@@ -417,6 +417,37 @@ class VerifyZone(unittest.TestCase):
             removed="", added="service:mdns")
         self.assertEqual((code, lines), (0, []))
 
+    def test_added_multicast_service_may_be_unknown(self):
+        # An added mdns lets in only multicast datagrams: a UDP listener on
+        # 5353 reads "unknown" for that alone, and that is as planned. An
+        # unknown for any other reason still fails.
+        spec = SPEC + ",6:udp:*:5353"
+        before = as_json(report("Z2", spec, zone=FWZ, drop=WIDE))
+        settings = dict(ports=[["5000", "tcp"]], services=["dhcpv6-client", "mdns", "samba-client", "ssh"])
+        mdns = {"nftables": [{"table": {"family": "inet", "name": "t", "handle": 1}},
+                             {"chain": {"family": "inet", "table": "t", "name": "in", "handle": 2, "type": "filter",
+                                        "hook": "input", "prio": 0, "policy": "drop"}},
+                             {"rule": {"family": "inet", "table": "t", "chain": "in", "handle": 3, "expr": [
+                                 {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}},
+                                            "right": "224.0.0.251"}},
+                                 {"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}},
+                                            "right": 5353}}, {"accept": None}]}}]}
+        host = fw.Host.from_json([{"ifname": "vh", "addr_info": [
+            {"family": "inet", "local": "198.18.0.1", "prefixlen": 24, "scope": "global"}]}], {})
+
+        def with_l6(unread):
+            doc = self.after(spec=spec, settings=settings)
+            res = fw.report(fw.load_ruleset(mdns), host, fw.parse_listeners("6:udp:*:5353"), ["vh"])[0][1]
+            self.assertEqual(res["verdict"], "unknown")
+            if unread:
+                res = dict(res, unknowns=[(4, "vh", None)])
+            doc["listeners"] = [x if x[0].id != "6" else (x[0], res) + tuple(x[2:]) for x in doc["listeners"]]
+            return doc
+        self.assertEqual(self.check(before, with_l6(False), added="port:5000/tcp,service:mdns"), (0, []))
+        code, lines = self.check(before, with_l6(True), added="port:5000/tcp,service:mdns")
+        self.assertEqual(code, 5)
+        self.assertTrue(any("5353/udp (listener 6): cannot tell" in x for x in lines), lines)
+
     def test_unused_entry_removed(self):
         spec = "1:tcp:*:22"
         before = as_json(report("G2", spec, zone="public", drop="port:2222/tcp"))

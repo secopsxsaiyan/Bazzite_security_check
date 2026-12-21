@@ -661,7 +661,7 @@ class Branch(object):
     """One packet region: concrete fields plus symbolic saddr, sport and mac."""
     __slots__ = ("fam", "iif", "daddr", "l4", "dport", "odport", "saddr", "sport", "mac",
                  "mark", "dnat", "nat_done", "unc", "src_dev", "mac_dev", "rl", "trail",
-                 "pre_ct", "why", "npre", "lims", "bcast")
+                 "pre_ct", "why", "npre", "lims", "bcast", "ucause")
 
     def copy(self):
         b = Branch()
@@ -681,6 +681,7 @@ def new_branch(fam, iif, daddr, l4, dport, saddr=None, sport=None, mac=None):
     b.npre = 0              # how many trail entries came before routing
     b.lims = ()             # rules whose limit the branch passed (either side)
     b.bcast = False         # UDP on a wildcard address: broadcast and multicast too
+    b.ucause = None         # why unc: "bcast" (only broadcast/multicast) or "other"
     return b
 
 
@@ -785,6 +786,7 @@ class Evaluator(object):
             raise Budget("too many branches")
         x, y = b.copy(), b.copy()
         x.unc = y.unc = True
+        x.ucause = y.ucause = "other"
         return x, y
 
     # left-hand sides
@@ -1017,6 +1019,7 @@ class Evaluator(object):
                     raise Budget("too many branches")
                 y = b.copy()
                 y.unc = True
+                y.ucause = "bcast" if b.ucause in (None, "bcast") else "other"
                 return [(b, t), (y, not t)]
             return [(b, t)]
         s = self.rhs_is(rhs, f[2], rule)
@@ -1703,6 +1706,7 @@ def _evaluate_listener(ev, L, lan):
                     start.mark = ev.start_mark
                     start.bcast = L.proto == "udp" and L.bind is None
                     start.unc = L.bind is not None and ev.host.is_bcast(fam, d) and L.proto == "udp"
+                    start.ucause = "bcast" if start.unc else None
                     for b, outcome in ev.pipeline(start):
                         if outcome == "unknown":
                             maybe = True
@@ -4066,7 +4070,12 @@ def verify_check(before, doc, closed, known=(), policy=None, zone=None):
                                     "interface or address, or without its rate limit): %s" % (name, clean(k[3])))
             continue
         if any(p == L.proto and lo <= L.port <= hi for p, lo, hi in opened):
-            if r["verdict"] == "unknown":
+            # Unknown only because a broadcast or multicast datagram may get
+            # in (an added mdns or ssdp service lets in nothing else): that
+            # is what the entry does, not something unread.
+            bcast_only = not r.get("unknowns") and not r.get("reason") \
+                and all(b.ucause == "bcast" for b in r.get("ways") or [] if b.unc)
+            if r["verdict"] == "unknown" and not bcast_only:
                 probs[5].append("%s (listener %s): cannot tell whether it is reachable now" % (name, L.id))
             continue
         if b4 is None:

@@ -558,7 +558,7 @@
   "findings": [
    {
     "id": "12",
-    "sev": "medium",
+    "sev": "high",
     "title": "The firewall lets in far more than this PC needs",
     "status": "Counts again",
     "now": "zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp",
@@ -655,7 +655,7 @@
   "findings": [
    {
     "id": "12",
-    "sev": "medium",
+    "sev": "high",
     "title": "The firewall lets in far more than this PC needs",
     "status": "Counts again",
     "now": "zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp",
@@ -832,7 +832,7 @@
   "keeps": true
  },
  "confirm": {
-  "sev": "medium",
+  "sev": "high",
   "title": "The firewall lets in far more than this PC needs",
   "now": "zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp",
   "after": "zone 'FedoraWorkstation' opens only what you tick",
