@@ -205,6 +205,23 @@ class Drop(unittest.TestCase):
         self.assertEqual(verdicts(doc)[2222], "open")
         self.assertIn("N\t--drop: port:22/tcp is not in zone FedoraWorkstation", fw.report_tsv(doc))
 
+    def test_zone_lists_are_never_cut(self):
+        # bash ticks the zone's entries from these fields: a cut one would
+        # leave the entries past the cut in the zone unseen.
+        doc = report("Z2", zone=FWZ, drop=WIDE)
+        z = [x for x in doc["zones"] if x["zone"] == FWZ][0]
+        z["services"] = ["service-with-a-long-name-%02d" % i for i in range(40)]
+        z["sources"] = ["198.18.%d.%d/32" % (i // 200, i % 200) for i in range(60)]
+        line = [x for x in fw.report_tsv(doc).splitlines() if x.startswith("Z\t%s\t" % FWZ)][0].split("\t")
+        self.assertEqual(line[9].split(), z["services"])
+        self.assertEqual(line[5].split(), z["sources"])
+        self.assertNotIn("unread", line[2].split(","))
+        # Past the bounds: unread (so no zone fix is planned), not cut.
+        z["ports"] = ["%d/tcp" % p for p in range(1, fw.ZLIST_MAX + 2)]
+        line = [x for x in fw.report_tsv(doc).splitlines() if x.startswith("Z\t%s\t" % FWZ)][0].split("\t")
+        self.assertIn("unread", line[2].split(","))
+        self.assertIn("toolong", line[2].split(","))
+
     def test_usage(self):
         with self.assertRaises(ValueError):
             fw.build_report(args("Z2", drop=WIDE), rich=False)          # no --zone
@@ -526,6 +543,19 @@ class Scripts(unittest.TestCase):
             "firewall-cmd --zone=FedoraWorkstation --add-port=5000/tcp",
             "firewall-cmd --permanent --zone=FedoraWorkstation --add-port=5000/tcp"])
 
+    def test_query_without_an_answer_changes_nothing(self):
+        # Neither yes (0) nor no (1): not taken for "not there", so nothing
+        # is added or removed on a guess; the script stops and says so.
+        rc, calls, err = self.run_fix(self.narrow(*self.G), STUB_QUERY=2)
+        self.assertEqual(rc, 1)
+        self.assertEqual([c for c in calls if c.startswith("firewall-cmd") and "--query-" not in c], [])
+        self.assertIn("The firewall did not answer, so nothing more is changed: firewall-cmd "
+                      "--zone=FedoraWorkstation --query-port=1025-65535/tcp", err)
+        self.assertIn("Nothing was changed", err)
+        s = self.narrow(*self.G)
+        self.assertIn('timeout -k 5 "$_fc_max" firewall-cmd "$@"', s)
+        self.assertNotRegex(s, r"(^|[;&|{(]\s*|\bthen |\bif !? ?)firewall-cmd ")
+
     def test_gate_refused_changes_nothing(self):
         rc, calls, err = self.run_fix(self.narrow(*self.G), STUB_GATE=1)
         self.assertEqual(rc, 1)
@@ -645,7 +675,9 @@ class Fixgen(unittest.TestCase):
     def test_narrow(self):
         rc, out, fix, undo = self.plan("Z2", SPEC, "narrow", "--zone", FWZ, "--keep", "service:ssh,port:5000/tcp")
         self.assertEqual(rc, 0)
-        self.assertEqual(out, ["remove\tport:1025-65535/udp,port:1025-65535/tcp", "add\tport:5000/tcp"])
+        # The wide ranges, and the services left unticked (not in --keep).
+        self.assertEqual(out, ["remove\tport:1025-65535/udp,port:1025-65535/tcp,service:dhcpv6-client,"
+                               "service:samba-client", "add\tport:5000/tcp"])
         self.assertTrue(fix.startswith("set -euo pipefail\numask 022\n_fix_note="))
         self.assertTrue(undo.startswith("#!/usr/bin/env bash\n# TITLE: narrow FedoraWorkstation\ntrap "))
 

@@ -243,7 +243,7 @@ def differential(fixdir):
     try:
         fw = _load("fwreach", lib)
         rp = _load("fwreplay", os.path.join(here, "replay.py"))
-        problems, _stats = rp.replay(fw, fixdir)
+        problems, _stats = rp.replay(fw, fixdir, require_live=True)
     except Exception as e:  # report it as a case problem, keep the run going
         return ["replay failed: %s: %s" % (type(e).__name__, e)]
     return problems

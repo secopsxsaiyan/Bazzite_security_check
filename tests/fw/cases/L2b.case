@@ -1,6 +1,5 @@
 ID L2b
 DESC a SYN to 127.0.0.1:22 arriving on vh with route_localnet=1
-DOC observation only until CI confirms the method: the SYN is a hand-built frame (probe.py syn), so client routing of 127.0.0.1 is not needed; if it cannot be confirmed this becomes a fixture-only unit case (plan 3.2 L2)
 NOTE the 198.18.0.1 probes are controls for the raw-SYN method itself
 ZONE vh public
 SETUP sysctl -qw net.ipv4.conf.vh.route_localnet=1

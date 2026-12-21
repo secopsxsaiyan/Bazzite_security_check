@@ -42,7 +42,10 @@ All notable changes to this project are listed here. The format follows
     zone bound to addresses (Fedora Server's for 10.0.0.0/8) or a forwarded
     port. A program on both IPv4 and IPv6, or on an IPv6 address that may
     take IPv4 too (`[::]` unless `net.ipv6.bindv6only` is 1), is checked for
-    both: a port open over either one is open.
+    both: a port open over either one is open. A UDP port reached only by
+    multicast or broadcast (firewalld's mdns, ssdp, llmnr and ws-discovery
+    services) is "may be reachable", never closed; a dormant table is left
+    out, as the kernel does.
   - Only single devices count as limited: an address (`/32`, `/128`), one
     MAC address (a range of them is not one device), or an ipset that holds
     only single devices. A port only they
@@ -70,8 +73,12 @@ All notable changes to this project are listed here. The format follows
     taken back is named). Undo removes only the rules the fix added (a
     rule that was there already stays), then the policy once it is empty;
     it fails, naming them, when a rule is still there afterwards. A port
-    reached through a forwarded port, or
-    one the check is not sure of, gets manual steps. The fix's list has one
+    reached only through a forwarded port, or one the check is not sure
+    of, gets manual steps; a port open both directly and through a
+    forwarded port is blocked on the direct path, and the forward gets
+    manual steps. Each `firewall-cmd` in these scripts (and in their
+    rollback and undo) has a 60-second limit; one that does not answer is
+    named and counts as a failure. The fix's list has one
     row per port; after the fix, ports left Expected count as fixed, and
     the summary says which ports were blocked and which are Expected.
   - The firewall zone fix narrows the wide zone in place instead of building

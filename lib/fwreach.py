@@ -97,7 +97,9 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
   N  <note>
 
   Z    the default zone and every active zone. flags: default, active,
-       unread, oddname. single: bound only to sources that are each one
+       unread, oddname, toolong (a list field past 512 entries or 32 KiB;
+       the zone is then unread too, and its list fields are never cut
+       otherwise). single: bound only to sources that are each one
        device (a /24 or /64 is the whole network). wide-entries: port
        entries of 1000 ports or more, spelled and ordered as 1.6 read them
        from --list-all, kept when the evaluator finds a way in through the
@@ -136,10 +138,22 @@ region fragments and 4 096 branches per listener, 20 s in total.
 Not modelled, on purpose: established flows (only new connections are
 evaluated), IPv4 rp_filter (it can only make this over-report), and the
 reverse-path "fib saddr ... oif missing" test, which is taken as false: a
-real LAN device has a route back. Packets are walked as unicast: for UDP
-a "meta pkttype" match may also go the other way (broadcast, multicast),
-never with certainty. Chains are walked at the priority they run at: every
-nat prerouting chain at -100 (see NAT_PRIO).
+real LAN device has a route back. Packets are walked as unicast: for a
+UDP listener on a wildcard address a "meta pkttype" match, a "fib daddr
+type" match that names broadcast or multicast, and a destination address
+match whose right side holds a multicast address, 255.255.255.255 or an
+interface broadcast address may also go the other way, never with
+certainty (so mDNS, SSDP, LLMNR and WS-Discovery rules make the port
+"unknown", not "closed"). A UDP listener bound to a multicast or broadcast
+address is walked with that destination, never with certainty. Tables
+flagged dormant are left out (the kernel does not hook their chains); a
+table whose flags cannot be read makes the whole ruleset unsure. Chains
+on the ingress hook (netdev or inet) are not walked: when one of them, or
+a chain it jumps to, sets the packet mark the mark is unknown from then
+on, and any other statement there that is not a match, counter, log,
+limit, verdict or jump makes the whole ruleset unsure. Chains are walked
+at the priority they run at: every nat prerouting chain at -100 (see
+NAT_PRIO).
 """
 
 import gzip
@@ -166,6 +180,11 @@ ALARM = 55                # whole run (collection, evaluation, output); bash giv
 MAX_LISTENERS = 512
 MAX_SPEC = 64 * 1024
 FIELD_MAX = 300
+# A Z record's list fields are never cut: one past these bounds marks the
+# zone "unread" (and "toolong"), so no zone fix is planned from a partial
+# list.
+ZLIST_MAX = 512           # entries in one list field
+ZLIST_CHARS = 32 * 1024   # characters in one list field
 
 FULL = {4: (0, (1 << 32) - 1), 6: (0, (1 << 128) - 1)}
 MAC_FULL = (0, (1 << 48) - 1)
@@ -395,6 +414,7 @@ class Ruleset(object):
         self.chains, self.sets = {}, {}
         self.nrules, self.nelems = 0, 0
         self.unsure = []          # reasons the whole ruleset is only partly known
+        self.ingress_mark = False # an ingress chain may set the packet mark
         self.notes = []
 
     def chain(self, family, table, name):
@@ -422,12 +442,25 @@ def load_ruleset(doc, mask=()):
     if nrules > MAX_RULES:
         raise BadInput("more than %d rules" % MAX_RULES)
     masked = set(mask)
+    dormant = set()
     for o in items:
         if not isinstance(o, dict) or len(o) != 1:
             rs.unsure.append("malformed ruleset entry")
             continue
         kind, v = next(iter(o.items()))
-        if kind in ("metainfo", "table", "flowtable", "counter", "quota", "ct helper",
+        if kind == "table":
+            # nft -j prints one flag as a string, more as a list. The
+            # kernel registers no hook for a dormant table's chains.
+            fl = v.get("flags", []) if isinstance(v, dict) else None
+            if isinstance(fl, str):
+                fl = [fl]
+            fam, name = (_s(v.get("family")), _s(v.get("name"))) if isinstance(v, dict) else (None, None)
+            if not (fam and name) or not isinstance(fl, list) or not all(isinstance(x, str) for x in fl):
+                rs.unsure.append("the flags of a table cannot be read")
+            elif "dormant" in fl:
+                dormant.add((fam, name))
+            continue
+        if kind in ("metainfo", "flowtable", "counter", "quota", "ct helper",
                     "limit", "ct timeout", "ct expectation", "secmark", "synproxy"):
             continue
         if not isinstance(v, dict):
@@ -458,7 +491,8 @@ def load_ruleset(doc, mask=()):
                 pol = v.get("policy", "accept")
                 if not isinstance(hook, str) or not isinstance(prio, int) or isinstance(prio, bool) \
                         or pol not in ("accept", "drop") or not isinstance(typ, str):
-                    if hook in ("prerouting", "input") and fam in ("inet", "ip", "ip6"):
+                    if (hook in ("prerouting", "input") and fam in ("inet", "ip", "ip6")) \
+                            or (hook == "ingress" and fam in ("inet", "netdev")):
                         rs.unsure.append("base chain %s %s %s cannot be read" % (fam, tbl, name))
                     continue
                 c.base, c.hook, c.prio, c.type, c.policy = True, hook, prio, typ, pol
@@ -482,6 +516,14 @@ def load_ruleset(doc, mask=()):
             rs.unsure.append("ruleset has a %s command" % kind)
             continue
         # Unknown object types cannot change chains we do not see.
+    for k in [k for k in rs.chains if (k[0], k[1]) in dormant]:
+        rs.nrules -= len(rs.chains[k].rules)
+        del rs.chains[k]
+    if dormant:
+        rs.notes.append("dormant tables left out: %s" % ", ".join("%s %s" % t for t in sorted(dormant)))
+    rs.ingress_mark, why = ingress_effect(rs)
+    if why:
+        rs.unsure.append(why)
     if any(isinstance(o, dict) and "rule" in o for o in items):
         for e in (r for c in rs.chains.values() for r in c.rules):
             if any("xt" in x for x in e.expr):
@@ -514,13 +556,14 @@ def parse_mask(text):
 class Host(object):
     """Local addresses (from `ip -j addr show`) and route_localnet."""
 
-    def __init__(self, addrs, route_localnet):
+    def __init__(self, addrs, route_localnet, bcasts=()):
         self.addrs = addrs                      # list of (fam, int, ifname, scope)
         self.rln = route_localnet               # {ifname or "all": "0"|"1"|other}
+        self.bcasts = set(bcasts)               # IPv4 interface broadcast addresses
 
     @classmethod
     def from_json(cls, doc, sysctl=None):
-        addrs = []
+        addrs, bc = [], set()
         if not isinstance(doc, list):
             raise BadInput("host address list is not a list")
         for i in doc:
@@ -534,12 +577,16 @@ class Host(object):
                 n = ip_int(a.get("local"), fam) if fam else None
                 if n is not None:
                     addrs.append((fam, n, ifn, a.get("scope")))
+                if fam == 4 and a.get("broadcast") is not None:
+                    x = ip_int(a.get("broadcast"), 4)
+                    if x is not None:
+                        bc.add(x)
         rln = {}
         if isinstance(sysctl, dict):
             for k, v in sysctl.items():
                 if isinstance(k, str) and k.endswith(".route_localnet"):
                     rln[k[:-len(".route_localnet")]] = str(v)
-        return cls(addrs, rln)
+        return cls(addrs, rln, bc)
 
     def is_local(self, fam, n):
         if fam == 4 and (n >> 24) == 127:
@@ -555,11 +602,31 @@ class Host(object):
             return False
         return None
 
-    def first_addr(self, fam, ifn):
-        for f, a, i, _s in self.addrs:
-            if f == fam and i == ifn:
-                return a
-        return None
+    def is_bcast(self, fam, n):
+        """A broadcast or multicast destination (UDP can be sent to it)."""
+        return is_mc(fam, n) or (fam == 4 and (n == 0xffffffff or n in self.bcasts))
+
+    def redirect_addr(self, fam, ifn, daddr):
+        """The address "redirect" (nf_nat_redirect.c) sends a packet that
+        arrived on ifn for daddr to, or None (the kernel drops it).
+
+        IPv4: the first address of the device's in_device ifa_list.
+        `ip -j addr show` lists that very list in its order (primaries
+        first, then secondaries), so the first IPv4 address listed for ifn
+        is the one, whatever its scope.
+        IPv6: the first address on the device's addr_list whose scope is
+        that of daddr ("netfilter: nat: fix ipv6 nat redirect with mapped
+        and scoped addresses", late 2023, also in the stable series; every
+        kernel Bazzite and Fedora ship has it). addr_list is what `ip -j`
+        lists, in its order (the kernel keeps it sorted global before
+        link-local), and an IPv6 address's scope follows from the address
+        itself. No such address: the kernel drops the packet; None here
+        (the redirect is unknown, never closed)."""
+        mine = [a for f, a, i, _s in self.addrs if f == fam and i == ifn]
+        if fam == 6:
+            want = addr_scope6(daddr)
+            mine = [a for a in mine if addr_scope6(a) == want]
+        return mine[0] if mine else None
 
 
 def is_loop4(n):
@@ -574,13 +641,27 @@ def is_mc(fam, n):
     return (n >> 28) == 0xe if fam == 4 else (n >> 120) == 0xff
 
 
+MC_RANGE = {4: (0xe0000000, 0xefffffff), 6: (0xff << 120, (1 << 128) - 1)}
+
+
+def addr_scope6(n):
+    """ipv6_addr_scope() of a unicast address: host, link, site or global."""
+    if n == 1:
+        return "host"
+    if is_ll6(n):
+        return "link"
+    if (n >> 118) == (0xfec0 >> 6):
+        return "site"
+    return "global"
+
+
 # --- packets and branches ----------------------------------------------------
 
 class Branch(object):
     """One packet region: concrete fields plus symbolic saddr, sport and mac."""
     __slots__ = ("fam", "iif", "daddr", "l4", "dport", "odport", "saddr", "sport", "mac",
                  "mark", "dnat", "nat_done", "unc", "src_dev", "mac_dev", "rl", "trail",
-                 "pre_ct", "why", "npre", "lims")
+                 "pre_ct", "why", "npre", "lims", "bcast")
 
     def copy(self):
         b = Branch()
@@ -599,6 +680,7 @@ def new_branch(fam, iif, daddr, l4, dport, saddr=None, sport=None, mac=None):
     b.src_dev, b.mac_dev, b.rl, b.trail, b.pre_ct, b.why = False, False, False, (), False, None
     b.npre = 0              # how many trail entries came before routing
     b.lims = ()             # rules whose limit the branch passed (either side)
+    b.bcast = False         # UDP on a wildcard address: broadcast and multicast too
     return b
 
 
@@ -613,11 +695,57 @@ def eff_prio(c):
     return c.prio
 
 
+# Statements of an ingress chain that change nothing the walk models.
+INGRESS_OK = ("match", "counter", "log", "limit", "quota", "accept", "drop", "continue",
+              "return", "jump", "goto", "fwd", "dup")
+
+
+def ingress_effect(rs):
+    """(mark unknown, why the ruleset is unsure or None) from the chains on
+    the ingress hook (netdev or inet) and every chain they jump to. They run
+    before prerouting and are not walked: a drop there only makes this
+    over-report, but a mark they set is read by later rules, and anything
+    else (a payload or other change) is not modelled."""
+    todo = [c for c in rs.chains.values() if c.base and c.hook == "ingress"
+            and c.family in ("netdev", "inet")]
+    seen, mark, why = set(), False, None
+    while todo:
+        c = todo.pop()
+        k = (c.family, c.table, c.name)
+        if k in seen:
+            continue
+        seen.add(k)
+        for r in c.rules:
+            if r.bad:
+                why = why or "a rule of ingress chain %s %s %s cannot be read" % k
+                continue
+            for e in r.expr:
+                st, v = next(iter(e.items()))
+                if st in ("jump", "goto"):
+                    t = v.get("target") if isinstance(v, dict) else None
+                    tc = rs.chains.get((c.family, c.table, t)) if isinstance(t, str) else None
+                    if tc is None:
+                        why = why or "ingress chain %s %s %s jumps where it cannot be followed" % k
+                    else:
+                        todo.append(tc)
+                    continue
+                if st in INGRESS_OK:
+                    continue
+                if st == "mangle" and isinstance(v, dict) and v.get("key") == {"meta": {"key": "mark"}}:
+                    mark = True
+                    continue
+                why = why or "ingress chain %s %s %s has a %s statement" % (k + (st,))
+    return mark, why
+
+
 class Evaluator(object):
     def __init__(self, rs, host, clock=time.monotonic, deadline=None):
         self.rs, self.host, self.clock = rs, host, clock
         self.deadline = deadline if deadline is not None else clock() + TIME_BUDGET
         self.frags = self.branches = 0
+        # The mark every walk starts with: unknown once an ingress chain
+        # may set it (ingress_effect).
+        self.start_mark = None if rs.ingress_mark else 0
         pre, inp = [], []
         for c in rs.chains.values():
             if not c.base or c.family not in ("inet", "ip", "ip6"):
@@ -670,6 +798,14 @@ class Evaluator(object):
             key = v.get("key")
             if key == "iifname":
                 return ("val", "iface", b.iif)
+            if key == "iif":
+                # nft -j prints the interface's name; it is matched by
+                # index, so never by a wildcard.
+                return ("val", "ifexact", b.iif)
+            if key in ("oifname", "oif"):
+                # Prerouting and input have no output interface: the
+                # kernel reads an empty name and index 0.
+                return ("val", "iface" if key == "oifname" else "ifexact", "")
             if key == "nfproto":
                 return ("val", ("name", "nfproto"), "ipv4" if b.fam == 4 else "ipv6")
             if key == "l4proto":
@@ -731,6 +867,8 @@ class Evaluator(object):
                 if "iif" in flags and local and not (b.fam == 4 and is_loop4(b.daddr)):
                     local = any(f == b.fam and a == b.daddr and i == b.iif
                                 for f, a, i, _s in self.host.addrs)
+                if b.l4 == "udp" and self.host.is_bcast(b.fam, b.daddr):
+                    return ("val", ("name", "fibtype"), "multicast" if is_mc(b.fam, b.daddr) else "broadcast")
                 return ("val", ("name", "fibtype"), "local" if local else "unicast")
             if res in ("oif", "oifname") and "saddr" in flags:
                 return ("val", "fiboif", True)
@@ -793,13 +931,16 @@ class Evaluator(object):
             if got is None or value is None:
                 return None
             res = got[0].has(value)
-        elif kind == "iface":
+        elif kind in ("iface", "ifexact"):
             elems = self.rhs_list(rhs, rule)
             if elems is None:
                 return None
             res = False
             for e in elems:
-                m = iface_match(e, value)
+                if kind == "ifexact":
+                    m = (e == value) if isinstance(e, str) and e else None
+                else:
+                    m = iface_match(e, value)
                 if m is None:
                     return None
                 res = res or m
@@ -864,10 +1005,13 @@ class Evaluator(object):
             t = self.test_val(f[1], f[2], rhs, op, rule)
             if t is None:
                 return self.unknown_split(b)
-            if f[1] == ("name", "pkttype") and b.l4 != "tcp":
+            if (f[1] == ("name", "pkttype") and b.l4 != "tcp") or (b.bcast and self.bcast_rhs(f, rhs, rule)):
                 # Only unicast is walked, but a UDP socket on a wildcard
                 # address gets broadcast and multicast datagrams too: the
-                # other outcome is possible as well (never certain).
+                # other outcome is possible as well (never certain). So
+                # for a pkttype match, and for a destination match that
+                # names a multicast or broadcast address or type (mDNS,
+                # SSDP, LLMNR, WS-Discovery).
                 self.branches += 1
                 if self.branches > MAX_BRANCHES:
                     raise Budget("too many branches")
@@ -886,6 +1030,22 @@ class Evaluator(object):
             out.append((parts[1], False))
         return out
 
+    def bcast_rhs(self, f, rhs, rule):
+        """Whether the right side of a destination match (address, or fib
+        daddr type) may hold a broadcast or multicast destination."""
+        if f[1] in (4, 6):
+            got = self.rhs_is(rhs, f[1], rule)
+            if got is None:
+                return True
+            s = got[0]
+            if not s.inter(IS([MC_RANGE[f[1]]])).empty():
+                return True
+            return f[1] == 4 and any(s.has(x) for x in [0xffffffff] + sorted(self.host.bcasts))
+        if f[1] == ("name", "fibtype"):
+            elems = self.rhs_list(rhs, rule)
+            return elems is None or any(e in ("broadcast", "multicast", "anycast") for e in elems)
+        return False
+
     def match_concat(self, comps, rhs, op, b, rule):
         """Concatenation lookups (saddr . iifname, saddr . th dport, ...): at
         most one symbolic part; the concrete parts filter the elements."""
@@ -893,7 +1053,8 @@ class Evaluator(object):
             return self.unknown_split(b)
         fields = [self.field(c, b, rule) for c in comps]
         if any(f[0] == "unknown" for f in fields) \
-                or (b.l4 != "tcp" and any(f[0] == "val" and f[1] == ("name", "pkttype") for f in fields)):
+                or (b.l4 != "tcp" and any(f[0] == "val" and f[1] == ("name", "pkttype") for f in fields)) \
+                or (b.bcast and any(f[0] == "val" and f[1] in (4, 6, ("name", "fibtype")) for f in fields)):
             return self.unknown_split(b)
         if any(f[0] == "never" for f in fields):
             return [(b, False)]
@@ -949,7 +1110,7 @@ class Evaluator(object):
         chain), or None if the target cannot be read."""
         nb = b.copy()
         if kind == "redirect":
-            a = self.host.first_addr(b.fam, b.iif)
+            a = self.host.redirect_addr(b.fam, b.iif, b.daddr)
             if a is None:
                 return None
             nb.daddr = a
@@ -1208,7 +1369,8 @@ class Evaluator(object):
         # Routing: local delivery or not, and 127/8 from the wire.
         routed = []
         for b in active:
-            if not self.host.is_local(b.fam, b.daddr):
+            if not self.host.is_local(b.fam, b.daddr) \
+                    and not (b.l4 == "udp" and self.host.is_bcast(b.fam, b.daddr)):
                 fin.append((b, "away"))
                 continue
             if b.fam == 4 and is_loop4(b.daddr):
@@ -1245,6 +1407,7 @@ class Evaluator(object):
         b = new_branch(fam, iif, d, l4, dport, IS([(s, s)]),
                        IS([(sport, sport)]) if sport is not None else None,
                        IS([(mac_int(mac), mac_int(mac))]) if mac else None)
+        b.mark = self.start_mark
         return [(o, x.daddr, x.dport, not x.unc) for x, o in self.pipeline(b)]
 
 
@@ -1458,6 +1621,10 @@ def candidates(host, L, fam, iif):
             return out
         if fam == 4 and is_loop4(n):
             return [n] if host.route_localnet(iif) is not False else []
+        if L.proto == "udp" and host.is_bcast(fam, n):
+            # Bound to a multicast or broadcast address: datagrams sent
+            # there (walked with that destination, never with certainty).
+            return [n]
         if not host.is_local(fam, n):
             return out
         if fam == 6 and is_ll6(n) and not any(f == 6 and a == n and i == iif for f, a, i, _s in host.addrs):
@@ -1526,11 +1693,16 @@ def _evaluate_listener(ev, L, lan):
     if nat_unsure:
         maybe = True
         reasons.append("a forwarded port could not be read")
+    walked = False
     for fam in L.fams:
         for iif in lan:
             for d in candidates(ev.host, L, fam, iif):
+                walked = True
                 for odp in [L.port] + srcs:
                     start = new_branch(fam, iif, d, L.proto, odp)
+                    start.mark = ev.start_mark
+                    start.bcast = L.proto == "udp" and L.bind is None
+                    start.unc = L.bind is not None and ev.host.is_bcast(fam, d) and L.proto == "udp"
                     for b, outcome in ev.pipeline(start):
                         if outcome == "unknown":
                             maybe = True
@@ -1550,6 +1722,11 @@ def _evaluate_listener(ev, L, lan):
                         ways.append(b)
                         if b.unc:
                             maybe = True
+    if not walked and L.bind is None and (L.scope is None or L.scope in lan):
+        # A listener on every address, and not one address of this PC to
+        # send to from the LAN: the addresses were not (all) read.
+        maybe = True
+        reasons.append("no address of this PC could be read for the LAN")
     certain = [b for b in ways if not b.unc]
     wide = [b for b in certain if (b.dnat and b.odport != L.port) or not (b.src_dev or b.mac_dev)]
     if wide:
@@ -3100,9 +3277,13 @@ def device_everywhere(ex, ev, L, fam, saddr, mac, lim):
         for d in candidates(host, L, fam, iif):
             if fam == 4 and is_loop4(d) and host.route_localnet(iif) is not True:
                 continue
+            if L.proto == "udp" and host.is_bcast(fam, d):
+                return False        # bound to a multicast or broadcast address
             ev.reset()
             sports = []
-            for x, o in ev.pipeline(new_branch(fam, iif, d, L.proto, L.port, saddr, None, mac)):
+            start = new_branch(fam, iif, d, L.proto, L.port, saddr, None, mac)
+            start.mark = ev.start_mark
+            for x, o in ev.pipeline(start):
                 if lim and o == "deny" and not x.unc and x.lims:
                     # Over the rate: the copy (with the same limit) lets
                     # these fall through to the reject too.
@@ -3205,10 +3386,15 @@ def parse_json_bytes(data):
         raise BadInput("bad JSON: %s" % type(e).__name__)
 
 
-def clean(s):
+def clean(s, cut=True):
     """A TSV field: tab, CR, LF and anything outside printable ASCII become ?."""
     s = "".join(ch if (" " <= ch <= "~") else "?" for ch in str(s))
-    return s[:FIELD_MAX]
+    return s[:FIELD_MAX] if cut else s
+
+
+def clean_list(items):
+    """A space-separated TSV list field, not cut (see ZLIST_MAX)."""
+    return clean(" ".join(str(x) for x in items[:ZLIST_MAX + 1]), cut=False)
 
 
 def read_route_localnet(lan):
@@ -3390,11 +3576,18 @@ def report_tsv(doc):
              "\t".join(["S", "firewalld", st.state, clean(st.version), clean(st.backend),
                         zname(st.default_zone) if st.default_zone else ""])]
     for z in doc["zones"]:
-        lines.append("\t".join(["Z", zname(z["zone"]), ",".join(z["flags"]), clean(z["target"]),
-                                clean(" ".join(z["ifaces"])), clean(" ".join(z["sources"])),
-                                "1" if z["single"] else "0", clean(" ".join(z["wide"])),
-                                clean(" ".join(z["wide_rich"])), clean(" ".join(z["services"])),
-                                clean(" ".join(z["ports"])), clean(" ".join(z.get("protocols") or []))]))
+        # The list fields are never cut (bash plans the zone fix from
+        # them): past the bounds the zone is "unread" and nothing is planned.
+        flags, lists = list(z["flags"]), []
+        for k in ("ifaces", "sources", "wide", "wide_rich", "services", "ports", "protocols"):
+            items = z.get(k) or []
+            text = clean_list(items)
+            if len(items) > ZLIST_MAX or len(text) > ZLIST_CHARS:
+                flags += [f for f in ("unread", "toolong") if f not in flags]
+                text = text[:ZLIST_CHARS]
+            lists.append(text)
+        lines.append("\t".join(["Z", zname(z["zone"]), ",".join(flags), clean(z["target"]),
+                                lists[0], lists[1], "1" if z["single"] else "0"] + lists[2:]))
     for e in doc.get("stale") or []:
         lines.append("\t".join(["E", zname(e["zone"]), clean(e["entry"]), e["state"], clean(e["why"])]))
     if doc.get("drop") and not doc["drop"]["ok"]:

@@ -46,7 +46,7 @@ firewall range was checked.
 
 | Check | Problem | Items | Fix | Item list |
 | --- | --- | --- | --- | --- |
-| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. Every other port is blocked by this tool's firewall policy `bsc-block`, in every zone at once, also a port inside a range a zone opens (Fedora's 1025-65535). A port reached through a forwarded port, or one the check is not sure about, is left to manual steps. |
+| Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. Every other port is blocked by this tool's firewall policy `bsc-block`, in every zone at once, also a port inside a range a zone opens (Fedora's 1025-65535). A port reached only through a forwarded port, or one the check is not sure about, is left to manual steps; a port open both directly and through a forwarded port is blocked on the direct path, and the forward gets manual steps. |
 | Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** An entry is listed only when removing it closes the port. The fix removes it from its zone, now and in the saved settings, with no reload. |
 | Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. The fix narrows each wide zone in place (no new zone, no reload): its wide port ranges and whole protocols go, so do its own services and port entries left unticked, and what is ticked is added, now and in the saved settings. The change is checked on the live rules afterwards and taken back when the result is not what was planned. Its rich rules, sources, forwarded ports and connections stay as they are. A zone that accepts everything (target ACCEPT), one made wide only by a service or a rich rule, or one with other characters in its name is left to manual steps, said in the problem. |
 | Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem. Another address or a wider zone counts again. |
@@ -143,7 +143,9 @@ be told), the undo names it and fails. A port's rule can also be removed from th
 These ports are not blocked this way; they get manual steps with the reason:
 
 - a port reached through a forwarded port (firewalld lets those in before
-  any policy): remove the forward-port by hand;
+  any policy): remove the forward-port by hand. When the port is also open
+  directly, the direct way is blocked and only the forward is left to these
+  steps;
 - a port the check is not sure about ("may be reachable", below);
 - every port, when the firewall rules could not be read.
 
@@ -186,8 +188,14 @@ Each port gets one verdict:
   that rule takes (no port named in the rule itself, a "not this port"
   match, a map of address and port). Every port is unknown when no
   interface facing a network is found (or the addresses cannot be read).
-  A UDP port behind a rule on the packet type (broadcast, multicast) is
-  never called closed or limited by that rule.
+  A UDP port on every address behind a rule on the packet type, or on a
+  multicast or broadcast destination (firewalld's mdns, ssdp, llmnr and
+  ws-discovery services), is never called closed or limited by that rule:
+  it is "may be reachable". The same goes for a UDP port bound to a
+  multicast address. A table that is switched off (dormant) is left out,
+  as the kernel does; a mark set before the firewall's own chains (on the
+  ingress hook) makes rules on the mark unknown, and any other change made
+  there makes every port unknown.
 
 The problem says who can reach each port and through what, for example:
 

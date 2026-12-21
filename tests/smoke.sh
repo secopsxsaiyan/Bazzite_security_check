@@ -556,7 +556,7 @@ reject "$W/calls.log" "kwriteconfig6 --file kscreenlockerrc" "skipped screen-loc
 expect "$W/calls.log" "xdg-open" "report opened at the end"
 reject "$W/run4.out" "New since last check" "findings of run 1 are not 'new' after a partial run 2"
 UNDO4=$(ls -d "$STATE"/undo/* | tail -n1)
-expect "$UNDO4/01-undo.done" "firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/tcp || true" "firewall undo puts the range back (and is marked done)"
+expect "$UNDO4/01-undo.done" "_fc --zone=FedoraWorkstation --add-port=1025-65535/tcp || true" "firewall undo puts the range back (and is marked done)"
 cp "$W/fw-state0.json" "$W/fw-state.json"
 expect "$UNDO4/02-undo.sh" "chmod 644" "permission undo restores the old mode"
 expect "$UNDO4/02-undo.sh" "# FINDING: " "undo steps name their finding"
@@ -3833,10 +3833,10 @@ DOCKER
           _fwr_reset
           _fix_stale_entries "devzone|8000/tcp|nothing listening now|port" "devzone|8080/tcp|nothing listening now|port"
           _expected_pending_commit
-          grep -qF -- '{ _fz_c1=1; firewall-cmd --zone=devzone --remove-port=8000/tcp; }' "$KS/ports-fix.txt" \
-              && grep -qF -- '{ _fz_c2=1; firewall-cmd --permanent --zone=devzone --remove-port=8000/tcp; }' "$KS/ports-fix.txt" \
+          grep -qF -- '{ _fz_c1=1; _fc --zone=devzone --remove-port=8000/tcp; }' "$KS/ports-fix.txt" \
+              && grep -qF -- '{ _fz_c2=1; _fc --permanent --zone=devzone --remove-port=8000/tcp; }' "$KS/ports-fix.txt" \
               && grep -qF -- '--zone devzone --removed port:8000/tcp --closed 8000/tcp' "$KS/ports-fix.txt" \
-              && grep -qx 'firewall-cmd --permanent --zone=devzone --add-port=8000/tcp || true' "$KS/ports-fix.txt" \
+              && grep -qx '_fc --permanent --zone=devzone --add-port=8000/tcp || true' "$KS/ports-fix.txt" \
               && ! grep -q '8080' "$KS/ports-fix.txt" && ! grep -q -- '--reload' "$KS/ports-fix.txt" && bash -n <(sed '/^--$/d' "$KS/ports-fix.txt") \
               && _expected_item_saved 0 8080/tcp && echo "unused-entries-removed-except-expected" )
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$KS/ports-fix.txt"; }
@@ -3854,8 +3854,8 @@ DOCKER
           : > "$KS/ports-fix.txt"
           fix_close_ports "3000/tcp|node (pid 4000, unit dev.service)|3000/tcp /usr/bin/node|1" "8080/tcp|jellyfin (pid 5)|8080/tcp /usr/bin/jellyfin|2"
           r=$(_q 'rule port port="3000" protocol="tcp" reject')
-          grep -qxF "    _bsc_p1=1; echo p1 >> \"\$_bsc_rec\"; firewall-cmd --permanent --policy=bsc-block --add-rich-rule=${r}" "$KS/ports-fix.txt" \
-              && grep -qxF "if _bsc_added p1; then firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$KS/ports-fix.txt" \
+          grep -qxF "    _bsc_p1=1; echo p1 >> \"\$_bsc_rec\"; _fc --permanent --policy=bsc-block --add-rich-rule=${r}" "$KS/ports-fix.txt" \
+              && grep -qxF "if _bsc_added p1; then _fc --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$KS/ports-fix.txt" \
               && grep -qF -- '_fwr gate create || exit 1' "$KS/ports-fix.txt" && grep -qF -- '--closed 3000/tcp --before' "$KS/ports-fix.txt" \
               && ! grep -q '8080/tcp\|port=\\"8080' "$KS/ports-fix.txt" && ! grep -q -- '--zone=' "$KS/ports-fix.txt" \
               && bash -n <(sed '/^--$/d' "$KS/ports-fix.txt") ) && echo "ports-blocked-by-policy-except-expected"
@@ -4390,8 +4390,8 @@ DOCKER
           _fix_stale_entries "FedoraServer|3389/tcp|nothing listening now|port" "FedoraWorkstation|3389/tcp|nothing listening now|port" \
               "FedoraWorkstation|8765/tcp|nothing listening now|port"
           [[ "$(grep -c . "$W/fams-rows")" == 2 ]] && grep -q "^3389/tcp=nothing listening now · zone 'FedoraServer', zone 'FedoraWorkstation'" "$W/fams-rows" \
-              && grep -qF '_fz_c1=1; firewall-cmd --zone=FedoraServer --remove-port=3389/tcp; }' "$W/fams-close.txt" \
-              && grep -qF 'firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=3389/tcp; }' "$W/fams-close.txt" \
+              && grep -qF '_fz_c1=1; _fc --zone=FedoraServer --remove-port=3389/tcp; }' "$W/fams-close.txt" \
+              && grep -qF '_fc --permanent --zone=FedoraWorkstation --remove-port=3389/tcp; }' "$W/fams-close.txt" \
               && grep -qF "8765/tcp (zone 'FedoraWorkstation': the rules for 8765/tcp in zone FedoraWorkstation are not as its settings say)" "$W/fams-close.txt" \
               && ! grep -qF -- '--remove-port=8765/tcp' "$W/fams-close.txt" && echo "ports-one-row-per-port-all-zones" )
         unset -f apply_change
@@ -4547,10 +4547,10 @@ DOCKER
         # no reload; the undo puts the ranges back.
         CHANGE_WARN=(); CHANGE_AFTER=""; rm -f "$W/srcz-fix.txt" "$W/srcz-undo.txt"
         fix_firewall_zone home2 "FedoraWorkstation"
-        grep -qF '{ _fz_c1=1; firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/udp; }' "$W/srcz-fix.txt" \
+        grep -qF '{ _fz_c1=1; _fc --zone=FedoraWorkstation --remove-port=1025-65535/udp; }' "$W/srcz-fix.txt" \
             && ! grep -qF -- '--remove-service=ssh' "$W/srcz-fix.txt" \
             && ! grep -q -- '-source\|--reload\|--new-zone\|--set-default-zone\|nmcli' "$W/srcz-fix.txt" "$W/srcz-undo.txt" \
-            && grep -qxF 'firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp || true' "$W/srcz-undo.txt" \
+            && grep -qxF '_fc --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp || true' "$W/srcz-undo.txt" \
             && [[ "$CHANGE_AFTER" == "zone 'FedoraWorkstation' allows: services ssh"* ]] \
             && echo "source-zone-narrowed-in-place"
         # Bound to 'trusted' (target ACCEPT) with a network: high, and left to
@@ -4926,16 +4926,16 @@ DOCKER
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/close-fix.txt"; }
         fix_close_ports "devzone|3000/tcp|node"
         r=$(_q 'rule port port="3000" protocol="tcp" reject')
-        grep -qF -- "firewall-cmd --permanent --policy=bsc-block --add-rich-rule=${r}" "$W/close-fix.txt" \
-            && grep -qF -- "firewall-cmd --policy=bsc-block --add-rich-rule=${r}" "$W/close-fix.txt" \
-            && grep -qxF -- "if _bsc_added p1; then firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$W/close-fix.txt" \
+        grep -qF -- "_fc --permanent --policy=bsc-block --add-rich-rule=${r}" "$W/close-fix.txt" \
+            && grep -qF -- "_fc --policy=bsc-block --add-rich-rule=${r}" "$W/close-fix.txt" \
+            && grep -qxF -- "if _bsc_added p1; then _fc --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$W/close-fix.txt" \
             && ! grep -q -- '--zone=' "$W/close-fix.txt" \
             && ! grep -q -- '--reload' < <(sed -n '/^--$/,$p' "$W/close-fix.txt") && echo "close-ports-fix-and-undo"
         # The entry is removed now, and from the saved settings only when it
         # is there (a runtime-only entry); an odd line is never used.
         fix_close_ports "devzone|8000/tcp|nothing listening now" "bad zone;x|8001/tcp|evil"
-        grep -qxF 'firewall-cmd --zone=devzone --query-port=8000/tcp >/dev/null 2>&1 && { _fz_c1=1; firewall-cmd --zone=devzone --remove-port=8000/tcp; }' "$W/close-fix.txt" \
-            && grep -qxF 'firewall-cmd --permanent --zone=devzone --query-port=8000/tcp >/dev/null 2>&1 && { _fz_c2=1; firewall-cmd --permanent --zone=devzone --remove-port=8000/tcp; }' "$W/close-fix.txt" \
+        grep -qxF '_fcq --zone=devzone --query-port=8000/tcp && { _fz_c1=1; _fc --zone=devzone --remove-port=8000/tcp; }' "$W/close-fix.txt" \
+            && grep -qxF '_fcq --permanent --zone=devzone --query-port=8000/tcp && { _fz_c2=1; _fc --permanent --zone=devzone --remove-port=8000/tcp; }' "$W/close-fix.txt" \
             && grep -qF -- '--zone devzone --removed port:8000/tcp --closed 8000/tcp' "$W/close-fix.txt" \
             && ! grep -q 'evil\|8001' "$W/close-fix.txt" && echo "runtime-only-port-and-bad-zone"
     )
@@ -5596,8 +5596,8 @@ done
        && "$bs" == *"--set-priority=-32768"* && "$bs" == *"--set-target=CONTINUE"* \
        && "$bs" == *"--add-ingress-zone=ANY"* && "$bs" == *"--add-egress-zone=HOST"* ]] && echo "bsc-create-branch"
     [[ "$bs" == *$'\n    _fwr gate use || exit 1\n'* \
-       && "$bs" == *"firewall-cmd --policy=bsc-block --query-rich-rule=$(_q "$br40") >/dev/null 2>&1 || { _bsc_t3=1; echo t3 >> \"\$_bsc_rec\"; firewall-cmd --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* \
-       && "$bs" == *"firewall-cmd --permanent --policy=bsc-block --query-rich-rule=$(_q "$br40") >/dev/null 2>&1 || { _bsc_p3=1; echo p3 >> \"\$_bsc_rec\"; firewall-cmd --permanent --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* ]] \
+       && "$bs" == *"_fcq --policy=bsc-block --query-rich-rule=$(_q "$br40") || { _bsc_t3=1; echo t3 >> \"\$_bsc_rec\"; _fc --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* \
+       && "$bs" == *"_fcq --permanent --policy=bsc-block --query-rich-rule=$(_q "$br40") || { _bsc_p3=1; echo p3 >> \"\$_bsc_rec\"; _fc --permanent --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* ]] \
         && echo "bsc-use-branch"
     bka="--permanent --policy=bsc-block --add-rich-rule=$(_q "$bk")"
     bra="--permanent --policy=bsc-block --add-rich-rule=$(_q "$brk")"
@@ -5623,7 +5623,7 @@ done
        && "$bu" == *"--remove-rich-rule=$(_q "$br40")"*"--remove-rich-rule=$(_q "$bk")"* ]] && echo "bsc-undo-firewall-cmd-only"
     # The undo takes out only what the block recorded it added itself.
     [[ "$bs" == *"_bsc_rec=${brec}"* && "$bu" == *"_bsc_rec=${brec}"* \
-       && "$bu" == *"if _bsc_added p3; then firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=$(_q "$br40") || true; fi"* \
+       && "$bu" == *"if _bsc_added p3; then _fc --permanent --policy=bsc-block --remove-rich-rule=$(_q "$br40") || true; fi"* \
        && "$bu" == *"if _bsc_added t1; then _bsc_gone "* ]] \
         && ! _bsc_undo_script bsc-block.added "$bk" "$brk" > /dev/null \
         && ! _bsc_block_script /a/../b '1:tcp:*:3000' enp5s0 3000/tcp '' "$brk" > /dev/null && echo "bsc-undo-only-what-was-added"
@@ -5663,12 +5663,12 @@ done
     # first.
     zs=$(_zone_narrow_script '1:tcp:*:22' enp5s0 FedoraWorkstation 'port:1025-65535/tcp' 'service:mdns,port:5000/tcp' '')
     zu=$(_zone_narrow_undo FedoraWorkstation 'port:1025-65535/tcp' 'service:mdns,port:5000/tcp' '')
-    [[ "$zs" == *"firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/tcp >/dev/null 2>&1 && { _fz_c1=1; firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp; }"* \
-       && "$zs" == *"firewall-cmd --permanent --zone=FedoraWorkstation --query-service=mdns >/dev/null 2>&1 || { _fz_c4=1; firewall-cmd --permanent --zone=FedoraWorkstation --add-service=mdns; }"*"--add-port=5000/tcp; }"* \
+    [[ "$zs" == *"_fcq --zone=FedoraWorkstation --query-port=1025-65535/tcp && { _fz_c1=1; _fc --zone=FedoraWorkstation --remove-port=1025-65535/tcp; }"* \
+       && "$zs" == *"_fcq --permanent --zone=FedoraWorkstation --query-service=mdns || { _fz_c4=1; _fc --permanent --zone=FedoraWorkstation --add-service=mdns; }"*"--add-port=5000/tcp; }"* \
        && "$zs" == *"_fwr gate narrow --zone FedoraWorkstation --remove port:1025-65535/tcp --add service:mdns\,port:5000/tcp || exit 1"* \
        && "$zs" == *"_fwr verify --listeners 1:tcp:\\*:22 --lan enp5s0 --before \"\$_fz_before\" --zone FedoraWorkstation"* \
        && "$zs" != *--reload* && "$zu" != *--reload* && "$zu" != *fwreach* \
-       && "$zu" == *"firewall-cmd --zone=FedoraWorkstation --remove-port=5000/tcp || true"*"firewall-cmd --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp || true"* ]] \
+       && "$zu" == *"_fc --zone=FedoraWorkstation --remove-port=5000/tcp || true"*"_fc --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp || true"* ]] \
         && echo "zone-narrow-now-and-saved-no-reload"
     # Its undo checks each entry after its step and fails plainly.
     [[ "$zu" == *"_fz_is 1 $(_q "zone FedoraWorkstation (the running firewall)") port:5000/tcp --zone=FedoraWorkstation --query-port=5000/tcp"* \

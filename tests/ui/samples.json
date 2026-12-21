@@ -558,13 +558,13 @@
   "findings": [
    {
     "id": "12",
-    "sev": "high",
-    "title": "The firewall zone accepts connections from any device on the network",
+    "sev": "medium",
+    "title": "The firewall lets in far more than this PC needs",
     "status": "Counts again",
-    "now": "Zone: trusted (everything allowed)",
-    "after": "Zone: public (only chosen services)",
+    "now": "zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp",
+    "after": "zone 'FedoraWorkstation' opens only what you tick",
     "after_label": "After the fix",
-    "detail": "The default zone is 'trusted', so every service on this PC can be\nreached from any device on the same network.\n\n- at home this is usually fine\n- on other networks it is not",
+    "detail": "the default zone 'FedoraWorkstation', which new connections get, opens 1025-65535/udp 1025-65535/tcp (Wi-Fi wlp2s0).\nFedora's desktop zone opens every port above 1024 for convenience. That means\nany dev server, database, game server or tool that listens on the network is\nreachable by every other device on the same network - including public Wi-Fi.",
     "affects": [
      {
       "name": "Steam Remote Play and LAN game transfers",
@@ -597,14 +597,10 @@
     "warnings": [
      {
       "tag": "Feature",
-      "text": "Stops KDE Connect, which this PC uses."
-     },
-     {
-      "tag": "Reboot",
-      "text": "Takes effect after a restart."
+      "text": "Stops KDE Connect, unless you tick it in the fix's list."
      }
     ],
-    "manual": "sudo firewall-cmd --set-default-zone=public\nsudo firewall-cmd --reload",
+    "manual": "firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/tcp\nfirewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/udp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/udp",
     "fixable": true,
     "pill": true,
     "expected": false,
@@ -659,13 +655,13 @@
   "findings": [
    {
     "id": "12",
-    "sev": "high",
-    "title": "The firewall zone accepts connections from any device on the network",
+    "sev": "medium",
+    "title": "The firewall lets in far more than this PC needs",
     "status": "Counts again",
-    "now": "Zone: trusted (everything allowed)",
-    "after": "Zone: public (only chosen services)",
+    "now": "zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp",
+    "after": "zone 'FedoraWorkstation' opens only what you tick",
     "after_label": "After the fix",
-    "detail": "The default zone is 'trusted', so every service on this PC can be\nreached from any device on the same network.\n\n- at home this is usually fine\n- on other networks it is not",
+    "detail": "the default zone 'FedoraWorkstation', which new connections get, opens 1025-65535/udp 1025-65535/tcp (Wi-Fi wlp2s0).\nFedora's desktop zone opens every port above 1024 for convenience. That means\nany dev server, database, game server or tool that listens on the network is\nreachable by every other device on the same network - including public Wi-Fi.",
     "affects": [
      {
       "name": "Steam Remote Play and LAN game transfers",
@@ -698,14 +694,10 @@
     "warnings": [
      {
       "tag": "Feature",
-      "text": "Stops KDE Connect, which this PC uses."
-     },
-     {
-      "tag": "Reboot",
-      "text": "Takes effect after a restart."
+      "text": "Stops KDE Connect, unless you tick it in the fix's list."
      }
     ],
-    "manual": "sudo firewall-cmd --set-default-zone=public\nsudo firewall-cmd --reload",
+    "manual": "firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/tcp\nfirewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/udp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/udp",
     "fixable": true,
     "pill": true,
     "expected": false,
@@ -840,11 +832,11 @@
   "keeps": true
  },
  "confirm": {
-  "sev": "high",
-  "title": "The firewall zone accepts connections from any device on the network",
-  "now": "Zone: trusted (everything allowed)",
-  "after": "Zone: public (only chosen services)",
-  "detail": "The default zone is 'trusted', so every service on this PC can be\nreached from any device on the same network.\n\n- at home this is usually fine\n- on other networks it is not",
+  "sev": "medium",
+  "title": "The firewall lets in far more than this PC needs",
+  "now": "zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp",
+  "after": "zone 'FedoraWorkstation' opens only what you tick",
+  "detail": "the default zone 'FedoraWorkstation', which new connections get, opens 1025-65535/udp 1025-65535/tcp (Wi-Fi wlp2s0).\nFedora's desktop zone opens every port above 1024 for convenience. That means\nany dev server, database, game server or tool that listens on the network is\nreachable by every other device on the same network - including public Wi-Fi.",
   "affects": [
    {
     "name": "Steam Remote Play and LAN game transfers",
@@ -877,16 +869,12 @@
   "warnings": [
    {
     "tag": "Feature",
-    "text": "Stops KDE Connect, which this PC uses."
-   },
-   {
-    "tag": "Reboot",
-    "text": "Takes effect after a restart."
+    "text": "Stops KDE Connect, unless you tick it in the fix's list."
    }
   ],
-  "commands": "firewall-cmd --set-default-zone=public\nfirewall-cmd --reload",
+  "commands": "firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/tcp\nfirewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/udp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/udp",
   "undo": true,
-  "note": "Open ports you chose earlier stay open."
+  "note": "Anything you leave unticked can no longer be reached from other devices through the zone."
  },
  "confirm-readme": {
   "sev": "low",

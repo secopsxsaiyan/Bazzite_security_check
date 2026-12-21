@@ -210,9 +210,15 @@ dump_state() {  # dump_state DIR
     # Live mode (plan phase 3): the helper itself, reading nft, ip and
     # firewalld's D-Bus here; replay.py compares it with the offline report
     # from the files just written.
+    # A live run that fails, says anything on stderr or prints nothing
+    # fails the case (check.py then also finds no live.json to compare).
     if [[ -n $CASE_SPEC ]]; then
+        local lrc=0
         timeout 60 python3 -I "$HERE/../../lib/fwreach.py" report --listeners "$CASE_SPEC" \
-            --lan vh --format json > "$d/live.json" 2> "$d/live.err" || true
+            --lan vh --format json > "$d/live.json" 2> "$d/live.err" || lrc=$?
+        if [[ $lrc -ne 0 || ! -s $d/live.json || -s $d/live.err ]]; then
+            case_error "live fwreach.py report failed in $(basename "$d") (exit $lrc): $(head -c 300 "$d/live.err" | tr '\n' ' ')"
+        fi
     fi
     ip -j addr show > "$d/host.json"
     {

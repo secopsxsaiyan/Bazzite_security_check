@@ -11,7 +11,8 @@
 #                   --tmp DIR --script FILE --undo FILE [--report TSV]
 #
 # narrow: the zone's wide ranges and whole protocols go (its Z record, as
-# fix_firewall_zone reads it), and the entries in ENTRIES ("service:ssh,
+# fix_firewall_zone reads it), and so do its services and port entries not
+# in ENTRIES (left unticked); the entries in ENTRIES ("service:ssh,
 # port:5000/tcp") the zone lacks are added; stale: the unused port entry
 # goes (it must be an E record "stale" of the report). Both write the
 # scripts with _zone_narrow_script and _zone_narrow_undo.
@@ -97,6 +98,15 @@ if [[ $fg_mode != block ]]; then
     if [[ $fg_mode == narrow ]]; then
         fg_rm=$(_fwr_zone_wide_entries "$fg_zone")
         fg_rm=${fg_rm// /,}
+        # The zone's own services and port entries not in ENTRIES are the
+        # rows left unticked: they go too, as in fix_firewall_zone.
+        for fg_e in ${_FWR_ZSVC[$fg_zone]:-}; do
+            [[ ",${fg_keep}," == *",service:${fg_e},"* ]] || fg_rm+="${fg_rm:+,}service:${fg_e}"
+        done
+        for fg_e in ${_FWR_ZPORTS[$fg_zone]:-}; do
+            [[ ",${fg_keep}," == *",port:${fg_e},"* || ",${fg_rm}," == *",port:${fg_e},"* ]] \
+                || fg_rm+="${fg_rm:+,}port:${fg_e}"
+        done
         IFS=',' read -r -a fg_items <<< "$fg_keep"
         for fg_it in "${fg_items[@]}"; do
             case $fg_it in

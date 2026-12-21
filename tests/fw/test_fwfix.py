@@ -648,6 +648,16 @@ case "$*" in
 esac
 exit 0
 '''
+# timeout: runs the command, except a firewall-cmd call whose arguments hold
+# STUB_HANG, which "did not answer" (exit 124, as timeout does).
+STUB_TIMEOUT = r'''#!/bin/bash
+while [ "${1#-}" != "$1" ]; do case $1 in -k) shift 2 ;; *) shift ;; esac; done
+shift
+if [ -n "${STUB_HANG:-}" ] && [ "$1" = firewall-cmd ]; then
+    case " ${*:2} " in *"$STUB_HANG"*) printf 'firewall-cmd %s (stopped)\n' "${*:2}" >> "$STUB_LOG"; exit 124 ;; esac
+fi
+exec "$@"
+'''
 STUB_FWREACH = r'''import os, sys
 with open(os.environ["STUB_LOG"], "a") as f:
     f.write("fwreach %s\n" % " ".join(sys.argv[1:]))
@@ -681,6 +691,9 @@ class Scripts(unittest.TestCase):
         with open(os.path.join(cls.d, "bin", "firewall-cmd"), "w") as f:
             f.write(STUB_FWCMD)
         os.chmod(os.path.join(cls.d, "bin", "firewall-cmd"), 0o755)
+        with open(os.path.join(cls.d, "bin", "timeout"), "w") as f:
+            f.write(STUB_TIMEOUT)
+        os.chmod(os.path.join(cls.d, "bin", "timeout"), 0o755)
         with open(os.path.join(cls.d, "lib", "fwreach.py"), "w") as f:
             f.write(STUB_FWREACH)
         cls.rec = os.path.join(cls.d, "state", "f3", "bsc-block.added")
@@ -729,7 +742,7 @@ class Scripts(unittest.TestCase):
         s = self.block(KEEP2, REJ2)
         lines = s.splitlines()
         self.assertEqual(sum(1 for x in lines if "--reload" in x), 1)
-        rl = [i for i, x in enumerate(lines) if x.strip() == "firewall-cmd --reload"][0]
+        rl = [i for i, x in enumerate(lines) if x.strip() == "_fc --reload"][0]
         gc = [i for i, x in enumerate(lines) if "_fwr gate create" in x][0]
         bs = [i for i, x in enumerate(lines) if "_fwr bindings save" in x][0]
         el = lines.index("else")
@@ -845,7 +858,7 @@ class Scripts(unittest.TestCase):
         # use: the runtime keeper was there already; only the rest goes.
         script = self.block(KEEP2, REJ2)
         rc, calls, _e = self.run_fix(script.replace(
-            "firewall-cmd --policy=bsc-block --query-rich-rule=" + fw_q(KEEP2), "true"),
+            "_fcq --policy=bsc-block --query-rich-rule=" + fw_q(KEEP2), "true"),
             STUB_EXISTS=0, STUB_VERIFY=4)
         self.assertEqual(rc, 1)
         v = [n for n, c in enumerate(calls) if c.startswith("fwreach verify")][0]
@@ -890,6 +903,63 @@ class Scripts(unittest.TestCase):
         rl = calls.index("firewall-cmd --reload")
         self.assertTrue(calls[rl + 1].startswith("fwreach bindings restore "))
         self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
+
+    def test_reload_failure_takes_out_no_runtime_rule(self):
+        # The rules reach the running firewall only with the reload: when
+        # it fails, the rollback takes them out of the saved settings only.
+        rc, calls, err = self.run_fix(self.block(KEEP2, REJ2), STUB_RELOAD=1)
+        self.assertEqual(rc, 1)
+        self.assertEqual([c for c in calls if "--remove-rich-rule=" in c],
+                         ["firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + REJ2,
+                          "firewall-cmd --permanent --policy=bsc-block --remove-rich-rule=" + KEEP2])
+        self.assertNotIn("Could not be taken out", err)
+        self.assertIn("Nothing was blocked", err)
+        self.assertEqual(self.recorded(), [])
+
+    def hung(self, script, hang, **env):
+        """run_fix with firewall-cmd calls holding HANG stopped by timeout."""
+        self.assertIn("_fc_max=60 ", script)
+        return self.run_fix(script.replace("_fc_max=60 ", "_fc_max=0 "), STUB_HANG=hang, **env)
+
+    def test_firewall_cmd_has_a_time_limit(self):
+        for script in (self.block(KEEP2, REJ2), self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)[1]):
+            self.assertIn('timeout -k 5 "$_fc_max" firewall-cmd "$@"', script)
+            self.assertNotRegex(script, r"(^|[;&|{(]\s*|\bthen |\bif !? ?)firewall-cmd ")
+
+    def test_query_that_hangs_stops_the_block(self):
+        rc, calls, err = self.hung(self.block(KEEP2, REJ2), "--query-rich-rule", STUB_EXISTS=0)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("--add-rich-rule=", "\n".join(calls))
+        self.assertIn("did not answer within 0 seconds and was stopped: firewall-cmd --policy=bsc-block "
+                      "--query-rich-rule=" + KEEP2, err)
+        self.assertIn("The firewall did not answer, so nothing more is changed", err)
+        self.assertIn("Nothing was blocked", err)
+
+    def test_policy_question_that_hangs_creates_nothing(self):
+        rc, calls, err = self.hung(self.block(KEEP2, REJ2), "--info-policy")
+        self.assertEqual(rc, 1)
+        self.assertFalse([c for c in calls if "--new-policy" in c or "gate create" in c])
+        self.assertIn("did not answer", err)
+
+    def test_rollback_that_hangs_is_named(self):
+        rc, calls, err = self.hung(self.block(KEEP2, REJ2), "--remove-rich-rule", STUB_VERIFY=3)
+        self.assertEqual(rc, 1)
+        self.assertIn("did not answer within 0 seconds and was stopped: firewall-cmd --policy=bsc-block "
+                      "--remove-rich-rule=" + REJ2, err)
+        self.assertIn("Could not be taken out of the running firewall: " + REJ2, err)
+        self.assertIn("Not everything this change added was taken back", err)
+        self.assertEqual(sorted(self.recorded()), ["p1", "p2", "t1", "t2"])
+
+    def test_undo_question_that_hangs_is_not_gone(self):
+        rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
+        self.record("t2")
+        rc, calls, err = self.hung(u, "--policy=bsc-block --query-rich-rule", STUB_EXISTS=0)
+        self.assertEqual(rc, 1)
+        self.assertIn("Could not tell whether this is out of the running firewall: " + REJ2, err)
+        # Stopped the same way, the question about the policy is no answer either.
+        rc, calls, err = self.hung(u, "--policy", STUB_EXISTS=0)
+        self.assertEqual(rc, 1)
+        self.assertIn("Could not tell whether this is out of the running firewall: " + REJ2, err)
 
     def test_new_policy_failure_deletes_nothing(self):
         # A bsc-block made meanwhile by someone else is not this run's to delete.

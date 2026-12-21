@@ -528,6 +528,32 @@ _fz_entries_ok() {
 # the firewall-cmd option word after --query-, --add- or --remove-.
 _fz_cmd() { printf '%s=%s' "${1%%:*}" "${1#*:}"; }
 
+# _fc_defs — the firewall-cmd wrappers every root script the firewall
+# fixes write starts with: each call has the helper's 60 s limit, and one
+# that is stopped for it is named and fails (status 124 or 137; _fc_hung=1).
+# _fc runs firewall-cmd; _fcr runs it with its output thrown away; _fcq asks
+# a --query-: status 0 yes, 1 no, and anything else (no answer, an error)
+# is named and the script exits 1 (its EXIT trap takes back what it did).
+_fc_defs() {
+    printf '%s\n' '_fc_max=60 _fc_hung=0 _fc_s=0' \
+        '_fc_go() {' \
+        '    _fc_t=$SECONDS _fc_hung=0 _fc_o=$1' \
+        '    shift' \
+        '    if [ "$_fc_o" = 1 ]; then timeout -k 5 "$_fc_max" firewall-cmd "$@" >/dev/null 2>&1 && return 0 || _fc_s=$?' \
+        '    else timeout -k 5 "$_fc_max" firewall-cmd "$@" && return 0 || _fc_s=$?; fi' \
+        '    case $_fc_s in 124|137) if [ $((SECONDS - _fc_t)) -ge "$_fc_max" ]; then' \
+        '        _fc_hung=1; echo "firewall-cmd did not answer within ${_fc_max} seconds and was stopped: firewall-cmd $*" >&2; fi ;; esac' \
+        '    return "$_fc_s"' \
+        '}' \
+        '_fc() { _fc_go 0 "$@"; }' \
+        '_fcr() { _fc_go 1 "$@"; }' \
+        '_fcq() {' \
+        '    if _fcr "$@"; then return 0; elif [ "$_fc_s" = 1 ]; then return 1; fi' \
+        '    echo "The firewall did not answer, so nothing more is changed: firewall-cmd $*" >&2' \
+        '    exit 1' \
+        '}'
+}
+
 # _zone_narrow_script SPEC IFACES ZONE REMOVE ADD CLOSED [ZONE REMOVE ADD
 # CLOSED]... — the fix script that narrows zones in place (plan 2.7, 2.8):
 # for each ZONE, REMOVE (comma-separated entries: its wide ranges, the
@@ -557,20 +583,21 @@ _zone_narrow_script() {
         # taken back.
         for e in ${rm//,/ }; do
             n=$((n + 1))
-            inv[n]="firewall-cmd --zone=${z} --add-$(_fz_cmd "$e") || _fz_left $(_q "not back in zone ${z} (the running firewall): ${e}")"
+            inv[n]="_fc --zone=${z} --add-$(_fz_cmd "$e") || _fz_left $(_q "not back in zone ${z} (the running firewall): ${e}")"
             n=$((n + 1))
-            inv[n]="firewall-cmd --permanent --zone=${z} --add-$(_fz_cmd "$e") || _fz_left $(_q "not back in zone ${z} (the saved settings): ${e}")"
+            inv[n]="_fc --permanent --zone=${z} --add-$(_fz_cmd "$e") || _fz_left $(_q "not back in zone ${z} (the saved settings): ${e}")"
         done
         for e in ${add//,/ }; do
             n=$((n + 1))
-            inv[n]="firewall-cmd --zone=${z} --remove-$(_fz_cmd "$e") || _fz_left $(_q "still in zone ${z} (the running firewall): ${e}")"
+            inv[n]="_fc --zone=${z} --remove-$(_fz_cmd "$e") || _fz_left $(_q "still in zone ${z} (the running firewall): ${e}")"
             n=$((n + 1))
-            inv[n]="firewall-cmd --permanent --zone=${z} --remove-$(_fz_cmd "$e") || _fz_left $(_q "still in zone ${z} (the saved settings): ${e}")"
+            inv[n]="_fc --permanent --zone=${z} --remove-$(_fz_cmd "$e") || _fz_left $(_q "still in zone ${z} (the saved settings): ${e}")"
         done
     done
     lib=$(_q "${SCRIPT_DIR}/lib/fwreach.py")
     tmp=$(_q "${RUN_TMP}")
     args="--listeners $(_q "$n_spec") --lan $(_q "$n_lan")"
+    _fc_defs
     printf '%s\n' "_fwr() { timeout 60 python3 -I ${lib} \"\$@\"; }" "_fz_done=0 _fz_bad=0"
     for ((i = 1; i <= n; i++)); do printf '_fz_c%d=0\n' "$i"; done
     printf '%s\n' "_fz_before=\$(mktemp ${tmp}/fz-before.XXXXXX)" \
@@ -604,18 +631,18 @@ _zone_narrow_script() {
             "$([[ -n "$rm" ]] && printf ' --zone %s --drop %s' "$qz" "$(_q "$rm")")"
         for e in ${rm//,/ }; do
             i=$((i + 1))
-            printf 'firewall-cmd --zone=%s --query-%s >/dev/null 2>&1 && { _fz_c%d=1; firewall-cmd --zone=%s --remove-%s; }\n' \
+            printf '_fcq --zone=%s --query-%s && { _fz_c%d=1; _fc --zone=%s --remove-%s; }\n' \
                 "$qz" "$(_fz_cmd "$e")" "$i" "$qz" "$(_fz_cmd "$e")"
             i=$((i + 1))
-            printf 'firewall-cmd --permanent --zone=%s --query-%s >/dev/null 2>&1 && { _fz_c%d=1; firewall-cmd --permanent --zone=%s --remove-%s; }\n' \
+            printf '_fcq --permanent --zone=%s --query-%s && { _fz_c%d=1; _fc --permanent --zone=%s --remove-%s; }\n' \
                 "$qz" "$(_fz_cmd "$e")" "$i" "$qz" "$(_fz_cmd "$e")"
         done
         for e in ${add//,/ }; do
             i=$((i + 1))
-            printf 'firewall-cmd --zone=%s --query-%s >/dev/null 2>&1 || { _fz_c%d=1; firewall-cmd --zone=%s --add-%s; }\n' \
+            printf '_fcq --zone=%s --query-%s || { _fz_c%d=1; _fc --zone=%s --add-%s; }\n' \
                 "$qz" "$(_fz_cmd "$e")" "$i" "$qz" "$(_fz_cmd "$e")"
             i=$((i + 1))
-            printf 'firewall-cmd --permanent --zone=%s --query-%s >/dev/null 2>&1 || { _fz_c%d=1; firewall-cmd --permanent --zone=%s --add-%s; }\n' \
+            printf '_fcq --permanent --zone=%s --query-%s || { _fz_c%d=1; _fc --permanent --zone=%s --add-%s; }\n' \
                 "$qz" "$(_fz_cmd "$e")" "$i" "$qz" "$(_fz_cmd "$e")"
         done
         printf '_fwr verify %s --before "$_fz_before" --zone %s%s%s%s || { echo %s >&2; exit 1; }\n' "$args" "$qz" \
@@ -641,14 +668,15 @@ _zone_narrow_undo() {
         z="${groups[g]}"; rm="${groups[g + 1]}"; add="${groups[g + 2]}"
         [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] && _fz_entries_ok "$rm" && _fz_entries_ok "$add" || return 1
     done
-    printf '%s\n' "firewall-cmd --state >/dev/null 2>&1 || { echo $(_q "The firewall is not running: nothing was changed back.") >&2; exit 1; }" \
+    _fc_defs
+    printf '%s\n' "_fcr --state || { echo $(_q "The firewall is not running: nothing was changed back.") >&2; exit 1; }" \
         '_fz_left=0' \
         '# _fz_is WANT WHAT ENTRY ARG... — "firewall-cmd ARG..." (a --query-) answers' \
         '# WANT (0 there, 1 not there); otherwise ENTRY is named and _fz_left set.' \
         '_fz_is() {' \
         '    _fz_want=$1 _fz_w=$2 _fz_e=$3' \
         '    shift 3' \
-        '    if firewall-cmd "$@" >/dev/null 2>&1; then _fz_s=0; else _fz_s=$?; fi' \
+        '    if _fcr "$@"; then _fz_s=0; else _fz_s=$?; fi' \
         '    [ "$_fz_s" = "$_fz_want" ] && return 0' \
         '    _fz_left=1' \
         '    if [ "$_fz_s" = 0 ]; then echo "Still in $_fz_w: $_fz_e" >&2' \
@@ -660,8 +688,8 @@ _zone_narrow_undo() {
         read -ra fz_ents <<< "${add//,/ }"
         for ((i = ${#fz_ents[@]} - 1; i >= 0; i--)); do
             e="${fz_ents[i]}"
-            printf 'firewall-cmd --zone=%s --remove-%s || true\n' "$z" "$(_fz_cmd "$e")"
-            printf 'firewall-cmd --permanent --zone=%s --remove-%s || true\n' "$z" "$(_fz_cmd "$e")"
+            printf '_fc --zone=%s --remove-%s || true\n' "$z" "$(_fz_cmd "$e")"
+            printf '_fc --permanent --zone=%s --remove-%s || true\n' "$z" "$(_fz_cmd "$e")"
         done
         for ((i = ${#fz_ents[@]} - 1; i >= 0; i--)); do
             e="${fz_ents[i]}"
@@ -673,8 +701,8 @@ _zone_narrow_undo() {
         read -ra fz_ents <<< "${rm//,/ }"
         for ((i = ${#fz_ents[@]} - 1; i >= 0; i--)); do
             e="${fz_ents[i]}"
-            printf 'firewall-cmd --zone=%s --add-%s || true\n' "$z" "$(_fz_cmd "$e")"
-            printf 'firewall-cmd --permanent --zone=%s --add-%s || true\n' "$z" "$(_fz_cmd "$e")"
+            printf '_fc --zone=%s --add-%s || true\n' "$z" "$(_fz_cmd "$e")"
+            printf '_fc --permanent --zone=%s --add-%s || true\n' "$z" "$(_fz_cmd "$e")"
         done
         for ((i = ${#fz_ents[@]} - 1; i >= 0; i--)); do
             e="${fz_ents[i]}"
@@ -2422,6 +2450,7 @@ _bsc_block_script() {
     qrec=$(_q "$b_rec")
     args="--listeners $(_q "$b_spec") --lan $(_q "$b_lan")"
     n=${#rules[@]}
+    _fc_defs
     printf '%s\n' "_fwr() { timeout 60 python3 -I ${lib} \"\$@\"; }" \
         "_bsc_new=0 _bsc_done=0 _bsc_rl=0 _bsc_rb=0 _bsc_bad=0 _bsc_rec=${qrec}"
     for ((i = 1; i <= n; i++)); do printf '_bsc_t%d=0 _bsc_p%d=0\n' "$i" "$i"; done
@@ -2443,8 +2472,8 @@ _bsc_block_script() {
         '        fi'
     for ((i = n; i >= 1; i--)); do
         qr=$(_q "${rules[i - 1]}")
-        printf '        [ "$_bsc_t%d" = 0 ] || { firewall-cmd %s --remove-rich-rule=%s && _bsc_t%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the running firewall")" "$qr"
-        printf '        [ "$_bsc_p%d" = 0 ] || { firewall-cmd --permanent %s --remove-rich-rule=%s && _bsc_p%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the saved settings")" "$qr"
+        printf '        [ "$_bsc_t%d" = 0 ] || { _fc %s --remove-rich-rule=%s && _bsc_t%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the running firewall")" "$qr"
+        printf '        [ "$_bsc_p%d" = 0 ] || { _fc --permanent %s --remove-rich-rule=%s && _bsc_p%d=0; } || _bsc_lft %s %s\n' "$i" "$p" "$qr" "$i" "$(_q "the saved settings")" "$qr"
     done
     # The record keeps only what could not be taken back (for --undo).
     printf '        { :'
@@ -2453,7 +2482,7 @@ _bsc_block_script() {
     done
     printf '; } > "$_bsc_rec" || true\n'
     printf '%s\n' '        if [ "$_bsc_new" = 1 ]; then' \
-        "            if firewall-cmd --permanent --delete-policy=${_BSC_POLICY}; then" \
+        "            if _fc --permanent --delete-policy=${_BSC_POLICY}; then" \
         "                echo $(_q "The new ${_BSC_POLICY} policy was taken out of the saved settings; its empty copy in the running firewall does nothing and goes away at the next reload or restart.") >&2" \
         '            else' \
         "                _bsc_lft $(_q "the saved settings") $(_q "the new ${_BSC_POLICY} policy")" \
@@ -2470,36 +2499,39 @@ _bsc_block_script() {
         '    exit "$_bsc_rc"' \
         '}' \
         'trap _bsc_end EXIT' \
-        '# What this run adds is recorded before it is added (for --undo).' \
+        '# What this run adds is recorded before it is added (for --undo); the first time, its rules reach the running firewall only with the reload.' \
         'mkdir -p -- "$(dirname -- "$_bsc_rec")"' \
         ': > "$_bsc_rec"' \
         "_fwr report ${args} --format json > \"\$_bsc_before\"" \
-        "if firewall-cmd --permanent --info-policy=${_BSC_POLICY} >/dev/null 2>&1; then" \
+        "if _fcr --permanent --info-policy=${_BSC_POLICY}; then" \
         "    # ${_BSC_POLICY} exists: each rule now and in the saved settings, no reload." \
         '    _fwr gate use || exit 1'
     for ((i = 1; i <= n; i++)); do
         qr=$(_q "${rules[i - 1]}")
-        printf '    firewall-cmd %s --query-rich-rule=%s >/dev/null 2>&1 || { _bsc_t%d=1; echo t%d >> "$_bsc_rec"; firewall-cmd %s --add-rich-rule=%s; }\n' "$p" "$qr" "$i" "$i" "$p" "$qr"
-        printf '    firewall-cmd --permanent %s --query-rich-rule=%s >/dev/null 2>&1 || { _bsc_p%d=1; echo p%d >> "$_bsc_rec"; firewall-cmd --permanent %s --add-rich-rule=%s; }\n' "$p" "$qr" "$i" "$i" "$p" "$qr"
+        printf '    _fcq %s --query-rich-rule=%s || { _bsc_t%d=1; echo t%d >> "$_bsc_rec"; _fc %s --add-rich-rule=%s; }\n' "$p" "$qr" "$i" "$i" "$p" "$qr"
+        printf '    _fcq --permanent %s --query-rich-rule=%s || { _bsc_p%d=1; echo p%d >> "$_bsc_rec"; _fc --permanent %s --add-rich-rule=%s; }\n' "$p" "$qr" "$i" "$i" "$p" "$qr"
     done
     printf '%s\n' 'else' \
+        "    # No answer about ${_BSC_POLICY}: nothing is changed." \
+        '    [ "$_fc_hung" = 0 ] || exit 1' \
         "    # The first time: the policy is made in the saved settings, then the one reload." \
         '    _fwr gate create || exit 1' \
-        "    firewall-cmd --permanent --new-policy=${_BSC_POLICY} || exit 1" \
+        "    _fc --permanent --new-policy=${_BSC_POLICY} || exit 1" \
         '    _bsc_new=1' \
-        "    firewall-cmd --permanent ${p} --set-description=$(_q "Ports blocked by Bazzite Security Check (undo with --undo)")" \
-        "    firewall-cmd --permanent ${p} --set-target=CONTINUE" \
-        "    firewall-cmd --permanent ${p} --set-priority=-32768" \
-        "    firewall-cmd --permanent ${p} --add-ingress-zone=ANY" \
-        "    firewall-cmd --permanent ${p} --add-egress-zone=HOST"
+        "    _fc --permanent ${p} --set-description=$(_q "Ports blocked by Bazzite Security Check (undo with --undo)")" \
+        "    _fc --permanent ${p} --set-target=CONTINUE" \
+        "    _fc --permanent ${p} --set-priority=-32768" \
+        "    _fc --permanent ${p} --add-ingress-zone=ANY" \
+        "    _fc --permanent ${p} --add-egress-zone=HOST"
     for ((i = 1; i <= n; i++)); do
-        printf '    _bsc_p%d=1; echo p%d >> "$_bsc_rec"; firewall-cmd --permanent %s --add-rich-rule=%s\n' "$i" "$i" "$p" "$(_q "${rules[i - 1]}")"
+        printf '    _bsc_p%d=1; echo p%d >> "$_bsc_rec"; _fc --permanent %s --add-rich-rule=%s\n' "$i" "$i" "$p" "$(_q "${rules[i - 1]}")"
     done
     printf '%s\n' '    _fwr bindings save "$_bsc_bind"' \
+        '    _bsc_rl=1' \
+        '    _fc --reload' \
+        "    # Only now are the rules in the running firewall (for the rollback and --undo)." \
         "   $(for ((i = 1; i <= n; i++)); do printf ' _bsc_t%d=1' "$i"; done)" \
         "    printf 't%d\\n'$(for ((i = 1; i <= n; i++)); do printf ' %d' "$i"; done) >> \"\$_bsc_rec\"" \
-        '    _bsc_rl=1' \
-        '    firewall-cmd --reload' \
         "    _fwr bindings restore \"\$_bsc_bind\" || { echo $(_q "Some interfaces or addresses were not bound to their zone again after the reload (see above): bind them by hand, or restart the firewall.") >&2; exit 1; }" \
         '    _bsc_rb=1' \
         'fi' \
@@ -2525,15 +2557,16 @@ _bsc_undo_script() {
     mapfile -t rules < <(_bsc_rules_order "$@" || echo '-')
     [[ ${#rules[@]} -gt 0 && "${rules[-1]}" != - ]] || return 1
     n=${#rules[@]}
-    printf '%s\n' "firewall-cmd --state >/dev/null 2>&1 || { echo $(_q "The firewall is not running: ${_BSC_POLICY} was not changed.") >&2; exit 1; }" \
+    _fc_defs
+    printf '%s\n' "_fcr --state || { echo $(_q "The firewall is not running: ${_BSC_POLICY} was not changed.") >&2; exit 1; }" \
         "_bsc_rec=$(_q "$u_rec")" \
         "[ -f \"\$_bsc_rec\" ] || { echo $(_q "The record of what the block added (${u_rec}) is missing: nothing was changed. Remove its rules in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2; exit 1; }" \
         '# _bsc_added tN|pN — the block added rule N itself (now, or in the saved settings).' \
         '_bsc_added() { grep -qxF -- "$1" "$_bsc_rec"; }'
     for ((i = n; i >= 1; i--)); do
         qr=$(_q "${rules[i - 1]}")
-        printf 'if _bsc_added t%d; then firewall-cmd %s --remove-rich-rule=%s || true; fi\n' "$i" "$p" "$qr"
-        printf 'if _bsc_added p%d; then firewall-cmd --permanent %s --remove-rich-rule=%s || true; fi\n' "$i" "$p" "$qr"
+        printf 'if _bsc_added t%d; then _fc %s --remove-rich-rule=%s || true; fi\n' "$i" "$p" "$qr"
+        printf 'if _bsc_added p%d; then _fc --permanent %s --remove-rich-rule=%s || true; fi\n' "$i" "$p" "$qr"
     done
     printf '%s\n' '_bsc_left=0' \
         "# _bsc_gone WHERE RULE [--permanent] — RULE is out of ${_BSC_POLICY} (or the" \
@@ -2541,9 +2574,10 @@ _bsc_undo_script() {
         '_bsc_gone() {' \
         '    _bsc_w=$1 _bsc_r=$2' \
         '    shift 2' \
-        "    if firewall-cmd \"\$@\" ${p} --query-rich-rule=\"\$_bsc_r\" >/dev/null 2>&1; then _bsc_s=0; else _bsc_s=\$?; fi" \
+        "    if _fcr \"\$@\" ${p} --query-rich-rule=\"\$_bsc_r\"; then _bsc_s=0; else _bsc_s=\$?; fi" \
         '    [ "$_bsc_s" = 1 ] && return 0' \
-        "    if [ \"\$_bsc_s\" != 0 ] && ! firewall-cmd \"\$@\" --info-policy=${_BSC_POLICY} >/dev/null 2>&1; then return 0; fi" \
+        '    # No policy at all (an answer, not a stopped call): the rule is out too.' \
+        "    if [ \"\$_bsc_s\" != 0 ] && ! _fcr \"\$@\" --info-policy=${_BSC_POLICY} && [ \"\$_fc_hung\" = 0 ]; then return 0; fi" \
         '    _bsc_left=1' \
         '    if [ "$_bsc_s" = 0 ]; then echo "Still in $_bsc_w: $_bsc_r" >&2' \
         '    else echo "Could not tell whether this is out of $_bsc_w: $_bsc_r" >&2; fi' \
@@ -2553,12 +2587,12 @@ _bsc_undo_script() {
         printf 'if _bsc_added t%d; then _bsc_gone %s %s; fi\n' "$i" "$(_q "the running firewall")" "$qr"
         printf 'if _bsc_added p%d; then _bsc_gone %s %s --permanent; fi\n' "$i" "$(_q "the saved settings")" "$qr"
     done
-    printf 'if firewall-cmd --permanent --info-policy=%s >/dev/null 2>&1' "$_BSC_POLICY"
+    printf 'if _fcr --permanent --info-policy=%s' "$_BSC_POLICY"
     for l in rich-rules ports services protocols forward-ports; do
-        printf ' \\\n   && _bsc_l=$(firewall-cmd --permanent %s --list-%s) && [ -z "$_bsc_l" ]' "$p" "$l"
+        printf ' \\\n   && _bsc_l=$(_fc --permanent %s --list-%s) && [ -z "$_bsc_l" ]' "$p" "$l"
     done
     printf '%s\n' '; then' \
-        "    firewall-cmd --permanent --delete-policy=${_BSC_POLICY}" \
+        "    _fc --permanent --delete-policy=${_BSC_POLICY}" \
         'fi' \
         "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: the rules above are still in ${_BSC_POLICY} (or could not be checked). Remove them in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2; exit 1; }"
 }

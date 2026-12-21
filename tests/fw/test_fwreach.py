@@ -782,5 +782,133 @@ class Output(unittest.TestCase):
         self.assertTrue(buf.getvalue().startswith("S\tengine\t"))
 
 
+class EdgesOfThePacket(unittest.TestCase):
+    """Multicast and broadcast destinations, dormant tables, ingress chains,
+    iif/oif, the address a redirect picks, and a LAN with no address read."""
+
+    MDNS = input_chain([[M(P("ip", "daddr"), "224.0.0.251"), M(P("udp", "dport"), 5353), ACCEPT],
+                        [M(P("ip6", "daddr"), "ff02::fb"), M(P("udp", "dport"), 5353), ACCEPT]])
+
+    def test_multicast_rule_is_never_closed_for_udp(self):
+        # firewalld's mdns service: only multicast datagrams are accepted.
+        self.assertEqual(verdict(self.MDNS, "1:udp:*:5353"), "unknown")
+        self.assertEqual(verdict(self.MDNS, "1:udp:0.0.0.0:5353"), "unknown")
+        self.assertEqual(verdict(self.MDNS, "1:udp:[::]:5353"), "unknown")
+        # A TCP socket gets no multicast, and a socket bound to one unicast
+        # address none either.
+        self.assertEqual(verdict(self.MDNS, "1:tcp:*:5353"), "closed")
+        self.assertEqual(verdict(self.MDNS, "1:udp:192.168.1.10:5353"), "closed")
+        # Unicast is still walked for certain.
+        self.assertEqual(packet(self.MDNS, 4, "192.168.1.5", "192.168.1.10", 5353, "udp"), {("deny", True)})
+
+    def test_broadcast_rules_are_never_closed_for_udp(self):
+        host = [dict(HOST[1], addr_info=[dict(HOST[1]["addr_info"][0], broadcast="192.168.1.255")]
+                     + HOST[1]["addr_info"][1:])]
+        for dst in ("255.255.255.255", "192.168.1.255", "224.0.0.0/4"):
+            doc = input_chain([[M(P("ip", "daddr"), dst), M(P("udp", "dport"), 1900), ACCEPT]])
+            rs = fw.load_ruleset(doc)
+            res = fw.report(rs, fw.Host.from_json(host, RLN0), fw.parse_listeners("1:udp:*:1900"), ["eth0"])
+            self.assertEqual(res[0][1]["verdict"], "unknown", dst)
+        for t in ("broadcast", "multicast"):
+            doc = input_chain([[{"match": {"op": "==", "left": {"fib": {"result": "type", "flags": ["daddr"]}},
+                                           "right": t}}, ACCEPT]])
+            self.assertEqual(verdict(doc, "1:udp:*:1900"), "unknown", t)
+            self.assertEqual(verdict(doc, "1:tcp:*:1900"), "closed", t)
+
+    def test_udp_bound_to_a_multicast_address(self):
+        self.assertEqual(verdict(self.MDNS, "1:udp:224.0.0.251:5353"), "unknown")
+        self.assertEqual(verdict(input_chain([[DROP]]), "1:udp:224.0.0.251:5353"), "closed")
+
+    def test_dormant_table_is_left_out(self):
+        for flags in ("dormant", ["dormant"], ["owner", "dormant"]):
+            doc = input_chain([[DROP]])
+            doc["nftables"][1]["table"]["flags"] = flags
+            self.assertEqual(verdict(doc), "open", flags)
+        doc = input_chain([[DROP]])
+        doc["nftables"][1]["table"]["flags"] = "owner"
+        self.assertEqual(verdict(doc), "closed")
+        for bad in (7, [1], {"x": 1}):
+            doc = input_chain([[DROP]])
+            doc["nftables"][1]["table"]["flags"] = bad
+            self.assertEqual(verdict(doc), "unknown", bad)
+
+    def test_ingress_mark_is_unknown(self):
+        ing = ruleset([("ing", ("filter", "ingress", 0, "accept"),
+                        [[{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 1}}]])],
+                      family="netdev", table="n")
+        doc = input_chain([[M(META("mark"), 1), ACCEPT]])
+        self.assertEqual(verdict(doc), "closed")
+        doc["nftables"] += ing["nftables"][1:]
+        self.assertEqual(verdict(doc), "unknown")
+        # Through a jump, and in an inet table.
+        doc = input_chain([[M(META("mark"), 1), ACCEPT]],
+                          extra=[("ing", ("filter", "ingress", 0, "accept"), [[{"jump": {"target": "m"}}]]),
+                                 ("m", None, [[{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 1}}]])])
+        self.assertEqual(verdict(doc), "unknown")
+        # Counting and dropping there change nothing modelled.
+        doc = input_chain([[DPORT22, ACCEPT]],
+                          extra=[("ing", ("filter", "ingress", 0, "accept"), [[{"counter": None}], [DROP]])])
+        self.assertEqual(verdict(doc), "open")
+        # Anything else (a payload change) makes the ruleset unsure.
+        doc = input_chain([[DROP]], extra=[("ing", ("filter", "ingress", 0, "accept"),
+                                            [[{"mangle": {"key": P("tcp", "dport"), "value": 22}}]])])
+        self.assertEqual(verdict(doc), "unknown")
+
+    def test_iif_is_an_exact_name(self):
+        self.assertEqual(verdict(input_chain([[M(META("iif"), "eth0"), ACCEPT]])), "open")
+        self.assertEqual(verdict(input_chain([[M(META("iif"), "eth1"), ACCEPT]])), "closed")
+        self.assertEqual(verdict(input_chain([[M(META("iif"), "lo"), ACCEPT], [DPORT22, DROP], [ACCEPT]])), "closed")
+        self.assertEqual(verdict(input_chain([[M(META("iif"), "eth*"), ACCEPT]])), "closed")
+        self.assertEqual(verdict(input_chain([[M(META("iif"), 2), ACCEPT]])), "unknown")
+        # No output interface before routing or on input.
+        self.assertEqual(verdict(input_chain([[M(META("oifname"), "eth0"), ACCEPT]])), "closed")
+        self.assertEqual(verdict(input_chain([[M(META("oif"), "eth0", "!="), ACCEPT]])), "open")
+
+    def redirect_host(self, first, second):
+        return [{"ifname": "eth0", "addr_info": [first, second]}]
+
+    def redirect_verdict(self, host, spec):
+        doc = ruleset([("pre", ("nat", "prerouting", -100, "accept"),
+                        [[M(P("tcp", "dport"), 8080), {"redirect": {"port": 22}}]]),
+                       ("in", ("filter", "input", 0, "drop"),
+                        [[M({"ct": {"key": "status"}}, "dnat", "in"), ACCEPT]])])
+        rs = fw.load_ruleset(doc)
+        return fw.report(rs, fw.Host.from_json(host, RLN0), fw.parse_listeners(spec), ["eth0"])[0][1]["verdict"]
+
+    def test_ipv6_redirect_keeps_the_scope(self):
+        # The first address of the packet's own scope, even when a
+        # link-local one is listed first.
+        g = {"family": "inet6", "local": "fd00::10", "prefixlen": 64, "scope": "global"}
+        ll = {"family": "inet6", "local": "fe80::10", "prefixlen": 64, "scope": "link"}
+        for host in (self.redirect_host(g, ll), self.redirect_host(ll, g)):
+            self.assertEqual(self.redirect_verdict(host, "1:tcp:[fd00::10]:22"), "open")
+            self.assertEqual(self.redirect_verdict(host, "1:tcp:[fe80::10%eth0]:22"), "open")
+            self.assertEqual(self.redirect_verdict(host, "1:tcp:[::]:22"), "open")
+            h = fw.Host.from_json(host, RLN0)
+            self.assertEqual(h.redirect_addr(6, "eth0", fw.ip_int("fd00::99", 6)), fw.ip_int("fd00::10", 6))
+            self.assertEqual(h.redirect_addr(6, "eth0", fw.ip_int("fe80::99", 6)), fw.ip_int("fe80::10", 6))
+            self.assertIsNone(h.redirect_addr(6, "wl0", fw.ip_int("fd00::99", 6)))
+
+    def test_ipv4_redirect_takes_the_first_address(self):
+        # nf_nat_redirect_ipv4 takes the head of ifa_list, which ip -j
+        # lists first, whatever its scope: a socket bound to the second
+        # address gets nothing through the redirect.
+        host = self.redirect_host({"family": "inet", "local": "169.254.1.10", "prefixlen": 16, "scope": "link"},
+                                  {"family": "inet", "local": "192.168.1.10", "prefixlen": 24, "scope": "global"})
+        self.assertEqual(self.redirect_verdict(host, "1:tcp:192.168.1.10:22"), "closed")
+        self.assertEqual(self.redirect_verdict(host, "1:tcp:169.254.1.10:22"), "open")
+        self.assertEqual(self.redirect_verdict(host, "1:tcp:0.0.0.0:22"), "open")
+
+    def test_no_address_read_is_unknown(self):
+        doc = input_chain([[DPORT22, ACCEPT]])
+        rs = fw.load_ruleset(doc)
+        for host in ([{"ifname": "eth0", "addr_info": []}], []):
+            res = fw.report(rs, fw.Host.from_json(host, RLN0), fw.parse_listeners("1:tcp:*:22"), ["eth0"])
+            self.assertEqual(res[0][1]["verdict"], "unknown")
+        # A socket bound to an address this PC does not have gets nothing.
+        res = fw.report(rs, fw.Host.from_json([], RLN0), fw.parse_listeners("1:tcp:192.168.1.10:22"), ["eth0"])
+        self.assertEqual(res[0][1]["verdict"], "closed")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

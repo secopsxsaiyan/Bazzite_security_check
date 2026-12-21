@@ -97,8 +97,10 @@ def possible(fw, ev, p, sport):
     return got, decided
 
 
-def replay(fw, fixdir, timer=None):
-    """(problems, stats) for one case folder.
+def replay(fw, fixdir, timer=None, require_live=False):
+    """(problems, stats) for one case folder. With require_live (a fresh
+    harness run, check.py), every step of a case with listeners must have
+    the live report (live.json) to compare with.
 
     stats: probes judged, probes decided, verdicts checked, slowest step (s)."""
     case = load_json(os.path.join(fixdir, "case.json"))
@@ -155,6 +157,8 @@ def replay(fw, fixdir, timer=None):
                                        (" (%s)" % r["reason"]) if r["reason"] else ""))
         labels = by_label.get(k)
         live = os.path.join(d, "live.json")
+        if require_live and case.get("listen") and not (os.path.isfile(live) and os.path.getsize(live) > 0):
+            problems.append("step %d: no live report (live.json) to compare with" % k)
         if labels or os.path.exists(live):
             doc = offline_doc(fw, d, case)
             if labels:

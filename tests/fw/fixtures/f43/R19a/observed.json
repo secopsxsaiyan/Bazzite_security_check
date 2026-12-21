@@ -1,15 +1,10 @@
 {
  "actions": [],
- "hard": [
-  "evaluator: step 1: PROBE fd00:b5c::2 tcp 22: observed ACCEPT, evaluator says not accepted",
-  "evaluator: step 1: PROBE fd00:b5c::3 tcp 22: observed ACCEPT, evaluator says not accepted",
-  "evaluator: step 1: VERDICT 1 open: evaluator says closed",
-  "evaluator: step 1: VERDICT 3 open: evaluator says closed",
-  "evaluator: step 1: VERDICT 4 open: evaluator says closed"
- ],
+ "hard": [],
  "id": "R19a",
+ "note": "status and hard recomputed offline with tests/fw/replay.py after the inet reject family fix (the hard problems were the evaluator's, not the probes'); probe results are as captured",
  "soft": [],
- "status": "FAIL",
+ "status": "PASS",
  "steps": [
   {
    "probes": [
