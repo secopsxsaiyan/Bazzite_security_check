@@ -10,7 +10,10 @@
                                             replay.py) and append a row to
                                             OUTDIR/results.tsv
     check.py summary OUTDIR                 OUTDIR/summary.md; exit 1 if any
-                                            case FAILed or ERRORed
+                                            case FAILed or ERRORed, or a case
+                                            in OUTDIR/cases.txt (one ID a
+                                            line, written by harness.sh) has
+                                            no row in results.tsv
 
 Case-file keywords (one per line; "#" starts a comment line):
 
@@ -19,7 +22,9 @@ Case-file keywords (one per line; "#" starts a comment line):
   NOTE <text>          evidence or caveats (any number)
   V1                   also run in the older-firewalld (v1) leg
   STRICT               reject vs drop, and the reject kind, are hard checks
-  DOC <why>            doc-only / observation-only: run and record, never fail
+  DOC <why>            observation-only: a probe that differs from its
+                       expectation is a note; a harness error, the evaluator
+                       differential and APPLY/UNDO/ASSERT still fail the case
   DEFAULTZONE <zone>   DefaultZone in firewalld.conf (default FedoraWorkstation)
   CONF <Key>=<Value>   any other firewalld.conf key
   ZONE <iface> <zone>  bind an interface (runtime and permanent)
@@ -42,9 +47,13 @@ Case-file keywords (one per line; "#" starts a comment line):
                        port entry
   APPLY <name> -> <status> <reloads> [<text>]   run the fix as the tool does:
                        its exit status, how many firewall-cmd --reload it
-                       ran, and text its output must contain
+                       ran, and text its output must contain (several
+                       texts: joined by " && ", each must be there)
   UNDO <name> -> <status> <reloads> [<text>]    the same for its undo
   ASSERT <shell>       run in the harness namespace; must exit 0
+  ASSERT rc=<N> <shell>  the same; must exit exactly N (firewall-cmd: a
+                       --query- that answers "no" exits 1, a policy it does
+                       not have INVALID_POLICY 140, a zone INVALID_ZONE 112)
 
 EXPECT is ACCEPT, REJECT, REJECT:<kind>, DROP, NOTACCEPT, MIXED (count>1:
 at least one ACCEPT and one not), or "?" (record only). Accept vs
@@ -54,6 +63,7 @@ not-accept is always a hard check; reject vs drop only with STRICT.
 import importlib.util
 import json
 import os
+import re
 import sys
 
 META = {"ID", "DESC", "NOTE", "V1", "STRICT", "DOC", "DEFAULTZONE", "CONF", "LISTEN",
@@ -161,11 +171,23 @@ def judge(exp, results, strict):
     return hard, soft
 
 
+def assert_rc(line):
+    """(exit status wanted, shell) for an ASSERT line."""
+    rest = line.split(" ", 1)[1].strip() if " " in line else ""
+    m = re.match(r"^rc=([0-9]+)\s+(.*)$", rest)
+    if m:
+        return m.group(1), m.group(2)
+    return "0", rest
+
+
 def judge_act(line, rc, reloads, log):
     """Problems with one APPLY, UNDO or ASSERT line's outcome."""
     kw = line.split(" ", 1)[0]
     if kw == "ASSERT":
-        return [] if rc == "0" else ["exit %s: %s" % (rc, log.strip()[-200:])]
+        want, _sh = assert_rc(line)
+        if rc == want:
+            return []
+        return ["exit %s%s: %s" % (rc, "" if want == "0" else ", expected %s" % want, log.strip()[-200:])]
     exp = (expectation(line) or "").split(None, 2)
     if len(exp) < 2:
         return ["bad expectation (want: -> STATUS RELOADS [TEXT])"]
@@ -174,8 +196,8 @@ def judge_act(line, rc, reloads, log):
         out.append("exit %s, expected %s: %s" % (rc, exp[0], " / ".join(log.strip().splitlines()[-4:])[-300:]))
     if reloads != exp[1]:
         out.append("%s reload(s), expected %s" % (reloads, exp[1]))
-    if len(exp) == 3 and exp[2] not in log:
-        out.append("output lacks %r" % exp[2])
+    if len(exp) == 3:
+        out += ["output lacks %r" % t for t in exp[2].split(" && ") if t not in log]
     return out
 
 
@@ -255,6 +277,7 @@ def cmd_case(casefile, work, outdir):
     fx = os.path.join(outdir, "fixtures", cid)
     os.makedirs(fx, exist_ok=True)
     hard, soft, steps = list(c["errors"]), [], []
+    probe_hard = []     # probe expectation mismatches: the only thing DOC softens
     env_err = None
     if os.path.exists(os.path.join(work, "error")):
         with open(os.path.join(work, "error"), encoding="utf-8", errors="replace") as f:
@@ -284,10 +307,17 @@ def cmd_case(casefile, work, outdir):
             h, s = judge(exp or "?", p.get("results") or [], c["strict"])
             p["expect"] = exp
             p["hard"], p["soft"] = h, s
-            hard += ["%s: %s" % (p.get("line", "?").split("->")[0].strip(), x) for x in h]
+            for x in h:
+                msg = "%s: %s" % (p.get("line", "?").split("->")[0].strip(), x)
+                # A probe that could not run is the harness's fault, never DOC.
+                (hard if x.startswith(("probe error", "no result")) else probe_hard).append(msg)
             soft += ["%s: %s" % (p.get("line", "?").split("->")[0].strip(), x) for x in s]
         steps.append({"step": k, "probes": probes})
     acts = []
+    if c["doc"] is None:
+        hard += probe_hard
+    else:
+        soft += probe_hard
     if c["acts"] and env_err is None:
         h, acts = judge_acts(c, work)
         hard += h
@@ -303,14 +333,14 @@ def cmd_case(casefile, work, outdir):
         with open(os.path.join(fx, "observed.json"), "w", encoding="utf-8") as f:
             json.dump({"id": cid, "steps": steps}, f, indent=1, sort_keys=True)
         hard += ["evaluator: " + p for p in differential(fx)]
-    if c["doc"] is not None:
-        status = "DOC"
-        soft = hard + soft
-        hard = []
-    elif env_err is not None:
+    # A harness error wins over DOC, and DOC never softens the evaluator
+    # differential, an APPLY/UNDO/ASSERT outcome or a bad case file.
+    if env_err is not None:
         status = "ERROR"
+    elif hard:
+        status = "FAIL"
     else:
-        status = "FAIL" if hard else "PASS"
+        status = "DOC" if c["doc"] is not None else "PASS"
     with open(os.path.join(fx, "observed.json"), "w", encoding="utf-8") as f:
         json.dump({"id": cid, "status": status, "hard": hard, "soft": soft, "steps": steps,
                    "actions": acts}, f, indent=1, sort_keys=True)
@@ -344,6 +374,18 @@ def cmd_summary(outdir):
     except OSError:
         pass
     versions = load_versions(outdir)
+    # Every case that was started must have its row: check.py crashing on a
+    # case must not make it vanish from the run.
+    try:
+        with open(os.path.join(outdir, "cases.txt"), encoding="utf-8", errors="replace") as f:
+            started = [ln.strip() for ln in f if ln.strip()]
+    except OSError:
+        started = []
+    have = {r[0] for r in rows}
+    for cid in started:
+        if cid not in have:
+            rows.append([cid, "MISSING", "1", "0", "no result row (check.py did not finish this case)"])
+            have.add(cid)
     counts = {}
     for r in rows:
         counts[r[1]] = counts.get(r[1], 0) + 1
@@ -357,7 +399,7 @@ def cmd_summary(outdir):
         out.append("| %s | %s | %s | %s | %s |" % tuple(md(x) for x in r[:5]))
     with open(os.path.join(outdir, "summary.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
-    bad = [r[0] for r in rows if r[1] in ("FAIL", "ERROR")]
+    bad = [r[0] for r in rows if r[1] in ("FAIL", "ERROR", "MISSING")]
     if not rows:
         print("no cases ran")
         return 1

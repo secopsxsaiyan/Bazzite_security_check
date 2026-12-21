@@ -11,8 +11,8 @@ VERDICT 2 open
 PLAN b7 2222/tcp
 APPLY b7 -> 1 0 changed by hand
 ASSERT [[ "$(firewall-cmd --permanent --info-policy=bsc-block)" == *"target: ACCEPT"* ]]
-ASSERT [ -z "$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules)" ]
-ASSERT [ -z "$(firewall-cmd --policy=bsc-block --list-rich-rules)" ]
+ASSERT r=$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules); [ -z "$r" ]
+ASSERT r=$(firewall-cmd --policy=bsc-block --list-rich-rules); [ -z "$r" ]
 PROBE 198.18.0.2 tcp 2222 -> ACCEPT
 PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
 VERDICT 1 open

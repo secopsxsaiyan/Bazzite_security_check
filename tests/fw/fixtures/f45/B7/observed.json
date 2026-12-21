@@ -1,0 +1,120 @@
+{
+ "actions": [
+  {
+   "exit": "1",
+   "line": "APPLY b7 -> 1 0 changed by hand",
+   "problems": [],
+   "reloads": "0"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT [[ \"$(firewall-cmd --permanent --info-policy=bsc-block)\" == *\"target: ACCEPT\"* ]]",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT [ -z \"$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules)\" ]",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT [ -z \"$(firewall-cmd --policy=bsc-block --list-rich-rules)\" ]",
+   "problems": [],
+   "reloads": "-"
+  }
+ ],
+ "hard": [],
+ "id": "B7",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 33960
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 80 -> ACCEPT",
+     "port": 80,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 42683
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 1
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 56945
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 56318
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 2
+  }
+ ]
+}

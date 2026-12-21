@@ -1,0 +1,397 @@
+{
+ "actions": [
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=samba-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "APPLY b10 -> 0 0",
+   "problems": [],
+   "reloads": "0"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/tcp",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/udp",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/udp",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT [ \"$(firewall-cmd --zone=FedoraWorkstation --list-ports)\" = 5000/tcp ]",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT [ \"$(firewall-cmd --permanent --zone=FedoraWorkstation --list-ports)\" = 5000/tcp ]",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=ssh",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=ssh",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-service=samba-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "UNDO b10 -> 0 0",
+   "problems": [],
+   "reloads": "0"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT [ \"$(firewall-cmd --permanent --zone=FedoraWorkstation --list-ports | tr ' ' '\\n' | sort | paste -sd' ' -)\" = \"1025-65535/tcp 1025-65535/udp\" ]",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT [ \"$(firewall-cmd --zone=FedoraWorkstation --list-ports | tr ' ' '\\n' | sort | paste -sd' ' -)\" = \"1025-65535/tcp 1025-65535/udp\" ]",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=samba-client",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client",
+   "problems": [],
+   "reloads": "-"
+  }
+ ],
+ "hard": [],
+ "id": "B10",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 60662
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 5000 -> ACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 47759
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 28363
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 1
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 47578
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 43968
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 udp 40000 -> NOTACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 47057
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 5000 -> ACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 48878
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 5000 -> ACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 42635
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+     "port": 22,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 49512
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 2
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 22314
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 38134
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 5000 -> ACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 35557
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 3
+  }
+ ]
+}

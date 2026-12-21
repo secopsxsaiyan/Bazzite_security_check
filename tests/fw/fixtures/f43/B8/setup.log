@@ -1,0 +1,11 @@
++ firewall-cmd --permanent --zone=trusted --add-source=198.18.0.0/25 && firewall-cmd --zone=trusted --add-source=198.18.0.0/25
+success
+success
++ PLAN b1 2222/tcp
+rule	rule port port="2222" protocol="tcp" reject
++ PLAN b2 40000/udp
+rule	rule port port="40000" protocol="udp" reject
++ PLAN b8 2222/tcp
+rule	rule port port="2222" protocol="tcp" reject
++ firewall-cmd --reload
+success

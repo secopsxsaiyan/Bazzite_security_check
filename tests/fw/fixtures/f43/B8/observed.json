@@ -1,0 +1,335 @@
+{
+ "actions": [
+  {
+   "exit": "0",
+   "line": "APPLY b1 -> 0 1",
+   "problems": [],
+   "reloads": "1"
+  },
+  {
+   "exit": "0",
+   "line": "APPLY b2 -> 0 0",
+   "problems": [],
+   "reloads": "0"
+  },
+  {
+   "exit": "0",
+   "line": "UNDO b2 -> 0 0",
+   "problems": [],
+   "reloads": "0"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT firewall-cmd --permanent --info-policy=bsc-block",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "UNDO b1 -> 0 0",
+   "problems": [],
+   "reloads": "0"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --permanent --info-policy=bsc-block",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT [ -z \"$(firewall-cmd --policy=bsc-block --list-rich-rules)\" ]",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "UNDO b1 -> 0 0",
+   "problems": [],
+   "reloads": "0"
+  },
+  {
+   "exit": "0",
+   "line": "APPLY b8 -> 0 1",
+   "problems": [],
+   "reloads": "1"
+  },
+  {
+   "exit": "0",
+   "line": "UNDO b8 -> 0 0",
+   "problems": [],
+   "reloads": "0"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --info-policy=bsc-block",
+   "problems": [],
+   "reloads": "-"
+  },
+  {
+   "exit": "0",
+   "line": "ASSERT ! firewall-cmd --permanent --info-policy=bsc-block",
+   "problems": [],
+   "reloads": "-"
+  }
+ ],
+ "hard": [],
+ "id": "B8",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 30961
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 udp 40000 -> REJECT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 44942
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 1
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 47334
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 39415
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 44052
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    }
+   ],
+   "step": 2
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 35760
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::3 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 22216
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::3"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 46018
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    }
+   ],
+   "step": 3
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 55124
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 46453
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 4
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 51267
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 41871
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 5
+  }
+ ]
+}

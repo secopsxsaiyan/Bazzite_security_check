@@ -10,8 +10,9 @@ tests/fw/dumpstate.py wrote (fwstate.json or .json.gz) and its ruleset
     busctl-stub.py --fwcmd FWSTATE STATE FIREWALL-CMD-ARGS...
         "[--permanent] --zone=Z --query-|--add-|--remove-port|service|
         protocol=V": changes STATE as firewalld would (exit 0; a query exits
-        1 when absent); exit 2 for anything else, or a zone it does not
-        have (the caller answers it)
+        1 when absent); a zone it does not have fails as firewalld does
+        (INVALID_ZONE, exit 112); exit 2 for anything else (the caller
+        answers it)
     busctl-stub.py --nft FWSTATE STATE RULESET
         the ruleset, with the plain accept rules of each zone in STATE
         written again from its running settings (as firewalld does)
@@ -209,7 +210,8 @@ def fwcmd(doc, st, path, args):
     op, kind, val = m.groups()
     s = zone_settings(doc, st, z, view)
     if s is None:
-        return 2            # a zone it does not have: the caller answers
+        sys.stderr.write("Error: INVALID_ZONE: %s\n" % z)
+        return 112
     key = {"port": "ports", "service": "services", "protocol": "protocols"}[kind]
     have = s.get(key) or []
     if kind == "port":

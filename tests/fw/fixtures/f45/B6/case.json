@@ -1,0 +1,66 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "a forward-port 8080 -> 22 and ssh in public: the fix blocks 22 itself, the forwarded way stays (manual steps); verify passes with --known-dnat",
+ "doc": null,
+ "id": "B6",
+ "label": [
+  {
+   "step": 2,
+   "text": "1 dnat from 8080/tcp zone public"
+  }
+ ],
+ "lines": [
+  "ID B6",
+  "DESC a forward-port 8080 -> 22 and ssh in public: the fix blocks 22 itself, the forwarded way stays (manual steps); verify passes with --known-dnat",
+  "ZONE vh public",
+  "SETUP firewall-cmd --permanent --zone=public --add-forward-port=port=8080:proto=tcp:toport=22 && firewall-cmd --reload",
+  "LISTEN 1:tcp:*:22",
+  "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+  "PROBE 198.18.0.2 tcp 8080 -> ACCEPT",
+  "PROBE fd00:b5c::2 tcp 22 -> ACCEPT",
+  "VERDICT 1 open",
+  "PLAN b6 22/tcp",
+  "APPLY b6 -> 0 1",
+  "ASSERT [ \"$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules)\" = 'rule port port=\"22\" protocol=\"tcp\" reject' ]",
+  "PROBE 198.18.0.2 tcp 22 -> REJECT",
+  "PROBE 198.18.0.3 tcp 22 -> REJECT",
+  "PROBE fd00:b5c::2 tcp 22 -> REJECT",
+  "PROBE 198.18.0.2 tcp 8080 -> ACCEPT",
+  "PROBE 198.18.0.3 tcp 8080 -> ACCEPT",
+  "VERDICT 1 open",
+  "LABEL 1 dnat from 8080/tcp zone public"
+ ],
+ "listen": [
+  "1:tcp:*:22"
+ ],
+ "notes": [],
+ "steps": 2,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  },
+  {
+   "step": 2,
+   "text": "1 open"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1018-aws",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

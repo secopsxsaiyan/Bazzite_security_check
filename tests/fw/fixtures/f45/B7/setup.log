@@ -1,0 +1,10 @@
++ firewall-cmd --permanent --new-policy=bsc-block && firewall-cmd --permanent --policy=bsc-block --set-target=ACCEPT && firewall-cmd --permanent --policy=bsc-block --set-priority=-32768
+success
+success
+success
++ firewall-cmd --permanent --policy=bsc-block --add-ingress-zone=ANY && firewall-cmd --permanent --policy=bsc-block --add-egress-zone=HOST && firewall-cmd --reload
+success
+success
+success
++ PLAN b7 2222/tcp
+rule	rule port port="2222" protocol="tcp" reject

@@ -1,0 +1,4 @@
++ firewall-cmd --add-port=80/tcp
+success
++ PLAN b3 2222/tcp
+rule	rule port port="2222" protocol="tcp" reject

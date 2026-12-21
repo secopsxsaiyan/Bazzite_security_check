@@ -1,0 +1,46 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "\"reject with tcp reset\" never takes a UDP packet (its implied \"meta l4proto tcp\" is left out of the listing)",
+ "doc": null,
+ "id": "N2",
+ "label": [],
+ "lines": [
+  "ID N2",
+  "DESC \"reject with tcp reset\" never takes a UDP packet (its implied \"meta l4proto tcp\" is left out of the listing)",
+  "ZONE vh public",
+  "SETUP firewall-cmd --zone=public --add-port=40000/udp",
+  "SETUP nft add table inet bscrst && nft add chain inet bscrst in '{ type filter hook input priority -5; }' && nft add rule inet bscrst in reject with tcp reset",
+  "LISTEN 1:udp:*:40000",
+  "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+  "VERDICT 1 open"
+ ],
+ "listen": [
+  "1:udp:*:40000"
+ ],
+ "notes": [],
+ "steps": 1,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1018-aws",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

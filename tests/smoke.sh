@@ -192,13 +192,17 @@ stub firewall-cmd << EOF
 #!/bin/bash
 echo "firewall-cmd \$*" >> "$W/calls.log"
 case "\$*" in
+  # devzone: the stand-in zone of the port-fix blocks, not in the fixture
+  "--permanent --zone=devzone --query-port=8000/tcp") exit 1 ;;
+  *--zone=devzone" "*) exit 0 ;;
+  # Any other zone: changed on the state; one it does not have fails as
+  # firewalld does (INVALID_ZONE, 112).
   *--zone=*" --query-"*|*--zone=*" --add-"*|*--zone=*" --remove-"*)
     python3 -I "$HERE/fw/busctl-stub.py" --fwcmd "$FWFX/fwstate.json.gz" "$W/fw-state.json" "\$@"; rc=\$?
     [[ \$rc -eq 2 ]] || exit \$rc ;;
 esac
 case "\$*" in
   --state) echo running ;;
-  "--permanent --zone=devzone --query-port=8000/tcp") exit 1 ;;
   --get-services) echo "dhcpv6-client mdns kdeconnect steam-streaming ssh samba syncthing" ;;
 esac
 exit 0
@@ -5654,9 +5658,11 @@ done
     done
     _bsc_rule_ok "$bk" && _bsc_rule_ok "$brk" && _bsc_rule_ok "$br40" || bok=0
     [[ $bok -eq 1 ]] && echo "bsc-rule-form-strict"
-    # A device kept needs the reject after it (priority -1), not at 0.
-    _bsc_block_script "$brec" '1:tcp:*:3000' enp5s0 3000/tcp '' "$bk" 'rule port port="3000" protocol="tcp" reject' > /dev/null \
-        || echo "bsc-keeper-needs-reject-at-1"
+    # A device kept needs the reject after it (priority -1), not at 0: the
+    # same call with the -1 reject is written, so only the priority refuses.
+    _bsc_block_script "$brec" '1:tcp:*:3000' enp5s0 3000/tcp '' "$bk" "$brk" > /dev/null \
+        && ! _bsc_block_script "$brec" '1:tcp:*:3000' enp5s0 3000/tcp '' "$bk" 'rule port port="3000" protocol="tcp" reject' > /dev/null \
+        && echo "bsc-keeper-needs-reject-at-1"
     # Narrowing a zone in place (plan 2.7, 2.8): each change now and in the
     # saved settings, only when needed, the wide range out before a port is
     # added; no reload; the undo is firewall-cmd only, what was added out
@@ -5674,8 +5680,12 @@ done
     [[ "$zu" == *"_fz_is 1 $(_q "zone FedoraWorkstation (the running firewall)") port:5000/tcp --zone=FedoraWorkstation --query-port=5000/tcp"* \
        && "$zu" == *"_fz_is 0 $(_q "zone FedoraWorkstation (the saved settings)") port:1025-65535/tcp --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp"* \
        && "$zu" == *"$(_q "The undo did not finish")"* ]] && echo "zone-undo-checks-each-entry"
-    _zone_narrow_script '1:tcp:*:22' enp5s0 'odd zone' 'port:1025-65535/tcp' '' '' > /dev/null || _zone_narrow_script '1:tcp:*:22' enp5s0 FedoraWorkstation \
-        'port:1025-65535/tcp;id' '' '' > /dev/null || echo "zone-narrow-refuses-odd-arguments"
+    # The same call with a plain zone and entry is written, so each refusal
+    # is for the odd zone name or the odd entry alone.
+    _zone_narrow_script '1:tcp:*:22' enp5s0 FedoraWorkstation 'port:1025-65535/tcp' '' '' > /dev/null \
+        && ! _zone_narrow_script '1:tcp:*:22' enp5s0 'odd zone' 'port:1025-65535/tcp' '' '' > /dev/null \
+        && ! _zone_narrow_script '1:tcp:*:22' enp5s0 FedoraWorkstation 'port:1025-65535/tcp;id' '' '' > /dev/null \
+        && echo "zone-narrow-refuses-odd-arguments"
 ) > "$W/t6bsc.out" 2>&1
 for m in no-firewalld-text-parsing bsc-reject-rules bsc-create-branch bsc-use-branch bsc-keeper-before-reject bsc-two-ports-verified \
          bsc-reload-only-when-created bsc-undo-firewall-cmd-only bsc-helper-python-I bsc-rule-form-strict \

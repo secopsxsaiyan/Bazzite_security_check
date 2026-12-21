@@ -15,9 +15,13 @@
    budget and the TSV output.
 
 Refreshing the fixtures (no root, no namespaces, nothing run):
-    gh run download RUN -n fw-fixtures-f45 -D tests/fw/fixtures/f45
-    gh run download RUN -n fw-fixtures-f43 -D tests/fw/fixtures/f43
-then delete the empty firewalld.log files.
+    gh run download RUN -n fw-fixtures-f45 -D SCRATCH/f45
+    gh run download RUN -n fw-fixtures-f43 -D SCRATCH/f43
+then copy into tests/fw/fixtures/<leg>/<ID>/ only what the replay reads:
+case.json, observed.json, setup.log and, there and in each step<N>/,
+ruleset.json.gz, fwstate.json.gz, host.json, sysctl.json (plus the legs'
+results.tsv and versions.txt). Every case file needs its f45 fixture, every
+V1 case its f43 one (test_every_case_has_a_fixture).
 """
 
 import gzip
@@ -53,6 +57,13 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 # hard limit is looser so a slow shared runner does not flake.
 FIXTURE_LIMIT = 2.0
 
+# Probes the evaluator may leave undecided (either outcome allowed), per
+# recorded case. Any other undecided probe fails: an "uncertain" answer
+# would otherwise pass every comparison.
+MAY_BE_UNDECIDED = {
+    "f45/G4": 2,    # the IPv4 path goes through what the evaluator cannot read
+}
+
 
 # --- fixture replay ----------------------------------------------------------
 
@@ -78,6 +89,22 @@ class FixtureReplay(unittest.TestCase):
         self.assertIn("f43", legs)
         self.assertGreaterEqual(len(fixture_cases()), 60)
 
+    def test_every_case_has_a_fixture(self):
+        # Every case file is recorded in f45, and every V1 case in f43 too,
+        # so the offline replay covers what the harness runs.
+        have = {(leg, cid) for leg, cid, _d in fixture_cases()}
+        cases = os.path.join(HERE, "cases")
+        for name in sorted(os.listdir(cases)):
+            if not name.endswith(".case"):
+                continue
+            cid = name[:-5]
+            with open(os.path.join(cases, name), encoding="utf-8") as f:
+                v1 = any(ln.strip() == "V1" for ln in f)
+            with self.subTest(case=cid):
+                self.assertIn(("f45", cid), have)
+                if v1:
+                    self.assertIn(("f43", cid), have)
+
     def test_every_case_agrees(self):
         total = {"probes": 0, "decided": 0, "verdicts": 0, "labels": 0}
         slow = (0.0, "")
@@ -85,6 +112,9 @@ class FixtureReplay(unittest.TestCase):
             with self.subTest(case="%s/%s" % (leg, cid)):
                 problems, st = replay.replay(fw, d, time.perf_counter)
                 self.assertEqual(problems, [])
+                key = "%s/%s" % (leg, cid)
+                self.assertLessEqual(st["probes"] - st["decided"], MAY_BE_UNDECIDED.get(key, 0),
+                                     "%s: probes the evaluator left undecided" % key)
                 for k in total:
                     total[k] += st[k]
                 if st["slowest"] > slow[0]:
@@ -94,8 +124,9 @@ class FixtureReplay(unittest.TestCase):
                          "slowest step %.0f ms (%s)\n"
                          % (total["probes"], total["decided"], total["verdicts"], total["labels"],
                             slow[0] * 1000, slow[1]))
-        self.assertGreater(total["probes"], 300)
-        self.assertGreater(total["verdicts"], 80)
+        self.assertGreater(total["probes"], 450)
+        self.assertGreaterEqual(total["decided"], total["probes"] - sum(MAY_BE_UNDECIDED.values()))
+        self.assertGreater(total["verdicts"], 150)
         self.assertGreaterEqual(total["labels"], 30)
 
     def test_g4_ipv4_is_unknown(self):
@@ -908,6 +939,83 @@ class EdgesOfThePacket(unittest.TestCase):
         # A socket bound to an address this PC does not have gets nothing.
         res = fw.report(rs, fw.Host.from_json([], RLN0), fw.parse_listeners("1:tcp:192.168.1.10:22"), ["eth0"])
         self.assertEqual(res[0][1]["verdict"], "closed")
+
+
+
+# --- the harness's judge (tests/fw/check.py) -------------------------------
+
+check = _load("fwcheck", os.path.join(HERE, "check.py"))
+
+
+class HarnessJudge(unittest.TestCase):
+    def test_assert_wants_the_exact_status(self):
+        line = "ASSERT rc=1 firewall-cmd --query-port=80/tcp"
+        self.assertEqual(check.assert_rc(line), ("1", "firewall-cmd --query-port=80/tcp"))
+        self.assertEqual(check.judge_act(line, "1", "-", "no"), [])
+        # "yes", INVALID_ZONE and NOT_RUNNING are not "no".
+        for rc in ("0", "112", "252"):
+            self.assertEqual(len(check.judge_act(line, rc, "-", "")), 1, rc)
+        self.assertEqual(check.judge_act("ASSERT true", "0", "-", ""), [])
+        self.assertEqual(len(check.judge_act("ASSERT true", "1", "-", "")), 1)
+
+    def test_apply_texts_all_needed(self):
+        line = "APPLY b9 -> 1 1 still reachable && failed 3"
+        self.assertEqual(check.judge_act(line, "1", "1", "x still reachable\nverify\tfailed 3"), [])
+        self.assertEqual(check.judge_act(line, "1", "1", "x still reachable\nverify\tfailed 2"),
+                         ["output lacks 'failed 3'"])
+
+    def _case(self, t, body, error=None, obs=None):
+        cf = os.path.join(t, "X1.case")
+        with open(cf, "w", encoding="utf-8") as f:
+            f.write("ID X1\nDESC t\n" + body)
+        work, out = os.path.join(t, "work"), os.path.join(t, "out")
+        os.makedirs(os.path.join(work, "step1"))
+        os.makedirs(out)
+        if error:
+            with open(os.path.join(work, "error"), "w", encoding="utf-8") as f:
+                f.write(error)
+        if obs is not None:
+            with open(os.path.join(work, "step1", "lines"), "w", encoding="utf-8") as f:
+                f.write("".join(p["line"] + "\n" for p in obs))
+            with open(os.path.join(work, "step1", "obs.json"), "w", encoding="utf-8") as f:
+                json.dump({"probes": obs}, f)
+        with redirect_stdout(io.StringIO()):
+            check.cmd_case(cf, work, out)
+        with open(os.path.join(out, "results.tsv"), encoding="utf-8") as f:
+            return f.read().split("\t")[1]
+
+    def test_harness_error_wins_over_doc(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(self._case(t, "DOC x\nSETUP false\nPROBE 198.18.0.2 tcp 22 -> ACCEPT\n",
+                                        error="SETUP failed: false"), "ERROR")
+
+    def test_doc_softens_only_probe_mismatches(self):
+        probe = [{"line": "PROBE 198.18.0.2 tcp 2222 -> DROP",
+                  "results": [{"class": "ACCEPT", "detail": "syn-ack", "sport": 40000}]}]
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(self._case(t, "DOC x\n" + probe[0]["line"] + "\n", obs=probe), "DOC")
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(self._case(t, probe[0]["line"] + "\n", obs=probe), "FAIL")
+        # A probe that could not run is never softened.
+        bad = [{"line": probe[0]["line"], "results": [{"class": "ERROR", "detail": "no route"}]}]
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(self._case(t, "DOC x\n" + probe[0]["line"] + "\n", obs=bad), "FAIL")
+
+    def test_summary_fails_on_a_case_without_a_row(self):
+        with tempfile.TemporaryDirectory() as t:
+            with open(os.path.join(t, "results.tsv"), "w", encoding="utf-8") as f:
+                f.write("A1\tPASS\t0\t0\t\n")
+            with open(os.path.join(t, "cases.txt"), "w", encoding="utf-8") as f:
+                f.write("A1\nA2\n")
+            with redirect_stdout(io.StringIO()) as o:
+                self.assertEqual(check.cmd_summary(t), 1)
+            self.assertIn("A2", o.getvalue())
+            with open(os.path.join(t, "summary.md"), encoding="utf-8") as f:
+                self.assertIn("| A2 | MISSING |", f.read())
+            with open(os.path.join(t, "cases.txt"), "w", encoding="utf-8") as f:
+                f.write("A1\n")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(check.cmd_summary(t), 0)
 
 
 if __name__ == "__main__":

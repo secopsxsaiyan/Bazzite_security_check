@@ -16,18 +16,18 @@ ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=samba-client
 ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client
 PLAN b10 narrow FedoraWorkstation service:ssh,port:5000/tcp
 APPLY b10 -> 0 0
-ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/tcp
-ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/udp
-ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp
-ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/udp
+ASSERT rc=1 firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/tcp
+ASSERT rc=1 firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/udp
+ASSERT rc=1 firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp
+ASSERT rc=1 firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/udp
 ASSERT [ "$(firewall-cmd --zone=FedoraWorkstation --list-ports)" = 5000/tcp ]
 ASSERT [ "$(firewall-cmd --permanent --zone=FedoraWorkstation --list-ports)" = 5000/tcp ]
 ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=ssh
 ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=ssh
-ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client
-ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client
-ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-service=samba-client
-ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client
+ASSERT rc=1 firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client
+ASSERT rc=1 firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client
+ASSERT rc=1 firewall-cmd --zone=FedoraWorkstation --query-service=samba-client
+ASSERT rc=1 firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client
 PROBE 198.18.0.2 tcp 2222 -> REJECT
 PROBE fd00:b5c::2 tcp 2222 -> REJECT
 PROBE 198.18.0.2 udp 40000 -> NOTACCEPT

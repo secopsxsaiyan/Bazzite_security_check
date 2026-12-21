@@ -7,9 +7,9 @@ PROBE 198.18.0.2 tcp 2222 -> ACCEPT
 VERDICT 1 open
 PLAN b9 2222/tcp
 SETUP nft add table ip bscnat && nft add chain ip bscnat pre '{ type nat hook prerouting priority -100; }' && nft add rule ip bscnat pre ip daddr 198.18.0.1 tcp dport 2222 dnat to 198.18.1.1
-APPLY b9 -> 1 1 still reachable
-ASSERT ! firewall-cmd --permanent --info-policy=bsc-block
-ASSERT [ -z "$(firewall-cmd --policy=bsc-block --list-rich-rules)" ]
+APPLY b9 -> 1 1 still reachable && failed 3 && Nothing was blocked
+ASSERT rc=140 firewall-cmd --permanent --info-policy=bsc-block
+ASSERT r=$(firewall-cmd --policy=bsc-block --list-rich-rules); [ -z "$r" ]
 PROBE 198.18.0.2 tcp 2222 -> ACCEPT
 PROBE 198.18.0.3 tcp 2222 -> ACCEPT
 PROBE fd00:b5c::2 tcp 2222 -> ACCEPT

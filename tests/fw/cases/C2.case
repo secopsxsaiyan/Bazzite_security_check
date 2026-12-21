@@ -1,6 +1,6 @@
 ID C2
-DESC a stray ACK (conntrack invalid) is dropped before the zone
-DOC documents ct state invalid drop; with nf_conntrack_tcp_loose=1 the kernel may track it as new instead
-NOTE an ACCEPT here means a RST came back: the ACK reached the TCP stack
-PROBE 198.18.0.2 ack 2222 -> DROP
+DESC a stray ACK to an open port (no flow before it) is not dropped as conntrack invalid: with nf_conntrack_tcp_loose=1 (the kernel default) conntrack picks it up as a new flow, the zone accepts it and the TCP stack answers RST
+NOTE an ACCEPT here means a RST came back: the ACK reached the TCP stack (2222 is inside FedoraWorkstation's 1025-65535)
+NOTE with nf_conntrack_tcp_loose=0 the same ACK would be ct state invalid and dropped before the zone; the harness leaves the default
+PROBE 198.18.0.2 ack 2222 -> ACCEPT
 PROBE 198.18.0.3 syn 2222 -> ACCEPT

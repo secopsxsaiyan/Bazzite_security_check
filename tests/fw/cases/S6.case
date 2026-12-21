@@ -1,5 +1,6 @@
 ID S6
 DESC interface wildcard v+ bound to public; default zone drop
+STRICT
 DEFAULTZONE drop
 SETUP firewall-cmd --zone=public --add-interface=v+
 LISTEN 1:tcp:*:22

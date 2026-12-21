@@ -1,9 +1,11 @@
 ID B4
 DESC runtime-only bindings (vh to public, 198.18.0.3 to home) survive the fix's one reload: bindings restore puts them back
+NOTE 3773/tcp is open in home only (saved and running), so its probes tell whether 198.18.0.3 is still bound to home after the reload
 NOTE firewalld may keep some runtime bindings across a reload by itself; bindings restore binds only what is missing, and the ASSERT lines check the result either way
 SETUP firewall-cmd --permanent --zone=public --add-port=2222/tcp && firewall-cmd --zone=public --add-port=2222/tcp
 SETUP firewall-cmd --zone=public --change-interface=vh
 SETUP firewall-cmd --zone=home --add-source=198.18.0.3/32
+SETUP firewall-cmd --permanent --zone=home --add-port=3773/tcp && firewall-cmd --zone=home --add-port=3773/tcp
 LISTEN 1:tcp:*:22
 LISTEN 2:tcp:*:2222
 LISTEN 3:udp:*:40000
@@ -11,14 +13,16 @@ PROBE 198.18.0.2 tcp 2222 -> ACCEPT
 PROBE 198.18.0.2 udp 40000 -> REJECT
 PROBE 198.18.0.3 udp 40000 -> REJECT
 PROBE fd00:b5c::2 udp 40000 -> REJECT
+PROBE 198.18.0.3 tcp 3773 -> ACCEPT
+PROBE 198.18.0.2 tcp 3773 -> REJECT
 VERDICT 2 open
 VERDICT 3 closed
 PLAN b4 2222/tcp
 APPLY b4 -> 0 1
 ASSERT [ "$(firewall-cmd --get-zone-of-interface=vh)" = public ]
 ASSERT [ "$(firewall-cmd --get-zone-of-source=198.18.0.3/32)" = home ]
-ASSERT ! firewall-cmd --permanent --zone=public --query-interface=vh
-ASSERT ! firewall-cmd --permanent --zone=home --query-source=198.18.0.3/32
+ASSERT rc=1 firewall-cmd --permanent --zone=public --query-interface=vh
+ASSERT rc=1 firewall-cmd --permanent --zone=home --query-source=198.18.0.3/32
 PROBE 198.18.0.2 tcp 2222 -> REJECT
 PROBE 198.18.0.3 tcp 2222 -> REJECT
 PROBE fd00:b5c::2 tcp 2222 -> REJECT
@@ -27,6 +31,9 @@ PROBE 198.18.0.3 udp 40000 -> REJECT
 PROBE fd00:b5c::2 udp 40000 -> REJECT
 PROBE 198.18.0.2 tcp 22 -> ACCEPT
 PROBE 198.18.0.3 tcp 22 -> ACCEPT
+PROBE 198.18.0.3 tcp 3773 -> ACCEPT
+PROBE 198.18.0.2 tcp 3773 -> REJECT
 VERDICT 1 open
+LABEL 1 198.18.0.3/32 zone home service ssh
 VERDICT 2 closed
 VERDICT 3 closed

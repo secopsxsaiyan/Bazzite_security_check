@@ -1,0 +1,123 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "narrow the default zone in place: ssh and 5000/tcp ticked, the rest not; 1025-65535 tcp and udp, dhcpv6-client and samba-client go now and saved with no reload; undo puts them back with no reload",
+ "doc": null,
+ "id": "B10",
+ "label": [],
+ "lines": [
+  "ID B10",
+  "DESC narrow the default zone in place: ssh and 5000/tcp ticked, the rest not; 1025-65535 tcp and udp, dhcpv6-client and samba-client go now and saved with no reload; undo puts them back with no reload",
+  "NOTE plan 3.2 ticks 25565/tcp, where nothing listens here (no ACCEPT to probe); 5000/tcp has a listener (tests/fw/srv.py), and lies inside 1025-65535, so it is added only after the range is removed",
+  "LISTEN 1:tcp:*:22",
+  "LISTEN 2:tcp:*:2222",
+  "LISTEN 3:tcp:*:5000",
+  "LISTEN 4:udp:*:40000",
+  "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+  "PROBE 198.18.0.2 tcp 5000 -> ACCEPT",
+  "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+  "VERDICT 2 open",
+  "VERDICT 3 open",
+  "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client",
+  "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client",
+  "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=samba-client",
+  "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client",
+  "PLAN b10 narrow FedoraWorkstation service:ssh,port:5000/tcp",
+  "APPLY b10 -> 0 0",
+  "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/tcp",
+  "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-port=1025-65535/udp",
+  "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp",
+  "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-port=1025-65535/udp",
+  "ASSERT [ \"$(firewall-cmd --zone=FedoraWorkstation --list-ports)\" = 5000/tcp ]",
+  "ASSERT [ \"$(firewall-cmd --permanent --zone=FedoraWorkstation --list-ports)\" = 5000/tcp ]",
+  "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=ssh",
+  "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=ssh",
+  "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client",
+  "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client",
+  "ASSERT ! firewall-cmd --zone=FedoraWorkstation --query-service=samba-client",
+  "ASSERT ! firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client",
+  "PROBE 198.18.0.2 tcp 2222 -> REJECT",
+  "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+  "PROBE 198.18.0.2 udp 40000 -> NOTACCEPT",
+  "PROBE 198.18.0.2 tcp 5000 -> ACCEPT",
+  "PROBE fd00:b5c::2 tcp 5000 -> ACCEPT",
+  "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+  "VERDICT 1 open",
+  "VERDICT 2 closed",
+  "VERDICT 3 open",
+  "VERDICT 4 closed",
+  "UNDO b10 -> 0 0",
+  "ASSERT [ \"$(firewall-cmd --permanent --zone=FedoraWorkstation --list-ports | tr ' ' '\\n' | sort | paste -sd' ' -)\" = \"1025-65535/tcp 1025-65535/udp\" ]",
+  "ASSERT [ \"$(firewall-cmd --zone=FedoraWorkstation --list-ports | tr ' ' '\\n' | sort | paste -sd' ' -)\" = \"1025-65535/tcp 1025-65535/udp\" ]",
+  "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=dhcpv6-client",
+  "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=dhcpv6-client",
+  "ASSERT firewall-cmd --zone=FedoraWorkstation --query-service=samba-client",
+  "ASSERT firewall-cmd --permanent --zone=FedoraWorkstation --query-service=samba-client",
+  "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+  "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+  "PROBE 198.18.0.2 tcp 5000 -> ACCEPT",
+  "VERDICT 2 open",
+  "VERDICT 4 open"
+ ],
+ "listen": [
+  "1:tcp:*:22",
+  "2:tcp:*:2222",
+  "3:tcp:*:5000",
+  "4:udp:*:40000"
+ ],
+ "notes": [
+  "plan 3.2 ticks 25565/tcp, where nothing listens here (no ACCEPT to probe); 5000/tcp has a listener (tests/fw/srv.py), and lies inside 1025-65535, so it is added only after the range is removed"
+ ],
+ "steps": 3,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "2 open"
+  },
+  {
+   "step": 1,
+   "text": "3 open"
+  },
+  {
+   "step": 2,
+   "text": "1 open"
+  },
+  {
+   "step": 2,
+   "text": "2 closed"
+  },
+  {
+   "step": 2,
+   "text": "3 open"
+  },
+  {
+   "step": 2,
+   "text": "4 closed"
+  },
+  {
+   "step": 3,
+   "text": "2 open"
+  },
+  {
+   "step": 3,
+   "text": "4 open"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1018-aws",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

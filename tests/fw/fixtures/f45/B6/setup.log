@@ -1,0 +1,8 @@
+success
+success
++ firewall-cmd --permanent --zone=public --add-forward-port=port=8080:proto=tcp:toport=22 && firewall-cmd --reload
+success
+success
++ PLAN b6 22/tcp
+rule	rule port port="22" protocol="tcp" reject
+known-dnat	22/tcp<8080

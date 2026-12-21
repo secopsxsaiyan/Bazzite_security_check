@@ -1,0 +1,5 @@
+success
+success
++ firewall-cmd --zone=public --add-port=40000/udp
+success
++ nft add table inet bscrst && nft add chain inet bscrst in '{ type filter hook input priority -5; }' && nft add rule inet bscrst in reject with tcp reset

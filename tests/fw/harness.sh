@@ -353,11 +353,14 @@ do_run() {  # do_run APPLY|UNDO NAME LINE: run a planned fix or its undo
     printf '%s\t%s\t%s\t%s\n' "$ACT" "$rc" "${reloads:-0}" "$line" >> "$CW/actions.tsv"
 }
 
-do_assert() {  # do_assert LINE SHELL
-    local line=$1 rc=0
+do_assert() {  # do_assert LINE SHELL ("rc=N SHELL": check.py wants exit N)
+    local line=$1 sh=$2 rc=0
     ACT=$((ACT + 1))
     mkdir -p "$CW/fix"
-    timeout 120 bash -euo pipefail -c "$2" > "$CW/fix/act$ACT.log" 2>&1 < /dev/null || rc=$?
+    if [[ $sh =~ ^rc=[0-9]+[[:space:]]+(.*)$ ]]; then
+        sh=${BASH_REMATCH[1]}
+    fi
+    timeout 120 bash -euo pipefail -c "$sh" > "$CW/fix/act$ACT.log" 2>&1 < /dev/null || rc=$?
     printf '%s\t%s\t-\t%s\n' "$ACT" "$rc" "$line" >> "$CW/actions.tsv"
 }
 
@@ -490,6 +493,10 @@ run_case() {  # run_case CASEFILE
 mapfile -t CASE_FILES < <(python3 -I "$HERE/check.py" list "$CASES" "$MODE")
 [[ ${#CASE_FILES[@]} -gt 0 ]] || die "no case files for mode $MODE"
 echo "harness: ${#CASE_FILES[@]} cases ($MODE)"
+# The summary fails on any case listed here that has no result row.
+for f in "${CASE_FILES[@]}"; do
+    basename "$f" .case
+done > "$OUT/cases.txt"
 for f in "${CASE_FILES[@]}"; do
     run_case "$f"
 done
