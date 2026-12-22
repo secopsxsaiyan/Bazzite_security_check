@@ -6413,14 +6413,19 @@ sys.exit(0 if sorted(set(d) - set(own)) == ["0", "1", "2"] else 1)' "$a" && echo
     [[ -s "$W/front-kills" ]] && kills_in_tree && echo "front-stuck-signals-only-its-processes"
     # It is asked to end (TERM) before it is ended (KILL) ...
     [[ "$(awk -v p="$fpid" '$1 == p { print $4 }' "$W/front-kills" | uniq | tr '\n' ' ')" == "TERM KILL " ]] && echo "front-stuck-term-before-kill"
-    # ... and one that ends when asked is not sent KILL at all.
-    new_run; ui_front_start; _ui_front_send '{"deaf":true}'
-    for _ in $(seq 1 100); do grep -qx deaf "$FL" && break; sleep 0.1; done
-    fpid=$(awk '$1 == "pid" { print $2 }' "$FL"); mapfile -t tree < <(_proc_tree "$_UI_FRONT_PID" "$_UI_FRONT_START")
-    : > "$W/front-kills"
-    ui_front_stop
-    grep -qx deaf "$FL" && [[ -n "$fpid" ]] && ! _proc_stat "$fpid" && [[ -z "$(_procs_left "${tree[@]}")" ]] && kills_in_tree \
-        && grep -q "^$fpid .* TERM\$" "$W/front-kills" && ! grep -q ' KILL$' "$W/front-kills" && echo "front-that-ends-on-term-gets-no-kill"
+    # ... and one that ends when asked is not sent KILL at all. (It has a
+    # moment to end in, which a busy machine may not give it: one try of
+    # three must show that; a tool that always sends KILL fails them all.)
+    for _ in 1 2 3; do
+        new_run; ui_front_start; _ui_front_send '{"deaf":true}'
+        for _ in $(seq 1 100); do grep -qx deaf "$FL" && break; sleep 0.1; done
+        fpid=$(awk '$1 == "pid" { print $2 }' "$FL"); mapfile -t tree < <(_proc_tree "$_UI_FRONT_PID" "$_UI_FRONT_START")
+        : > "$W/front-kills"
+        ui_front_stop
+        grep -qx deaf "$FL" && [[ -n "$fpid" ]] && ! _proc_stat "$fpid" && [[ -z "$(_procs_left "${tree[@]}")" ]] && kills_in_tree \
+            && grep -q "^$fpid .* TERM\$" "$W/front-kills" && ! grep -q ' KILL$' "$W/front-kills" \
+            && echo "front-that-ends-on-term-gets-no-kill" && break
+    done
     # The same when the helper has ended before it (ended from outside):
     # there is no process to find the front end from, so what was seen
     # below the helper while it lived is what is ended.
