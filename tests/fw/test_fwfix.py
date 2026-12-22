@@ -1370,10 +1370,13 @@ class ForwardedPorts(unittest.TestCase):
             os.mkdir(os.path.join(d, "bin"))
             podman = "#!/bin/bash\n[ \"$1\" = ps ] || exit 1\n" + (
                 "printf 'jellyfin\\t0.0.0.0:8096->8096/tcp\\n'\n" if user is None else "")
+            # (getent: no account of the machine the test runs on is in
+            # any group, docker's above all.)
             for name in ("podman", "docker", "systemctl", "sudo", "pkexec", "run0", "su", "runuser", "firewall-cmd",
-                         "busctl", "nft"):
+                         "busctl", "nft", "getent"):
                 with open(os.path.join(d, "bin", name), "w") as f:
-                    f.write(podman if name == "podman" else "#!/bin/bash\necho \"%s was run\" >&2; exit 1\n" % name)
+                    f.write(podman if name == "podman" else "#!/bin/bash\nexit 2\n" if name == "getent"
+                            else "#!/bin/bash\necho \"%s was run\" >&2; exit 1\n" % name)
                 os.chmod(os.path.join(d, "bin", name), 0o755)
             script = SOURCE + """
 for f in features wizard runner; do source "$1/lib/$f.sh"; done; source "$1/checks/devgaming.sh"

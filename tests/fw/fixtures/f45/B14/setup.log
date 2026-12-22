@@ -1,0 +1,9 @@
++ firewall-cmd --permanent --zone=trusted --add-source=198.18.0.2/32
+success
++ firewall-cmd --reload
+success
++ firewall-cmd --zone=trusted --add-source=10.88.0.0/16
+success
++ PLAN b14 2222/tcp
+rule	rule priority="-2" family="ipv4" source address="198.18.0.2" port port="2222" protocol="tcp" accept
+rule	rule priority="-1" port port="2222" protocol="tcp" reject
