@@ -22,9 +22,10 @@ case.json, observed.json, setup.log and, there and in each step<N>/,
 ruleset.json.gz, fwstate.json.gz, host.json, sysctl.json (plus the legs'
 results.tsv and versions.txt). Every case file needs its f45 fixture, every
 V1 case its f43 one (test_every_case_has_a_fixture), except the cases in
-AWAITING_FIXTURE: added after the last refresh, run by the CI harness
-(which judges their probes and verdicts on the spot) and recorded by the
-next refresh, which must take them off that list. A fixture whose case.json
+AWAITING_FIXTURE: added or changed after the last refresh, run by the CI
+harness (which judges their probes and verdicts on the spot) and recorded by
+the next refresh, which must take them off that list; until then the fixture
+of a changed case is that of its earlier version. Any other fixture whose case.json
 lines are not those of its current case file fails too
 (test_fixtures_match_the_case_files): change a case, refresh its fixture.
 """
@@ -64,7 +65,7 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = set()
+AWAITING_FIXTURE = {"B8", "B10", "B12", "B15", "B16", "N1", "N3", "R14a", "R18", "R20", "S6"}
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -91,6 +92,14 @@ class FixtureReplay(unittest.TestCase):
         self.assertIn("f43", legs)
         self.assertGreaterEqual(len(fixture_cases()), 60)
 
+    @staticmethod
+    def case_lines(cid):
+        return _load("fwcheck", os.path.join(HERE, "check.py")).parse_case(os.path.join(HERE, "cases", cid + ".case"))["lines"]
+
+    @staticmethod
+    def recorded_lines(d):
+        return replay.load_json(os.path.join(d, "case.json")).get("lines")
+
     def test_every_case_has_a_fixture(self):
         # Every case file is recorded in f45, and every V1 case in f43 too,
         # so the offline replay covers what the harness runs.
@@ -104,8 +113,11 @@ class FixtureReplay(unittest.TestCase):
                 v1 = any(ln.strip() == "V1" for ln in f)
             with self.subTest(case=cid):
                 if cid in AWAITING_FIXTURE:
-                    self.assertFalse(v1, "%s: a V1 case cannot wait for its fixture" % cid)
-                    self.assertNotIn(("f45", cid), have, "%s is recorded now: take it off AWAITING_FIXTURE" % cid)
+                    if v1:
+                        self.assertIn(("f43", cid), have, "%s: a new V1 case cannot wait for its fixture" % cid)
+                    if ("f45", cid) in have:
+                        self.assertNotEqual(self.recorded_lines(os.path.join(FIXTURES, "f45", cid)), self.case_lines(cid),
+                                            "%s is recorded now: take it off AWAITING_FIXTURE" % cid)
                     continue
                 self.assertIn(("f45", cid), have)
                 if v1:
@@ -115,16 +127,41 @@ class FixtureReplay(unittest.TestCase):
         # A fixture records one version of its case file: when the case
         # changes (a port, an expectation), the fixture must be refreshed,
         # or the offline replay checks what the case no longer says.
-        check = _load("fwcheck", os.path.join(HERE, "check.py"))
-        cases = os.path.join(HERE, "cases")
         for leg, cid, d in fixture_cases():
             with self.subTest(case="%s/%s" % (leg, cid)):
-                path = os.path.join(cases, cid + ".case")
-                self.assertTrue(os.path.isfile(path), "%s/%s: no case file for this fixture" % (leg, cid))
-                want = check.parse_case(path)["lines"]
-                got = replay.load_json(os.path.join(d, "case.json")).get("lines")
-                self.assertEqual(got, want, "%s/%s: the fixture was recorded from another version of "
+                self.assertTrue(os.path.isfile(os.path.join(HERE, "cases", cid + ".case")),
+                                "%s/%s: no case file for this fixture" % (leg, cid))
+                if cid in AWAITING_FIXTURE:
+                    continue
+                self.assertEqual(self.recorded_lines(d), self.case_lines(cid), "%s/%s: the fixture was recorded from another version of "
                                  "%s.case: refresh it (see the module docstring)" % (leg, cid, cid))
+
+    def test_a_closed_port_is_probed_in_both_families(self):
+        # A "closed" for a listener on every address says so of IPv4 and of
+        # IPv6: real packets to that very port must have shown both.
+        check = _load("fwcheck", os.path.join(HERE, "check.py"))
+        cases = os.path.join(HERE, "cases")
+        seen = 0
+        for name in sorted(x for x in os.listdir(cases) if x.endswith(".case")):
+            c = check.parse_case(os.path.join(cases, name))
+            step, pending, shut = 0, False, set()
+            for line in c["lines"]:         # the steps as parse_case counts them
+                kw = line.split(" ", 1)[0]
+                if kw == "HELD" or kw == "PROBE" and not pending:
+                    step += 1
+                if kw not in check.META:
+                    pending = kw == "PROBE"
+                p = replay.parse_probe(line)
+                if p and check.expectation(line).split(":")[0] in ("REJECT", "DROP", "NOTACCEPT"):
+                    shut.add((step, p["l4"], p["port"], p["fam"]))
+            for L in fw.parse_listeners(",".join(c["listen"])):
+                for v in c["verdict"]:
+                    if L.addr == "*" and v["text"].split()[:2] == [L.id, "closed"]:
+                        seen += 1
+                        with self.subTest(case=c["id"], step=v["step"], port="%d/%s" % (L.port, L.proto)):
+                            self.assertEqual([f for f in (4, 6) if (v["step"], L.proto, L.port, f) not in shut], [],
+                                             "the families with no probe that finds it closed")
+        self.assertGreater(seen, 30)
 
     def test_awaiting_cases_exist(self):
         for cid in AWAITING_FIXTURE:

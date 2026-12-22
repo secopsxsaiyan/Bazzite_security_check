@@ -10,5 +10,7 @@ VERDICT 1 open
 SETUP nft add chain inet bscnat fpre '{ type filter hook prerouting priority -95; }' && nft add rule inet bscnat fpre tcp dport 2222 drop
 PROBE 198.18.0.2 tcp 8080 -> DROP
 PROBE 198.18.0.2 tcp 2222 -> DROP
+PROBE fd00:b5c::2 tcp 8080 -> DROP
+PROBE fd00:b5c::2 tcp 2222 -> DROP
 VERDICT 1 closed
 ASSERT nft add table inet bscin && nft add chain inet bscin in '{ type nat hook input priority 0; }' && ! nft add rule inet bscin in tcp dport 9090 redirect to :2222

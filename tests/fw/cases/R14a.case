@@ -7,4 +7,5 @@ SETUP firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" port port="
 LISTEN 1:tcp:*:2222
 PROBE 198.18.0.2 tcp 2222 -> REJECT:rst
 PROBE 198.18.0.3 tcp 2222 -> REJECT:rst
+PROBE fd00:b5c::2 tcp 2222 -> REJECT:admin-prohib
 VERDICT 1 closed
