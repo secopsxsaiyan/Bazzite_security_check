@@ -1,0 +1,72 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "a shared connection, as NetworkManager's nm-shared: target ACCEPT, but a last rich rule rejects what its services do not take, so 2222 is closed",
+ "doc": null,
+ "id": "Z6",
+ "label": [
+  {
+   "step": 1,
+   "text": "1 zone hotspot service ssh"
+  }
+ ],
+ "lines": [
+  "ID Z6",
+  "DESC a shared connection, as NetworkManager's nm-shared: target ACCEPT, but a last rich rule rejects what its services do not take, so 2222 is closed",
+  "V1",
+  "SETUP firewall-cmd --permanent --new-zone=hotspot && firewall-cmd --permanent --zone=hotspot --set-target=ACCEPT && firewall-cmd --permanent --zone=hotspot --add-service=dhcp --add-service=dns --add-service=ssh && firewall-cmd --permanent --zone=hotspot --add-protocol=icmp --add-protocol=ipv6-icmp && firewall-cmd --permanent --zone=hotspot --add-rich-rule='rule priority=\"32767\" reject' && firewall-cmd --reload",
+  "ZONE vh hotspot",
+  "LISTEN 1:tcp:*:22",
+  "LISTEN 2:tcp:*:2222",
+  "LISTEN 3:udp:*:40000",
+  "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+  "PROBE fd00:b5c::2 tcp 22 -> ACCEPT",
+  "PROBE 198.18.0.2 tcp 2222 -> REJECT:port-unreach",
+  "PROBE 198.18.0.3 tcp 2222 -> REJECT:port-unreach",
+  "PROBE fd00:b5c::2 tcp 2222 -> REJECT:port-unreach",
+  "PROBE 198.18.0.2 udp 40000 -> REJECT:port-unreach",
+  "PROBE fd00:b5c::2 udp 40000 -> REJECT:port-unreach",
+  "VERDICT 1 open",
+  "VERDICT 2 closed",
+  "VERDICT 3 closed",
+  "LABEL 1 zone hotspot service ssh"
+ ],
+ "listen": [
+  "1:tcp:*:22",
+  "2:tcp:*:2222",
+  "3:udp:*:40000"
+ ],
+ "notes": [],
+ "steps": 1,
+ "strict": false,
+ "v1": true,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  },
+  {
+   "step": 1,
+   "text": "2 closed"
+  },
+  {
+   "step": 1,
+   "text": "3 closed"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1018-aws",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

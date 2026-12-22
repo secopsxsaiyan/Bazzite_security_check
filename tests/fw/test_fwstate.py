@@ -346,6 +346,16 @@ class Zones(unittest.TestCase):
     def test_accept_target_and_rich_wide(self):
         z = zrec(build("Z3c"), "public")
         self.assertEqual((z[3], z[7]), ("ACCEPT", ""))
+        self.assertNotIn("restclosed", z[2])
+        # A shared connection (nm-shared): its last rule rejects the rest.
+        # Without that rule, or with no ruleset to look at, it takes all.
+        for leg in ("f45", "f43"):
+            z = zrec(fw.build_report(file_args("Z6", leg), rich=False), "hotspot")
+            self.assertEqual((z[3], z[7], z[8]), ("ACCEPT", "", ""))
+            self.assertIn("restclosed", z[2].split(","))
+        args = file_args("Z6")
+        args["ruleset-file"] = os.path.join(fx("Z6"), "missing.json")
+        self.assertNotIn("restclosed", zrec(fw.build_report(args, rich=False), "hotspot")[2])
         st = fw.FwState()
         s = {"rules_str": ['rule family="ipv4" port port="1000-3000" protocol="tcp" accept',
                            'rule source address="10.0.0.5" protocol value="udp" accept',
