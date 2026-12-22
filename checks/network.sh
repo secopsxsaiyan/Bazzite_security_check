@@ -2705,6 +2705,9 @@ _port_close_risk() {
 # firewall-cmd; fix_close_ports below offers them.
 
 readonly _BSC_POLICY="bsc-block"
+# How to take every block out by hand: the Firewall app has no page for
+# firewalld policies.
+readonly _BSC_BY_HAND="To remove every block this tool added: sudo firewall-cmd --permanent --delete-policy=${_BSC_POLICY}, then restart the PC."
 # The strict form of a rule bsc-block may hold (lib/fwreach.py BSC_RULE_RE),
 # checked again before it is quoted into a root script.
 readonly _BSC_RULE_RE='^rule (priority="-(1|2)" )?(family="ipv[46]" )?(source (address="[0-9A-Fa-f.:/]+"|mac="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"|ipset="[A-Za-z0-9_.-]+") )?port port="[0-9]{1,5}" protocol="(tcp|udp)" (accept|reject)( limit value="[0-9]{1,9}/[smhd]"( burst=[0-9]{1,8})?)?$'
@@ -2880,7 +2883,7 @@ _bsc_block_script() {
         '            fi' \
         '        fi' \
         '        if [ "$_bsc_bad" = 1 ]; then' \
-        "            echo $(_q "Not everything this change added was taken back (see above): remove it in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2" \
+        "            echo $(_q "Not everything this change added was taken back (see above). ${_BSC_BY_HAND}") >&2" \
         '        else' \
         "            echo $(_q "Nothing was blocked: what this change added was taken back.") >&2" \
         '        fi' \
@@ -2956,7 +2959,7 @@ _bsc_undo_script() {
     _fc_defs
     printf '%s\n' "_fcr --state || { echo $(_q "The firewall is not running: ${_BSC_POLICY} was not changed.") >&2; exit 1; }" \
         "_bsc_rec=$(_q "$u_rec")" \
-        "[ -f \"\$_bsc_rec\" ] || { echo $(_q "The record of what the block added (${u_rec}) is missing: nothing was changed. Remove its rules in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2; exit 1; }" \
+        "[ -f \"\$_bsc_rec\" ] || { echo $(_q "The record of what the block added (${u_rec}) is missing: nothing was changed. ${_BSC_BY_HAND}") >&2; exit 1; }" \
         '# _bsc_added tN|pN — the block added rule N itself (now, or in the saved settings).' \
         '_bsc_added() { grep -qxF -- "$1" "$_bsc_rec"; }'
     for ((i = n; i >= 1; i--)); do
@@ -3005,7 +3008,7 @@ _bsc_undo_script() {
         '# No such policy (INVALID_POLICY): nothing to delete.' \
         'elif [ "$_fc_s" != 140 ]; then _bsc_e=2; fi' \
         "[ \"\$_bsc_e\" != 2 ] || { _bsc_left=1; echo $(_q "Could not tell whether the ${_BSC_POLICY} policy is empty: it was not deleted from the saved settings.") >&2; }" \
-        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: what is named above is still in ${_BSC_POLICY} (or could not be checked). Remove it in the Firewall app (firewall-config), under Policies, ${_BSC_POLICY}.") >&2; exit 1; }"
+        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: what is named above is still in ${_BSC_POLICY} (or could not be checked). ${_BSC_BY_HAND}") >&2; exit 1; }"
 }
 
 # fix_close_ports "PORT/PROTO|WHAT|KEY|IDS"... — block ports for other devices
@@ -3260,7 +3263,7 @@ _fcp_block() {
     CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${ok_ports[@]}")
     CHANGE_AFFECT_SET=1
     apply_change "$script" "$undo" \
-        "To open a port again, undo this with --undo, or remove the port's rule in the Firewall app (firewall-config), under Policies, bsc-block."
+        "To open a port again, undo this with --undo. ${_BSC_BY_HAND}"
 }
 
 # fix_llmnr — a resolved drop-in that turns LLMNR off; written beside its

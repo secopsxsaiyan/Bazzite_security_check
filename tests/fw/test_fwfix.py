@@ -826,7 +826,7 @@ class Scripts(unittest.TestCase):
         self.assertNotIn("fwreach", u)
         self.assertNotIn("--reload", u)
         self.assertLess(u.index("--remove-rich-rule=" + fw_q(REJ2)), u.index("--remove-rich-rule=" + fw_q(KEEP2)))
-        self.assertIn("--permanent --delete-policy=bsc-block", u)
+        self.assertIn("_fc --permanent --delete-policy=bsc-block", u)
 
     def test_create_runs_in_order(self):
         rc, calls, _e = self.run_fix(self.block(KEEP2, REJ2))
@@ -1098,6 +1098,9 @@ class Scripts(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("The empty bsc-block policy could not be deleted from the saved settings.", err)
         self.assertIn("The undo did not finish", err)
+        # The Firewall app has no page for policies: the way out by hand is
+        # the commands.
+        self.assertIn("sudo firewall-cmd --permanent --delete-policy=bsc-block, then restart the PC.", err)
 
     def test_undo_is_not_finished_when_a_list_fails(self):
         rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)

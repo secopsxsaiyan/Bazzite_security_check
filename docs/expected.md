@@ -165,8 +165,13 @@ now and in the saved settings, then the policy once it is empty, using
 `firewall-cmd` only. When a rule is still there afterwards (or that cannot
 be told), the undo names it and fails; so it does when it cannot tell
 whether the policy is empty, or cannot delete it. A policy that holds
-something this tool did not add stays. A port's rule can also be removed from the policy
-`bsc-block` in the Firewall app (firewall-config).
+something this tool did not add stays.
+
+The Firewall app (firewall-config) does not show policies. To see what is
+blocked: `sudo firewall-cmd --policy=bsc-block --list-rich-rules`. To remove
+every block this tool added by hand, run this and restart the PC:
+
+    sudo firewall-cmd --permanent --delete-policy=bsc-block
 
 The session's interfaces and addresses are saved before the reload (with
 more than 256 zones in use, or 1024 of them in one zone, nothing is

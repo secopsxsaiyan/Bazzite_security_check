@@ -5858,7 +5858,7 @@ done
         esac
     done <<< "$bs"
     [[ $bn -eq 1 && "$bseen" == egsrf ]] && echo "bsc-reload-only-when-created"
-    [[ "$bu" != *fwreach* && "$bu" != *--reload* && "$bu" == *"--permanent --delete-policy=bsc-block"* \
+    [[ "$bu" != *fwreach* && "$bu" != *--reload* && "$bu" == *"_fc --permanent --delete-policy=bsc-block"* \
        && "$bu" == *"--remove-rich-rule=$(_q "$br40")"*"--remove-rich-rule=$(_q "$bk")"* ]] && echo "bsc-undo-firewall-cmd-only"
     # The undo takes out only what the block recorded it added itself.
     [[ "$bs" == *"_bsc_rec=${brec}"* && "$bu" == *"_bsc_rec=${brec}"* \
