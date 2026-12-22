@@ -130,8 +130,8 @@ nothing. The port is left to manual steps, with the reason, when a device
 the settings mean to let in
 
 - is also rejected or dropped on this port by a rule that names it;
-- is allowed for this session only: its rule, or its address in the zone, is
-  not in the saved settings too. The block is saved, so it would make that
+- is allowed for this session only: its rule, its address in the zone, or
+  what lets that zone in, is not in the saved settings too. The block is saved, so it would make that
   permanent;
 - is in a zone that a network or range is bound to as well, and the size of
   your home network cannot be read;
@@ -180,8 +180,10 @@ every block this tool added by hand, run this and restart the PC:
 
 The session's interfaces and addresses are saved before the reload (with
 more than 256 zones in use, or 1024 of them in one zone, nothing is
-reloaded or changed) and put back first when the change is taken back; when
-they cannot be, they are kept in a file that is named. Each `firewall-cmd` in
+reloaded or changed) and put back first when the change is taken back. When
+they cannot be, the fix says that the firewall is not as it was, names them
+and the file that lists them, and `--undo` tries once more; a restart does
+not bring them back. Each `firewall-cmd` in
 these scripts, their rollback and their undo has a 60-second limit; one that
 does not answer is named and counts as a failure. The rules count as in the
 running firewall from before the reload on, so when the fix is stopped
@@ -282,8 +284,9 @@ Each port gets one verdict:
   it: a rule for another address of this PC may send packets to that one
   (also to 127.0.0.1, with `route_localnet` on). Then every program is also
   checked from addresses that are not this PC's, which a device on the
-  network can send here too; when the rules name more than 32 of those, or
-  name them together with something else, the port is unknown unless open. A program bound to one
+  network can send here too; when the rules name more than 32 of those, a
+  network or range of them, or name them together with something else, the
+  port is unknown unless open. A program bound to one
   address is unknown, not closed, when no address of this PC could be read.
   A program on a loopback address (127.0.0.1) is listed when `route_localnet`
   is on, or could not be read ("may be reachable"). A table that is switched

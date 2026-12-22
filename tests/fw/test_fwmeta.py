@@ -8,6 +8,8 @@ Each case is a small ruleset made from the shapes the evaluator reads: base
 chains on prerouting (filter and nat) and input, often at the same priority,
 with jumps, gotos, returns, marks, redirects, dnats between ports and to a
 container's address, drops, accepts, limits, concatenations, MAC matches,
+networks and ranges as destinations (their ends and what is inside treated
+differently, in one ruleset of ten), loopback and broadcast destinations,
 named sets and maps, and verdict maps on ports, names and states, with and
 without a catch-all element ("*"). Five properties are checked:
 
@@ -91,6 +93,11 @@ HOST = [
 RLN0 = {"all.route_localnet": "0", "eth0.route_localnet": "0", "wl0.route_localnet": "0"}
 LOCAL = {4: ("192.168.1.10", "10.0.0.10"), 6: ("fd00::10",)}
 FOREIGN = {4: "198.51.100.4", 6: "2001:db8::4"}     # an address rules may name, not this PC's
+# Networks a rule may name as a destination: (prefix, range, its two ends, addresses
+# inside). The first is not this PC's; the second is around its own address.
+SPANS = {4: (("198.51.100.0", 28, "198.51.100.15", ("198.51.100.7",)), ("192.168.1.0", 28, "192.168.1.15", ("192.168.1.3",))),
+         6: (("2001:db8::", 124, "2001:db8::f", ("2001:db8::7",)), ("fd00::", 120, "fd00::ff", ("fd00::3",)))}
+LOOP, BCAST = "127.0.0.5", "192.168.1.255"
 # The single devices rules may name (by address, or the first by its MAC).
 SINGLE = {4: ("192.168.1.5", "192.168.1.6"), 6: ("fd00::5", "fd00::6")}
 OTHER = {4: ("192.168.1.77", "10.9.9.9"), 6: ("fd00::77", "fd99::9")}       # devices no rule names
@@ -115,6 +122,11 @@ class Pkt(object):
 class Kernel(object):
     def __init__(self, doc):
         self.base, self.rules, self.sets = [], {}, {}
+        text = json.dumps(doc)
+        # The addresses to send to besides this PC's: more when a rule names them.
+        self.away = {f: (FOREIGN[f], "203.0.113.200" if f == 4 else "2001:db8::200") + tuple(
+            a for lo, _n, hi, inside in SPANS[f] if '"%s"' % lo in text for a in (lo, hi) + inside) + (
+                tuple(a for a in (LOOP, BCAST) if a in text) if f == 4 else ()) for f in (4, 6)}
         # The rules whose limit a packet is over the rate of: each on its
         # own (with many limits, none, one or all of them).
         self.over = ()
@@ -169,7 +181,7 @@ class Kernel(object):
                 return None
             return p.status if v["key"] == "status" else p.odport
         assert k == "fib", k
-        return "local" if p.daddr in LOCAL[p.fam] else "unicast"
+        return "local" if p.daddr in LOCAL[p.fam] + (LOOP,) else "unicast"
 
     def same(self, val, right, tbl):
         if isinstance(right, str) and right.startswith("@"):
@@ -181,7 +193,8 @@ class Kernel(object):
         if isinstance(right, dict) and "concat" in right:
             return all(self.same(a, b, tbl) for a, b in zip(val, right["concat"]))
         if isinstance(right, dict) and "range" in right:
-            return right["range"][0] <= val <= right["range"][1]
+            lo, val, hi = [ipaddress.ip_address(x) if isinstance(x, str) else x for x in (right["range"][0], val, right["range"][1])]
+            return lo <= val <= hi
         if isinstance(right, dict) and "prefix" in right:
             net = ipaddress.ip_network("%s/%d" % (right["prefix"]["addr"], right["prefix"]["len"]))
             return ipaddress.ip_address(val) in net
@@ -253,6 +266,8 @@ class Kernel(object):
         """(address, port, here) the packet is delivered to (not here: sent
         on to another address), or None."""
         for hook, cs in (("prerouting", pre), ("input", inp)):
+            if hook == "input" and p.daddr == LOOP:
+                return None             # from the wire: dropped (route_localnet off)
             if hook == "input" and p.daddr not in LOCAL[p.fam]:
                 return (p.daddr, p.dport, False) if p.nat else None
             for c in cs:
@@ -267,16 +282,15 @@ class Kernel(object):
     def walks(self, spec, swapped=False):
         """(packet, to) for every packet that is delivered to the listener,
         or sent on to another address, in some order: to as reaches.
-        swapped: also from the first single device's address with another MAC,
-        and with its MAC from another address."""
+        swapped: from every address also with the first single device's MAC,
+        and from that device's with another one."""
         _i, l4, rest = spec.split(":", 2)
         addr = rest.rsplit(":", 1)[0]
         for fam in {"*": (4, 6), "[::]": (6,)}.get(addr, (4,)):
             for pre, inp in itertools.product(self.orders("prerouting", fam), self.orders("input", fam)):
-                devs = [(s, None) for s in SINGLE[fam] + OTHER[fam]] + (
-                    [(SINGLE[fam][0], OTHER_MAC), (OTHER[fam][0], MACS[SINGLE[fam][0]])] if swapped else [])
+                devs = list(itertools.product(SINGLE[fam] + OTHER[fam], (MACS[SINGLE[4][0]], OTHER_MAC) if swapped else (None,)))
                 for d, port, (s, mac), self.over in itertools.product(
-                        LOCAL[fam] + (FOREIGN[fam], "203.0.113.200" if fam == 4 else "2001:db8::200"),
+                        LOCAL[fam] + self.away[fam],
                         (PORT,) + OTHERS + (5555,), devs, self.overs):
                     p = Pkt(fam, s, d, l4, port, mac)
                     to = self.reaches(pre, inp, p)
@@ -393,7 +407,9 @@ def gen_match(R, use=()):
         net = {"prefix": {"addr": NETS[f][0], "len": NETS[f][1]}}
         return M(P(ip, "saddr"), R.choice(SINGLE[f] + ({"set": list(SINGLE[f])}, net)), R.choice(("==", "==", "!=")))
     if pick == 8:
-        return M(P(ip, "daddr"), R.choice(LOCAL[f] + (FOREIGN[f],)), R.choice(("==", "==", "!=")))
+        lo, bits, hi, _in = R.choice(SPANS[f])
+        return M(P(ip, "daddr"), R.choice(LOCAL[f] + (FOREIGN[f], {"prefix": {"addr": lo, "len": bits}}, {"range": [lo, hi]}) + ((LOOP, BCAST) if f == 4 else ())),
+                 R.choice(("==", "==", "!=")))
     if pick < 11:
         return M(META("mark"), R.choice((0, 1, 2, 3)), R.choice(("==", "==", "!=")))
     if pick == 11:
@@ -426,6 +442,34 @@ def gen_action(R, nat, subs):
     if pick < 8:
         return {"mangle": {"key": META("mark"), "value": R.choice((1, 2, {"|": [META("mark"), R.choice((1, 2))]}))}}
     return R.choice(({"accept": None}, {"accept": None}, {"drop": None}, {"reject": None}, {"return": None}))
+
+
+def gen_spans(R):
+    """A forward of a whole network, with the ends of it and what is inside
+    treated differently before it."""
+    f = R.choice((4, 4, 4, 6))
+    span, base = (f, R.choice(SPANS[f])), {"family": "inet", "table": "t", "handle": 1}
+    out = [{"metainfo": {"json_schema_version": 1}}, {"table": {"family": "inet", "name": "t", "handle": 1}}]
+    inp = [[{"drop": None}] if R.random() < 0.2 else gen_rule(R, False, []), gen_rule(R, False, [], lets=True)]
+    for name, kind, hook, prio, rules in (
+            ("raw", "filter", "prerouting", R.choice((-300, -150, -100)), [gen_span_rule(R, False, span) for _x in range(R.choice((1, 1, 2)))]),
+            ("nat", "nat", "prerouting", -100, [gen_span_rule(R, True, span)]), ("in", "filter", "input", 0, inp[R.choice((0, 1, 1, 1)):])):
+        out.append({"chain": dict(base, name=name, type=kind, hook=hook, prio=prio, policy="drop" if name == "in" else "accept")})
+        out += [{"rule": dict(base, chain=name, handle=len(out) + i, expr=x)} for i, x in enumerate(rules, 1)]
+    return {"nftables": out}
+
+
+def gen_span_rule(R, nat, span):
+    """A rule for the network span as the destination: a forward of it, or a
+    filter rule for its ends, or for what is inside, alone."""
+    f, (lo, bits, hi, inside) = span
+    whole = R.choice(({"prefix": {"addr": lo, "len": bits}}, {"range": [lo, hi]}))
+    to = P("ip" if f == 4 else "ip6", "daddr")
+    if nat:
+        return [M(to, whole), M(P("tcp", "dport"), R.choice((PORT,) + OTHERS)), {"redirect": {"port": PORT}}]
+    who = [] if R.random() < 0.7 else [M(P("ip" if f == 4 else "ip6", "saddr"), SINGLE[f][0], "!=")]
+    return [M(to, R.choice(({"set": [lo, hi]}, {"set": [lo, hi]}, whole, inside[0])), R.choice(("==", "==", "==", "!=")))] + who + [
+        R.choice(({"drop": None}, {"drop": None}, {"accept": None}, {"mangle": {"key": META("mark"), "value": 1}}))]
 
 
 def gen_rule(R, nat, subs, lets=False, use=()):
@@ -519,16 +563,16 @@ def ask(doc, spec):
 
 def named(res, spec):
     """An unknown verdict names a rule or chain, or the address the port is
-    sent on to. (A UDP port on every address may be unknown only because a
+    sent on to, or says that rules name more addresses than are walked. (A UDP port on every address may be unknown only because a
     broadcast datagram may pass where a unicast one does not: that is said
     as a way in, "maybe".)"""
-    return res["unsure"] or (res["forwards"] and res["local"] != "unknown") or (spec.startswith("1:udp:0.0.0.0") and any(b.unc for b in res["ways"]))
+    return res["unsure"] or "name more addresses" in res["reason"] or (res["forwards"] and res["local"] != "unknown") or (spec.startswith("1:udp:0.0.0.0") and any(b.unc for b in res["ways"]))
 
 
 def unlisted(res, who, sent):
     """What gets in, or is sent on, and is in no way listed (nothing is
     said to be listed in full where the walk was not sure)."""
-    if res["unsure"] or res["unknowns"]:
+    if res["unsure"] or res["unknowns"] or res["reason"]:
         return None
     for fam, s, mac in sorted(who):
         a, m = fw.ip_int(s, fam), fw.mac_int(mac)
@@ -867,7 +911,7 @@ class Metamorphic(unittest.TestCase):
         masked = added = tied = forwarded = 0
         rank = {"closed": 0, "limited": 1, "open": 2}
         for n in range(CASES):
-            doc, spec = gen_ruleset(R), R.choice(SPECS)
+            doc, spec = (gen_spans if n % 10 == 9 else gen_ruleset)(R), R.choice(SPECS)
             (truth, who, sent), res = Kernel(doc).truth(spec), ask(doc, spec)
             v = res["verdict"]
             forwarded += bool(sent)

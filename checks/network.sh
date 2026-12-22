@@ -243,8 +243,10 @@ treat its ports as reachable." \
     local zn
     for z in "${unread_chk[@]}"; do
         zn="${z//[^[:graph:]]/?}"
+        zs="the zone ${zn}$([[ "$z" == "$def" ]] && printf ' (the default zone)')"
+        if _fwr_zone_partly "$z"; then zs="some of the rules of ${zs} could not be read"; else zs="firewalld did not answer for ${zs}"; fi
         finding low "Could not check firewall zone ${zn}" \
-"firewalld did not answer for the zone ${zn}$([[ "$z" == "$def" ]] && printf ' (the default zone)'), so what it lets in
+"${zs}, so what it lets in
 from other devices is not known: it may open every port. The other checks
 treat its ports as reachable." \
 "firewall-cmd --zone=$(_q "$z") --list-all"
@@ -270,9 +272,16 @@ sudo firewall-cmd --reload"
 }
 
 # _fwr_zone_unread ZONE — lib/fwreach.py could not read ZONE (or said
-# nothing about it).
+# nothing about it), or not all its rules ("partly") while what it read is
+# not wide: a wide zone stays one whatever its other rules say.
 _fwr_zone_unread() {
-    [[ -z "${_FWR_ZFLAGS[$1]+x}" || ",${_FWR_ZFLAGS[$1]}," == *,unread,* ]]
+    [[ -z "${_FWR_ZFLAGS[$1]+x}" || ",${_FWR_ZFLAGS[$1]}," == *,unread,* ]] && return 0
+    _fwr_zone_partly "$1" && [[ "${_FWR_ZTARGET[$1]:-}" != ACCEPT && -z "${_FWR_ZWIDE[$1]:-}${_FWR_ZWRICH[$1]:-}" ]]
+}
+
+# _fwr_zone_partly ZONE — some of the rules of ZONE could not be read.
+_fwr_zone_partly() {
+    [[ ",${_FWR_ZFLAGS[$1]:-}," == *,partly,* ]]
 }
 
 # _fwr_zone_of IFACE — the zone of the interface (the default zone when no
@@ -370,13 +379,16 @@ _fwr_zone_left() {
 
 # _fwr_zone_manual ZONE — why the zone fix leaves ZONE to manual steps
 # (status 0), or status 1 when it narrows it: a name it does not pass to
-# firewall-cmd, a target that accepts everything, or nothing it can remove
-# (only a service or a rich rule makes it wide).
+# firewall-cmd, a target that accepts everything, a rule that could not be
+# read, or nothing it can remove (only a service or a rich rule makes it
+# wide).
 _fwr_zone_manual() {
     if [[ ! "$1" =~ ^[A-Za-z0-9_-]+$ ]]; then
         echo "the name has characters the fix cannot use"
     elif [[ "${_FWR_ZTARGET[$1]:-}" == ACCEPT ]]; then
         echo "it accepts every connection (target ACCEPT): give it another target, or move its connections and addresses to another zone"
+    elif _fwr_zone_partly "$1"; then
+        echo "some of its rules could not be read"
     elif [[ -z "$(_fwr_zone_wide_entries "$1")" ]]; then
         echo "only $(_fwr_zone_left "$1") makes it wide: change that"
     else
@@ -1763,7 +1775,7 @@ _listener_known() {
 #   _FWR_ZN        the default zone and every active zone (Z records), in
 #                  order; their names "?"-masked when they have other
 #                  characters than letters, digits, "_" and "-"
-#   _FWR_ZFLAGS[Z] default,active,unread,oddname; _FWR_ZTARGET[Z] its target;
+#   _FWR_ZFLAGS[Z] default,active,unread,partly,oddname; _FWR_ZTARGET[Z] its target;
 #   _FWR_ZIF, _FWR_ZSRC  its interfaces and sources (space-separated);
 #   _FWR_ZSINGLE   1 when every source is one device; _FWR_ZWIDE and
 #   _FWR_ZWRICH    the wide ranges it opens (own entries, services, whole
@@ -2714,6 +2726,12 @@ readonly _BSC_BY_HAND="To remove every block this tool added: sudo firewall-cmd 
 # checked again before it is quoted into a root script.
 readonly _BSC_RULE_RE='^rule (priority="-(1|2)" )?(family="ipv[46]" )?(source (address="[0-9A-Fa-f.:/]+"|mac="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"|ipset="[A-Za-z0-9_.-]+") )?port port="[0-9]{1,5}" protocol="(tcp|udp)" (accept|reject)( limit value="[0-9]{1,9}/[smhd]"( burst=[0-9]{1,8})?)?$'
 
+# _bsc_zones FILE, for the scripts below: zone bindings of this session that
+# the reload dropped could not be put back (lib/fwreach.py has named them);
+# FILE, which only root can read, lists them all. A restart drops such
+# bindings too, so it is no cure.
+readonly _BSC_ZONES_LEFT='_bsc_zones() { _bsc_zl=1; echo "Not every connection and address got its firewall zone back after the reload. Set the zones named above again in the Firewall app (firewall-config). They were set for this session only, so a restart does not bring them back. The whole list: sudo cat $1" >&2; }'
+
 # _bsc_rule_port RULE — "PORT/PROTO" of a bsc-block rule.
 _bsc_rule_port() {
     local re=' port port="([0-9]{1,5})" protocol="(tcp|udp)" '
@@ -2839,12 +2857,13 @@ _bsc_block_script() {
     n=${#rules[@]}
     _fc_defs
     printf '%s\n' "_fwr() { timeout 60 python3 -I ${lib} \"\$@\"; }" \
-        "_bsc_new=0 _bsc_done=0 _bsc_rl=0 _bsc_rh=0 _bsc_rb=0 _bsc_bad=0 _bsc_rec=${qrec}"
+        "_bsc_new=0 _bsc_done=0 _bsc_rl=0 _bsc_rh=0 _bsc_rb=0 _bsc_bad=0 _bsc_zl=0 _bsc_rec=${qrec}"
     for ((i = 1; i <= n; i++)); do printf '_bsc_t%d=0 _bsc_p%d=0\n' "$i" "$i"; done
     printf '%s\n' "_bsc_before=\$(mktemp ${tmp}/bsc-before.XXXXXX)" \
         "# Not in the tool's own folder: it may have to outlive the tool (see below)." \
         '_bsc_bind=$(mktemp /var/tmp/bsc-bind.XXXXXX)' \
         '_bsc_lft() { _bsc_bad=1; echo "Could not be taken out of $1: $2" >&2; }' \
+        "$_BSC_ZONES_LEFT" \
         "# On any failure: take back, newest first, what this run added." \
         '_bsc_end() {' \
         '    _bsc_rc=$?' \
@@ -2853,9 +2872,9 @@ _bsc_block_script() {
         '        if [ "$_bsc_rl" = 1 ] && [ "$_bsc_rb" != 1 ]; then' \
         '            if _fwr bindings restore "$_bsc_bind"; then _bsc_rb=1' \
         '            elif cp -- "$_bsc_bind" "${_bsc_rec}.bindings"; then' \
-        '                echo "After the reload, not every connection and address got its firewall zone back. The list is in ${_bsc_rec}.bindings: set those zones again in the Firewall app (firewall-config), or restart the firewall." >&2' \
+        '                _bsc_zones "${_bsc_rec}.bindings"' \
         '            else' \
-        '                echo "After the reload, not every connection and address got its firewall zone back. The list could not be copied and is still in ${_bsc_bind}: set those zones again in the Firewall app (firewall-config), or restart the firewall." >&2' \
+        '                _bsc_zones "$_bsc_bind"' \
         '                _bsc_bind=""' \
         '            fi' \
         '        fi'
@@ -2888,6 +2907,8 @@ _bsc_block_script() {
         '        fi' \
         '        if [ "$_bsc_bad" = 1 ]; then' \
         "            echo $(_q "Not everything this change added was taken back (see above). ${_BSC_BY_HAND}") >&2" \
+        '        elif [ "$_bsc_zl" = 1 ]; then' \
+        "            echo $(_q "No port stays blocked, but the firewall is not as it was: some connections or addresses have lost their zone (see above).") >&2" \
         '        else' \
         "            echo $(_q "Nothing was blocked: what this change added was taken back.") >&2" \
         '        fi' \
@@ -2933,7 +2954,7 @@ _bsc_block_script() {
         "    printf 't%d\\n'$(for ((i = 1; i <= n; i++)); do printf ' %d' "$i"; done) >> \"\$_bsc_rec\"" \
         '    _fc --reload || { [ "$_fc_hung" = 1 ] || _bsc_rh=2; exit 1; }' \
         '    _bsc_rh=0' \
-        "    _fwr bindings restore \"\$_bsc_bind\" || { echo $(_q "After the reload, some connections or addresses did not get their firewall zone back (see above): set it again in the Firewall app (firewall-config), or restart the firewall.") >&2; exit 1; }" \
+        "    _fwr bindings restore \"\$_bsc_bind\" || { echo $(_q "After the reload, some connections or addresses did not get their firewall zone back (see above). Trying once more.") >&2; exit 1; }" \
         '    _bsc_rb=1' \
         'fi' \
         "_fwr verify ${args} --closed $(_q "$b_ports") --before \"\$_bsc_before\" --policy ${_BSC_POLICY}$([[ -n "$b_dnat" ]] && printf ' --known-dnat %s' "$(_q "$b_dnat")") || { echo $(_q "The check after the change failed (see above).") >&2; exit 1; }" \
@@ -2945,7 +2966,9 @@ _bsc_block_script() {
 # REC says; one that was there already stays) taken out, newest first, now
 # and from the saved settings; then the policy is deleted from the saved
 # settings once it holds nothing. firewall-cmd only (it does not need lib/,
-# so it still works after the tool moves), and no reload: the empty policy
+# so it still works after the tool moves; but for the zone bindings a block
+# that failed could not put back, kept in REC.bindings: tried once more), and
+# no reload: the empty policy
 # left in the running firewall does nothing and goes away at the next
 # reload. Each rule taken out is asked about afterwards, now and in the
 # saved settings: one still there (or that cannot be told) is named, and
@@ -3012,7 +3035,15 @@ _bsc_undo_script() {
         '# No such policy (INVALID_POLICY): nothing to delete.' \
         'elif [ "$_fc_s" != 140 ]; then _bsc_e=2; fi' \
         "[ \"\$_bsc_e\" != 2 ] || { _bsc_left=1; echo $(_q "Could not tell whether the ${_BSC_POLICY} policy is empty: it was not deleted from the saved settings.") >&2; }" \
-        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: what is named above is still in ${_BSC_POLICY} (or could not be checked). ${_BSC_BY_HAND}") >&2; exit 1; }"
+        "$_BSC_ZONES_LEFT" \
+        '_bsc_zl=0' \
+        'if [ -f "${_bsc_rec}.bindings" ]; then' \
+        "    if timeout 60 python3 -I $(_q "${SCRIPT_DIR}/lib/fwreach.py") bindings restore \"\${_bsc_rec}.bindings\"; then" \
+        '        rm -f -- "${_bsc_rec}.bindings"' \
+        '    else _bsc_zones "${_bsc_rec}.bindings"; fi' \
+        'fi' \
+        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: what is named above is still in ${_BSC_POLICY} (or could not be checked). ${_BSC_BY_HAND}") >&2; exit 1; }" \
+        '[ "$_bsc_zl" = 0 ] || exit 1'
 }
 
 # fix_close_ports "PORT/PROTO|WHAT|KEY|IDS"... — block ports for other devices

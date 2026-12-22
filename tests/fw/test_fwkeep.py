@@ -250,6 +250,14 @@ class Keep(unittest.TestCase):
                                  ("an address in trusted", desktop(trusted={"sources": [PHONE]}), desktop()),
                                  ("a MAC in trusted", desktop(trusted={"sources": [MAC, "10.88.0.0/16"]}), desktop())):
             self.check(name, now, why=why, state=state(now, saved))
+        # The address is saved in its zone, what lets that zone in is not.
+        bind = lambda **more: desktop(home={"sources": [PHONE], **more})    # noqa: E731
+        for name, now, saved in (("a port of its zone", bind(ports=[P[1]]), bind()),
+                                 ("a service of its zone", bind(services=["jellyfin"]), bind()),
+                                 ("a policy for its zone", dict(bind(), policies={"mine": {
+                                     "priority": -5, "ingress": ["home"], "egress": ["HOST"], "ports": [P[1]]}}), bind())):
+            self.check(name, now, why=why, state=state(now, saved))
+            self.check(name + ", saved", now, [copy_rule(PHONE)], state=state(now, now))
         self.check("saved in one place", both, [copy_rule(TV)], state=state(both, desktop([yes])))
         # Podman's network, for the session only, is no device.
         now, saved = desktop(trusted={"sources": [PHONE, "10.88.0.0/16"]}), desktop(trusted={"sources": [PHONE + "/32"]})
@@ -549,7 +557,7 @@ class Caps(unittest.TestCase):
         st["zones"]["FedoraWorkstation"].update(ports=[], services=["s%03d" % n for n in range(300)])
         st["services"] = dict(SERVICES, **{"s%03d" % n: [("22", "tcp")] for n in range(300)})
         z = [z for z in report(st, state=collected(firewalld(st))[0])["zones"] if z["zone"] == "FedoraWorkstation"][0]
-        self.assertIn("unread", z["flags"])
+        self.assertIn("partly", z["flags"])
 
     def test_a_field_that_is_cut_keeps_its_doubt(self):
         ways = lambda doc: [ln.split("\t")[2:] for ln in fw.report_tsv(doc).splitlines() if ln.startswith("W\t1\t")]   # noqa: E731

@@ -376,6 +376,18 @@ class Zones(unittest.TestCase):
         z = [r for r in fw.zone_records(st, None, fw.Explainer(None, st), ["vh"], []) if r["zone"] == "public"][0]
         self.assertIn("unread", z["flags"])
 
+    def test_a_zone_with_a_rule_that_cannot_be_read(self):
+        # What it is known to open is still said.
+        for ports, wide in (([["1025-65535", "tcp"]], ["1025-65535/tcp"]), ([], [])):
+            st = fwstate("Z1")
+            st["runtime"]["zones"]["public"]["data"][0].update(
+                rules_str={"type": "as", "data": ["rule bogus"]}, ports={"type": "a(ss)", "data": ports})
+            st = fw.FwState.from_doc(st)
+            z = [r for r in fw.zone_records(st, None, fw.Explainer(None, st), ["vh"], []) if r["zone"] == "public"][0]
+            self.assertIn("partly", z["flags"])
+            self.assertNotIn("unread", z["flags"])
+            self.assertEqual(z["wide"], wide)
+
 
 # --- drift (D) ---------------------------------------------------------------
 

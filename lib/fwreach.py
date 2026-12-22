@@ -2461,11 +2461,11 @@ def candidates(host, L, fam, iif):
 def foreign_addrs(ev, fam):
     """Addresses that are not this PC's, to walk when a dnat, redirect or
     tproxy may take a packet sent to one (a LAN device can send that to this
-    PC as if it were its router): one no rule names, and the ends of each
-    range a "daddr" match on the prerouting hook names. Not all of them when
-    there are more than MAX_FOREIGN, or a rule names them another way (a
-    verdict map, a concatenation): fam is then in ev.foreign_cut, and the
-    listener is unknown."""
+    PC as if it were its router): one no rule names, and those a "daddr"
+    match on the prerouting hook names. Not all of them when there are more
+    than MAX_FOREIGN, or a rule names a network or range (only its ends are
+    walked), or names them another way (a verdict map, a concatenation): fam
+    is then in ev.foreign_cut, and the listener is unknown unless open."""
     if fam not in ev.foreign:
         out, daddr = {ip_int(NO_ONES[fam], fam): True}, {"payload": {"protocol": "ip" if fam == 4 else "ip6", "field": "daddr"}}
         for key in ev.rs.on_hook["prerouting"]:
@@ -2476,8 +2476,14 @@ def foreign_addrs(ev, fam):
                     got = ev.rhs_is(v.get("right"), fam, r) if k == "match" and left == daddr else None
                     if got is None and (left == daddr or isinstance(left, dict) and daddr in (left.get("concat") or ())):
                         ev.foreign_cut.add(fam)
-                    for a in (a for iv in (got[0].iv if got else ()) for a in iv):
-                        if a > 1 and not ev.host.is_local(fam, a) and not ev.host.is_bcast(fam, a):
+                    ivs = got[0].iv if got else ()
+                    if any(hi - lo > 1 for lo, hi in ivs):
+                        ev.foreign_cut.add(fam)
+                    for a in (a for iv in ivs for a in iv):
+                        # Loopback and broadcast ones too: forwarded before
+                        # the kernel would drop them (IPv6's ::1 is dropped
+                        # first).
+                        if fam == 4 and is_loop4(a) or (fam == 4 or a > 1) and not ev.host.is_local(fam, a):
                             out[a] = True
                         if len(out) > MAX_FOREIGN:
                             ev.foreign_cut.add(fam)
@@ -2615,7 +2621,7 @@ def _evaluate_listener(ev, L, lan):
                     start = new_branch(fam, iif, d, L.proto, odp)
                     start.mark = ev.start_mark
                     start.bcast = L.proto == "udp" and L.bind is None and not extra
-                    start.unc = L.bind is not None and ev.host.is_bcast(fam, d) and L.proto == "udp"
+                    start.unc = (extra or L.bind is not None) and ev.host.is_bcast(fam, d) and L.proto == "udp"
                     start.ucause = "bcast" if start.unc else None
                     for b, outcome in ev.pipeline(start):
                         if extra and L.bind is not None and b.daddr != L.bind and (b.routed or b.nat_done):
@@ -3399,10 +3405,13 @@ def zone_records(st, ev, ex, lan, notes):
             flags.append("default")
         if z in st.active:
             flags.append("active")
-        # Also with a rich rule that cannot be read, or more services than
-        # fetch_services reads: those may open anything.
-        if not isinstance(s, dict) or len(st.services) >= MAX_NAMES or None in map(rich_parse, rich_rules(s)):
+        if not isinstance(s, dict):
             flags.append("unread")
+        elif len(st.services) >= MAX_NAMES or None in map(rich_parse, rich_rules(s)):
+            # More services than fetch_services reads, or a rich rule that
+            # cannot be read: those may open anything. What the zone is
+            # known to open stays known.
+            flags.append("partly")
         if not ZNAME_RE.match(z):
             flags.append("oddname")
         act = st.active.get(z) or {}
@@ -4651,7 +4660,7 @@ def named_devices(st, host, lan, port, proto):
     live = set(st.active) | set([st.default_zone] if st.default_zone else [])
     live |= set(z for z in st.zones if zone_sources(st, z) or zone_ifaces(st, z))
     parts = [("zone", z, st.zones.get(z)) for z in sorted(live)]
-    into = {}               # zone: the policies for what comes in from it
+    into, pinto = {}, {}    # zone: the policies for what comes in from it (now, saved)
     for p, s in sorted(st.policies.items()):
         if not isinstance(s, dict):
             out.why.append("the settings of policy %s could not be read" % zname(p))
@@ -4661,6 +4670,10 @@ def named_devices(st, host, lan, port, proto):
                 parts.append(("policy", p, s))
             for z in zs:
                 into.setdefault(z, []).append(s)
+    for s in st.ppolicies.values():
+        if isinstance(s, dict) and "HOST" in strs(s.get("egress_zones")) and not s.get("disable"):
+            for z in strs(s.get("ingress_zones")):
+                pinto.setdefault(z, []).append(s)
 
     def name(devs):
         # A long list (a blocklist) names nobody in particular.
@@ -4680,7 +4693,8 @@ def named_devices(st, host, lan, port, proto):
             out.why.append("the settings of %s could not be read" % what)
             continue
         # What a block keeps is saved: a permission that is not (it ends with
-        # the session) is not kept.
+        # the session) is not kept; nor is a saved address whose zone lets it
+        # in for the session only.
         pm = (st.pzones if kind == "zone" else st.ppolicies).get(zone) or {}
         saved = [rich_parse(x) for x in rich_rules(pm)] + [source_devices(st, binding_source(x), None) for x in strs(pm.get("sources"))]
         session = "allowed for this session only (not in the saved firewall settings)"
@@ -4697,7 +4711,8 @@ def named_devices(st, host, lan, port, proto):
                 continue
             if state == "unsure":
                 unsure(what, "a source")
-            kept = (devs, state) in saved
+            kept = (devs, state) in saved and (c != "yes" or "yes" in [
+                settings_allow(st, x, port, proto) for x in [pm] + pinto.get(zone, [])])
             mean(devs, "" if c == "yes" and zone not in maybe and kept else None, maybe.get(zone) or (session if not kept else
                  part_why(st, c, what, [n for x in doors for n in service_names(x)])))
         for r in [rich_parse(x) for x in rich_rules(s)]:

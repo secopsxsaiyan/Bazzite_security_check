@@ -837,7 +837,9 @@ class Scripts(unittest.TestCase):
     def test_undo_text(self):
         rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
         self.assertEqual(rc, 0)
-        self.assertNotIn("fwreach", u)
+        # Without lib/, but for zone bindings a failed block left behind.
+        self.assertEqual([ln for ln in u.splitlines() if "fwreach" in ln], [
+            '    if timeout 60 python3 -I %s/lib/fwreach.py bindings restore "${_bsc_rec}.bindings"; then' % self.d])
         self.assertNotIn("--reload", u)
         self.assertLess(u.index("--remove-rich-rule=" + fw_q(REJ2)), u.index("--remove-rich-rule=" + fw_q(KEEP2)))
         self.assertIn("_fc --permanent --delete-policy=bsc-block", u)
@@ -931,15 +933,30 @@ class Scripts(unittest.TestCase):
         self.assertEqual(len(restores), 2)
         self.assertLess(restores[1], removes[0])
         self.assertTrue(os.path.exists(kept))
-        self.assertIn("The list is in " + kept, err)
-        os.unlink(kept)
+        self.assertIn("sudo cat " + kept, err)
+        # Said for what it is, and a restart (it drops them) is no advice.
+        self.assertNotIn("Nothing was blocked", err)
+        self.assertIn("the firewall is not as it was", err)
+        self.assertNotIn("restart the firewall", err)
+        # The undo tries once more, and keeps the list until it worked.
+        undo = self.build("_bsc_undo_script", self.rec, REJ2)[1]
+        rc, calls, err = self.run_fix(undo, STUB_EXISTS=140, STUB_RESTORE=1)
+        self.assertEqual((rc, os.path.exists(kept)), (1, True))
+        self.assertIn("sudo cat " + kept, err)
+        self.assertNotIn("still in bsc-block", err)
+        rc, calls, err = self.run_fix(undo, STUB_EXISTS=140)
+        self.assertEqual((rc, os.path.exists(kept), err), (0, False, ""))
+        self.assertIn("fwreach bindings restore " + kept, calls)
+        rc, calls, err = self.run_fix(undo, STUB_EXISTS=140)
+        self.assertEqual((rc, [c for c in calls if c.startswith("fwreach")]), (0, []))
 
     def test_the_only_list_of_the_bindings_is_kept(self):
         """It cannot be copied next to the record: it stays, and is named."""
         rc, _c, err = self.run_fix("cp() { return 1; }\n" + self.block(REJ2.replace('priority="-1" ', "")), STUB_RESTORE=1)
         self.assertEqual(rc, 1)
-        m = re.search(r"The list could not be copied and is still in (\S+): set those zones", err)
+        m = re.search(r"sudo cat (/\S+)", err)
         self.assertTrue(m, err)
+        self.assertNotIn("Nothing was blocked", err)
         self.assertTrue(os.path.exists(m.group(1)))
         # Not in the tool's own folder, which goes when it ends.
         self.assertTrue(m.group(1).startswith("/var/tmp/"), m.group(1))

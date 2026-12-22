@@ -1306,6 +1306,25 @@ class NatDetails(unittest.TestCase):
                 self.assertEqual(verdict(doc, spec), "open", (left, spec))
             self.assertEqual(verdict(doc, "1:tcp:10.0.0.10:22"), "closed")
 
+    def test_a_range_of_addresses_is_more_than_its_ends(self):
+        # A packet to an address inside the range gets in; one to either
+        # end, or to an address no rule names, does not.
+        prefix = {"prefix": {"addr": "198.51.100.0", "len": 24}}
+        ends = M(P("ip", "daddr"), {"set": ["198.51.100.0", "198.51.100.255"]})
+        for named, want in ((prefix, "unknown"), ({"range": ["198.51.100.0", "198.51.100.255"]}, "unknown"),
+                            ("127.0.0.5", "open"), ("192.168.1.255", "open"),
+                            ({"set": ["198.51.100.0", "198.51.100.255"]}, "closed")):
+            for port, refused in (80, [ends, DROP]), (22, [ends, M(P("ip", "saddr"), "192.168.1.5", "!="), DROP]):
+                doc = ruleset([("raw", ("filter", "prerouting", -300, "accept"), [refused]),
+                               ("pre", ("nat", "prerouting", -100, "accept"),
+                                [[M(P("ip", "daddr"), named), M(P("tcp", "dport"), port), {"redirect": {"port": 22}}]]),
+                               ("in", ("filter", "input", 0, "drop"), [[M(self.ST, "dnat", "in"), ACCEPT]])])
+                self.assertEqual(verdict(doc), "limited" if want == "closed" and port == 22 else want, (named, port))
+        # Two addresses next to each other have nothing between them.
+        nat = ("pre", ("nat", "prerouting", -100, "accept"),
+               [[M(P("ip", "daddr"), {"set": ["198.51.100.4", "198.51.100.5"]}), M(P("tcp", "dport"), 80), {"redirect": {"port": 22}}]])
+        self.assertEqual(verdict(ruleset([nat, ("in", ("filter", "input", 0, "drop"), [])])), "closed")
+
 
 class Tproxy(unittest.TestCase):
     def test_tproxy_to_the_port_is_never_closed(self):
