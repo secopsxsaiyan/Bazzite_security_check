@@ -11,7 +11,7 @@ container's address, drops, accepts, limits, concatenations, MAC matches,
 networks and ranges as destinations (their ends and what is inside treated
 differently, in one ruleset of ten), loopback and broadcast destinations,
 named sets and maps, and verdict maps on ports, names and states, with and
-without a catch-all element ("*"). Five properties are checked:
+without a catch-all element ("*"). Six properties are checked:
 
   order   whatever order same-priority chains run in, a port a LAN packet
           can reach is never "closed", nor "limited" when a device no rule
@@ -25,6 +25,9 @@ without a catch-all element ("*"). Five properties are checked:
           names a rule or chain
   added   a rule it does not read, put anywhere on the way in, never turns
           "open" or "unknown" into "closed" or "limited"
+  ruled   a rule with a match that certainly fails changes nothing of the
+          answer, whatever else it holds (a broadcast, a mark, a packet
+          type, a limit, a match it does not read) and in whatever order
   block   random firewalld settings (zones with interfaces and sources,
           policies, ipsets, rich rules of any priority), with two LAN
           interfaces: the devices that keep access when a port is blocked,
@@ -546,6 +549,18 @@ def gen_ruleset(R):
 UNREAD = ({"frobnicate": {}}, {"queue": {"num": 0}}, {"xt": {"type": "target", "name": "REDIRECT"}})
 UNREAD_MATCH = ({"xt": {"type": "match", "name": "time"}}, M({"socket": {"key": "transparent"}}, 1))
 
+UNSURE = UNREAD_MATCH + (M(META("pkttype"), "broadcast"), M(META("pkttype"), "unicast"), M(P("ip6", "nexthdr"), "udp"),
+                         M(META("mark"), 1), M(META("mark"), 1, "!="), M({"fib": {"result": "type", "flags": ["daddr"]}}, "local"),
+                         {"limit": {"rate": 5, "per": "minute"}}, M(P("ip", "daddr"), "224.0.0.251"), M(P("ip6", "daddr"), "fe80::7"))
+
+
+def gen_ruled_out(R, l4):
+    """A rule no packet of this protocol from eth0 meets all matches of."""
+    parts = [copy.deepcopy(R.choice(UNSURE)) for _x in range(R.choice((1, 1, 2)))] + [gen_match(R) for _x in range(R.choice((0, 1)))] + [R.choice((
+        M(META("iifname"), "wl0"), M(META("iif"), "eth0", "!="), M(P("udp" if l4 == "tcp" else "tcp", "dport"), PORT), M(META("l4proto"), "ipv6-icmp")))]
+    R.shuffle(parts)
+    return parts + [R.choice(({"accept": None}, {"drop": None}, {"return": None}, {"mangle": {"key": META("mark"), "value": 1}}))]
+
 
 def rules_of(doc):
     return [o["rule"] for o in doc["nftables"] if "rule" in o]
@@ -559,6 +574,24 @@ def show(doc, spec):
 def ask(doc, spec):
     host = fw.Host.from_json(HOST, RLN0)
     return fw.report(fw.load_ruleset(doc), host, fw.parse_listeners(spec), ["eth0"])[0][1]
+
+
+def walked(doc):
+    """What the addresses walked besides this PC's are taken from."""
+    ev = fw.Evaluator(fw.load_ruleset(doc), fw.Host.from_json(HOST, RLN0))
+    return [fw.foreign_addrs(ev, f) for f in (4, 6)], ev.foreign_cut
+
+
+def answer(res):
+    """What an answer says, however the walk split the packets: for each way
+    in, sure or not, who it is for."""
+    who = {}
+    for b in res["ways"] + (res.get("forwards") or []):
+        got = who.setdefault((b.fam, b.iif, b.daddr, b.dport, b.odport, b.unc, b.rl, bool(b.lims)), ([], [], []))
+        for x, dim in zip(got, (b.saddr, b.sport, b.mac)):
+            x.extend(dim.iv)
+    return [res[k] for k in ("verdict", "local", "ratelimited", "reason", "unsure", "unknowns")] + [
+        {k: tuple(fw.IS.of(x).iv for x in v) for k, v in who.items()}]
 
 
 def named(res, spec):
@@ -906,9 +939,9 @@ class Metamorphic(unittest.TestCase):
             self.assertGreaterEqual(seen[k], CASES // share, k)
 
     def test_never_falsely_closed(self):
-        R = random.Random(SEED)
+        R, R2 = random.Random(SEED), random.Random(SEED + 2)     # (R2: the cases stay those of the seed)
         seen = {"closed": 0, "limited": 0, "open": 0, "unknown": 0}
-        masked = added = tied = forwarded = 0
+        masked = added = tied = forwarded = ruled = 0
         rank = {"closed": 0, "limited": 1, "open": 2}
         for n in range(CASES):
             doc, spec = (gen_spans if n % 10 == 9 else gen_ruleset)(R), R.choice(SPECS)
@@ -944,8 +977,20 @@ class Metamorphic(unittest.TestCase):
                 elif rank[v] < rank[truth] or (sent and v != "open"):
                     self.fail("case %d of seed %d, handle %s part %d unread: %s, but packets may say %s\n%s"
                               % (n, SEED, r["handle"], i, v, truth, show(d2, spec)))
+            # A rule that is for no packet to this listener, anywhere.
+            d3, res = copy.deepcopy(doc), ask(doc, spec)
+            before = res["verdict"]
+            at = R2.choice([i for i, o in enumerate(d3["nftables"]) if "rule" in o])
+            new = dict(d3["nftables"][at]["rule"], handle=9998)
+            new["expr"] = gen_ruled_out(R2, spec.split(":")[1])
+            d3["nftables"].insert(at + R2.choice((0, 1)), {"rule": new})
+            got = ask(d3, spec)
+            # (Not when more addresses are walked for it: each is said.)
+            same = walked(d3) == walked(doc)
+            ruled += same
+            if same and answer(got) != answer(res):
+                self.fail("case %d of seed %d, rule 9998 added, that is for no packet here: %s, was %s\n%s" % (n, SEED, answer(got), answer(res), show(d3, spec)))
             # A rule it does not read, anywhere.
-            before = ask(doc, spec)["verdict"]
             d3 = copy.deepcopy(doc)
             at = R.choice([i for i, o in enumerate(d3["nftables"]) if "rule" in o])
             new = dict(d3["nftables"][at]["rule"], handle=9999)
@@ -962,7 +1007,7 @@ class Metamorphic(unittest.TestCase):
         # The run must have met each kind, or it proves nothing.
         for k, share in (("closed", 10), ("limited", 200), ("open", 10)):
             self.assertGreaterEqual(seen[k], CASES // share, k)
-        for k, share in ((tied, 500), (masked, 50), (added, 50), (forwarded, 100)):
+        for k, share in ((tied, 500), (masked, 50), (added, 50), (forwarded, 100), (ruled, 2)):
             self.assertGreaterEqual(k, CASES // share)
 
 

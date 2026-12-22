@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -515,9 +516,9 @@ class Verify(unittest.TestCase):
         self.assertIn("differs between the running firewall and the saved settings: rich_rules", lines[0])
 
     def test_signature_ignores_splits(self):
-        # A rule for another port that matches on the source first splits
-        # the regions of every listener; what lets 22 in is the same.
-        keep = [t.M(t.P("ip", "saddr"), "192.168.1.5"), t.M(t.P("tcp", "dport"), 3000), t.ACCEPT]
+        # A rule that marks one source's packets splits the regions of every
+        # listener; what lets 22 in is the same.
+        keep = [t.M(t.P("ip", "saddr"), "192.168.1.5"), {"mangle": {"key": t.META("mark"), "value": 1}}]
         plain = t.input_chain([[t.DPORT22, t.ACCEPT]])
         split = t.input_chain([keep, [t.DPORT22, t.ACCEPT]])
         a, b = t.verdicts(plain)[0], t.verdicts(split)[0]
@@ -1412,6 +1413,103 @@ apply_change() { echo "AFTER ${CHANGE_AFTER}"; printf 'WARN %s\n' "${CHANGE_WARN
         self.assertEqual(out, "service:ssh")
 
 
+class OrdinaryPC(unittest.TestCase):
+    """What the port fix offers on an ordinary gaming and media PC: the
+    recorded firewalls whose zone nobody changed, alone and beside the tables
+    of ordinary software (OrdinarySoftware), asked by the tool's own bash
+    functions about the ports such a PC listens on."""
+
+    # FedoraWorkstation, Bazzite's own zone, opens 1025-65535; public nothing
+    # of these. (G1a logs what it denies; G2 was reloaded.)
+    SETUPS = [(x, True, o) for x in ("f43/Z2", "f45/Z2") for o in ((),) + t.OrdinarySoftware.OVERLAYS] + [
+        (x, False, o) for x in ("f43/Z1", "f45/Z1") for o in ((),) + t.OrdinarySoftware.OVERLAYS] + [
+            (x, False, ()) for x in ("f45/G1a", "f45/G2/step2")]
+    # (Ranges, as Steam's 27031-27036/udp, by their ends.)
+    PORTS = {"tcp": (445, 1716, 8096, 27036, 27037, 47984, 47989, 48010),
+             "udp": (500, 1716, 1900, 5353, 7359, 27015, 27031, 27036, 47998, 48000)}
+    ADDRS = ("*", "0.0.0.0", "[::]", "198.18.0.1")
+
+    BODY = r"""
+_listeners() { cat "$D/listeners"; }; _fwr_run() { cat "$D/report"; }
+_fwr_load
+for a in "*" 0.0.0.0 :: 198.18.0.1; do
+    todo=(); ids=(); keep=(); who=(); CHANGE_WARN=(); CHANGE_AFTER=""
+    for id in "${!_FWR_LST[@]}"; do
+        IFS=$'\x1f' read -r proto addr port _ <<< "$(_fwr_sock "$id")"
+        [[ "$addr" == "$a" ]] || continue
+        e="${port}/${proto}"; todo+=("$e"); ids["$e"]="$id"; keep["$e"]="${_FWR_K[$id]:-}"
+        echo "SAYS $a $e $(_fwr_verdict "$id") $(_fwr_blockable "$id" && echo yes || echo no) $(_fwr_how "$id")"
+    done
+    echo "FIX $a"
+    _fcp_block todo ids keep who || true
+done"""
+
+    def offers(self, d, overlay):
+        """{(address, port): (verdict, _fwr_blockable, what the fix does with
+        it: "blocked", "closed" or why it is left to manual steps, how it is
+        reached)}."""
+        docs = t.OrdinarySoftware().files(d, overlay)
+        socks = [(l4, a, p) for l4, ports in self.PORTS.items() for p in ports for a in self.ADDRS]
+        with tempfile.TemporaryDirectory() as tmp:
+            a = {"lan": "vh", "listeners": ",".join("%d:%s:%s:%d" % ((n,) + x) for n, x in enumerate(socks, 1))}
+            for name, doc in zip(("ruleset", "host", "sysctl", "fwstate"), docs):
+                a[name + "-file"] = os.path.join(tmp, name)
+                with open(a[name + "-file"], "w") as f:
+                    json.dump(doc, f)
+            with open(os.path.join(tmp, "report"), "w") as f:
+                f.write(fw.report_tsv(fw.build_report(a, rich=False)))
+            with open(os.path.join(tmp, "listeners"), "w") as f:
+                f.writelines("%s\t%s\t%d\tprog\t9\n" % (l4, addr.strip("[]"), p) for l4, addr, p in socks)
+            p = bash(SOURCE + "source %s; %s D=%s; declare -a todo=(); declare -A ids=() keep=() who=(); %s" % (
+                os.path.join(ROOT, "lib", "features.sh"), FixGuards.RUN, fw_q(tmp), self.BODY))
+        self.assertEqual((p.returncode, p.stderr), (0, ""), p.stdout)
+        out, says = {}, {}
+        for line in p.stdout.splitlines():
+            word, _s, rest = line.partition(" ")
+            if word == "SAYS":
+                addr, e, v, can, how = (rest + " ").split(" ", 4)
+                says[(addr, e)] = (v, can == "yes", how.strip())
+            elif word == "FIX":
+                at = rest
+            elif word == "AFTER":
+                out.update({(at, e): "blocked" for e in re.findall(r"[0-9]+/(?:tcp|udp)", rest)})
+            m = re.search(r"left to manual steps: (.*?)\. The fix cannot", line)
+            for part in re.split(r"; (?=[0-9]+/(?:tcp|udp) \()", m.group(1)) if m else ():
+                e, _s, why = part.partition(" ")
+                out[(at, e)] = why.strip("()")
+            m = re.search(r"Already closed: ([^.]*)\.", line)
+            out.update({(at, e): "closed" for e in (m.group(1).split(", ") if m else ())})
+        self.assertEqual(sorted(says), sorted(out), p.stdout)
+        return {k: v[:2] + (out[k], v[2]) for k, v in says.items()}
+
+    def expected(self, wide, overlay, addr, port, l4):
+        """(verdict, _fwr_blockable, what the fix does with it)."""
+        # The container network is in the trusted zone: a LAN device with
+        # such an address gets in (OrdinarySoftware.worse).
+        trusted = "podman" in overlay and addr != "::"
+        if wide and port > 1024:
+            return "open", True, "blocked"
+        if (port, l4) == (5353, "udp") and addr != "198.18.0.1":
+            # The mdns service of zone public: multicast only, "maybe".
+            return "open" if trusted else "unknown", False, "the check cannot tell for sure how other devices reach it"
+        return ("open", True, "blocked") if trusted else ("closed", False, "closed")
+
+    def test_every_port_gets_the_fix_it_should(self):
+        bad, seen = [], 0
+        with ThreadPoolExecutor(4) as pool:
+            every = pool.map(lambda x: self.offers(os.path.join(FIXTURES, x[0]), x[2]), self.SETUPS)
+            for (name, wide, overlay), offers in zip(self.SETUPS, every):
+                for (addr, e), got in sorted(offers.items()):
+                    port, l4 = e.split("/")
+                    want = self.expected(wide, overlay, addr, int(port), l4)
+                    seen += 1
+                    if got[:3] != want or ("maybe" in got[3]) != ("cannot tell" in want[2]):
+                        bad.append("%s: %s on %s: %s (%s), should be %s" % (
+                            " + ".join((name,) + overlay), e, addr, got[:3], got[3], want))
+        self.assertGreater(seen, 1800)
+        self.assertEqual(bad, [], "%d of %d:\n%s" % (len(bad), seen, "\n".join(bad)))
+
+
 class ForwardedPorts(unittest.TestCase):
     """A port a container publishes: root's (netavark's dnat of it) or a
     rootless one's (a program of the account forwards it), from the real
@@ -1674,7 +1772,7 @@ class Fixgen(unittest.TestCase):
     """tests/fw/fixgen.sh (what the harness's PLAN runs) on a fixture's
     report: keepers and forwarded ports of the ports to close."""
 
-    def plan(self, case, spec, closed, **kw):
+    def plan(self, case, spec, closed, refused=None, **kw):
         d = tempfile.mkdtemp()
         try:
             rep = os.path.join(d, "report.tsv")
@@ -1684,6 +1782,9 @@ class Fixgen(unittest.TestCase):
                                 "--lan", "vh", "--closed", closed, "--tmp", d, "--script", os.path.join(d, "fix"),
                                 "--undo", os.path.join(d, "undo"), "--report", rep],
                                capture_output=True, text=True, timeout=60)
+            if refused is not None:
+                self.assertEqual(p.returncode, 2, p.stdout)
+                return self.assertIn(refused, p.stderr)
             self.assertEqual(p.returncode, 0, p.stderr)
             with open(os.path.join(d, "fix")) as f:
                 fix = f.read()
@@ -1694,18 +1795,24 @@ class Fixgen(unittest.TestCase):
             shutil.rmtree(d)
 
     def test_keeper(self):
-        out, fix, undo = self.plan("P4", "1:tcp:*:22", "22/tcp", saved=True)
-        self.assertEqual(out, ['rule\trule priority="-2" family="ipv4" source address="198.18.0.2" port port="22" '
-                               'protocol="tcp" accept', 'rule\trule priority="-1" port port="22" protocol="tcp" reject'])
+        out, fix, undo = self.plan("B14", "1:tcp:*:2222", "2222/tcp")
+        self.assertEqual(out, ['rule\trule priority="-2" family="ipv4" source address="198.18.0.2" port port="2222" '
+                               'protocol="tcp" accept', 'rule\trule priority="-1" port port="2222" protocol="tcp" reject'])
         # As _run_change and _undo_record write them.
         self.assertTrue(fix.startswith("set -euo pipefail\numask 022\n_fix_note="))
-        self.assertTrue(undo.startswith("#!/usr/bin/env bash\n# TITLE: block 22/tcp\ntrap "))
+        self.assertTrue(undo.startswith("#!/usr/bin/env bash\n# TITLE: block 2222/tcp\ntrap "))
         self.assertIn("\nset -uo pipefail\n", undo)
 
     def test_forwarded_port(self):
-        out, fix, _u = self.plan("F1", "1:tcp:*:22", "22/tcp")
+        out, fix, _u = self.plan("B6", "1:tcp:*:22", "22/tcp")
         self.assertEqual(out, ['rule\trule port port="22" protocol="tcp" reject', "known-dnat\t22/tcp<8080"])
         self.assertIn("--known-dnat 22/tcp\\<8080", fix)
+
+    def test_a_port_the_tool_does_not_offer_is_refused(self):
+        # A harness case can only block what the tool would block.
+        self.plan("F1", "1:tcp:*:22", "22/tcp", refused="does not offer to block 22/tcp: Not blocked, left to manual steps: 22/tcp (reached through")
+        self.plan("P4", "1:tcp:*:22", "22/tcp", refused="does not offer to block 22/tcp: Already open only to single devices")
+        self.plan("Z1", "1:tcp:*:22,2:udp:*:5353", "22/tcp,5353/udp", refused="does not offer to block 5353/udp: ")
 
     def test_two_ports_nobody_kept(self):
         out, _f, _u = self.plan("Z2", SPEC, "2222/tcp,40000/udp")

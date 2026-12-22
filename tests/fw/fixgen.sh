@@ -20,7 +20,9 @@
 # It plans as the tool will (plan phase 5): lib/fwreach.py report (TSV) for
 # SPEC, live, or the TSV file given with --report; the keepers (K records)
 # and forwarded ports (W dnat records) of the listeners on the ports to
-# close; one reject per port. The scripts come from checks/network.sh
+# close; one reject per port. A port the tool would leave to manual steps is
+# refused (fg_offered: the decision of fix_close_ports itself, on the same
+# records). The scripts come from checks/network.sh
 # (_bsc_block_script, _bsc_undo_script), written as the tool writes them:
 # FILE the fix as _run_change runs it, the undo as _undo_record keeps it.
 # It only writes text; running the scripts is the harness's part (CI only).
@@ -151,6 +153,44 @@ if [[ -n $fg_report ]]; then
 else
     mapfile -t fg_recs < <(timeout 60 python3 -I "$ROOT/lib/fwreach.py" report --listeners "$fg_spec" --lan "$fg_lan")
 fi
+
+# fg_offered — "blocked: PORT/PROTO, ..." as _fcp_block says it of the ports
+# to close, and what it leaves to manual steps and why. Only the decision:
+# the gate is asked by the fix script, and nothing is changed here.
+# shellcheck disable=SC2034,SC2317,SC2329  # used by network.sh: by name, and in place of its own functions
+fg_offered() (
+    _listeners() {
+        local it
+        local -a its=()
+        IFS=',' read -r -a its <<< "$fg_spec"
+        for it in "${its[@]}"; do
+            [[ $it =~ ^[0-9]+:(tcp|udp):(.*):([0-9]+)$ ]] || continue
+            printf '%s\t%s\t%s\tharness\t1\n' "${BASH_REMATCH[1]}" "$(tr -d '[]' <<< "${BASH_REMATCH[2]}")" "${BASH_REMATCH[3]}"
+        done
+    }
+    _fwr_lan() { printf '%s' "$fg_lan"; }
+    _fwr_run() { printf '%s\n' "${fg_recs[@]}"; }
+    _fwr_gate() { printf 'ok\tuse\n'; }
+    firewall-cmd() { return 1; }
+    _ports_affects() { :; }
+    _bk_path() { printf '%s%s' "$fg_tmp" "$1"; }
+    print_status() { printf '%s\n' "$2"; }
+    apply_change() { printf '%s\n' "$CHANGE_AFTER" "${CHANGE_WARN[@]}"; }
+    _fwr_load
+    # (The records are by the ids of SPEC.)
+    [[ $_FWR_SPEC == "$fg_spec" ]] || { echo "the listeners are not numbered from 1 up: $fg_spec"; return; }
+    declare -A fg_ids=() fg_keeps=() fg_whos=()
+    CHANGE_WARN=() UI_MODE=none
+    for it in "${!_FWR_LST[@]}"; do
+        fg_ids["${fg_port_of["$it"]}"]+=" $it"
+        fg_keeps["${fg_port_of["$it"]}"]+=${_FWR_K[$it]:-}
+    done
+    _fcp_block fg_order fg_ids fg_keeps fg_whos || true
+)
+fg_say=$(fg_offered)
+for fg_pp in "${fg_order[@]}"; do
+    [[ ", ${fg_say#blocked: }" == *", $fg_pp"* && $fg_say == "blocked: "* ]] || die "the tool does not offer to block $fg_pp: $fg_say"
+done
 
 declare -A fg_keep_of=() fg_seen=()
 fg_keepers=() fg_dnat=()

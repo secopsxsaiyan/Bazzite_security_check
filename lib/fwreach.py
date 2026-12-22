@@ -265,6 +265,10 @@ NFPROTO = {"2": "ipv4", "10": "ipv6", "ip": "ipv4", "ip6": "ipv6"}
 TERMINAL = ("accept", "drop", "reject", "queue", "unknown")
 # Statements that never change the verdict or the packet fields modelled.
 NOOP_STMTS = ("counter", "log", "ct helper", "ct timeout", "ct expectation", "synproxy_none")
+# Parts that only ask something: the rest of the rule is for the packets that
+# pass them all, whatever order they are asked in (Evaluator.ask_all). With
+# them, xt matches.
+ASK_STMTS = ("match", "limit", "quota", "ct count") + NOOP_STMTS
 # nat chains do not hook in at their own priority: nf_nat_core registers
 # one hook per hook point (NF_IP_PRI_NAT_DST -100 on prerouting,
 # NF_IP_PRI_NAT_SRC 100 on input) and runs every nat chain of that hook from
@@ -477,14 +481,15 @@ class Chain(object):
 
 
 class Rule(object):
-    __slots__ = ("family", "table", "chain", "handle", "expr", "bad", "odd")
+    __slots__ = ("family", "table", "chain", "handle", "expr", "bad", "odd", "odds")
 
     def __init__(self, family, table, chain, handle, expr, bad=False):
         self.family, self.table, self.chain, self.handle = family, table, chain, handle
         self.expr, self.bad = expr, bad
         # The index of its first part outside what this tool reads (see
-        # classify), or None: set once the ruleset is loaded.
-        self.odd = 0 if bad else None
+        # classify), or None, and of all of them: set once the ruleset is
+        # loaded.
+        self.odd, self.odds = 0 if bad else None, ()
 
     def ref(self):
         return (self.family, self.table, self.chain, self.handle)
@@ -1022,7 +1027,8 @@ def ingress_effect(rs):
 # chain the walk can reach (from a base chain on prerouting or input) is
 # classified once, when the ruleset is loaded: Rule.odd is the index of its
 # first part outside the set. A packet its parts before that one rule out
-# is not affected; one that gets there may meet anything, so it is
+# (or, when that part only asks something, those after it that do too) is
+# not affected; one that gets there may meet anything, so it is
 # "unknown" there (a leaf), and what follows is only "maybe". A listener is
 # then never closed or limited for that rule, and the rule is named (U
 # records): table, chain, handle and what it says.
@@ -1270,7 +1276,8 @@ def classify(rs):
     for hook, seen in rs.on_hook.items():
         seen |= reachable(rs, [c for c in rs.chains.values() if c.base and c.hook == hook and c.family in ("inet", "ip", "ip6")])
         for r in (r for k in seen for r in rs.chains[k].rules):
-            r.odd = 0 if r.bad else next((i for i, e in enumerate(r.expr) if not known_expr(e, r, rs)), None)
+            r.odds = () if r.bad else tuple(i for i, e in enumerate(r.expr) if not known_expr(e, r, rs))
+            r.odd = 0 if r.bad else next(iter(r.odds), None)
 
 
 # Statements outside the known set that still cannot send a packet to another
@@ -1280,6 +1287,12 @@ KEEPS_DEST = ("match", "reject", "log", "counter", "limit", "quota", "last", "no
 KEEPS_DEST_XT = ("LOG", "NFLOG", "MARK", "CONNMARK", "CT", "NOTRACK", "TCPMSS", "CHECKSUM", "CLASSIFY",
                  "DSCP", "TOS", "TTL", "HL", "SET", "TRACE", "REJECT")
 NAT_STMTS = ("dnat", "redirect", "tproxy")
+
+
+def only_asks(e):
+    """One part of a rule only asks something of the packet (ASK_STMTS)."""
+    k, v = next(iter(e.items()))
+    return k in ASK_STMTS or (k == "xt" and isinstance(v, dict) and v.get("type") == "match")
 
 
 def rewrites(rule, hook, rs):
@@ -1864,6 +1877,64 @@ class Evaluator(object):
         x, y = self.fork(b, rule, kind)
         return [(x, True), (y, False)]
 
+    def ask(self, rule, i, b):
+        """[(branch, passed)] for part i of a rule, one that only asks."""
+        k, v = next(iter(rule.expr[i].items()))
+        if k == "match":
+            return self.match(v, b, rule)
+        if k in NOOP_STMTS:
+            return [(b, True)]
+        if k != "limit":
+            return self.unknown_split(b, rule)
+        # Both sides (under the rate, and over it: "limit rate over" is the
+        # same split the other way round) carry the mark: a copy of an accept
+        # further on would not have this limit.
+        self.branches += 1
+        if self.branches > MAX_BRANCHES:
+            raise Budget("too many branches")
+        x, y = b.copy(), b.copy()
+        x.lims = y.lims = b.lims + (rule.ref(),)
+        return [(x, True), (y, False)]
+
+    def ask_all(self, rule, run, b, lim):
+        """(branches that pass, [(branch, limited)]; branches ruled out;
+        leaves) for the parts run of a rule, that only ask something. All of
+        them must pass, so what is sure is asked first: a packet that one of
+        them certainly rules out is not left unsure (nor limited) by another.
+        Then those sure for the unicast packet walked and not for a
+        broadcast, then the others, and last the parts this tool does not
+        read (what it makes of one is no answer)."""
+        live, cont, out, todo = [], [], [], [(b, tuple(run), lim)]
+        while todo:
+            b, run, lim = todo.pop()
+            if not run:
+                live.append((b, lim))
+                continue
+            best = None
+            for i in run:
+                if i in rule.odds:
+                    continue
+                n, parts = self.branches, self.ask(rule, i, b)
+                rank = 0 if self.branches == n else 1 if parts[0][0] is b else 2
+                self.branches = n
+                if best is None or rank < best[0]:
+                    best = (rank, i, parts)
+                if not rank:
+                    break
+            if best is None:
+                i = run[0]
+                if i == rule.odd:
+                    # The catch-all, as in eval_rule.
+                    x, b = self.fork(b, rule)
+                    out.append((x, "unknown", rule))
+                best = (0, i, self.ask(rule, i, b))
+            rank, i, parts = best
+            self.branches += bool(rank)
+            lim = lim or "limit" in rule.expr[i]
+            cont.extend(pb for pb, ok in parts if not ok)
+            todo.extend((pb, tuple(x for x in run if x != i), lim) for pb, ok in reversed(parts) if ok)
+        return live, cont, out
+
     # statements
     def nat(self, kind, v, b):
         """Apply dnat/redirect to b; returns the new branch (accepted in its
@@ -1911,10 +1982,24 @@ class Evaluator(object):
         if rule.bad:
             x, y = self.fork(b, rule)
             return [y], [(x, "unknown", rule)]
-        live = [(b, False)]
+        live, asked = [(b, False)], 0
         for i, e in enumerate(rule.expr):
             if not live:
                 break
+            if i < asked:
+                continue
+            while asked < len(rule.expr) and only_asks(rule.expr[asked]):
+                asked += 1
+            if i < asked:
+                nl = []
+                for lb, lim in live:
+                    a, c, o = self.ask_all(rule, range(i, asked), lb, lim)
+                    nl.extend(a)
+                    cont.extend(c)
+                    out.extend(o)
+                live = nl
+                continue
+            asked = i + 1
             if i == rule.odd:
                 # The catch-all: this part is outside what this tool reads.
                 # A packet that gets here may meet anything: unknown, named
@@ -1926,29 +2011,7 @@ class Evaluator(object):
                     nl.append((y, lim))
                 live = nl
             k, v = next(iter(e.items()))
-            if k == "match":
-                nl = []
-                for lb, lim in live:
-                    for pb, m in self.match(v, lb, rule):
-                        (nl.append((pb, lim)) if m else cont.append(pb))
-                live = nl
-            elif k in NOOP_STMTS:
-                continue
-            elif k == "limit":
-                # Both sides (under the rate, and over it: "limit rate over"
-                # is the same split the other way round) carry the mark: a
-                # copy of an accept further on would not have this limit.
-                nl = []
-                for lb, _lim in live:
-                    self.branches += 1
-                    if self.branches > MAX_BRANCHES:
-                        raise Budget("too many branches")
-                    x, y = lb.copy(), lb.copy()
-                    x.lims = y.lims = lb.lims + (rule.ref(),)
-                    nl.append((x, True))
-                    cont.append(y)
-                live = nl
-            elif k in ("accept", "drop", "queue", "continue", "return"):
+            if k in ("accept", "drop", "queue", "continue", "return"):
                 for lb, lim in live:
                     if k == "accept" and lim:
                         lb = lb.copy()
@@ -2003,16 +2066,13 @@ class Evaluator(object):
                 cont.extend(cont_l)
                 live = []
             else:
-                # xt, queue-like targets, socket, osf, set updates, notrack,
+                # xt targets, queue-like ones, osf, set updates, notrack,
                 # anything new: the outcome on this branch is unknown, and
                 # what follows is only "maybe".
                 nl = []
                 for lb, lim in live:
                     x, y = self.fork(lb, rule)
-                    if not (k == "xt" and isinstance(v, dict) and v.get("type") == "match"):
-                        out.append((x, "unknown", rule))
-                    else:
-                        cont.append(x)
+                    out.append((x, "unknown", rule))
                     nl.append((y, lim))
                 live = nl
         cont.extend(lb for lb, _l in live)
@@ -2074,6 +2134,7 @@ class Evaluator(object):
             self.tick()
             nxt = []
             for b in cur:
+                ends, on = len(leaves) + len(returned), len(nxt)
                 cont, out = self.eval_rule(rule, b)
                 nxt.extend(cont)
                 for ob, act, r in out:
@@ -2087,6 +2148,11 @@ class Evaluator(object):
                         lv, rt = self.eval_chain(family, table, act[1], [ob], depth + 1)
                         leaves.extend(lv)
                         (nxt if act[0] == "jump" else returned).extend(rt)
+                if len(leaves) + len(returned) == ends and all(x.mark == b.mark for x in nxt[on:]):
+                    # The rule, and the chain it jumps to, did nothing to any
+                    # of it: the packet goes on as it came, and what was not
+                    # known on the way is no matter.
+                    nxt[on:] = [b]
             cur = nxt
         returned.extend(cur)
         return leaves, returned

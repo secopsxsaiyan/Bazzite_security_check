@@ -1726,12 +1726,12 @@ class CatchAll(unittest.TestCase):
         self.assertEqual(u_records(lines), [["U", "1", "unsure", "inet t", "in", "12", "meta mark 1 accept"]])
 
     def test_display_text_is_cleaned(self):
-        doc = input_chain([[CT_MARK, M(META("iifname"), 'e\tvil"$(rm -rf /)\u00e9'),
+        doc = input_chain([[CT_MARK, M(META("iifname"), {"set": ["eth0", 'e\tvil"$(rm -rf /)\u00e9']}),
                             {"log": {"prefix": "secret text"}}, ACCEPT]])
         lines, _js = report_doc(doc)
         u = u_records(lines)
         self.assertEqual(len(u), 1)
-        self.assertEqual(u[0][6], "ct mark 1 iifname e?vil???rm?-rf?/?? log accept")
+        self.assertEqual(u[0][6], "ct mark 1 iifname { eth0, e?vil???rm?-rf?/?? } log accept")
         self.assertNotIn("secret", "\n".join(lines))
         self.assertTrue(all(" " <= ch <= "~" for ch in u[0][6]))
         # Long rules are cut.
@@ -1967,9 +1967,11 @@ class OrdinarySoftware(unittest.TestCase):
 
     @staticmethod
     def recorded():
-        """(name, folder, listeners) of every step of every fixture."""
+        """(name, folder, listeners) of every step of every fixture: the
+        case's own, and a UDP one on the port of each on every TCP address."""
         for leg, cid, d in fixture_cases():
-            spec = ",".join(replay.load_json(os.path.join(d, "case.json")).get("listen") or ["1:tcp:*:22", "2:tcp:*:2222", "3:udp:*:40000"])
+            spec = replay.load_json(os.path.join(d, "case.json")).get("listen") or ["1:tcp:*:22", "2:tcp:*:2222", "3:udp:*:40000"]
+            spec = ",".join(spec + ["9%s:udp:*:%s" % (x.split(":")[0], x.split(":")[-1]) for x in spec if ":tcp:*:" in x])
             for root, _dirs, files in sorted(os.walk(d)):
                 if "ruleset.json.gz" in files:
                     yield os.path.relpath(root, FIXTURES), root, fw.parse_listeners(spec)
@@ -1980,8 +1982,9 @@ class OrdinarySoftware(unittest.TestCase):
             return [o for o in doc["nftables"] for k, v in o.items() if v.get("name" if k == "table" else "table") == "netavark"]
         return {"tailscale": tailscale, "waydroid": waydroid}[name]()["nftables"][1:]
 
-    def say(self, d, listeners, overlay):
-        """{id: what the report and the block fix make of each listener}."""
+    def files(self, d, overlay):
+        """(ruleset, addresses, sysctls, firewalld's answers) of the recorded
+        step d with the overlay's tables, links and bindings beside it."""
         doc, host, sysctl, state = [replay.load_json(os.path.join(d, x)) for x in (
             "ruleset.json.gz", "host.json", "sysctl.json", "fwstate.json.gz")]
         for name in overlay:
@@ -1992,6 +1995,11 @@ class OrdinarySoftware(unittest.TestCase):
                     "" if name == "netavark" else "-" + name)}) for k, v in o.items()} for o in self.tables(name)]
         for i, a, n in sorted({self.LINKS[x] for x in overlay}):
             host.append({"ifname": i, "addr_info": [{"family": "inet", "local": a, "prefixlen": n, "scope": "global"}]})
+        return doc, host, sysctl, state
+
+    def say(self, d, listeners, overlay):
+        """{id: what the report and the block fix make of each listener}."""
+        doc, host, sysctl, state = self.files(d, overlay)
         rs, host, st = fw.load_ruleset(doc), fw.Host.from_json(host, sysctl), fw.FwState.from_doc(state)
         results = fw.report(rs, host, listeners, replay.LAN)
         ex = fw.Explainer(rs, st, False)
@@ -2053,6 +2061,75 @@ class OrdinarySoftware(unittest.TestCase):
                 "_trusted" in v.get("chain", v.get("name", "")) for v in o.values())]}
             bind_trusted(bare, state, net + "/25")
             self.assertEqual(shape(bare), shape(real), leg)
+
+
+class RuledOut(unittest.TestCase):
+    """A rule applies only when all its matches do: one that certainly fails
+    for a packet ends the rule, and nothing another part of it is unsure
+    about stays behind, in every order of them."""
+
+    # What is not known (all of it "ingress" with a mark an ingress chain may set).
+    UNSURE = (M(P("ip", "daddr"), "224.0.0.251"), M(P("ip6", "daddr"), {"prefix": {"addr": "fe80::", "len": 64}}),
+              M(P("ip", "daddr"), {"prefix": {"addr": "192.168.1.0", "len": 24}}), M(P("ip", "daddr"), "192.168.1.10", "!="),
+              M(FIB_TYPE, "local"), M(FIB_TYPE, {"set": ["broadcast", "multicast"]}), M(META("pkttype"), "broadcast"),
+              M(META("pkttype"), "unicast", "!="), M(META("mark"), 1), M(META("mark"), 1, "!="), M(P("ip6", "nexthdr"), "udp"),
+              M({"concat": [P("ip", "daddr"), P("udp", "dport")]}, {"set": [{"concat": ["224.0.0.251", 1900]}]}),
+              CT_MARK, {"xt": {"type": "match", "name": "time"}}, {"quota": {"val": 5, "val_unit": "mbytes"}},
+              {"limit": {"rate": 5, "per": "minute"}})
+    FAILS = (M(P("udp", "dport"), 546), M(META("l4proto"), "tcp"), M(META("iifname"), "wl0"),
+             M({"ct": {"key": "state"}}, "established", "in"))
+    INGRESS = ("ing", ("filter", "ingress", 0, "accept"), [[{"mangle": {"key": META("mark"), "value": 1}}]])
+    ONE = [M(P("ip", "saddr"), "192.168.1.5"), ACCEPT]
+
+    def said(self, rules, after, policy, spec="1:udp:*:1900"):
+        # Asked where a jump leads too, and with what the chain does then.
+        r = verdicts(ruleset([("sub", None, rules), ("in", ("filter", "input", 0, policy), rules + [[{"jump": {"target": "sub"}}]] + after),
+                              self.INGRESS]), spec)[0]
+        return r["verdict"], r["reason"], r["unsure"], r["unknowns"], r["ratelimited"], sorted(json.dumps(
+            dict(fw.way_json(b), rules=0, lims=len(b.lims)), sort_keys=True) for b in fw.merged_ways(r["ways"]))
+
+    def test_a_match_that_fails_leaves_nothing_unsure(self):
+        n = 0
+        for after, policy, want in (([[UDP1900, ACCEPT]], "drop", "open"), ([], "drop", "closed"), ([self.ONE], "drop", "limited")):
+            alone = self.said([], after, policy)
+            self.assertEqual(alone[0], want)
+            for (a, b), f in itertools.product(itertools.product(self.UNSURE, (None,) + self.UNSURE), self.FAILS):
+                parts = [x for x in (a, b, {"counter": None}, f) if x is not None]
+                for order in (parts, parts[::-1], [a, f] + ([b] if b else [])):
+                    for act in (ACCEPT, DROP):
+                        n += 1
+                        if self.said([order + [act]], after, policy) != alone:
+                            self.fail("%s with %s" % (want, fw.rule_text(fw.Rule("inet", "t", "in", 1, order + [act]))))
+        self.assertGreater(n, 10000)
+
+    def test_a_source_it_is_not_for_stays_sure(self):
+        # Only the device the rule names is unsure, whatever comes first.
+        one = M(P("ip", "saddr"), "192.168.1.5")
+        for order in ([CT_MARK, one], [one, CT_MARK], [M(META("mark"), 1), one], [M(META("pkttype"), "broadcast"), one]):
+            r = verdicts(ruleset([("in", ("filter", "input", 0, "drop"), [order + [DROP], [UDP1900, ACCEPT]]), self.INGRESS]), "1:udp:0.0.0.0:1900")[0]
+            self.assertEqual(r["verdict"], "open")
+            sure = fw.IS.of([iv for b in r["ways"] if not b.unc for iv in b.saddr.iv])
+            self.assertTrue(sure.has(fw.ip_int("192.168.1.6", 4)))
+            self.assertEqual(sure.has(fw.ip_int("192.168.1.5", 4)), "pkttype" in json.dumps(order))
+
+    def test_what_is_unsure_stays_so(self):
+        # The same matches with one that holds: never taken as decided.
+        for a in self.UNSURE[5:10] + self.UNSURE[11:15]:
+            for order in ([a, UDP1900], [UDP1900, a]):
+                with self.subTest(rule=order):
+                    self.assertEqual(self.said([order + [ACCEPT]], [], "drop")[0], "unknown")
+        # A part that may change the packet is not a match: what follows it
+        # does not undo it.
+        self.assertEqual(self.said([[{"notrack": None}, self.FAILS[0], DROP]], [], "drop")[0], "unknown")
+
+    def test_a_jump_that_does_nothing_leaves_nothing_unsure(self):
+        # netavark's: "fib daddr type local jump ..." and no port of ours there.
+        doc = ruleset([dnat_chain([M(FIB_TYPE, "local"), {"jump": {"target": "HOSTPORT"}}]),
+                       ("HOSTPORT", None, [[M(P("udp", "dport"), 53), to("10.88.0.2", 53)]]),
+                       ("in", ("filter", "input", 0, "drop"), [self.ONE])])
+        self.assertEqual(verdict(doc, "1:udp:*:1900"), "limited")
+        # Its own port published: a broadcast is not sent on, so not limited.
+        self.assertEqual(verdict(doc, "1:udp:*:53"), "unknown")
 
 
 class BareStar(unittest.TestCase):
