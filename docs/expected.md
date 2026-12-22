@@ -134,10 +134,11 @@ the settings mean to let in
   every zone, so the copy would let it in on all of them; interfaces with no
   address now count too), or it is not certain that it gets in;
 - has a rate limit, a source port or an address of this PC in its rule that
-  a copy cannot carry exactly;
+  a copy cannot carry exactly, or a service that cannot be read;
 
 and when a single device gets in that no setting explains (a table of your
-own, a rule added by hand to firewalld's).
+own, a rule added by hand to firewalld's), or one rule lets in more than 64
+of them.
 
 Everyone else loses access, also a device that has a rule for another port
 only, or that is bound to the zone your home network is in. The problem, the
@@ -324,7 +325,7 @@ decide who reaches the container, and `bsc-block` cannot stop it. The check
 says so and never calls such a port closed or limited:
 
 ```
-- 8096/tcp  conmon (pid …) for container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: may be reachable: forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the rules of the firewall zone do not decide who reaches it
+- 8096/tcp  conmon (pid …) for container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: may be reachable: forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the port rules for this PC do not decide who reaches it
 ```
 
 What happens to the packets after that is not evaluated, hence "may be". When

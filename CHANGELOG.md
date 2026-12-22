@@ -46,11 +46,10 @@ All notable changes to this project are listed here. The format follows
     the port.
   - Any single port can be blocked, also one inside the wide range Fedora's
     desktop zone opens (1025-65535). This PC can always reach itself. A single
-    device keeps access when a firewall rule allows it to that port, or when
-    you put it in a zone that allows the port and that is not your home
-    network's. The fix names the devices that keep access, and those in your
-    settings that lose it. Where that is not clear, the port is left to
-    manual steps.
+    device that your firewall settings allow to that port keeps access
+    ([the exact rules](https://github.com/secopsxsaiyan/Bazzite_security_check/blob/v1.7.0/docs/expected.md#how-a-port-is-blocked-the-bsc-block-policy)).
+    The fix names the devices that keep access, and those in your settings
+    that lose it. Where that is not clear, the port is left to manual steps.
   - The firewall zone fix closes the wide port ranges of the zone you have and
     opens only what you tick. It no longer builds a zone of its own, and
     nothing is reloaded.

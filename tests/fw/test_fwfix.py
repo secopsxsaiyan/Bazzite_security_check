@@ -909,7 +909,7 @@ class Scripts(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(any(c.startswith("fwreach verify") for c in calls))
         self.assertEqual(calls[-1], "firewall-cmd --permanent --delete-policy=bsc-block")
-        self.assertIn("not bound to their zone again", err)
+        self.assertIn("some connections or addresses did not get their firewall zone back", err)
         # The trap tries the bindings again before anything else, and keeps
         # them (next to the record) when that fails too.
         restores = [n for n, c in enumerate(calls) if c.startswith("fwreach bindings restore ")]
@@ -917,7 +917,7 @@ class Scripts(unittest.TestCase):
         self.assertEqual(len(restores), 2)
         self.assertLess(restores[1], removes[0])
         self.assertTrue(os.path.exists(kept))
-        self.assertIn("kept in " + kept, err)
+        self.assertIn("The list is in " + kept, err)
         os.unlink(kept)
 
     def test_bindings_put_back_by_the_trap(self):
@@ -1248,10 +1248,10 @@ apply_change() { echo "AFTER ${CHANGE_AFTER}"; printf 'WARN %s\n' "${CHANGE_WARN
         out = self.fix(ls, recs, 'fix_close_ports "3000/tcp|node|3000/tcp node" "4000/tcp|node|4000/tcp node" "5000/tcp|node|5000/tcp node"')
         self.assertIn("ROW 3000/tcp off node · " + one, out)
         self.assertIn("AFTER blocked: 3000/tcp (%s), 4000/tcp (%s), 5000/tcp (%s)\n" % (one, many, both), out)
-        self.assertIn("WARN devices keep access|3000/tcp: 192.168.1.50 keeps access; 5000/tcp: %s. A rule or a zone of their "
-                      "own allows them to this port." % both, out)
+        self.assertIn("WARN devices keep access|3000/tcp: 192.168.1.50 keeps access; 5000/tcp: %s. Your firewall settings "
+                      "allow these devices to use the port, so the block makes an exception for them." % both, out)
         self.assertIn("WARN devices you named lose access|3000/tcp: 192.168.1.60 loses access; 4000/tcp: %s. Your firewall "
-                      "settings name them, but no rule or zone of their own allows them to this port." % many, out)
+                      "settings mention these devices, but have no rule that lets just them use this port." % many, out)
         # The problem itself says so too, before any fix is chosen.
         out = self.fix(ls, recs, 'FINDINGS_FILE=""; USE_DEV=0; USE_SHARING=0; _have() { [[ "$1" == ss ]]; }; _stale_port_entries() { :; }; '
                                  'CURRENT_CHECK=check_listening_services; check_listening_services; echo "${F_AFTER[0]}"')
@@ -1289,7 +1289,7 @@ apply_change() { echo "AFTER ${CHANGE_AFTER}"; printf 'WARN %s\n' "${CHANGE_WARN
         self.assertEqual(len(gone), 1, out)
         self.assertIn("3000/tcp", gone[0])
         self.assertNotIn("5000/tcp", gone[0])
-        self.assertIn("WARN still forwarded|Not ticked, but this fix does not close: 5000/tcp (it is forwarded to a container or "
+        self.assertIn("WARN still forwarded|You left these unticked, but this fix cannot close them: 5000/tcp (it is forwarded to a container or "
                       "another device at 10.88.0.2 (port 5000/tcp)", out)
         out = self.fix(ls, recs % "", call)
         self.assertIn("5000/tcp (conmon)", [x for x in out.splitlines() if x.startswith("WARN no longer reachable")][0])
@@ -1407,8 +1407,8 @@ show() { local i; for i in "${!F_TITLE[@]}"; do printf 'TITLE %s\nDETAIL %s\nMAN
             shutil.rmtree(d)
 
     CONMON = "tcp\\t0.0.0.0\\t8096\\tconmon\\t1\\n"
-    SENT = ("forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the rules of the firewall "
-            "zone do not decide who reaches it")
+    SENT = ("forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the port rules for "
+            "this PC do not decide who reaches it")
 
     LISTEN = "CURRENT_CHECK=check_listening_services; check_listening_services; show"
     CTRS = "CURRENT_CHECK=check_containers; check_containers; show"
@@ -1548,7 +1548,7 @@ for x in "8005 tcp" "8001 udp" "8000 udp" "9000 tcp" "7000 tcp any" "7001 tcp an
                                    self.LISTEN)
         self.assertEqual(err, "")
         self.assertIn("- 8096/tcp  node (pid 1)  on 0.0.0.0: may be reachable: " + self.SENT + "\n", out)
-        self.assertIn("8096/tcp: this PC forwards the port to a container or another device", out)
+        self.assertIn("8096/tcp: this PC passes these connections on to a container or", out)
         self.assertIn("publish the container's port on\n127.0.0.1 only", out)
         self.assertIn("AFTER only reachable from this PC, or not forwarded any more (manual)", out)
         self.assertIn("FIX \nKEY 8096/tcp", out)       # no fix; its Expected key

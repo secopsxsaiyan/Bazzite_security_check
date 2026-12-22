@@ -614,7 +614,7 @@ echo "== 5. every fix builds valid shell commands"
     _fwr_run() { _fwr_run_real "$@" | sed 's/^S\tfirewalld\t[a-z]*\t.*/S\tfirewalld\tunread\t\t\t/'; }
     F_FIXNOTE=()
     CUR=refused-real; fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" || true
-    [[ "${F_FIXNOTE[0]:-}" == *"(firewalld could not be read: the block is a firewalld policy)"* ]] \
+    [[ "${F_FIXNOTE[0]:-}" == *"(firewalld could not be read, and the block needs it)"* ]] \
         && echo "REFUSED real state: ${F_FIXNOTE[0]}"
     # Then firewalld is said to run (the ruleset is still the stand-in's,
     # read by the real helper), so the script is written: once with the
@@ -2118,7 +2118,7 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
       F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=(); CURRENT_CHECK=check_firewall
       check_firewall
       [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" \
-         && "${F_DETAIL[0]}" == *"Firewall rules this tool does not read decide what the wide ranges let in, so they count as open: zone 'FedoraWorkstation': rule 5 in table ip filter, chain INPUT (tcp dport 2222 xt match time counter drop) is outside what this tool reads."* ]] \
+         && "${F_DETAIL[0]}" == *"This tool does not understand some of your firewall rules, so it counts these port ranges as open: zone 'FedoraWorkstation': rule 5 in table ip filter, chain INPUT (tcp dport 2222 xt match time counter drop) is outside what this tool reads."* ]] \
           && echo "zone-outside-rule-named" )
     : > "$W/fw-script.sh"
     ui_checklist() { return 1; }
@@ -3962,7 +3962,7 @@ DOCKER
           check_listening_services
           [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
              && "${F_DETAIL[0]}" == *"3000/tcp  node"*": may be reachable: rule 7 in table inet bsctest, chain input (ct mark 1 accept) is outside what this tool reads"* \
-             && "${F_DETAIL[0]}" == *"3000/tcp: may be reachable because of firewall rules this tool"*"The fix leaves these ports to manual"* \
+             && "${F_DETAIL[0]}" == *"3000/tcp: may be reachable. This PC has firewall rules this tool"*"The fix leaves these ports to manual"* \
              && "${F_AFTER[0]}" == *"3000/tcp: firewall rules this tool does not read, checked by hand (manual)"* ]] \
               && echo "outside-rule-named-in-finding"
           ui_checklist() { :; }
@@ -4458,7 +4458,7 @@ DOCKER
           FINDINGS_FILE=""; USE_PORTABLE=0; CURRENT_CHECK=check_firewall; check_firewall; CURRENT_CHECK=""
           [[ "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && "${F_SEV[0]}" == low \
              && "${F_DETAIL[0]}" == *"Devices from 10.0.0.0/8, 192.168.0.0/16 get the zone 'FedoraServer' instead (it is bound to those addresses)."* \
-             && "${F_DETAIL[0]}" == *"no device on their own network gets it"* ]] && echo "source-zone-in-firewall-finding" )
+             && "${F_DETAIL[0]}" == *"devices on your own network do not get it"* ]] && echo "source-zone-in-firewall-finding" )
         # As on the real PC: the rules for 9120 in both zones. It is let in
         # only from 10.10.69.141, which the person named: not a problem, a
         # note.
@@ -4501,7 +4501,7 @@ DOCKER
             }
             fams_run check_listening_services
             [[ "${F_TITLE[0]:-}" == "1 service(s) can be reached from your network" \
-               && "${F_DETAIL[0]}" == *"8765/tcp  python3 (pid 999902)  on 127.0.0.1: 127.0.0.0/8 is routed to it from the network (route_localnet is on)"* \
+               && "${F_DETAIL[0]}" == *"8765/tcp  python3 (pid 999902)  on 127.0.0.1: other devices can reach it although it listens on this PC only (route_localnet is on)"* \
                && "${CHECK_NOTE[check_listening_services]:-}" == *"Listening but blocked by the firewall: 8765/tcp  python3"* ]] \
                 && echo "blocked-socket-hides-no-reachable-one"
         )
@@ -4577,7 +4577,7 @@ DOCKER
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
         [[ "${F_FIX[0]:-}" == "fix_firewall_zone work work eth0" \
-           && "${F_DETAIL[0]}" == *"The fix does not change what else keeps a zone wide (change it by hand): 'work': 2000-3000/tcp (a service)."* ]] \
+           && "${F_DETAIL[0]}" == *"These keep ports open too, and the fix does not change them (do it by hand): 'work': 2000-3000/tcp (a service)."* ]] \
             && echo "wide-zone-service-range-said"
         # A range opened twice: as a port entry and as a whole protocol,
         # both are removed (said once, nothing left); as a port entry and by
@@ -4593,7 +4593,7 @@ DOCKER
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
         [[ "${F_FIX[0]:-}" == "fix_firewall_zone work work eth0" && "$(_fwr_zone_wide_entries work)" == "port:1025-65535/tcp" \
-           && "${F_DETAIL[0]}" == *"The fix does not change what else keeps a zone wide (change it by hand): 'work': 1025-65535/tcp (a service)."* ]] \
+           && "${F_DETAIL[0]}" == *"These keep ports open too, and the fix does not change them (do it by hand): 'work': 1025-65535/tcp (a service)."* ]] \
             && echo "wide-zone-same-range-service-said"
         # The connections cannot be read: each zone bound to an interface is
         # checked as if a connection used it, and that is said.
@@ -4692,7 +4692,7 @@ DOCKER
            && "$d" == *"zone 'FedoraWorkstation' (for devices from 192.168.0.0/16) opens 1025-65535/udp 1025-65535/tcp"* \
            && "$d" == *"(for devices from 192.168.0.0/16 (zone 'FedoraWorkstation'))"* \
            && "$rest" != *"1025-65535"* && "$d" != *"get the zone 'FedoraWorkstation' instead"* \
-           && "$d" != *"no device on their own network gets it"* && "${F_FIX[0]}" == "fix_firewall_zone home2 FedoraWorkstation" \
+           && "$d" != *"devices on your own network do not get it"* && "${F_FIX[0]}" == "fix_firewall_zone home2 FedoraWorkstation" \
            && "${F_MANUAL[0]}" == *"firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/tcp"* ]] \
             && echo "source-zone-wide-is-a-finding"
         # The fix narrows the zone in place: no source moves, no new zone,
@@ -5125,11 +5125,11 @@ DOCKER
         check_listening_services
         _reachable tcp 0.0.0.0 3000 && _reachable tcp 127.0.0.1 6001 && n1=$(grep -c . "$RW/fwr-calls")
         [[ "${F_TITLE[0]}" == "4 service(s) can be reached from your network" && "${n1:-}" == 1 \
-           && "${F_DETAIL[0]}" == *"- 6000/tcp  app (pid 1)  on 127.0.0.1: 127.0.0.0/8 is routed to it from the network (route_localnet is on); from any address (zone 'public', port range 1025-65535/tcp)"* \
+           && "${F_DETAIL[0]}" == *"- 6000/tcp  app (pid 1)  on 127.0.0.1: other devices can reach it although it listens on this PC only (route_localnet is on); from any address (zone 'public', port range 1025-65535/tcp)"* \
            && "${F_DETAIL[0]}" == *"- 3000/tcp  node (pid 3)  on 0.0.0.0: from any address (zone 'public', port range 1025-65535/tcp); from 192.168.1.20/32 (zone 'home', rich rule)"* \
            && "${F_DETAIL[0]}" == *"- 8765/tcp  web (pid 4)  on 0.0.0.0: through forwarded port 8080/tcp (zone public): remove the forward-port by hand"* \
            && "${F_DETAIL[0]}" == *"The saved firewall settings differ from what runs now (zone public: ports)"* \
-           && "${F_DETAIL[0]}" == *"- 6001/tcp  app2 (pid 2)  on 127.0.0.1: 127.0.0.0/8 may be routed to it from the network (route_localnet is on or could not be read)"* \
+           && "${F_DETAIL[0]}" == *"- 6001/tcp  app2 (pid 2)  on 127.0.0.1: other devices may reach it although it listens on this PC only (route_localnet is on or could not be read)"* \
            && "${F_FIX[0]}" != *6001* && "${F_AFTER[0]}" == *"6001/tcp"*"(manual)"* \
            && "${F_FIX[0]}" == *"6000/tcp"* && "${F_FIX[0]}" == *"3000/tcp"* && "${F_FIX[0]}" != *8765* \
            && "${F_AFTER[0]}" == *"8765/tcp: listen on 127.0.0.1 only (manual)"* ]] && echo "listeners-read-from-helper"
@@ -5162,7 +5162,7 @@ DOCKER
         _media_servers() { printf 'jellyfin\tJellyfin runs in a container\tctr cid:0123456789ab cport:0123456789ab:8096/tcp\n'; }
         _ctr_ps_load() { _CTR_OUT=(["podman"]=$'jellyfin\t0.0.0.0:8096->8096/tcp'); }
         fwr_fake unknown $'forward\t10.88.0.2\teth0\tipv4\tany\tport 8096/tcp'
-        fwd_to="forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the rules of the firewall zone do not decide who reaches it"
+        fwd_to="forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the port rules for this PC do not decide who reaches it"
         fwd_clear; check_listening_services
         [[ "${F_TITLE[*]}" == "1 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
            && "${F_DETAIL[0]}" == *"- 8096/tcp  conmon (pid 5300) for container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: may be reachable: ${fwd_to}"$'\n'* \

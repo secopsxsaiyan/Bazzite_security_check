@@ -138,7 +138,7 @@ home, ...)." \
         finding low "Could not check the firewall zones" \
 "firewalld is running, but its settings could not be read, so what it lets in
 from other devices is not known: it may open every port. The other checks
-count a port behind it as reachable." \
+treat its ports as reachable." \
 "firewall-cmd --list-all-zones"
         finding_change "firewall zones not read" "zones checked by hand (manual)"
         finding_keep_key "firewall zones not read"
@@ -154,7 +154,7 @@ count a port behind it as reachable." \
     for z in "${_FWR_ZN[@]}"; do
         [[ -n "${_FWR_ZSRC[$z]:-}" ]] || continue
         zs=$(_zone_shown "$z"); src="${_FWR_ZSRC[$z]// /, }"
-        check_note "zone ${z}: devices from ${src} get it, before the zone of the connection"
+        check_note "zone ${z}: used for devices from ${src}, whichever connection they come in on"
         # A zone that cannot be read is not counted at all: not reported as
         # tight (nothing is known about it), only said.
         if _fwr_zone_unread "$z"; then
@@ -185,7 +185,7 @@ count a port behind it as reachable." \
     # checked), and that is said.
     local lan_list
     if ! lan_list=$(_lan_ifaces); then
-        check_note "the network connections could not be read: every zone bound to an interface is checked as if a connection used it"
+        check_note "the network connections could not be read: every zone bound to an interface is checked, also one no connection uses"
         lan_list=$(for z in "${_FWR_ZN[@]}"; do for ifc in ${_FWR_ZIF[$z]:-}; do printf '%s\n' "$ifc"; done; done | sort -u)
     fi
     while IFS= read -r ifc; do
@@ -246,7 +246,7 @@ count a port behind it as reachable." \
         finding low "Could not check firewall zone ${zn}" \
 "firewalld did not answer for the zone ${zn}$([[ "$z" == "$def" ]] && printf ' (the default zone)'), so what it lets in
 from other devices is not known: it may open every port. The other checks
-count a port behind it as reachable." \
+treat its ports as reachable." \
 "firewall-cmd --zone=$(_q "$z") --list-all"
         finding_change "zone ${zn} not read" "zone checked by hand (manual)"
         finding_keep_key "zone '${z}' not read"
@@ -256,10 +256,10 @@ count a port behind it as reachable." \
     # would open ports again even if nothing is reachable now).
     if [[ ${#_FWR_DRIFT[@]} -gt 0 ]]; then
         finding low "The saved firewall settings differ from what runs now" \
-"firewalld keeps saved settings that come back at the next reload or restart,
-and they are not what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")).
-After a restart, what other devices can reach may differ from what this
-check found." \
+"The firewall's saved settings are not the ones in use now
+($(_join '; ' "${_FWR_DRIFT[@]:0:5}")).
+The saved ones come back when the firewall reloads or the PC restarts. Other
+devices may then reach more, or less, than this check found." \
 "sudo firewall-cmd --runtime-to-permanent   # keep what runs now
 # or, to go back to the saved settings:
 sudo firewall-cmd --reload"
@@ -374,7 +374,7 @@ _fwr_zone_left() {
 # (only a service or a rich rule makes it wide).
 _fwr_zone_manual() {
     if [[ ! "$1" =~ ^[A-Za-z0-9_-]+$ ]]; then
-        echo "the name has characters the fix does not pass to firewall-cmd"
+        echo "the name has characters the fix cannot use"
     elif [[ "${_FWR_ZTARGET[$1]:-}" == ACCEPT ]]; then
         echo "it accepts every connection (target ACCEPT): give it another target, or move its connections and addresses to another zone"
     elif [[ -z "$(_fwr_zone_wide_entries "$1")" ]]; then
@@ -408,7 +408,7 @@ _fw_wide_finding() {
             for ifc in "${bad_ifaces[@]}"; do [[ "$(_others_local "$ifc" 1 1 "$srcs")" == 1 ]] && others=1; done
             if (( ! others )); then
                 sev=$(_ctx medium low)
-                where+="; no device on their own network gets it (every IPv4 network there is in ${srcs// /, }, and there is no IPv6 address), only addresses behind a router"
+                where+="; devices on your own network do not get it (their addresses are all in ${srcs// /, }, which has a zone of its own), only ones behind a router"
             fi
         fi
     fi
@@ -439,7 +439,7 @@ _fw_wide_finding() {
         [[ -n "$iz" && -n "${fzset[$iz]:-}" ]] && fifaces+=("$ifc")
     done
     [[ ${#manw[@]} -gt 0 ]] && mannote="The fix leaves these zones alone (manual steps): $(_join '; ' "${manw[@]}")."
-    [[ ${#leftw[@]} -gt 0 ]] && leftnote="The fix does not change what else keeps a zone wide (change it by hand): $(_join '; ' "${leftw[@]}")."
+    [[ ${#leftw[@]} -gt 0 ]] && leftnote="These keep ports open too, and the fix does not change them (do it by hand): $(_join '; ' "${leftw[@]}")."
     # Wide ranges counted as open only because rules this tool does not
     # read decide what gets through: named.
     local -a outw=()
@@ -447,7 +447,7 @@ _fw_wide_finding() {
         [[ -n "${_FWR_ZU[$z]:-}" ]] && outw+=("zone $(_zone_shown "$z"): $(_fwr_outside_text "${_FWR_ZU[$z]}")")
     done
     [[ ${#outw[@]} -gt 0 ]] && leftnote+="${leftnote:+
-}Firewall rules this tool does not read decide what the wide ranges let in, so they count as open: $(_join '; ' "${outw[@]}")."
+}This tool does not understand some of your firewall rules, so it counts these port ranges as open: $(_join '; ' "${outw[@]}")."
     [[ ${#fzones[@]} -gt 0 ]] && fw_fixable=1
     (( fw_fixable )) && fixfn=(fix_firewall_zone "$def" "${fzones[*]}" "${fifaces[@]}")
     [[ -n "$man" ]] || man=$'\n'"firewall-cmd --zone=ZONE --remove-port=1025-65535/tcp && firewall-cmd --permanent --zone=ZONE --remove-port=1025-65535/tcp"
@@ -821,16 +821,16 @@ fix_firewall_zone() {
     # The firewall as it is now, not as the check saw it.
     _fwr_reset
     _fwr_load
-    if _fwr_refuse_unverifiable "narrowing the firewall zone"; then _fwr_reset; return 1; fi
+    if _fwr_refuse_unverifiable "closing the wide port ranges of the firewall zone"; then _fwr_reset; return 1; fi
     for z in $2; do
         [[ "$z" =~ ^[A-Za-z0-9_-]+$ ]] || continue
         if _fwr_zone_unread "$z"; then fz_left+=("zone '${z}' (it could not be read now)"); continue; fi
-        if ! _fwr_zone_problem "$z" > /dev/null; then fz_left+=("zone '${z}' (it is not wide any more)"); continue; fi
+        if ! _fwr_zone_problem "$z" > /dev/null; then fz_left+=("zone '${z}' (it no longer opens too much)"); continue; fi
         if why=$(_fwr_zone_manual "$z"); then fz_left+=("zone '${z}' (${why})"); continue; fi
         zones_str+="${zones_str:+ }${z}"
     done
     if [[ -z "$zones_str" ]]; then
-        local znote="Nothing was changed: the firewall fix leaves every zone it was given as it is${fz_left[0]:+: $(_join '; ' "${fz_left[@]}")}. Change them by hand (see the problem's steps)."
+        local znote="Nothing was changed${fz_left[0]:+: $(_join '; ' "${fz_left[@]}")}. To change a zone by hand, see the problem's steps."
         print_status "WARN" "$znote"
         [[ -n "${CURRENT_FINDING:-}" ]] && F_FIXNOTE[CURRENT_FINDING]="$znote"
         ui_msg "$znote"
@@ -1156,7 +1156,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || { _fwr
             for z in $zones_str; do fz_left+=("zone '${z}' (the change could not be written safely)"); done
         fi
     fi
-    [[ ${#fz_left[@]} -gt 0 ]] && lnote="Left as they are (they still let in what they did): $(_join '; ' "${fz_left[@]}"). Change them by hand (see the problem's steps)."
+    [[ ${#fz_left[@]} -gt 0 ]] && lnote="These stay as open as they were: $(_join '; ' "${fz_left[@]}"). Change them by hand (see the problem's steps)."
     if [[ -z "$script" ]]; then
         lnote="Nothing was changed. ${lnote:-The zones already open only what you ticked.}"
         print_status "WARN" "$lnote"
@@ -1192,19 +1192,19 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || { _fwr
         [[ " ${done_z[*]} " == *" '${z}' "* && -n "$(_fwr_zone_left "$z")" ]] && stillw+=("zone '${z}': $(_fwr_zone_left "$z")")
     done
     if [[ ${#stillw[@]} -gt 0 ]]; then
-        CHANGE_WARN+=("still let in|Not changed by the fix, so still reachable from other devices: $(_join '; ' "${stillw[@]}"). Change those in the Firewall app (firewall-config) if they should go.")
+        CHANGE_WARN+=("still let in|The fix does not close these, so other devices can still reach them: $(_join '; ' "${stillw[@]}"). Close them in the Firewall app (firewall-config) if you do not need them.")
     fi
     if [[ ${#dropped[@]} -gt 0 ]]; then
         CHANGE_WARN+=("no longer reachable|No longer reachable from other devices: $(_join ', ' "${dropped[@]}").")
     fi
     if [[ ${#fwdl[@]} -gt 0 ]]; then
-        CHANGE_WARN+=("still forwarded|Not ticked, but this fix does not close: $(_join '; ' "${fwdl[@]}"). Change that by hand: publish the container's port on 127.0.0.1 only, or remove the port forward.")
+        CHANGE_WARN+=("still forwarded|You left these unticked, but this fix cannot close them: $(_join '; ' "${fwdl[@]}"). To close one by hand, publish the container's port on 127.0.0.1 only, or remove the port forward.")
     fi
     if [[ ${#mwide_only[@]} -gt 0 ]]; then
         CHANGE_WARN+=("not opened: a wide range|Not opened in the zone: $(_join '; ' "${mwide_only[@]}") - a range too wide to open here. Open the ports it needs by hand (firewall-config) if other devices should reach it.")
     fi
     if [[ ${#missing[@]} -gt 0 ]]; then
-        CHANGE_WARN+=("not available|firewalld has no predefined service for: $(_join ', ' "${missing[@]}"). They stay blocked; open their ports in the Firewall app if you need them.")
+        CHANGE_WARN+=("not available|The firewall has no ready-made entry for: $(_join ', ' "${missing[@]}"). They stay blocked; open their ports in the Firewall app if you need them.")
     fi
     [[ -n "$lnote" ]] && script="printf '%s\n' $(_q "$lnote") > \"\$_fix_note\""$'\n'"${script}"
     _fwr_reset
@@ -1978,7 +1978,7 @@ _fwr_outside_text() {
             [[ -n "$txt" && "$txt" != - ]] && part+=" (${txt})"
         fi
         if [[ "$kind" == unsure ]]; then
-            part+=" depends on something this tool cannot know there"
+            part+=" depends on something this tool cannot check"
         else
             part+=" is outside what this tool reads"
         fi
@@ -2041,7 +2041,7 @@ _fwr_how() {
         fi
         case "$kind" in
             dnat)    part="through ${wh} (${name}): remove the forward-port by hand" ;;
-            unknown) part="maybe through a rule that cannot be evaluated (${name})" ;;
+            unknown) part="maybe through a firewall rule this tool cannot check (${name})" ;;
             *)
                 own=$(_fwr_owner "$kind" "$name")
                 case "$src" in
@@ -2069,7 +2069,7 @@ _fwr_how() {
         if [[ -n "$own" ]]; then
             parts=("may be reachable: ${own}" "${parts[@]}")
         elif [[ -z "$sent" && " ${parts[*]} " != *" maybe "* ]]; then
-            parts=("may be reachable: some firewall rules cannot be evaluated" "${parts[@]}")
+            parts=("may be reachable: this tool cannot check some of the firewall rules" "${parts[@]}")
         fi
     fi
     _join '; ' "${parts[@]}"
@@ -2088,7 +2088,7 @@ _fwr_sent() {
         [[ $'\n'"$(printf '%s\n' "${to[@]}")"$'\n' == *$'\n'"${part}"$'\n'* ]] || to+=("$part")
     done <<< "$(_fwr_ways "$1")"
     [[ ${#to[@]} -gt 0 ]] || return 0
-    printf 'forwarded to a container or another device at %s, so the rules of the firewall zone do not decide who reaches it' "$(_join ' and ' "${to[@]}")"
+    printf 'forwarded to a container or another device at %s, so the port rules for this PC do not decide who reaches it' "$(_join ' and ' "${to[@]}")"
 }
 
 # _fwr_blockable ID — socket ID is open and the bsc-block fix can close it:
@@ -2429,9 +2429,9 @@ check_listening_services() {
         wlab="${what}${mlab}"
         how=$(_fwr_how "$id")
         if [[ "$lo" == lo && "$v" == unknown ]]; then
-            how="127.0.0.0/8 may be routed to it from the network (route_localnet is on or could not be read)${how:+; ${how}}"
+            how="other devices may reach it although it listens on this PC only (route_localnet is on or could not be read)${how:+; ${how}}"
         elif [[ "$lo" == lo ]]; then
-            how="127.0.0.0/8 is routed to it from the network (route_localnet is on)${how:+; ${how}}"
+            how="other devices can reach it although it listens on this PC only (route_localnet is on)${how:+; ${how}}"
         fi
         exposed+=("${port}/${proto}  ${what}  on ${addr}${mlab}${how:+: ${how}}")
         ekeys+=("$pkey")
@@ -2494,23 +2494,22 @@ reachable, and the fix does not block them."
         fi
         if [[ ${#outside[@]} -gt 0 ]]; then
             mtext+="
-$(_join ', ' "${outside[@]}"): may be reachable because of firewall rules this tool
-does not read (named above; it reads firewalld and what gaming and media software
-such as Tailscale, Waydroid or Podman adds). The fix leaves these ports to manual
-steps: check those rules, or make the program listen on 127.0.0.1 only."
+$(_join ', ' "${outside[@]}"): may be reachable. This PC has firewall rules this tool
+does not understand (named above). The fix leaves these ports to manual steps:
+check those rules, or make the program listen on 127.0.0.1 only."
         fi
         if [[ ${#sentl[@]} -gt 0 ]]; then
             mtext+="
-$(_join ', ' "${sentl[@]}"): this PC forwards the port to a container or another device
-before the rules of a firewall zone are asked, so neither the zone nor this fix can
-block it (manual steps)."
+$(_join ', ' "${sentl[@]}"): this PC passes these connections on to a container or
+another device before it looks at its own port rules, so this fix cannot block them
+(see the manual steps)."
             sent_steps="
 A port forwarded to a container or another device: publish the container's port on
 127.0.0.1 only (-p 127.0.0.1:PORT:PORT), or remove that port forward."
         fi
         if [[ ${#_FWR_DRIFT[@]} -gt 0 ]]; then
             mtext+="
-The saved firewall settings differ from what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")); after a restart, what is reachable may differ."
+The saved firewall settings differ from what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")); after a restart, other ports may be open."
         fi
         if [[ ${#close[@]} -gt 0 ]]; then
             fixargs=(fix_close_ports "${close[@]}")
@@ -2526,9 +2525,10 @@ expect to be used from this PC only.${mtext}" \
 "For each one: make it listen on 127.0.0.1 only (e.g. 'npm run dev -- --host 127.0.0.1',
 'python -m http.server --bind 127.0.0.1', 'docker run -p 127.0.0.1:5432:5432 ...',
 'ports: [\"127.0.0.1:5432:5432\"]' in a compose file), stop it if you don't need it,
-or block the port in the firewall: the fix adds a reject rule for it to the
-firewall policy bsc-block (see 'firewall-cmd --info-policy=bsc-block').
-A forwarded port: remove its forward-port from the zone (Firewall app).${sent_steps}" \
+or let the fix block the port in the firewall (to see what it blocks:
+'firewall-cmd --info-policy=bsc-block').
+A forwarded port: remove it in the Firewall app, under Port Forwarding of the zone
+named above.${sent_steps}" \
             "${fixargs[@]}"
         if [[ ${#close[@]} -gt 0 && ${#manual[@]} -eq 0 ]]; then
             after="blocked by the firewall, except the ports you tick as Expected; programs on this PC still reach them"
@@ -2592,7 +2592,7 @@ A forwarded port: remove its forward-port from the zone (Firewall app).${sent_st
     if [[ ${#soddz[@]} -gt 0 ]]; then
         sodd="
 The fix leaves zone(s) $(printf '%s\n' "${!soddz[@]}" | sort | paste -sd, - | sed 's/,/, /g') alone: the name has
-characters it does not pass to firewall-cmd. Close those ports by hand (manual steps)."
+characters it cannot use. Close those ports by hand (manual steps)."
     fi
     if [[ ${#smanw[@]} -gt 0 ]]; then
         sodd+="
@@ -2696,10 +2696,11 @@ _port_close_risk() {
 # CONTINUE. It holds one reject rich rule per blocked port and, before it,
 # an accept for each single device that firewalld's settings let in to
 # that port (it keeps access; keep_plan in lib/fwreach.py says which).
-# lib/fwreach.py checks, inside the script, that the change may go ahead (gate), keeps the interface and
-# source bindings across the one reload (when the policy is created), and
-# checks afterwards that each port lets in those devices and nobody else,
-# and that nothing else changed (verify); otherwise the script takes back what it added.
+# lib/fwreach.py checks, inside the script, that the change may go ahead
+# (gate), keeps the interface and source bindings across the one reload
+# (when the policy is created), and checks afterwards that each port lets in
+# those devices and nobody else, and that nothing else changed (verify);
+# otherwise the script takes back what it added.
 # The functions here only write the scripts (text); nothing here runs
 # firewall-cmd; fix_close_ports below offers them.
 
@@ -2846,9 +2847,9 @@ _bsc_block_script() {
         '        if [ "$_bsc_rl" = 1 ] && [ "$_bsc_rb" != 1 ]; then' \
         '            if _fwr bindings restore "$_bsc_bind"; then _bsc_rb=1' \
         '            elif cp -- "$_bsc_bind" "${_bsc_rec}.bindings"; then' \
-        '                echo "The zone bindings from before the reload could not all be put back; they are kept in ${_bsc_rec}.bindings: bind those interfaces and addresses to their zones again in the Firewall app (firewall-config), or restart the firewall." >&2' \
+        '                echo "After the reload, not every connection and address got its firewall zone back. The list is in ${_bsc_rec}.bindings: set those zones again in the Firewall app (firewall-config), or restart the firewall." >&2' \
         '            else' \
-        "                echo $(_q "The zone bindings from before the reload could not be put back, nor kept: bind your interfaces and addresses to their zones again in the Firewall app (firewall-config), or restart the firewall.") >&2" \
+        "                echo $(_q "After the reload, not every connection and address got its firewall zone back, and the list of them could not be saved: set those zones again in the Firewall app (firewall-config), or restart the firewall.") >&2" \
         '            fi' \
         '        fi'
     # _bsc_rh: 1 from the reload on, until it is known how it ended; 2 when
@@ -2925,7 +2926,7 @@ _bsc_block_script() {
         "    printf 't%d\\n'$(for ((i = 1; i <= n; i++)); do printf ' %d' "$i"; done) >> \"\$_bsc_rec\"" \
         '    _fc --reload || { [ "$_fc_hung" = 1 ] || _bsc_rh=2; exit 1; }' \
         '    _bsc_rh=0' \
-        "    _fwr bindings restore \"\$_bsc_bind\" || { echo $(_q "Some interfaces or addresses were not bound to their zone again after the reload (see above): bind them by hand, or restart the firewall.") >&2; exit 1; }" \
+        "    _fwr bindings restore \"\$_bsc_bind\" || { echo $(_q "After the reload, some connections or addresses did not get their firewall zone back (see above): set it again in the Firewall app (firewall-config), or restart the firewall.") >&2; exit 1; }" \
         '    _bsc_rb=1' \
         'fi' \
         "_fwr verify ${args} --closed $(_q "$b_ports") --before \"\$_bsc_before\" --policy ${_BSC_POLICY}$([[ -n "$b_dnat" ]] && printf ' --known-dnat %s' "$(_q "$b_dnat")") || { echo $(_q "The check after the change failed (see above).") >&2; exit 1; }" \
@@ -3011,12 +3012,12 @@ _bsc_undo_script() {
 # with this tool's firewall policy bsc-block (plan section 2): one reject
 # rule per port, now and in the saved settings, with a copy before it of
 # the accept of each single device that keeps access (the settings let it
-# in to that port); the port's row says who keeps and who loses it. WHAT names the program, KEY is what the port is Expected as (the
-# port and its program), IDS the sockets the check saw (for the record:
-# every port is checked again here, as the firewall is now). The person
-# ticks the ports that are Expected to stay open (those of a feature in use
-# start ticked, as do ports marked Expected before); every other port is
-# blocked. The script checks again that it may go ahead, and afterwards
+# in to that port); the port's row says who keeps and who loses it. WHAT
+# names the program, KEY is what the port is Expected as (the port and its
+# program), IDS the sockets the check saw (for the record: every port is
+# checked again here, as the firewall is now). The person ticks the ports
+# that are Expected to stay open (those of a feature in use start ticked, as
+# do ports marked Expected before); every other port is blocked. The script checks again that it may go ahead, and afterwards
 # that each port is closed and nothing else changed; otherwise it takes
 # back what it added (_bsc_block_script). The firewall is reloaded only
 # the first time, when the policy is made.
@@ -3145,11 +3146,11 @@ _fcp_block() {
         elif (( nunsure && nfwd && ! nopen )); then
             lmanual+=("${e} (reached through a forwarded port: remove the forward-port by hand)")
         elif (( nunsure )); then
-            lmanual+=("${e} (it may be reachable in a way the check cannot be sure of)")
+            lmanual+=("${e} (the check cannot tell for sure how other devices reach it)")
         elif (( nopen )) && [[ -n "$nnote" ]]; then
             lmanual+=("${e} (${nnote})")
         elif (( nopen )) && [[ "$_FWR_FWD" != running ]]; then
-            lmanual+=("${e} (firewalld $([[ "$_FWR_FWD" == stopped ]] && echo "is not running" || echo "could not be read"): the block is a firewalld policy)")
+            lmanual+=("${e} (firewalld $([[ "$_FWR_FWD" == stopped ]] && echo "is not running" || echo "could not be read"), and the block needs it)")
         elif (( nopen )); then
             blockp+=("$e")
             (( nfwd )) && lmanual+=("${e} (also reached through a forwarded port: remove the forward-port by hand)")
@@ -3173,7 +3174,7 @@ _fcp_block() {
             kr+=("$rule")
         done <<< "${_fb_keep[$e]:-}"
         if (( kbad )); then
-            lmanual+=("${e} (a device's access could not be copied before the block)")
+            lmanual+=("${e} (a device you allowed could not be kept connected)")
             continue
         fi
         rules+=("${kr[@]}" "$(_bsc_reject_rule "$e" "$([[ ${#kr[@]} -gt 0 ]] && echo keep)")")
@@ -3226,9 +3227,9 @@ _fcp_block() {
     # What the fix did not change, and why: said after it, and kept with
     # the problem (the report says it too). Written first by the root
     # script, so it is there even when a later step fails.
-    [[ ${#lmanual[@]} -gt 0 ]] && lnote="Not blocked, left to manual steps: $(_join '; ' "${lmanual[@]}"). Some ports could not be blocked safely; the reason is given for each. Block them by hand (see the problem's steps)."
+    [[ ${#lmanual[@]} -gt 0 ]] && lnote="Not blocked, left to manual steps: $(_join '; ' "${lmanual[@]}"). The fix cannot block these safely, for the reasons given. To block one by hand, see the problem's steps."
     [[ ${#already[@]} -gt 0 ]] && lnote+="${lnote:+ }Already closed: $(_join ', ' "${already[@]}")."
-    [[ ${#single[@]} -gt 0 ]] && lnote+="${lnote:+ }Already let in only from single devices your rules allow: $(_join ', ' "${single[@]}")."
+    [[ ${#single[@]} -gt 0 ]] && lnote+="${lnote:+ }Already open only to single devices you allowed: $(_join ', ' "${single[@]}")."
     if [[ -n "$lnote" ]]; then
         if [[ -z "$script" ]]; then
             print_status "WARN" "$lnote"
@@ -3249,17 +3250,17 @@ _fcp_block() {
         who=$(_fwr_who lose "${idl[@]}"); [[ -z "$who" ]] || nlost+="${nlost:+; }${e}: ${who}"
     done
     [[ -z "$nkept" ]] \
-        || CHANGE_WARN+=("devices keep access|${nkept}. A rule or a zone of their own allows them to this port. The block copies that before it, so it comes before your other policies.")
+        || CHANGE_WARN+=("devices keep access|${nkept}. Your firewall settings allow these devices to use the port, so the block makes an exception for them. It is checked before your other firewall rules.")
     [[ -z "$nlost" ]] \
-        || CHANGE_WARN+=("devices you named lose access|${nlost}. Your firewall settings name them, but no rule or zone of their own allows them to this port. To keep one, allow it to the port first (Firewall app).")
+        || CHANGE_WARN+=("devices you named lose access|${nlost}. Your firewall settings mention these devices, but have no rule that lets just them use this port. To keep one connected, first add that rule in the Firewall app: a rich rule for its address and this port.")
     [[ "$mode" == create ]] \
-        && CHANGE_WARN+=("firewall reload|The first time, the firewall is reloaded once to add this tool's policy bsc-block; interfaces and addresses bound to a zone for this session only are bound again.")
+        && CHANGE_WARN+=("firewall reload|The first time you block a port, the firewall reloads once to add this tool's own list of blocked ports (policy bsc-block). Firewall zones set for this session only are put back afterwards.")
     CHANGE_AFTER="blocked: $(_join ', ' "${closed[@]}")"
     # What blocking these ports (not the Expected ones) stops.
     CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${ok_ports[@]}")
     CHANGE_AFFECT_SET=1
     apply_change "$script" "$undo" \
-        "Undo this with --undo, or remove a port's rule from the policy bsc-block in the Firewall app (firewall-config)."
+        "To open a port again, undo this with --undo, or remove the port's rule in the Firewall app (firewall-config), under Policies, bsc-block."
 }
 
 # fix_llmnr — a resolved drop-in that turns LLMNR off; written beside its
