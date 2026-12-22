@@ -5509,6 +5509,13 @@ def gate_check(mode, st, ruleset_doc, policy=BSC_POLICY):
         if dr:
             return False, "the running firewall differs from the saved settings: %s" \
                 % "; ".join(drift_text(d) for d in dr[:12]), notes
+        for z, a in sorted(st.active.items()):
+            # firewalld binds the interfaces again itself after a reload, not
+            # the addresses; bindings restore passes on no such zone name.
+            left = [x for x in strs(a.get("sources")) if x not in strs((st.pzones.get(z) or {}).get("sources"))]
+            if left and not ZNAME_RE.match(z):
+                return False, "zone %s has %s for this session only, and the reload would lose that: the zone's name has " \
+                    "characters this tool cannot use to put it back. Save the address in the zone first" % (zname(z), clean(left[0])), notes
     else:
         if policy not in st.ppolicies:
             return False, "policy %s is not in the saved settings" % policy, notes
@@ -5956,20 +5963,18 @@ def restore_plan(saved, now):
     cmds, probs = [], []
     for z in sorted(saved):
         v = saved[z] if isinstance(saved[z], dict) else {}
-        if not isinstance(z, str) or not ZNAME_RE.match(z):
-            probs.append("zone %s: odd name, not bound again" % zname(z))
-            continue
         cur = now.get(z) or {"interfaces": [], "sources": []}
-        for i in strs(v.get("interfaces")):
-            if i in cur["interfaces"]:
-                continue
+        ifs, srcs = [[x for x in strs(v.get(k)) if x not in cur[k]] for k in ("interfaces", "sources")]
+        if not ZNAME_RE.match(z):
+            if ifs or srcs:
+                probs.append("zone %s: odd name, not bound again: %s" % (zname(z), clean(" ".join(ifs + srcs))))
+            continue
+        for i in ifs:
             if not IFACE_RE.match(i) or i.startswith("-"):
                 probs.append("zone %s: interface %s has an odd name, not bound again" % (z, clean(i)))
                 continue
             cmds.append(["firewall-cmd", "--zone=" + z, "--change-interface=" + i])
-        for s in strs(v.get("sources")):
-            if s in cur["sources"]:
-                continue
+        for s in srcs:
             if not source_ok(s):
                 probs.append("zone %s: source %s is odd, not bound again" % (z, clean(s)))
                 continue

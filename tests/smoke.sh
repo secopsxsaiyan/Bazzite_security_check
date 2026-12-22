@@ -261,11 +261,13 @@ echo "nft \$*" >> "$W/calls.log"
 exec python3 -I "$HERE/fw/busctl-stub.py" --nft "$FWFX/fwstate.json.gz" "$W/fw-state.json" "$FWFX/ruleset.json.gz"
 EOF
 # busctl: firewalld's D-Bus answers from the stand-in (--system); any other
-# use only logs, as before.
+# use only logs, as before. While $W/fw-bus-dead is there, firewalld does not
+# answer.
 stub busctl << EOF
 #!/bin/bash
 if [[ "\${1:-}" != --system ]]; then echo "busctl \$*" >> "$W/calls.log"; exit 0; fi
 echo "busctl \$*" >> "$W/busctl.log"
+[[ ! -e "$W/fw-bus-dead" ]] || { echo "Call failed: Connection timed out" >&2; exit 1; }
 exec python3 -I "$HERE/fw/busctl-stub.py" "$FWFX/fwstate.json.gz" "$W/fw-state.json" "\$@"
 EOF
 stub flatpak << EOF
@@ -611,14 +613,14 @@ echo "== 5. every fix builds valid shell commands"
     run fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
     run fix_llmnr
     # The port fix with firewalld unread first: the real helper reads the
-    # stand-in's ruleset and D-Bus answers, and its firewalld line is made
-    # "unread", so the fix must write nothing and say that firewalld could
-    # not be read (an "OK refused-..." line, from apply_change, fails the
-    # section).
+    # stand-in's ruleset, but its D-Bus calls get no answer, so the fix must
+    # write nothing and say that firewalld could not be read (an "OK
+    # refused-..." line, from apply_change, fails the section).
     eval "$(declare -f _fwr_run | sed '1s/^_fwr_run /_fwr_run_real /')"
-    _fwr_run() { _fwr_run_real "$@" | sed 's/^S\tfirewalld\t[a-z]*\t.*/S\tfirewalld\tunread\t\t\t/'; }
     F_FIXNOTE=()
+    : > "$W/fw-bus-dead"
     CUR=refused-real; fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" || true
+    rm -f "$W/fw-bus-dead"
     [[ "${F_FIXNOTE[0]:-}" == *"(firewalld could not be read, and the block needs it)"* ]] \
         && echo "REFUSED real state: ${F_FIXNOTE[0]}"
     # Then firewalld is said to run (the ruleset is still the stand-in's,
@@ -4636,7 +4638,7 @@ DOCKER
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
         [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "Could not check firewall zone UZ" \
-           && "${F_DETAIL[0]}" == "some of the rules of the zone UZ (the default zone) could not be read, so"* ]] && echo "partly-read-zone-said"
+           && "${F_DETAIL[0]}" == "Some of the rules of the zone UZ (the default zone) could not be read, so"* ]] && echo "partly-read-zone-said"
         fwr_zones 'UZ|default,active,partly|default|||0|1025-65535/tcp|||1025-65535/tcp|'
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
@@ -5879,8 +5881,7 @@ done
         esac
     done <<< "$bs"
     [[ $bn -eq 1 && "$bseen" == egsrf ]] && echo "bsc-reload-only-when-created"
-    # (but for zone bindings a failed block could not put back).
-    [[ "${bu/"python3 -I /opt/bsc-t6/lib/fwreach.py bindings restore"/}" != *fwreach* && "$bu" != *--reload* && "$bu" == *"_fc --permanent --delete-policy=bsc-block"* \
+    [[ "$bu" != *fwreach* && "$bu" != *--reload* && "$bu" == *"_fc --permanent --delete-policy=bsc-block"* \
        && "$bu" == *"--remove-rich-rule=$(_q "$br40")"*"--remove-rich-rule=$(_q "$bk")"* ]] && echo "bsc-undo-firewall-cmd-only"
     # The undo takes out only what the block recorded it added itself.
     [[ "$bs" == *"_bsc_rec=${brec}"* && "$bu" == *"_bsc_rec=${brec}"* \

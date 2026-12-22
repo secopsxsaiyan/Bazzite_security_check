@@ -244,7 +244,7 @@ treat its ports as reachable." \
     for z in "${unread_chk[@]}"; do
         zn="${z//[^[:graph:]]/?}"
         zs="the zone ${zn}$([[ "$z" == "$def" ]] && printf ' (the default zone)')"
-        if _fwr_zone_partly "$z"; then zs="some of the rules of ${zs} could not be read"; else zs="firewalld did not answer for ${zs}"; fi
+        if _fwr_zone_partly "$z"; then zs="Some of the rules of ${zs} could not be read"; else zs="Firewalld did not answer for ${zs}"; fi
         finding low "Could not check firewall zone ${zn}" \
 "${zs}, so what it lets in
 from other devices is not known: it may open every port. The other checks
@@ -2726,7 +2726,7 @@ readonly _BSC_BY_HAND="To remove every block this tool added: sudo firewall-cmd 
 # checked again before it is quoted into a root script.
 readonly _BSC_RULE_RE='^rule (priority="-(1|2)" )?(family="ipv[46]" )?(source (address="[0-9A-Fa-f.:/]+"|mac="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"|ipset="[A-Za-z0-9_.-]+") )?port port="[0-9]{1,5}" protocol="(tcp|udp)" (accept|reject)( limit value="[0-9]{1,9}/[smhd]"( burst=[0-9]{1,8})?)?$'
 
-# _bsc_zones FILE, for the scripts below: zone bindings of this session that
+# _bsc_zones FILE, for the script below: zone bindings of this session that
 # the reload dropped could not be put back (lib/fwreach.py has named them);
 # FILE, which only root can read, lists them all. A restart drops such
 # bindings too, so it is no cure.
@@ -2966,11 +2966,11 @@ _bsc_block_script() {
 # REC says; one that was there already stays) taken out, newest first, now
 # and from the saved settings; then the policy is deleted from the saved
 # settings once it holds nothing. firewall-cmd only (it does not need lib/,
-# so it still works after the tool moves; but for the zone bindings a block
-# that failed could not put back, kept in REC.bindings: tried once more), and
-# no reload: the empty policy
+# so it still works after the tool moves), and no reload: the empty policy
 # left in the running firewall does nothing and goes away at the next
-# reload. Each rule taken out is asked about afterwards, now and in the
+# reload. The zone bindings a block that failed could not put back
+# (REC.bindings) are only named: by now they may be set otherwise on
+# purpose, and a restart ends them. Each rule taken out is asked about afterwards, now and in the
 # saved settings: one still there (or that cannot be told) is named, and
 # the undo exits 1, as it does when it cannot be told whether the policy is
 # empty. A policy that holds something else stays (that is not the block's).
@@ -3035,15 +3035,8 @@ _bsc_undo_script() {
         '# No such policy (INVALID_POLICY): nothing to delete.' \
         'elif [ "$_fc_s" != 140 ]; then _bsc_e=2; fi' \
         "[ \"\$_bsc_e\" != 2 ] || { _bsc_left=1; echo $(_q "Could not tell whether the ${_BSC_POLICY} policy is empty: it was not deleted from the saved settings.") >&2; }" \
-        "$_BSC_ZONES_LEFT" \
-        '_bsc_zl=0' \
-        'if [ -f "${_bsc_rec}.bindings" ]; then' \
-        "    if timeout 60 python3 -I $(_q "${SCRIPT_DIR}/lib/fwreach.py") bindings restore \"\${_bsc_rec}.bindings\"; then" \
-        '        rm -f -- "${_bsc_rec}.bindings"' \
-        '    else _bsc_zones "${_bsc_rec}.bindings"; fi' \
-        'fi' \
-        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: what is named above is still in ${_BSC_POLICY} (or could not be checked). ${_BSC_BY_HAND}") >&2; exit 1; }" \
-        '[ "$_bsc_zl" = 0 ] || exit 1'
+        "[ ! -f \"\${_bsc_rec}.bindings\" ] || echo $(_q "When this block failed, not every connection and address got its firewall zone back, and the undo does not change that. They were set for that session only: if the PC was restarted since, there is nothing to do. The zones as they were: sudo cat ${u_rec}.bindings") >&2" \
+        "[ \"\$_bsc_left\" = 0 ] || { echo $(_q "The undo did not finish: what is named above is still in ${_BSC_POLICY} (or could not be checked). ${_BSC_BY_HAND}") >&2; exit 1; }"
 }
 
 # fix_close_ports "PORT/PROTO|WHAT|KEY|IDS"... — block ports for other devices

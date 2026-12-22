@@ -288,6 +288,24 @@ class Gate(unittest.TestCase):
         z["interfaces"] = sv("as", ["vh", "podman0"])
         self.assertTrue(self.gate("create", doc)[0])
 
+    def test_a_zone_with_an_odd_name(self):
+        # bindings restore passes on no such name. The reload loses an
+        # address the zone has for this session only: refused before it. What
+        # is saved, and an interface (firewalld binds it again), is fine.
+        for ifs, now, saved, ok in ((["vh"], [], [], True), ([], ["10.1.0.0/16"], ["10.1.0.0/16"], True), ([], [], [], True),
+                                    (["vh"], ["10.1.0.0/16", "10.2.0.0/16"], ["10.1.0.0/16"], False)):
+            doc = fwstate("Z1")
+            for view, srcs in (("runtime", now), ("permanent", saved)):
+                z = copy.deepcopy(doc["permanent"]["zones"]["public"])
+                z["data"][0]["sources"] = sv("as", srcs)
+                doc[view]["zones"]["K\u00fcche"] = z
+            doc["runtime"]["active_zones"]["data"][0]["K\u00fcche"] = {"interfaces": ifs, "sources": now}
+            got, why, _n = self.gate("create", doc)
+            self.assertEqual(got, ok, why)
+            if not ok:
+                self.assertIn("zone K?che has 10.2.0.0/16 for this session only", why)
+                self.assertIn("Save the address in the zone first", why)
+
     def test_not_offered(self):
         doc = fwstate("Z1")
         props = doc["runtime"]["properties"]["data"][0]
@@ -616,6 +634,11 @@ class Bindings(unittest.TestCase):
         cmds, probs = fw.restore_plan(saved, {})
         self.assertEqual(cmds, [])
         self.assertEqual(len(probs), 6)
+        self.assertIn("zone pub?lic: odd name, not bound again: vh", probs)
+        # Nothing of theirs is missing: nothing to say.
+        self.assertEqual(fw.restore_plan(saved, saved), ([], []))
+        self.assertEqual(fw.restore_plan({"K\u00fcche": {"interfaces": ["wlan0"], "sources": []}},
+                                         {"K\u00fcche": {"interfaces": ["wlan0"], "sources": []}}), ([], []))
         self.assertTrue(fw.source_ok("fd00:b5c::/64") and fw.source_ok("10.0.0.5"))
 
     def test_too_many_bindings_are_refused_not_cut(self):
@@ -837,9 +860,7 @@ class Scripts(unittest.TestCase):
     def test_undo_text(self):
         rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
         self.assertEqual(rc, 0)
-        # Without lib/, but for zone bindings a failed block left behind.
-        self.assertEqual([ln for ln in u.splitlines() if "fwreach" in ln], [
-            '    if timeout 60 python3 -I %s/lib/fwreach.py bindings restore "${_bsc_rec}.bindings"; then' % self.d])
+        self.assertNotIn("fwreach", u)      # without lib/
         self.assertNotIn("--reload", u)
         self.assertLess(u.index("--remove-rich-rule=" + fw_q(REJ2)), u.index("--remove-rich-rule=" + fw_q(KEEP2)))
         self.assertIn("_fc --permanent --delete-policy=bsc-block", u)
@@ -938,17 +959,16 @@ class Scripts(unittest.TestCase):
         self.assertNotIn("Nothing was blocked", err)
         self.assertIn("the firewall is not as it was", err)
         self.assertNotIn("restart the firewall", err)
-        # The undo tries once more, and keeps the list until it worked.
+        # The undo, perhaps days later, names the list and changes no zone.
         undo = self.build("_bsc_undo_script", self.rec, REJ2)[1]
-        rc, calls, err = self.run_fix(undo, STUB_EXISTS=140, STUB_RESTORE=1)
-        self.assertEqual((rc, os.path.exists(kept)), (1, True))
+        rc, calls, err = self.run_fix(undo, STUB_EXISTS=140)
+        self.assertEqual((rc, os.path.exists(kept)), (0, True))
         self.assertIn("sudo cat " + kept, err)
-        self.assertNotIn("still in bsc-block", err)
+        self.assertIn("if the PC was restarted since, there is nothing to do", err)
+        self.assertFalse([c for c in calls if c.startswith("fwreach") or "--change-" in c])
+        os.unlink(kept)
         rc, calls, err = self.run_fix(undo, STUB_EXISTS=140)
-        self.assertEqual((rc, os.path.exists(kept), err), (0, False, ""))
-        self.assertIn("fwreach bindings restore " + kept, calls)
-        rc, calls, err = self.run_fix(undo, STUB_EXISTS=140)
-        self.assertEqual((rc, [c for c in calls if c.startswith("fwreach")]), (0, []))
+        self.assertEqual((rc, err), (0, ""))
 
     def test_the_only_list_of_the_bindings_is_kept(self):
         """It cannot be copied next to the record: it stays, and is named."""
