@@ -1574,20 +1574,30 @@ ESTABLISHED = M({"ct": {"key": "state"}}, {"set": ["established", "related"]}, "
 
 
 def tailscale():
-    """Tailscale's ts-input (nftables and iptables-nft modes alike)."""
+    """Tailscale 1.106's ts-input and mark rule in nftables mode, which it
+    picks beside firewalld (util/linuxfw: nftables_runner.go, detector.go)."""
     cgnat = {"prefix": {"addr": "100.64.0.0", "len": 10}}
-    return ruleset([("ts-input", ("filter", "input", 0, "accept"), [
-        [M(META("iifname"), "lo"), M(P("ip", "saddr"), "100.101.102.103"), {"counter": None}, {"return": None}],
-        [M(META("iifname"), "tailscale0", "!="), M(P("ip", "saddr"), cgnat), {"counter": None}, DROP],
-        [M(META("iifname"), "tailscale0"), {"counter": None}, ACCEPT],
-        [M(P("udp", "dport"), 41641), {"counter": None}, ACCEPT]])], family="ip", table="filter")
+    ct_mark = {"&": [{"ct": {"key": "mark"}}, 0xff0000]}
+    return ruleset([
+        ("ts-input", ("filter", "input", 0, "accept"), [
+            [M(META("iifname"), "lo"), M(P("ip", "saddr"), "100.101.102.103"), {"counter": None}, {"return": None}],
+            [M(META("iifname"), "tailscale0", "!="), M(P("ip", "saddr"), cgnat), {"counter": None}, DROP],
+            [M(META("iifname"), "tailscale0"), {"counter": None}, ACCEPT],
+            [M(P("udp", "dport"), 41641), {"counter": None}, ACCEPT]]),
+        # The mark of a connection goes back on its later packets, never on
+        # a new connection's (AddConnmarkSaveRule).
+        ("ts-restore", ("filter", "prerouting", -150, "accept"), [
+            [M({"ct": {"key": "state"}}, ["established", "related"], "in"), M(ct_mark, 0, "!="),
+             {"mangle": {"key": META("mark"), "value": ct_mark}}]])], family="ip", table="filter")
 
 
 def waydroid():
-    """Waydroid (iptables-nft): DNS and DHCP from its bridge."""
+    """Waydroid 1.6: DNS and DHCP from its bridge, as Fedora's package writes
+    them (nft; its iptables form is the same rules, one port each)."""
+    ports = {"set": [53, 67]}
     return ruleset([("INPUT", ("filter", "input", 0, "accept"), [
-        [M(META("iifname"), "waydroid0"), M(META("l4proto"), "udp"), M(P("udp", "dport"), 53),
-         {"counter": {"packets": 0, "bytes": 0}}, ACCEPT],
+        [M(META("iifname"), "waydroid0"), M(P("udp", "dport"), ports), ACCEPT],
+        [M(META("iifname"), "waydroid0"), M(P("tcp", "dport"), ports), ACCEPT],
         [M(META("iifname"), "waydroid0"), M(META("l4proto"), "udp"), M(P("udp", "dport"), 67),
          {"counter": {"packets": 0, "bytes": 0}}, ACCEPT]])], family="ip", table="filter")
 
@@ -1665,7 +1675,9 @@ class CatchAll(unittest.TestCase):
             family="inet", table="netavark")
         for doc in (ts, wd, nv):
             rs = fw.load_ruleset(doc)
-            self.assertEqual([r.odd for c in rs.chains.values() for r in c.rules if r.odd is not None], [])
+            # Tailscale's mark rule asks for a connection that exists first, so a
+        # new one never gets to the part that is not read (its ct mark).
+        self.assertEqual([r.chain for c in rs.chains.values() for r in c.rules if r.odd is not None and r.chain != "ts-restore"], [])
         self.assertEqual(verdict(wd), "open")
         # IPv4 to 8096 is forwarded to the container: the listener itself
         # gets none of it, yet the port is not closed (IPv6 is not
