@@ -30,6 +30,7 @@ def _load(name, path):
 
 fw = _load("fwreach", LIB)
 fc = _load("fwcompile", os.path.join(HERE, "fwcompile.py"))
+FakeHost = _load("fwstate_tests", os.path.join(HERE, "test_fwstate.py")).FakeHost
 
 HOST = [
     {"ifname": "lo", "addr_info": [{"family": "inet", "local": "127.0.0.1", "prefixlen": 8, "scope": "host"},
@@ -40,7 +41,8 @@ HOST = [
 ]
 TV, PHONE, TV6, MAC = "192.168.1.50", "192.168.1.60", "fd00::50", "02:00:00:00:00:50"
 P = ("port", ("8096", "tcp"))
-SERVICES = {"jellyfin": [("8096", "tcp"), ("7359", "udp")], "ssh": [("22", "tcp")]}
+SERVICES = {"jellyfin": [("8096", "tcp"), ("7359", "udp")], "ssh": [("22", "tcp")], "other": [("9", "tcp")],
+            "wide": [("2000-9000", "tcp")]}
 
 
 def desktop(rules=(), **zones):
@@ -86,6 +88,17 @@ def plan(*a, **kw):
     doc = report(*a, **kw)
     _L, r, _w, keep, _d = doc["listeners"][0]
     return r["verdict"], keep, r["lose"], [n.partition(": ")[2] for n in doc["notes"] if n.startswith("listener ")]
+
+
+def firewalld(st):
+    """All that firewalld could answer for these settings."""
+    return json.loads(json.dumps(fc.fwstate(st, every=True)))
+
+
+def collected(state, **kw):
+    """(what the live collector reads of that, the collector)."""
+    c = fw.Collector(run=FakeHost("Z1", state=state).run, **kw)
+    return fw.collect_fwstate(c), c
 
 
 def table(*exprs, policy="accept"):
@@ -140,6 +153,16 @@ class Keep(unittest.TestCase):
         self.check("MACs", st, [copy_rule(MAC)])
         st["ipsets"] = {"tvs": ("hash:net", [TV, "192.168.7.0/24"])}
         self.check("a network in it", st, lose=[TV])
+        # More devices than are looked at one by one: never the first ones only.
+        many = ["192.168.1.%d" % n for n in range(1, 130, 2)]
+        st["ipsets"] = {"tvs": ("hash:ip", many[:64])}
+        state = fc.fwstate(st)
+        self.check("64 of them", st, [copy_rule(x) for x in many[:64]])
+        for verdict, more in (("open", {}), ("limited", {"ports": []})):
+            more = dict(st, zones=desktop(st["zones"]["FedoraWorkstation"]["rules"], FedoraWorkstation=more)["zones"],
+                        ipsets={"tvs": ("hash:ip", many)})
+            self.check("65 in the rules, 64 in the settings", more, state=state, rules_first=True, verdict=verdict,
+                       why="one firewall rule lets in more than 64 single devices")
         st["ipsets"] = {"tvs": ("hash:ip", [TV])}
         state = fc.fwstate(st)
         state["permanent"]["ipsets"]["tvs"]["data"][0][5] = [TV, PHONE]
@@ -166,6 +189,18 @@ class Keep(unittest.TestCase):
         self.check("with Podman's network", trusted(PHONE, "10.88.0.0/16"), [copy_rule(PHONE)])
         self.check("by its MAC", trusted(MAC, "10.88.0.0/16"), [copy_rule(MAC)])
         self.check("with the home network", trusted(PHONE, "192.168.1.0/24"), lose=[PHONE])
+        # The home network as a range of addresses, in a list.
+        for entries, keep, lose, why in (
+                (["192.168.1.1-192.168.1.254"], [], [PHONE], None), (["192.168.7.1-192.168.7.9"], [copy_rule(PHONE)], [], None),
+                (["fd00::1-fd00::ff"], [], [PHONE], None), (["192.168.1.0/24"], [], [PHONE], None),
+                (["192.168.7.1,tcp:80"], [], [], "an address list of zone trusted has an entry this tool cannot read (192.168.7.1,tcp:80)")):
+            st = trusted(PHONE, "ipset:lan")
+            state = dict(st, ipsets={"lan": ("hash:net", entries)})
+            if not why:
+                st = state
+            else:
+                st["ipsets"] = {"lan": ("hash:net", ["192.168.7.1"])}
+            self.check(entries, st, keep, lose, why, state=fc.fwstate(state))
         self.check("in the zone of the LAN", desktop(FedoraWorkstation={"sources": [PHONE]}), lose=[PHONE])
         self.check("in the zone of the LAN interface", desktop(trusted={"sources": [PHONE], "ifaces": ["eth0"]}), lose=[PHONE])
         self.check("in a zone with a VPN", desktop(trusted={"sources": [PHONE], "ifaces": ["tailscale0"]}), [copy_rule(PHONE)])
@@ -176,7 +211,7 @@ class Keep(unittest.TestCase):
                      {"rules": [fc.rule("accept", P)]}):
             self.check(more, desktop(home=dict(more, sources=[PHONE])), [copy_rule(PHONE)])
         self.check("the zone's rule has a limit", desktop(home={"sources": [PHONE], "rules": [fc.rule("accept", P, lim=(5, "m"))]}),
-                   why="allows the port only in part")
+                   why="zone home allows the port only for some connections")
         # In the LAN's zone, but with a rule of its own for the port.
         self.check("a rule too", desktop([fc.rule("accept", P, ("address", PHONE))], FedoraWorkstation={"sources": [PHONE]}),
                    [copy_rule(PHONE)])
@@ -190,7 +225,7 @@ class Keep(unittest.TestCase):
         for name, rules in (("rejected", [no()]), ("dropped as a whole", [no("drop", None)]),
                             ("rejected before its accept", [yes(), no()])):
             self.check(name, desktop(rules))
-        self.check("rejected after its accept", desktop([yes(-1), no()]), why="one rule allows %s and another refuses it" % TV)
+        self.check("rejected after its accept", desktop([yes(-1), no()]), why="%s: one rule allows it and another refuses it" % TV)
         self.check("dropped as a whole after it", desktop([yes(-1), no("drop", None)]), why="another refuses it")
         self.check("rejected on another port", desktop([no(el=("port", ("22", "tcp")))]), lose=[TV])
         self.check("allowed, rejected on another port", desktop([yes(), no(el=("port", ("22", "tcp")))]), [copy_rule(TV)])
@@ -244,7 +279,10 @@ class Keep(unittest.TestCase):
         self.check("an interface it does not get in on", desktop([yes], public={"ifaces": ["wlan5"]}),
                    why="only on some interfaces")
         st = desktop([dict(yes, el=("source-port", ("53", "tcp")))], FedoraWorkstation={"ports": []})
-        self.check("only from some source ports", st, why="only for some source ports", verdict="limited")
+        self.check("only from some source ports", st, why="its rule allows the port only from some source ports", verdict="limited")
+        st = desktop([yes])
+        state = json.loads(json.dumps(fc.fwstate(st)).replace("port port=", 'destination address=\\"192.168.1.10\\" port port='))
+        self.check("only to one address", st, why="its rule allows the port only for some destination addresses", state=state)
         self.check("only new connections", desktop([yes], FedoraWorkstation={"ports": []}), why="cannot be told for sure",
                    verdict="limited", others=table([fc.match({"ct": {"key": "state"}}, "new", "in"), ACCEPT], policy="drop"))
         self.check("a limit in another table", desktop([yes]), why="only on some interfaces", others=table(
@@ -263,6 +301,78 @@ class Keep(unittest.TestCase):
             _v, keep, lose, reasons = plan(st, state=state)
             self.assertEqual((keep, lose), ([], []))
             self.assertTrue(any(why in x for x in reasons), reasons)
+
+    def test_a_service_only_a_rich_rule_names(self):
+        """What the live collector reads of it decides, not what firewalld has."""
+        yes = fc.rule("accept", ("service", "jellyfin"), ("address", TV))
+        st = desktop([yes])
+        for port, keep, lose in ((8096, [copy_rule(TV)], []), (3000, [], [TV])):
+            self.check(port, st, keep, lose, spec="1:tcp:*:%d" % port, state=collected(firewalld(st))[0])
+        # In a policy; and one that refuses the device another service.
+        st = desktop([fc.rule("accept", P, ("address", TV)), fc.rule("reject", ("service", "other"), ("address", TV))])
+        self.check("rejected for another service", st, [copy_rule(TV)], state=collected(firewalld(st))[0])
+        st = desktop()
+        st["policies"]["mine"] = {"priority": -5, "ingress": ["ANY"], "egress": ["HOST"], "rules": [yes]}
+        self.check("in a policy", st, [copy_rule(TV)], state=collected(firewalld(st))[0])
+        # A service that opens a wide range to everyone.
+        st = desktop([fc.rule("accept", ("service", "wide"))])
+        state = fw.FwState.from_doc(collected(firewalld(st))[0])
+        self.assertEqual(fw.rich_wide(state, state.zones["FedoraWorkstation"]), ["2000-9000/tcp"])
+
+    def test_a_service_that_cannot_be_read(self):
+        yes = fc.rule("accept", ("service", "jellyfin"), ("address", TV))
+        why = "the service jellyfin in its rule could not be read"
+
+        def state(st, view=("runtime", "permanent"), **services):
+            """firewalld without these services, or with other settings."""
+            doc = firewalld(st)
+            for v in view:
+                for n, s in services.items():
+                    doc[v]["services"][n] = s and {"type": "a{sv}", "data": [s]}
+            return collected(doc)[0]
+
+        def service(ports=(), includes=()):
+            return {"ports": {"type": "a(ss)", "data": [list(p) for p in ports]}, "includes": {"type": "as", "data": list(includes)}}
+        st = desktop([yes])
+        for port in (8096, 3000):
+            self.check(port, st, why="%s: %s" % (TV, why), spec="1:tcp:*:%d" % port, state=state(st, jellyfin=None))
+        # Another rule of the device settles it; its reject does not.
+        self.check("a rule for the port too", desktop([yes, fc.rule("accept", P, ("address", TV))]), [copy_rule(TV)],
+                   state=state(desktop([yes, fc.rule("accept", P, ("address", TV))]), jellyfin=None))
+        st = desktop([fc.rule("accept", P, ("address", TV)), fc.rule("reject", ("service", "other"), ("address", TV))])
+        self.check("a reject", st, why="another rule may refuse it: the service other in it could not be read", state=state(st, other=None))
+        st = desktop(home={"sources": [PHONE], "services": ["jellyfin"]})
+        self.check("a zone's", st, why="the service jellyfin in zone home could not be read", state=state(st, jellyfin=None))
+        # Services it includes: read too; one that is missing leaves the
+        # ports it has itself alone.
+        st = desktop([yes])
+        got = state(st, jellyfin=service(includes=["part"]), part=service([("8096", "tcp")], ["jellyfin"]))
+        self.assertIn("part", got["permanent"]["services"])
+        self.check("included", st, [copy_rule(TV)], state=got)
+        self.check("not included", st, lose=[TV], spec="1:tcp:*:3000", state=got)
+        got = state(st, jellyfin=service([("8096", "tcp")], ["gone"]))
+        self.check("its own port", st, [copy_rule(TV)], state=got)
+        self.check("another port", st, why="the service gone in its rule could not be read", spec="1:tcp:*:3000", state=got)
+
+    def test_the_stand_in_reads_as_the_live_collector(self):
+        st = desktop([fc.rule("accept", ("service", "jellyfin"), ("address", TV)), fc.rule("accept", P, ("ipset", "tvs"))])
+        st["ipsets"] = {"tvs": ("hash:ip", [TV])}
+        st["policies"]["mine"] = {"priority": -5, "ingress": ["ANY"], "egress": ["HOST"], "services": ["other"]}
+        for x in (desktop(), st):
+            self.assertEqual(collected(firewalld(x))[0], json.loads(json.dumps(fc.fwstate(x))))
+        self.assertEqual(sorted(fc.fwstate(st)["runtime"]["services"]), ["jellyfin", "other", "ssh"])
+
+    def test_many_services_in_rich_rules(self):
+        """The calls stay within their limits, and what was not read counts as such."""
+        st = desktop([fc.rule("accept", ("service", "s%03d" % n), ("address", TV)) for n in range(400)])
+        st["services"] = dict(SERVICES, **{"s%03d" % n: [("22", "tcp")] for n in range(400)})
+        doc, c = collected(firewalld(st))
+        self.assertEqual([len(doc[v]["services"]) for v in ("runtime", "permanent")], [fw.MAX_NAMES] * 2)
+        self.assertLess(c.calls, fw.MAX_BUS_CALLS // 2)
+        self.check("too many to read", st, why="in its rule could not be read", state=doc)
+        ticks = iter(range(10 ** 6))
+        doc, c = collected(firewalld(st), clock=lambda: next(ticks) / 10)     # the budget is over after 200 calls
+        self.assertEqual(doc["permanent"]["properties"], {"error": "busctl: timeout"})
 
     def test_every_program_on_the_port(self):
         st = desktop([fc.rule("accept", P, ("mac", MAC))])

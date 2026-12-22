@@ -89,15 +89,16 @@ def listener(doc, lid):
 
 class FakeHost(object):
     """run(argv, cap, timeout) like fwreach.run_capped, from fixture files.
-    Records every argv; busctl answers come from fwstate.json."""
+    Records every argv; busctl answers come from fwstate.json, or from
+    state."""
 
-    def __init__(self, case, leg="f45", step=1, firewalld=True, stderr=""):
+    def __init__(self, case, leg="f45", step=1, firewalld=True, stderr="", state=None):
         d = fx(case, leg, step)
         with open(os.path.join(d, "ruleset.json.gz"), "rb") as f:
             self.ruleset = gzip.decompress(f.read())
         with open(os.path.join(d, "host.json"), "rb") as f:
             self.host = f.read()
-        self.st = fwstate(case, leg, step)
+        self.st = state or fwstate(case, leg, step)
         self.firewalld, self.stderr = firewalld, stderr
         self.calls = []
         self.paths = {}
@@ -702,6 +703,23 @@ class Live(unittest.TestCase):
         # The budget runs out part way: whatever was not read is unread or
         # unknown, never closed.
         self.assertIn(recs(doc, "L")[0][2], ("open", "unknown"))
+
+    def test_services_asked_for(self):
+        """Those that zones and policies name, in a rich rule too, and what
+        they include; the harness's dump asks for the same."""
+        dump = _load("fwdump", os.path.join(HERE, "dumpstate.py"))
+        sv = lambda sig, v: {"type": sig, "data": v}       # noqa: E731
+        rule = 'rule family="ipv4" source address="192.168.1.50" service name="%s" accept'
+        a = [sv("a{sv}", [{"services": sv("as", ["ssh"]), "rules_str": sv("as", [rule % "in-zone", 'rule port port="1" protocol="tcp" drop'])}]),
+             sv("a{sv}", [{"services": sv("as", []), "rich_rules": sv("as", [rule % "in-policy"])}]), {"error": "timeout"}]
+        for mod in (fw, dump):
+            self.assertEqual(mod.referenced_services(a), {"ssh", "in-zone", "in-policy"})
+            got = mod.fetch_services(["a"], lambda n: sv("a{sv}", [{"includes": sv("as", {"a": ["b"], "b": ["a", "c"]}.get(n, []))}]))
+            self.assertEqual(sorted(got), ["a", "b", "c"])
+        for name, state in fixture_states():
+            for view in ("runtime", "permanent"):
+                a = [x for k in ("zones", "policies") for x in state[view][k].values()]
+                self.assertEqual(fw.referenced_services(a), dump.referenced_services(a), name)
 
     def test_run_capped(self):
         py = sys.executable

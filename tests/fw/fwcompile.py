@@ -164,7 +164,8 @@ def ruleset(st, others=(), rules_first=False):
         if st["policies"][n].get("target") == "ACCEPT":
             rules.append(("filter_IN_policy_" + n, [{"accept": None}]))
     for n, (kind, entries) in st.get("ipsets", {}).items():
-        elem = [e if "/" not in e else {"prefix": {"addr": e.split("/")[0], "len": int(e.split("/")[1])}} for e in entries]
+        elem = [{"prefix": {"addr": e.split("/")[0], "len": int(e.split("/")[1])}} if "/" in e else {"range": e.split("-")} if "-" in e
+                else e for e in entries]
         out.append({"set": {"family": "inet", "table": "firewalld", "name": n, "handle": 5000,
                             "type": "ether_addr" if kind == "hash:mac" else "ipv6_addr" if entries and ":" in entries[0] else "ipv4_addr",
                             "elem": elem}})
@@ -186,8 +187,11 @@ def _settings(s, more):
     return _sv("a{sv}", [d])
 
 
-def fwstate(st):
-    """What firewalld answers over D-Bus, running and saved alike."""
+def fwstate(st, every=False):
+    """What firewalld answers over D-Bus, running and saved alike: of its
+    services those a zone, a policy or one of their rules names, as the live
+    collector asks for no others (test_fwkeep.py compares the two). every:
+    all of them, as firewalld has them."""
     zones, policies = {}, {}
     for z, s in st["zones"].items():
         zones[z] = _settings(s, {"interfaces": _sv("as", list(s.get("ifaces", ()))), "sources": _sv("as", list(s.get("sources", ()))),
@@ -196,8 +200,11 @@ def fwstate(st):
         policies[p] = _settings(dict(s, target=s.get("target", "CONTINUE")), {
             "priority": _sv("i", s["priority"]), "ingress_zones": _sv("as", list(s["ingress"])),
             "egress_zones": _sv("as", list(s["egress"])), "rich_rules": _sv("as", [rule_text(r) for r in s.get("rules", ())])})
+    parts = list(st["zones"].values()) + list(st.get("policies", {}).values())
+    used = set(n for s in parts for n in s.get("services", ())) | set(
+        r["el"][1] for s in parts for r in s.get("rules", ()) if r["el"] and r["el"][0] == "service")
     services = {n: _sv("a{sv}", [{"ports": _sv("a(ss)", [list(p) for p in ports])}])
-                for n, ports in st.get("services", {}).items()}
+                for n, ports in st.get("services", {}).items() if every or n in used}
     ipsets = {n: _sv("(ssssa{ss}as)", [["", "", "", kind, {"family": "inet6" if e and ":" in e[0] else "inet"}, list(e)]])
               for n, (kind, e) in st.get("ipsets", {}).items()}
     active = {z: {"interfaces": list(s.get("ifaces", ())), "sources": list(s.get("sources", ()))}

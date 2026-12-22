@@ -76,6 +76,7 @@ def _load(name, path):
 
 fw = _load("fwreach", LIB)
 fc = _load("fwcompile", os.path.join(HERE, "fwcompile.py"))
+FakeHost = _load("fwstate_tests", os.path.join(HERE, "test_fwstate.py")).FakeHost
 
 HOST = [
     {"ifname": "lo", "addr_info": [
@@ -839,6 +840,13 @@ def block_case(R, st, others, first, spec, seen):
 
 
 class Metamorphic(unittest.TestCase):
+    def test_the_settings_read_as_the_live_collector_does(self):
+        R = random.Random(SEED + 1)
+        for _n in range(CASES // 20):
+            st = gen_settings(R)[0]
+            state = json.loads(json.dumps(fc.fwstate(st, every=True)))
+            self.assertEqual(fw.collect_fwstate(fw.Collector(run=FakeHost("Z1", state=state).run)), json.loads(json.dumps(fc.fwstate(st))))
+
     def test_a_block_keeps_the_devices_that_are_meant(self):
         R = random.Random(SEED + 1)
         seen = {"kept": 0, "lost": 0, "manual": 0, "open": 0, "limited": 0, "wrong plans": 0}

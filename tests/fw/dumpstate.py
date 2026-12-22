@@ -16,6 +16,7 @@ fails is recorded as {"error": ...}; the dump never stops early.
 """
 
 import json
+import re
 import subprocess
 import sys
 
@@ -65,7 +66,8 @@ def names(answer):
 
 
 def referenced_services(settings_answers):
-    """Service names that zone/policy settings (a{sv} answers) refer to."""
+    """Service names that zone/policy settings (a{sv} answers) refer to, in
+    their list or in a rich rule (firewalld writes service name="X")."""
     found = set()
     for ans in settings_answers:
         d = data(ans)
@@ -73,6 +75,10 @@ def referenced_services(settings_answers):
             svc = d.get("services")
             if isinstance(svc, dict) and isinstance(svc.get("data"), list):
                 found.update(n for n in svc["data"] if isinstance(n, str))
+            for key in ("rules_str", "rich_rules"):
+                rich = d.get(key)
+                if isinstance(rich, dict) and isinstance(rich.get("data"), list):
+                    found.update(n for r in rich["data"] if isinstance(r, str) for n in re.findall(r' service name="([^"]+)"', r))
     return found
 
 

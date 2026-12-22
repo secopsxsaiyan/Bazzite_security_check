@@ -2851,13 +2851,14 @@ def bus_names(ans):
     return [n for n in d if isinstance(n, str) and 0 < len(n) <= 256 and not n.startswith("-")][:MAX_NAMES]
 
 
+def service_names(s):
+    """The services a zone or policy names: in its list, and in its rich rules."""
+    rich = [rich_get(rich_parse(x) or [], ("service",))[1] for x in rich_rules(s)]
+    return strs(s.get("services")) + [a["name"] for a in rich if a and a.get("name")]
+
+
 def referenced_services(answers):
-    found = set()
-    for a in answers:
-        d = answer(a)
-        if isinstance(d, dict):
-            found.update(strs(d.get("services")))
-    return found
+    return set(n for d in map(answer, answers) if isinstance(d, dict) for n in service_names(d))
 
 
 def fetch_services(todo, get):
@@ -4432,28 +4433,30 @@ def binding_source(text):
 
 def _either(got):
     """The strongest of several answers of covers."""
-    for x in ("yes", "unread", "part"):
+    for x in ("yes", "unread", "part", "sport", "daddr"):
         if x in got:
             return x
     return "no"
 
 
-def service_covers(st, name, port, proto, depth=0):
+def service_covers(st, name, port, proto, path=()):
+    if name in path:
+        return "no"         # one that includes itself: looked at already
     s = st.services.get(name)
-    if not isinstance(s, dict) or depth > 8:
+    if not isinstance(s, dict) or len(path) > 8:
         return "unread"
     got = [covers(st, "port", {"port": p, "protocol": q}, port, proto) for p, q in pairs(s.get("ports"))]
     got += [covers(st, "protocol", {"value": p}, port, proto) for p in strs(s.get("protocols"))]
     if s.get("destination"):
-        got = ["part" if x == "yes" else x for x in got]
-    got += ["part" for _p, q in pairs(s.get("source_ports")) if q == proto]
-    return _either(got + [service_covers(st, i, port, proto, depth + 1) for i in strs(s.get("includes"))])
+        got = ["daddr" if x == "yes" else x for x in got]
+    got += ["sport" for _p, q in pairs(s.get("source_ports")) if q == proto]
+    return _either(got + [service_covers(st, i, port, proto, path + (name,)) for i in strs(s.get("includes"))])
 
 
 def covers(st, el, a, port, proto):
     """Whether an element (of a rich rule, or a setting of a zone) is for
-    port/proto: "yes", "no", "part" (only from some source ports, or to some
-    addresses), "unread"."""
+    port/proto: "yes", "no", "sport" (only from some source ports), "daddr"
+    (only to some addresses), "unread"; settings_allow says "part" too."""
     if el is None:
         return "yes"
     if el == "port":
@@ -4463,12 +4466,28 @@ def covers(st, el, a, port, proto):
         return "yes" if norm_name(a.get("value"), "l4proto") == proto else "no"
     if el == "service":
         return service_covers(st, a.get("name"), port, proto)
-    return "part" if el == "source-port" and a.get("protocol") == proto else "no"
+    return "sport" if el == "source-port" and a.get("protocol") == proto else "no"
 
 
 def rich_covers(st, r, port, proto):
     c = covers(st, *(rich_get(r, RICH_ELEMENTS) + (port, proto)))
-    return "part" if c == "yes" and rich_get(r, ("destination",))[0] is not None else c
+    return "daddr" if c == "yes" and rich_get(r, ("destination",))[0] is not None else c
+
+
+def part_why(st, c, what, names):
+    """Why what (a rule or a zone that names these services) is not known to
+    allow the port to everyone it is for, by the answer c of covers."""
+    if c != "unread":
+        return "%s allows the port only %s" % (what, {"sport": "from some source ports", "daddr": "for some destination addresses"}.get(
+            c, "for some connections"))
+    todo, seen = list(names), set()
+    while todo:
+        n = todo.pop(0)
+        if not isinstance(st.services.get(n), dict):
+            return "the service %s in %s could not be read" % (disp(n, 64), what)
+        seen.add(n)
+        todo += [i for i in strs(st.services[n].get("includes")) if i not in seen]
+    return what + " could not be read"
 
 
 def rich_limit(lim):
@@ -4520,6 +4539,16 @@ def zone_ifaces(st, z):
     return set(strs(s.get("interfaces")) + (st.active.get(z) or {}).get("interfaces", []))
 
 
+def addr_span(text):
+    """(version, first, last) of an address, a network or a range A-B, or None."""
+    a, sep, b = text.partition("-")
+    try:
+        n = (ipaddress.ip_address(a), ipaddress.ip_address(b)) if sep else ipaddress.ip_network(a, strict=False)
+    except ValueError:
+        return None
+    return (n[0].version, int(n[0]), int(n[-1])) if n[0].version == n[-1].version else None
+
+
 def home_zones(st, host, lan):
     """(zones the home network arrives in, {zone: why that cannot be told}):
     the zone of a LAN interface, and one that a network with an address this
@@ -4534,7 +4563,7 @@ def home_zones(st, host, lan):
             home.add(z)
         away = sorted(i for i in ifs - here if not VIRTUAL_IF_RE.match(i))
         if away:
-            maybe[z] = "zone %s is also for %s, which is not connected now" % (zname(z), clean(away[0]))
+            maybe[z] = "zone %s is also for %s, which is not connected now and may be your home network" % (zname(z), clean(away[0]))
         for s in zone_sources(st, z):
             nets = [s]
             if s.startswith("ipset:"):
@@ -4543,11 +4572,10 @@ def home_zones(st, host, lan):
                 if not x:
                     maybe[z] = "an address list of zone %s could not be read" % zname(z)
             for n in nets:
-                try:
-                    n = ipaddress.ip_network(n, strict=False)
-                except ValueError:
-                    continue        # a MAC
-                if n.num_addresses > 1 and any(f == n.version and int(n[0]) <= a <= int(n[-1]) for f, a in mine):
+                span = addr_span(n)
+                if span is None and mac_int(n) is None:
+                    maybe[z] = "an address list of zone %s has an entry this tool cannot read (%s)" % (zname(z), clean(n)[:64])
+                elif span and span[1] < span[2] and any(f == span[0] and span[1] <= a <= span[2] for f, a in mine):
                     home.add(z)
     if st.default_zone and (set(lan) - bound or not lan):
         home.add(st.default_zone)
@@ -4561,7 +4589,7 @@ class Named(object):
     def __init__(self):
         self.all = {}       # every device a rule or a zone binding names
         self.meant = {}     # those meant to reach the port: [(limit, None), (None, why it cannot be copied)]
-        self.denied = {}    # those a rule rejects or drops on the port
+        self.denied = {}    # those a rule rejects or drops on the port, or may: what is said of it
         self.zones = {}     # device: the zones it is bound to by itself
         self.why = []       # what cannot be told at all
 
@@ -4609,13 +4637,14 @@ def named_devices(st, host, lan, port, proto):
                 out.zones.setdefault(d, set()).add(zone)
             if state == "wide" or zone in home:
                 continue        # one of a network, or blocked like everyone at home
-            c = _either([settings_allow(st, x, port, proto) for x in [s] + into.get(zone, [])])
+            doors = [s] + into.get(zone, [])
+            c = _either([settings_allow(st, x, port, proto) for x in doors])
             if c == "no":
                 continue
             if state == "unsure":
                 unsure(what, "a source")
             mean(devs, "" if c == "yes" and zone not in maybe else None, maybe.get(zone) or
-                 "zone %s allows the port only in part, or its settings could not be read" % zname(zone))
+                 part_why(st, c, what, [n for x in doors for n in service_names(x)]))
         for r in [rich_parse(x) for x in rich_rules(s)]:
             if r is None:
                 out.why.append("a rich rule of %s could not be read" % what)
@@ -4627,19 +4656,22 @@ def named_devices(st, host, lan, port, proto):
             name(devs)
             act, lim = rich_action(r)
             c = rich_covers(st, r, port, proto)
+            names = [a.get("name") for k, a in r if k == "service"]
             if src.get("NOT") and state == "single" and c != "no" and act in ("reject", "drop") and lim is None:
-                mean(devs, None, "a rule refuses everyone but it, and none allows it")
+                mean(devs, None, part_why(st, c, "a rule that refuses everyone but it", names) if c == "unread"
+                     else "a rule refuses everyone but it, and none allows it")
             if state == "wide" or src.get("NOT") or c == "no":
                 continue
             if act in ("reject", "drop"):
                 if lim is None:
-                    out.denied.update((d, True) for d in devs)
+                    out.denied.update((d, "another rule may refuse it: " + part_why(st, c, "it", names) if c == "unread"
+                                       else "one rule allows it and another refuses it") for d in devs)
             elif act == "accept":
                 if state == "unsure":
                     unsure(what, "a rule")
                 text = rich_limit(lim)
                 if c != "yes":
-                    mean(devs, None, "its rule is only for some source ports or addresses, or could not be read")
+                    mean(devs, None, part_why(st, c, "its rule", names))
                 elif text is None or (text and len(devs) > 1):
                     mean(devs, None, "the limit of its rule cannot be copied exactly")
                 else:
@@ -4711,21 +4743,25 @@ def names_single(ev, rule):
 
 
 def unexplained(ex, ev, L, named, ways, joined):
-    """The first single device that gets in by a rule the settings do not
-    explain (its text), or None. ways: as evaluate_listener lists them;
-    joined: merged_ways of them."""
+    """Which single device gets in by a rule the settings do not explain (the
+    first one; or that a rule is for too many to look at each), or None.
+    ways: as evaluate_listener lists them; joined: merged_ways of them."""
     st = ex.st
 
     def first_odd(b, ok):
-        """The first device of the way b that is not ok, or None (by its
-        address or by its MAC, when the way is of both, is enough)."""
+        """What is said of the first device of the way b that is not ok, or
+        None (by its address or by its MAC, when the way is of both, is
+        enough)."""
         odd = None
         for kind, s in [("address", b.saddr)] * b.src_dev + [("mac", b.mac)] * b.mac_dev:
-            bad = [x for lo, hi in s.iv[:MAX_NAMED] for x in range(lo, min(hi, lo + MAX_NAMED) + 1)
+            devs = [x for lo, hi in s.iv[:MAX_NAMED] for x in range(lo, min(hi, lo + MAX_NAMED) + 1)]
+            bad = [x for x in devs
                    if (b.fam, kind, x) not in named.meant and (None, kind, x) not in named.meant and not ok((b.fam, kind, x))]
-            if not bad:
+            if not bad and len(devs) == s.size():
                 return None
-            odd = odd or device_text(kind, bad[0], b.fam)
+            odd = odd or ("%s gets in now, but no rule or zone of its own in firewalld's settings says so"
+                          % device_text(kind, bad[0], b.fam) if bad else
+                          "one firewall rule lets in more than %d single devices, too many to check one by one" % MAX_NAMED)
         return odd
 
     ifaces = dict((i, z) for z in set(st.zones) | set(st.active) for i in zone_ifaces(st, z))
@@ -4790,7 +4826,7 @@ def keep_plan(ex, ev, L, res, lan):
 
     odd = unexplained(ex, ev, L, named, ways, joined)
     if odd is not None:
-        why.append("%s gets in now, but no rule or zone of its own in firewalld's settings says so" % odd)
+        why.append(odd)
     if len(named.meant) > MAX_NAMED:
         why.append("your firewall settings let in more than %d single devices one by one" % MAX_NAMED)
     # A MAC is one device whatever family its rules name.
@@ -4809,7 +4845,7 @@ def keep_plan(ex, ev, L, res, lan):
             state, need = device_access(ex, ev, L if here else synth_listener(L.proto, L.port), (f, kind, val))
             limits = [lim for lim, no in meant[f] if lim is not None]
             fit = sorted(x for x in limits if all(same_limit(x, n) for n in need))      # "" (no limit) first
-            denied = any((x, kind, val) in named.denied for x in (f, None))
+            denied = named.denied.get((f, kind, val)) or named.denied.get((None, kind, val))
             if state == "in" and fit and not denied and (here or fit[0] in mine.values()):
                 mine[f] = fit[0]
             elif not here:
@@ -4821,7 +4857,7 @@ def keep_plan(ex, ev, L, res, lan):
                            "the block would have to let it in on all" if state == "part"
                            else "it cannot be told for sure whether it gets in now"))
             elif denied:
-                why.append("one rule allows %s and another refuses it" % text)
+                why.append("%s: %s" % (text, denied))
             else:
                 why.append("the rate limit %s has now cannot be copied exactly" % text)
         for f in fams:
