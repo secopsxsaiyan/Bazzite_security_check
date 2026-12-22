@@ -1026,6 +1026,7 @@ OTHER_L4 = ("icmp", "icmpv6", "sctp", "dccp", "udplite", "igmp", "esp", "ah", "c
 REJECT_TYPES = (None, "icmp", "icmpv6", "icmpx", "tcp reset")
 VERDICTS = ("accept", "drop", "continue", "return")
 MARK = {"meta": {"key": "mark"}}
+CT_STATUS = {"ct": {"key": "status"}}
 META_L4 = {"meta": {"key": "l4proto"}}
 IP_PROTO = {"payload": {"protocol": "ip", "field": "protocol"}}
 
@@ -1047,7 +1048,8 @@ def known_left(left, inner=False):
         return set(v) == {"protocol", "field"} and (p in OTHER_L4 or f in KNOWN_PAYLOAD.get(p, ()))
     if k == "ct":
         key = v.get("key")
-        if key in ("state", "status", "direction"):
+        if key in ("state", "direction"):
+            # Not "status": it is read only as "in" (see known_expr).
             return set(v) == {"key"}
         return key == "proto-dst" and v.get("dir") in (None, "original") and set(v) <= {"key", "dir"}
     if k == "fib":
@@ -1150,8 +1152,17 @@ def known_expr(e, rule, rs):
         op, left, right = v.get("op", "=="), v.get("left"), v.get("right")
         if is_flag_list(left, right):
             # "ct state established,related": a plain JSON list of flags,
-            # with "in" (any of them) or "!=" (none of them).
-            return op in ("in", "!=")
+            # with "in" (any of them). "!=" compares the whole value with
+            # all of them together: the same as "none of them" for a state
+            # only while the one state walked (new) is not listed.
+            return op == "in" or (op == "!=" and left != CT_STATUS and "new" not in right)
+        if left == CT_STATUS:
+            # "ct status dnat", which nft lists with "in": that flag is
+            # set. An explicit "==" or "!=" compares the whole value, which
+            # holds other flags too (after a DNAT also DST_NAT_DONE), and a
+            # set or map looks the whole value up: not read.
+            return op == "in" and isinstance(right, str) and known_value(right, rule, rs) \
+                and not right.startswith("@")
         if not known_left(left) or not known_value(right, rule, rs):
             return False
         if op in ("==", "!=", "in"):
@@ -3877,6 +3888,45 @@ def decider(b):
     return inp[-1] if inp else None
 
 
+def one_device(b):
+    """The way b is of single devices only (addresses or MACs)."""
+    return bool(b.src_dev or b.mac_dev)
+
+
+def _join(bs, dim):
+    if len(bs) == 1:
+        return bs[0]
+    out = bs[0].copy()
+    setattr(out, dim, IS.of([iv for b in bs for iv in getattr(b, dim).iv]))
+    out.src_dev = (all if dim == "saddr" else any)(b.src_dev for b in bs)
+    out.mac_dev = (all if dim == "mac" else any)(b.mac_dev for b in bs)
+    return out
+
+
+def merged_ways(ways):
+    """The ways with the parts one rule lets in joined again. The walk cuts
+    a region at every match on the source, also when the rest of that rule
+    does not match ("ip saddr X tcp dport 22 reject", met by a packet to
+    8000): X is then a part of its own, marked as a single device, though the
+    rule that lets it in lets in everyone. Joined, a part is of single
+    devices only when what its rule lets in here is."""
+    groups, out = {}, []
+    for b in ways:
+        groups.setdefault((b.fam, b.iif, b.daddr, b.odport, b.dnat, b.unc, b.rl, b.lims, b.trail[:b.npre],
+                           decider(b)), []).append(b)
+    for bs in groups.values():
+        n = 0
+        while len(bs) > 1 and len(bs) != n:
+            n = len(bs)
+            for dim, rest in (("mac", ("saddr", "sport")), ("sport", ("saddr", "mac")), ("saddr", ("sport", "mac"))):
+                same = {}
+                for b in bs:
+                    same.setdefault((getattr(b, rest[0]), getattr(b, rest[1])), []).append(b)
+                bs = [_join(x, dim) for x in same.values()]
+        out.extend(bs)
+    return out
+
+
 def rule_facts(rule):
     """What a rule matches on: dport text, l4 proto, sport text, saddr, daddr."""
     f = {"dport": None, "proto": None, "sport": None, "saddr": False, "daddr": False,
@@ -4155,17 +4205,17 @@ def way_records(ex, L, res):
     """W records for one listener: ways grouped by what let them in, with
     their source regions joined; then where its port is sent on to."""
     groups, order = {}, []
-    for b in res.get("ways") or []:
+    for b in merged_ways(res.get("ways") or []):
         e = ex.way(b, L)
         key = (e["kind"], e["name"], b.iif, b.fam, e["what"], b.mac_dev, not b.unc)
         g = groups.get(key)
         if g is None:
-            g = groups[key] = {"e": e, "saddr": b.saddr, "mac": b.mac, "single": bool(b.src_dev or b.mac_dev)}
+            g = groups[key] = {"e": e, "saddr": b.saddr, "mac": b.mac, "single": one_device(b)}
             order.append(key)
             continue
         g["saddr"] = IS.of(list(g["saddr"].iv) + list(b.saddr.iv))
         g["mac"] = IS.of(list(g["mac"].iv) + list(b.mac.iv))
-        g["single"] = g["single"] and bool(b.src_dev or b.mac_dev)
+        g["single"] = g["single"] and one_device(b)
     out = []
     for key in order[:64]:
         g = groups[key]
@@ -4177,11 +4227,11 @@ def way_records(ex, L, res):
                     "what": what if certain else (what + " (maybe)").strip(),
                     "label": label, "rule": g["e"]["rule"]})
     sent = {}
-    for b in res.get("forwards") or []:
+    for b in merged_ways(res.get("forwards") or []):
         g = sent.setdefault((b.iif, b.fam, b.daddr, b.dport, b.mac_dev, not b.unc), ([], [], []))
         g[0].extend(b.saddr.iv)
         g[1].extend(b.mac.iv)
-        g[2].append(b.src_dev or b.mac_dev)
+        g[2].append(one_device(b))
     for (iif, fam, daddr, dport, mac_dev, certain), g in list(sent.items())[:16]:
         src, narrow = sources_text(fam, IS.of(g[0]), IS.of(g[1]), mac_dev)
         what = "port %d/%s" % (dport, L.proto)
@@ -4408,9 +4458,11 @@ def device_everywhere(ex, ev, L, fam, saddr, mac, lim):
             start = new_branch(fam, iif, d, L.proto, L.port, saddr, None, mac)
             start.mark = ev.start_mark
             for x, o in ev.pipelines(start):
-                if lim and o == "deny" and not x.unc and x.lims:
+                if lim and o == "deny" and not x.unc and x.lims and not set(x.lims) & set(x.trail):
                     # Over the rate: the copy (with the same limit) lets
-                    # these fall through to the reject too.
+                    # these fall through to the reject too. (One that the
+                    # rule with the limit let in, and another table's chain
+                    # then drops, is not over the rate.)
                     continue
                 if o != "accept" or x.unc or x.dport != L.port or (x.dnat and x.odport != L.port):
                     return False
@@ -4425,60 +4477,237 @@ def device_everywhere(ex, ev, L, fam, saddr, mac, lim):
     return True
 
 
+# Whether a device's access is its own
+#
+# A device keeps access to a blocked port only when what lets it in is
+# specific to it: its own allow rule for this port, or a zone or policy only
+# single devices are bound to by source. When the rule that lets it in also
+# lets in everyone, or a network, the access is not the device's own, and the
+# block shuts it out with the rest. A rule that names the device for another
+# port, or that rejects it, gives it nothing.
+#
+# So, on each interface and for each address family (own_ways): take away the
+# rules that let in more than single devices, one after the other, until
+# none is left. A device still let in by the same rule as now has access of
+# its own. One round is not enough: after "from anyone but X accept", X gets
+# in by the next wide rule, which then seems to let in only X. (An allow rule
+# of the device's own that comes after a wide one lets nothing in: the wide
+# one does.)
+#
+# Where that does not settle it, nothing is copied and the port is left to
+# manual steps, with the reason (keepers): the device's rule lets in everyone
+# or a network on another interface (also one that is down now) or in the
+# other family; the device has access of its own on one interface or address
+# and by a wide rule on another; or some rule that names the device rejects or
+# drops it, on this port or as a whole, even if an accept comes first.
+
+MAX_OWN_ROUNDS = 32
+
+
+def wide_rules(ways):
+    """The rules that let in more than single devices (None: no rule)."""
+    return set(decider(b) for b in ways if not one_device(b))
+
+
+def walk_in(ev, L, fam, iif):
+    """The ways in to L's own port from any device on iif, merged."""
+    out = []
+    ev.reset()
+    for d, _extra in start_addrs(ev, L, fam, iif, True):
+        start = new_branch(fam, iif, d, L.proto, L.port)
+        start.mark = ev.start_mark
+        out.extend(b for b, o in ev.pipelines(start)
+                   if o == "accept" and b.dport == L.port and (L.bind is None or b.daddr == L.bind))
+    return merged_ways(out)
+
+
+def own_ways(ev, L, fam, iif):
+    """The ways in to L that are the single devices' own (see above), or
+    None when there are too many wide rules to tell."""
+    e = ev
+    for _n in range(MAX_OWN_ROUNDS):
+        ways = walk_in(e, L, fam, iif)
+        wide = wide_rules(ways)
+        if not wide - {None}:
+            return [b for b in ways if one_device(b) and not b.unc and decider(b) not in wide]
+        e = Evaluator(without_rules(e.rs, wide - {None}), ev.host, clock=ev.clock, deadline=ev.deadline)
+    return None
+
+
+def shuts_out(ev, key, l4, iif):
+    """The chain key (and all it jumps to) accepts nothing of protocol l4 and
+    ends in a drop or reject of everything: a zone such as drop or block."""
+    todo, seen = [key], set()
+    while todo:
+        k = todo.pop()
+        c = ev.rs.chains.get(k)
+        if c is None:
+            return False
+        if k in seen:
+            continue
+        seen.add(k)
+        names = set()
+        for r in c.rules:
+            if r.odd is not None:
+                return False
+            if any(never_met(ev, e["match"], l4, [iif], r) for e in r.expr if isinstance(e.get("match"), dict)):
+                continue
+            for e in r.expr:
+                data = e["vmap"].get("data") if isinstance(e.get("vmap"), dict) else None
+                x = [e, (ev.rs.sets.get((r.family, r.table, data[1:])) or {}).get("elem")
+                     if isinstance(data, str) else None]
+                if '"accept":' in json.dumps(x):
+                    return False
+                _targets(x, names)
+        todo.extend(k[:2] + (n,) for n in names)
+    return any(("drop" in r.expr[-1] or "reject" in r.expr[-1])
+               and not any(x in e for e in r.expr for x in ("match", "limit"))
+               for r in ev.rs.chains[key].rules if r.expr)
+
+
+def named_denies(ev, L, fam, iif, daddr):
+    """(addresses, MACs) of the single devices that some rule naming them
+    rejects or drops on L's port or as a whole, wherever that rule is: also
+    after an accept that keeps packets from it. A rate limit is not one."""
+    addrs, macs = [], []
+    for key in set(k for on in ev.rs.on_hook.values() for k in on):
+        if key[0] not in ("inet", "ip" if fam == 4 else "ip6"):
+            continue
+        for rule in ev.rs.chains[key].rules:
+            ev.tick()
+            ev.reset()
+            start = new_branch(fam, iif, daddr, L.proto, L.port)
+            start.mark = ev.start_mark
+            for x, act, _r in ev.eval_rule(rule, start)[1]:
+                if not one_device(x) or x.lims:
+                    continue
+                if act not in ("drop", "reject") and not (
+                        isinstance(act, tuple) and shuts_out(ev, key[:2] + (act[1],), L.proto, iif)):
+                    continue
+                if x.src_dev:
+                    addrs.extend(x.saddr.iv)
+                if x.mac_dev:
+                    macs.extend(x.mac.iv)
+    return IS.of(addrs), IS.of(macs)
+
+
 def keepers(ex, L, res, notes, ev):
-    """Rich rules that keep each single device's access to L when bsc-block
-    rejects the port: copies of its accept at priority -2. A copy is made
-    only when it is exact: the device's access does not depend on the
-    interface or the address it comes in on (bsc-block takes every zone),
-    and it passes no limit but the one in its own accept. Otherwise a note
+    """Rich rules that keep each single device's own access to L when
+    bsc-block rejects the port: copies of its accept at priority -2. A copy
+    is made only when the access is the device's own (see above) and the
+    copy is exact: the device's access does not depend on the interface or
+    the address it comes in on (bsc-block takes every zone), and it passes no
+    limit but the one in its own accept. Where that is not clear, a note
     (and the port is left to manual steps)."""
     out = []
-    walked = {}
+    ways = [b for b in merged_ways(res.get("ways") or []) if not (b.dnat and b.odport != L.port)]
+    mine = [b for b in ways if one_device(b) and not b.unc]
+    if not mine:
+        return out
+    walked, left, denies, down = {}, {}, {}, []
+    wide = {}               # (family, interface): the rules that let in more than single devices
+    for b in merged_ways(res["ways"]):
+        if not one_device(b):
+            wide.setdefault((b.fam, b.iif), set()).add(decider(b))
 
     def note(text):
+        text = "listener %s: %s" % (L.id, text)
         if text not in notes:
             notes.append(text)
 
-    for b in res.get("ways") or []:
-        if b.unc or (b.dnat and b.odport != L.port) or not (b.src_dev or b.mac_dev):
+    def has(b, kind, x):
+        return (b.mac if kind == "mac" else b.saddr).has(x)
+
+    def own(b, kind, x):
+        """The way b is the device's own; None: too many rules to tell."""
+        k = (b.fam, b.iif)
+        if not one_device(b) or decider(b) in wide.get(k, ()):
+            return False
+        if k not in left:
+            left[k] = own_ways(ev, L, *k)
+        if left[k] is None:
+            return None
+        return any(o.daddr == b.daddr and decider(o) == decider(b) and has(o, kind, x) and (
+            b.saddr.sub(o.saddr) if kind == "mac" else b.mac.sub(o.mac)).empty() for o in left[k])
+
+    def wide_elsewhere(b):
+        """The rule of the way b lets in more than single devices on another
+        interface or in the other family."""
+        d = decider(b)
+        if any(d in refs for refs in wide.values()):
+            return True
+        if not down:
+            # The interfaces with no address now, which may get one later.
+            there = set(i for _f, _a, i, _s in ev.host.addrs)
+            down.append(set())
+            for i in walk_ifaces(ex, ev) or ():
+                for f in L.fams if i not in there else ():
+                    down[0] |= wide_rules(walk_in(ev, L, f, i))
+        return d in down[0]
+
+    def denied(b, kind, x):
+        k = (b.fam, b.iif, b.daddr)
+        if k not in denies:
+            denies[k] = named_denies(ev, L, *k)
+        return denies[k][1 if kind == "mac" else 0].has(x)
+
+    for b in mine:
+        if decider(b) in wide.get((b.fam, b.iif), ()):
+            continue
+        kind = "mac" if b.mac_dev else "address"
+        vals = [x for lo, hi in (b.mac if b.mac_dev else b.saddr).iv for x in range(lo, min(hi, lo + 64) + 1)]
+        if len(vals) > 64:
+            note("too many single devices to copy")
+            continue
+        got = [(x, own(b, kind, x)) for x in vals]
+        if any(o is None for _x, o in got):
+            note("too many rules let other devices in to tell which devices have a rule of their own")
+            continue
+        vals = [x for x, o in got if o]
+        if not vals:
             continue
         if b.sport != FULL_SPORT:
-            note("listener %s: a device allowed only from some source ports is not copied" % L.id)
+            note("a device allowed only from some source ports is not copied")
             continue
         lim = copy_limit(ex, b)
         if lim is None:
-            note("listener %s: a device's rate limit could not be copied exactly" % L.id)
+            note("a device's rate limit could not be copied exactly")
             continue
         also = rule_qualified(ex.rules.get(decider(b)))
         if also is not None:
-            note("listener %s: a device's allow rule also names %s a copy cannot carry" % (L.id, also))
+            note("a device's allow rule also names %s a copy cannot carry" % also)
             continue
-        if b.mac_dev:
-            vals = [("mac", x) for lo, hi in b.mac.iv for x in range(lo, min(hi, lo + 64) + 1)]
-        else:
-            vals = [("address", x) for lo, hi in b.saddr.iv for x in range(lo, min(hi, lo + 64) + 1)]
-        if len(vals) > 64:
-            note("listener %s: too many single devices to copy" % L.id)
+        if wide_elsewhere(b):
+            note("the rule that lets a single device in also lets in everyone or a network on another "
+                 "interface or address family, so it is not clear that the device should keep access")
             continue
-        for k, x in vals:
-            key = (b.fam, k, x, lim)
+        for x in vals:
+            if denied(b, kind, x):
+                note("a device with an allow rule is also named by a rule that rejects or drops it, so it is "
+                     "not clear that it should keep access")
+                continue
+            if any(o.fam == b.fam and not o.unc and has(o, kind, x) and not own(o, kind, x) for o in ways):
+                note("a device is let in by its own rule on one interface or address, but elsewhere only by a rule "
+                     "that lets in everyone or a network")
+                continue
+            key = (b.fam, kind, x, lim)
             if key not in walked:
                 one = IS([(x, x)])
-                walked[key] = device_everywhere(ex, ev, L, b.fam, one if k == "address" else None,
-                                                one if k == "mac" else None, lim)
+                walked[key] = device_everywhere(ex, ev, L, b.fam, one if kind == "address" else None,
+                                                one if kind == "mac" else None, lim)
             if not walked[key]:
-                note("listener %s: a device allowed only on some interfaces or addresses is not copied "
-                     "(the copy would let it in on all of them)" % L.id)
+                note("a device allowed only on some interfaces or addresses is not copied "
+                     "(the copy would let it in on all of them)")
                 continue
-            v = mac_str(x) if k == "mac" else ip_str(x, b.fam)
+            v = mac_str(x) if kind == "mac" else ip_str(x, b.fam)
             r = 'rule priority="-2" family="ipv%d" source %s="%s" port port="%d" protocol="%s" accept%s' \
-                % (b.fam, k, v, L.port, L.proto, lim)
+                % (b.fam, kind, v, L.port, L.proto, lim)
             if not KEEP_RE.match(r):
-                note("listener %s: a device's access could not be written as a rule" % L.id)
+                note("a device's access could not be written as a rule")
             elif r not in out:
                 out.append(r)
     if len(out) > 64:
-        note("listener %s: too many single devices to copy" % L.id)
+        note("too many single devices to copy")
     return out[:64]
 
 
@@ -4696,7 +4925,8 @@ def report_json(doc):
                            "verdict": r["verdict"], "ratelimited": r["ratelimited"],
                            "reason": r["reason"], "ways": [way_json(b) for b in r["ways"][:256]],
                            "explain": ways, "keepers": keep, "denied_by": denied,
-                           "outside": r.get("named") or [], "sig": listener_sig(r)}
+                           "outside": r.get("named") or [], "sig": listener_sig(r),
+                           "let_in": let_in(r)}
                           for L, r, ways, keep, denied in doc["listeners"]],
             "notes": doc["notes"]}
 
@@ -5057,6 +5287,28 @@ def listener_sig(res):
     return out[:256]
 
 
+def let_in(res):
+    """Which rule lets in whom for sure, for verify (own_before): [[family,
+    interface, rule, to its own port, single devices only, addresses,
+    MACs]]."""
+    return [[b.fam, b.iif, list(decider(b) or ()), not (b.dnat and b.odport != b.dport), one_device(b),
+             _ivs(b.saddr), _ivs(b.mac)] for b in merged_ways(res.get("ways") or []) if not b.unc][:1024]
+
+
+def own_before(rows, k):
+    """The kept device k (keeper_sources) had access of its own before the
+    change, by let_in of the report made then: some rule let it in, and on
+    each interface no rule that let it in let in more than single devices.
+    Told from that record of rules and sources, not from the list of
+    devices to keep (keepers)."""
+    fam, addr, mac, _r = k
+    rows = [r for r in rows if isinstance(r, list) and len(r) == 7] if isinstance(rows, list) else []
+    wide = [r[:3] for r in rows if not r[4]]
+    mine = [r for r in rows if r[3] and fam in (None, r[0])
+            and (_in_ivs(r[6], mac) if mac is not None else _in_ivs(r[5], addr))]
+    return bool(mine) and not any(r[:3] in wide for r in mine)
+
+
 def _sig_key(sig):
     return json.dumps(sig if isinstance(sig, list) else None, sort_keys=True)
 
@@ -5148,7 +5400,8 @@ def with_closed_ports(spec, closed):
 def verify_check(before, doc, closed, known=(), policy=None, zone=None):
     """(exit status, [lines]) after a bsc-block change (plan 2.4):
     3 a closed port still has a way in that is not a known forwarded port
-      or a device that was kept;
+      or a device that was kept, or a device was kept that had no access of
+      its own before the change (own_before);
     4 another listener changed, or a kept device lost its access;
     5 something could not be told (unknown, unread);
     6 the policy differs between the running firewall and the saved
@@ -5214,6 +5467,10 @@ def verify_check(before, doc, closed, known=(), policy=None, zone=None):
                 probs[5].append("%s: cannot tell whether it is closed%s" % (name, (" (%s)" % clean(why)) if why else ""))
             direct = [b for b in r.get("ways") or [] if not (b.dnat and b.odport != L.port)]
             for k in keeps:
+                if not own_before((b4 or {}).get("let_in"), k):
+                    # Never on the word of the plan alone.
+                    probs[3].append("%s is still reachable from a device that had no access of its own before: %s"
+                                    % (name, clean(k[3])))
                 if not any(_kept(b, k) for b in direct):
                     probs[4].append("%s: a device that had access lost it: %s" % (name, clean(k[3])))
                 elif any(_kept(b, k) and not _had(b4.get("sig"), b, k) for b in direct):

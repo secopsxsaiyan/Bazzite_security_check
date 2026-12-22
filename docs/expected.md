@@ -37,8 +37,8 @@ firewall range was checked.
   Items an earlier version wrote with ";" for ",", "(" and ")" for brackets
   and spaces for tabs are carried over to the new form at the first
   check-up that lists the same item.
-- When a port is blocked, single devices that your firewall rules already
-  let in to it keep access: the block holds a copy of their allow rule
+- When a port is blocked, single devices that have an allow rule of their
+  own for it keep access: the block holds a copy of their allow rule
   before its reject (see "How a port is blocked" below). A network that had
   access, even a home /24, loses it; mark the port Expected to keep it.
 
@@ -107,10 +107,17 @@ for IPv4 and IPv6:
 rule port port="8080" protocol="tcp" reject
 ```
 
-Single devices that your rules already let in to that port keep access:
+Single devices that a rule of their own lets in to that port keep access:
 before the reject, the policy holds a copy of their allow rule for this port
 alone (an address, one MAC address or an ipset that holds only single
-devices). A limit on that rule is copied too, so they keep access at the
+devices). A zone only single devices are bound to by their address counts as
+a rule of their own. A device that gets in by a rule that also lets in
+everyone or a network (a port range of the zone, a zone it shares with a
+network) is blocked with the rest, also when it has a rule for another port or
+when its own rule comes after that one. Where it is not clear (its rule lets
+in everyone on another interface or address family, or another rule rejects
+the device), nothing is copied and the port gets manual steps.
+A limit on the copied rule is copied too, so such a device keeps access at the
 rate it sets. Because the policy comes first, the copy also comes before
 your other policies for that device and port; the fix says so before it is
 applied. A copy is made only when it is exact: the device must get in on

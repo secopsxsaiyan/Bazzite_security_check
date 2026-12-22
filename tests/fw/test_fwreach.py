@@ -64,7 +64,9 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = set()
+# B12: the block of a port and devices with a rule for another one; N3: "ct
+# status" with == and !=. Both are new, not recorded yet.
+AWAITING_FIXTURE = {"B12", "N3"}
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -1265,6 +1267,36 @@ class NatDetails(unittest.TestCase):
         doc = ruleset([nat, ("in", ("filter", "input", 0, "drop"), [[M(self.ST, "dnat", "in"), ACCEPT]])])
         self.assertEqual(packet(doc, 4, "192.168.1.5", "192.168.1.10"), {("deny", True)})
         self.assertEqual(packet(doc, 4, "192.168.1.5", "10.0.0.10"), {("accept", True)})
+
+    def test_ct_status_is_read_only_as_in(self):
+        # "ct status dnat" (nft lists it with "in") is that flag. An
+        # explicit == or != compares the whole value, which after a DNAT
+        # holds DST_NAT_DONE too: "== dnat" never matches, "!= dnat" always
+        # does. Not read, and named; the same in a set, a map or a
+        # concatenation, which look the whole value up.
+        nat = ("pre", ("nat", "prerouting", -100, "accept"), [[M(P("tcp", "dport"), 8080), {"redirect": {"port": 22}}]])
+        direct = [M({"ct": {"key": "proto-dst", "dir": "original"}}, 22), DROP]
+
+        def res(rule, policy):
+            rs = fw.load_ruleset(ruleset([nat, ("in", ("filter", "input", 0, policy), [direct, rule])]))
+            return fw.report(rs, fw.Host.from_json(HOST, RLN0), fw.parse_listeners("1:tcp:0.0.0.0:22"),
+                             ["eth0"])[0][1]
+        self.assertEqual(res([M(self.ST, "dnat", "in"), DROP], "accept")["verdict"], "closed")
+        self.assertEqual(res([M(self.ST, ["dnat", "snat"], "in"), DROP], "accept")["verdict"], "closed")
+        state = {"ct": {"key": "state"}}
+        for rule, policy in (([M(self.ST, "dnat"), DROP], "accept"), ([M(self.ST, "dnat", "!="), ACCEPT], "drop"),
+                             ([M(self.ST, ["dnat", "snat"], "!="), ACCEPT], "drop"),
+                             ([M(self.ST, {"set": ["dnat"]}), DROP], "accept"),
+                             ([M(self.ST, {"set": ["dnat"]}, "in"), DROP], "accept"),
+                             ([{"vmap": {"key": self.ST, "data": {"set": [["dnat", DROP]]}}}], "accept"),
+                             ([M({"concat": [self.ST, state]}, {"set": [{"concat": ["dnat", "new"]}]}), DROP], "accept"),
+                             # "ct state != new,untracked" compares with both
+                             # flags together: true for a new connection.
+                             ([M(state, ["new", "untracked"], "!="), ACCEPT], "drop")):
+            r = res(rule, policy)
+            self.assertEqual(r["verdict"], "unknown", rule)
+            self.assertEqual([u[1] for u in r["unsure"]], ["outside"], rule)
+        self.assertEqual(res([M(state, ["established", "related"], "!="), ACCEPT], "drop")["verdict"], "open")
 
     def test_redirect_of_an_address_that_is_not_ours(self):
         # A LAN device can send a packet for any address to this PC.

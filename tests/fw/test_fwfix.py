@@ -453,13 +453,26 @@ class Verify(unittest.TestCase):
             _rs, r = res(rules)
             return json.loads(json.dumps({"engine": {"state": "nft"}, "listeners": [
                 {"id": "1", "verdict": r["verdict"], "ratelimited": r["ratelimited"],
-                 "keepers": [keep], "sig": fw.listener_sig(r)}]}))
+                 "keepers": [keep], "sig": fw.listener_sig(r), "let_in": fw.let_in(r)}]}))
 
         def now(rules):
             rs, r = res(rules)
             return {"engine": "nft", "reason": "", "listeners": [(L, r, [], [], [])], "ex": fw.Explainer(rs, None)}
 
         after_rules = [[dev, d22, t.ACCEPT], [d22, t.REJECT]]
+        # A plan that keeps a device only the rule for everyone let in (its
+        # own rule is for another port, and even rejects it) fails, whatever
+        # the list of kept devices says; so does a record with no rules.
+        p80, every = t.M(t.P("tcp", "dport"), 80), t.M(t.P("tcp", "dport"), {"range": [20, 65535]})
+        for act in (t.REJECT, t.ACCEPT):
+            code, lines = fw.verify_check(b4([[dev, p80, act], [every, t.ACCEPT]]), now(after_rules), [(22, "tcp")])
+            self.assertEqual((code, lines), (3, ["22/tcp is still reachable from a device that had no access of its "
+                                                 "own before: " + keep]))
+        self.assertEqual(fw.verify_check(b4([[dev, d22, t.ACCEPT], [every, t.ACCEPT]]), now(after_rules),
+                                         [(22, "tcp")]), (0, []))
+        old = b4([[dev, d22, t.ACCEPT]])
+        del old["listeners"][0]["let_in"]
+        self.assertEqual(fw.verify_check(old, now(after_rules), [(22, "tcp")])[0], 3)
         self.assertEqual(fw.verify_check(b4([[dev, d22, t.ACCEPT]]), now(after_rules), [(22, "tcp")]), (0, []))
         code, lines = fw.verify_check(b4([[t.M(t.META("iifname"), "eth0"), dev, d22, t.ACCEPT]]),
                                       now(after_rules), [(22, "tcp")])

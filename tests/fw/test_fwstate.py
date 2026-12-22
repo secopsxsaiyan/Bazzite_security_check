@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 
@@ -492,11 +493,11 @@ class Ways(unittest.TestCase):
         self.assertEqual(fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host)), [])
         self.assertEqual(len(notes), 1)
 
-    def keep(self, rules, extra=(), lan=("eth0",)):
+    def keep(self, rules, extra=(), lan=("eth0",), spec="1:tcp:0.0.0.0:22"):
         t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
         rs = fw.load_ruleset(t.input_chain(rules, extra=extra))
         host = fw.Host.from_json(t.HOST, t.RLN0)
-        L = fw.parse_listeners("1:tcp:0.0.0.0:22")[0]
+        L = fw.parse_listeners(spec)[0]
         r = fw.report(rs, host, [L], list(lan))[0][1]
         notes = []
         return fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host)), notes, r
@@ -541,6 +542,117 @@ class Ways(unittest.TestCase):
         k, notes, _r = self.keep([[dev, t.M(t.P("ip", "daddr"), "192.168.1.10"), d22, t.ACCEPT]])
         self.assertEqual(k, [])
         self.assertIn("names an interface or address", notes[0])
+
+    def test_a_rule_for_another_port_keeps_nothing(self):
+        # The recorded B5: fd00:b5c::3 has a rule for 2222 only, 198.18.0.2
+        # is alone in trusted. For 8000 the zone's 1025-65535 range lets in
+        # everyone: only the trusted device has access of its own.
+        only2 = ['rule priority="-2" family="ipv4" source address="198.18.0.2" port port="8000" protocol="tcp" accept']
+        doc = build("B5", listeners="1:tcp:*:8000,2:tcp:*:2222")
+        self.assertEqual(listener(doc, "1")[2], only2)
+        self.assertEqual(len(listener(doc, "2")[2]), 2)
+        # The same with a device a rich rule rejects on 22: it is one of
+        # those the block shuts out, and so is every other.
+        rs = replay.load_json(os.path.join(fx("B5"), "ruleset.json.gz"))
+        n = [i for i, o in enumerate(rs["nftables"]) if "chain" in o][-1]
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        rs["nftables"].insert(n + 1, {"rule": {
+            "family": "inet", "table": "firewalld", "chain": "filter_IN_FedoraWorkstation_deny", "handle": 99999,
+            "expr": [t.M(t.P("ip", "saddr"), "198.18.0.9"), t.M(t.P("tcp", "dport"), 22), t.REJECT]}})
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(rs, f)
+            f.flush()
+            a = dict(file_args("B5", listeners="1:tcp:*:8000"), **{"ruleset-file": f.name})
+            doc = fw.build_report(a, rich=False)
+        self.assertEqual(listener(doc, "1")[2], only2)
+        self.assertFalse([n for n in doc["notes"] if n.startswith("listener ")])
+
+    def test_only_a_devices_own_access_is_kept(self):
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        dev, d22, p80 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22, t.M(t.P("tcp", "dport"), 80)
+        mac = t.M(t.P("ether", "saddr"), "02:00:00:00:00:05")
+        net = t.M(t.P("ip", "saddr"), {"prefix": {"addr": "192.168.1.0", "len": 24}})
+        notdev = t.M(t.P("ip", "saddr"), "192.168.1.5", "!=")
+        devs = t.M(t.P("ip", "saddr"), {"set": ["192.168.1.5", "192.168.1.6"]})
+        wide = t.M(t.P("tcp", "dport"), {"range": [20, 65535]})
+        lim = {"limit": {"rate": 1, "per": "second"}}
+        to = lambda z: {"goto": {"target": z}}      # noqa: E731
+        zone = [("home", None, [[d22, t.ACCEPT]])]
+        redirect = [("pre", ("nat", "prerouting", -100, "accept"),
+                     [[dev, t.M(t.P("tcp", "dport"), 80), {"redirect": {"port": 443}}]])]
+        for name, rules, extra in (
+                ("reject of another port", [[dev, p80, t.REJECT], [wide, t.ACCEPT]], ()),
+                ("accept of another port", [[dev, p80, t.ACCEPT], [wide, t.ACCEPT]], ()),
+                ("MAC accept of another port", [[mac, p80, t.ACCEPT], [wide, t.ACCEPT]], ()),
+                ("set of devices, another port", [[devs, p80, t.ACCEPT], [wide, t.ACCEPT]], ()),
+                ("limit on another port", [[dev, p80, lim, t.ACCEPT], [wide, t.ACCEPT]], ()),
+                ("limit on the wide rule", [[dev, p80, t.ACCEPT], [wide, lim, t.ACCEPT]], ()),
+                ("redirect of another port", [[wide, t.ACCEPT]], redirect),
+                ("one of a network let in", [[dev, p80, t.REJECT], [net, d22, t.ACCEPT]], ()),
+                ("a zone shared with a network", [[dev, to("home")], [net, to("home")]], zone),
+                ("let in by the rule after the one that leaves it out", [[notdev, d22, t.ACCEPT], [wide, t.ACCEPT]], ()),
+                ("left out twice", [[notdev, d22, t.ACCEPT], [notdev, wide, t.ACCEPT], [wide, t.ACCEPT]], ())):
+            k, notes, r = self.keep(rules, extra)
+            self.assertEqual((r["verdict"], k, notes), ("open", [], []), name)
+        one = 'rule priority="-2" family="ipv4" source address="192.168.1.%d" port port="22" protocol="tcp" accept'
+        bymac = 'rule priority="-2" family="ipv4" source mac="02:00:00:00:00:05" port port="22" protocol="tcp" accept'
+        for name, rules, extra, want in (
+                ("its own rule", [[dev, d22, t.ACCEPT], [wide, t.ACCEPT]], (), [one % 5]),
+                ("its own rule, and a MAC's for another port",
+                 [[mac, p80, t.REJECT], [dev, d22, t.ACCEPT], [wide, t.ACCEPT]], (), [one % 5]),
+                ("its MAC's rule, and an address's for another port",
+                 [[dev, p80, t.REJECT], [mac, d22, t.ACCEPT], [wide, t.ACCEPT]], (), [bymac]),
+                ("a zone it is alone in", [[dev, to("home")], [wide, t.ACCEPT]], zone, [one % 5]),
+                ("a zone of single devices", [[dev, to("home")], [t.M(t.P("ip", "saddr"), "192.168.1.6"), to("home")],
+                                              [wide, t.ACCEPT]], zone, [one % 5, one % 6]),
+                ("a set of devices", [[devs, d22, t.ACCEPT], [wide, t.ACCEPT]], (), [one % 5, one % 6])):
+            k, notes, r = self.keep(rules, extra)
+            self.assertEqual((r["verdict"], sorted(k), notes), ("open", want, []), name)
+
+    def test_unclear_own_access_goes_to_manual_steps(self):
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        dev, d22, p80 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22, t.M(t.P("tcp", "dport"), 80)
+        to = lambda z: {"goto": {"target": z}}      # noqa: E731
+        zone = [("home", None, [[d22, t.ACCEPT]])]
+        eth, wl, down = (t.M(t.META("iifname"), i) for i in ("eth0", "wl0", "wlp9s0"))
+        net6 = t.M(t.P("ip6", "saddr"), {"prefix": {"addr": "fd00::", "len": 64}})
+        shared, partly, denied = "also lets in everyone or a network", "elsewhere only by a rule", "rejects or drops"
+        both = ("eth0", "wl0")
+        for name, rules, extra, lan, why in (
+                ("its zone has another interface", [[dev, to("home")], [wl, to("home")]], zone, both, shared),
+                ("its zone has an interface that is down", [[dev, to("home")], [down, to("home")]], zone, both, shared),
+                ("its zone has an IPv6 network", [[dev, to("home")], [net6, to("home")]], zone, both, shared),
+                ("its own rule on one interface only", [[eth, dev, to("home")], [d22, t.ACCEPT]], zone, both, partly),
+                ("rejected on the port after its accept", [[dev, d22, t.ACCEPT], [dev, d22, t.REJECT]], (), both, denied),
+                ("dropped as a whole after its accept", [[dev, d22, t.ACCEPT], [dev, t.DROP], [d22, t.ACCEPT]], (),
+                 both, denied),
+                ("in a zone that drops all", [[dev, d22, t.ACCEPT], [dev, to("none")], [d22, t.ACCEPT]],
+                 [("none", None, [[t.M(t.META("l4proto"), "icmp"), t.ACCEPT], [t.DROP]])], both, denied)):
+            k, notes, _r = self.keep(rules, extra, lan, "1:tcp:*:22")
+            self.assertEqual(k, [], name)
+            self.assertEqual(len(notes), 1, (name, notes))
+            self.assertIn(why, notes[0], name)
+        # A deny that does not name the device, or is for another port, is
+        # what its accept is an exception to.
+        for rest in ([d22, t.REJECT], [dev, p80, t.DROP], [t.M(t.P("ip", "saddr"), "192.168.1.6"), t.DROP], [t.DROP]):
+            k, notes, _r = self.keep([[dev, d22, t.ACCEPT], rest])
+            self.assertEqual((len(k), notes), (1, []), rest)
+
+    def test_ways_do_not_name_a_device_for_another_ports_rule(self):
+        # What the user reads as "only from": a rule for another port that
+        # names a MAC splits the walk, but gives that MAC no way in here.
+        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
+        dev, p80 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.M(t.P("tcp", "dport"), 80)
+        mac = t.M(t.P("ether", "saddr"), "02:00:00:00:00:05")
+        for rule, verdict, want in (([dev, t.DPORT22, t.ACCEPT], "limited", [("192.168.1.5/32", True)]),
+                                    ([t.DPORT22, t.ACCEPT], "open", [("any", False)])):
+            for act in (t.REJECT, t.ACCEPT):
+                rs = fw.load_ruleset(t.input_chain([[mac, p80, act], rule]))
+                L = fw.parse_listeners("1:tcp:0.0.0.0:22")[0]
+                r = fw.report(rs, fw.Host.from_json(t.HOST, t.RLN0), [L], ["eth0"])[0][1]
+                self.assertEqual(r["verdict"], verdict)
+                w = fw.way_records(fw.Explainer(rs, None), L, r)
+                self.assertEqual([(x["sources"], x["single"]) for x in w], want)
 
     def test_keeper_not_made_past_another_limit(self):
         t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
