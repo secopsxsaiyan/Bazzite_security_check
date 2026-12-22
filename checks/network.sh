@@ -1447,7 +1447,7 @@ _listeners() {
             }
             gsub(/[^A-Za-z0-9._@:+-]/, "?", proc)
             print proto "\t" host "\t" port "\t" proc "\t" pid "\t" isl
-        }' | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 -k6,6 | awk -F'\t' -v OFS='\t' -v v6only="$v6only" '
+        }' <<< "$out" | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 -k6,6 | awk -F'\t' -v OFS='\t' -v v6only="$v6only" '
         # One line per protocol, port and program (a loopback socket: per
         # address too, never "*"). A program on more than one address, one
         # of them its own (not 0.0.0.0, :: or *), has the address "*": a
@@ -1470,7 +1470,7 @@ _listeners() {
             else if ($2 == "*") any = 1
             else own = 1
         }
-        END { flush() }' <<< "$out"
+        END { flush() }'
 }
 
 # _media_proc PROCESS — the media server (jellyfin, plex, emby, navidrome or
