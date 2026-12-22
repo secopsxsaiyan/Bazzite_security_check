@@ -64,9 +64,7 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-# B12: the block of a port and devices with a rule for another one; N3: "ct
-# status" with == and !=. Both are new, not recorded yet.
-AWAITING_FIXTURE = {"B12", "N3"}
+AWAITING_FIXTURE = set()
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -1635,8 +1633,11 @@ class CatchAll(unittest.TestCase):
                         seen += 1
                         if r.odd is not None:
                             self.assertIn((cid, r.table, r.chain),
-                                          (("G4", "filter", "INPUT"), ("F4", "nat", "PREROUTING")))
-                            self.assertTrue(any("xt" in e for e in r.expr))
+                                          (("G4", "filter", "INPUT"), ("F4", "nat", "PREROUTING"),
+                                           ("N3", "bscst", "in")))
+                            # N3: "ct status" with an explicit == or !=.
+                            self.assertTrue(any("xt" in e for e in r.expr) or (
+                                r.expr[r.odd]["match"]["left"] == fw.CT_STATUS and r.expr[r.odd]["match"]["op"] != "in"))
         self.assertGreater(seen, 10000)
 
 
