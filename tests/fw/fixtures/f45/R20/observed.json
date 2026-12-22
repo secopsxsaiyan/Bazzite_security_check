@@ -19,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 53642
+       "sport": 55598
       }
      ],
      "soft": [],
@@ -29,21 +29,40 @@
     {
      "count": 1,
      "dst": "198.18.0.1",
-     "expect": "REJECT",
+     "expect": "REJECT:admin-prohib",
      "hard": [],
-     "line": "PROBE 198.18.0.2 tcp 5353 -> REJECT",
+     "line": "PROBE 198.18.0.2 tcp 5353 -> REJECT:admin-prohib",
      "port": 5353,
      "proto": "tcp",
      "results": [
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 58390
+       "sport": 53585
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT:admin-prohib",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 5353 -> REJECT:admin-prohib",
+     "port": 5353,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 43816
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
     }
    ],
    "step": 1

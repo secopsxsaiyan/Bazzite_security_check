@@ -19,7 +19,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 56851
+       "sport": 41649
       }
      ],
      "soft": [],
@@ -38,7 +38,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 53263
+       "sport": 44713
       }
      ],
      "soft": [],
@@ -57,7 +57,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 31263
+       "sport": 20839
       }
      ],
      "soft": [],
@@ -76,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 51396
+       "sport": 58937
       }
      ],
      "soft": [],
@@ -95,7 +95,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 24170
+       "sport": 23187
       }
      ],
      "soft": [],
@@ -114,7 +114,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 30840
+       "sport": 48990
       }
      ],
      "soft": [],
@@ -133,7 +133,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 45321
+       "sport": 56473
       }
      ],
      "soft": [],
@@ -152,7 +152,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 49334
+       "sport": 43080
       }
      ],
      "soft": [],
@@ -171,7 +171,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 40299
+       "sport": 47537
       }
      ],
      "soft": [],
@@ -190,12 +190,31 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 56282
+       "sport": 25931
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 34372
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
     }
    ],
    "step": 1

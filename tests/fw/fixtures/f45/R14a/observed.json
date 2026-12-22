@@ -19,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "rst",
-       "sport": 25968
+       "sport": 25900
       }
      ],
      "soft": [],
@@ -38,12 +38,31 @@
       {
        "class": "REJECT",
        "detail": "rst",
-       "sport": 53335
+       "sport": 43384
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT:admin-prohib",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT:admin-prohib",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 44319
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
     }
    ],
    "step": 1

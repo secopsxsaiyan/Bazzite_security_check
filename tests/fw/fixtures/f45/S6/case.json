@@ -24,6 +24,7 @@
   "PROBE fd00:b5c::3 tcp 22 -> ACCEPT",
   "PROBE 198.18.0.2 tcp 2222 -> REJECT",
   "PROBE 198.18.0.3 tcp 2222 -> REJECT",
+  "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
   "VERDICT 1 open",
   "VERDICT 2 closed",
   "LABEL 1 zone public service ssh"

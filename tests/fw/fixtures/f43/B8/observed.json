@@ -92,7 +92,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 53230
+       "sport": 48553
       }
      ],
      "soft": [],
@@ -111,12 +111,50 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 20488
+       "sport": 45361
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 46825
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 udp 40000 -> REJECT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 59964
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
     }
    ],
    "step": 1
@@ -135,7 +173,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 28325
+       "sport": 53333
       }
      ],
      "soft": [],
@@ -154,7 +192,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 25925
+       "sport": 20006
       }
      ],
      "soft": [],
@@ -173,12 +211,31 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 29692
+       "sport": 45049
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::3 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 42953
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::3"
     }
    ],
    "step": 2
@@ -197,7 +254,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 47683
+       "sport": 28724
       }
      ],
      "soft": [],
@@ -216,7 +273,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 31738
+       "sport": 29649
       }
      ],
      "soft": [],
@@ -235,7 +292,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 38738
+       "sport": 51586
       }
      ],
      "soft": [],
@@ -259,7 +316,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 32073
+       "sport": 31138
       }
      ],
      "soft": [],
@@ -278,7 +335,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 25330
+       "sport": 30250
       }
      ],
      "soft": [],
@@ -302,7 +359,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 49919
+       "sport": 42503
       }
      ],
      "soft": [],
@@ -321,7 +378,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 48123
+       "sport": 60174
       }
      ],
      "soft": [],

@@ -50,7 +50,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 59719
+       "sport": 43207
       }
      ],
      "soft": [],
@@ -69,7 +69,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 41024
+       "sport": 42700
       }
      ],
      "soft": [],
@@ -88,7 +88,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 28016
+       "sport": 59697
       }
      ],
      "soft": [],
@@ -112,7 +112,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 27099
+       "sport": 60051
       }
      ],
      "soft": [],
@@ -131,7 +131,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 20999
+       "sport": 44464
       }
      ],
      "soft": [],
@@ -150,7 +150,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 57572
+       "sport": 31743
       }
      ],
      "soft": [],
@@ -169,7 +169,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 21401
+       "sport": 57702
       }
      ],
      "soft": [],
@@ -193,7 +193,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 48316
+       "sport": 51031
       }
      ],
      "soft": [],
@@ -212,7 +212,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 46954
+       "sport": 20173
       }
      ],
      "soft": [],
@@ -231,12 +231,31 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 45776
+       "sport": 44705
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 5000 -> REJECT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 53942
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
     }
    ],
    "step": 3

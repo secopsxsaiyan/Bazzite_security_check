@@ -65,7 +65,7 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = {"B8", "B10", "B12", "B15", "B16", "N1", "N3", "R14a", "R18", "R20", "S6"}
+AWAITING_FIXTURE = set()
 
 
 # --- fixture replay ----------------------------------------------------------

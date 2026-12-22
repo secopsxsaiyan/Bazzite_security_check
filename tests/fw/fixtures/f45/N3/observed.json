@@ -19,12 +19,69 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 44058
+       "sport": 54869
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "DROP",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 8080 -> DROP",
+     "port": 8080,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "DROP",
+       "detail": "timeout",
+       "sport": 40229
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 27216
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 33308
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
     }
    ],
    "step": 1
@@ -43,7 +100,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 38106
+       "sport": 30394
       }
      ],
      "soft": [],
@@ -62,7 +119,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 27215
+       "sport": 55740
       }
      ],
      "soft": [],
@@ -86,7 +143,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 29860
+       "sport": 36531
       }
      ],
      "soft": [],
@@ -105,7 +162,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 37832
+       "sport": 44122
       }
      ],
      "soft": [],

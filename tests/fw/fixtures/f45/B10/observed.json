@@ -164,7 +164,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 48966
+       "sport": 48777
       }
      ],
      "soft": [],
@@ -183,7 +183,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 47547
+       "sport": 24016
       }
      ],
      "soft": [],
@@ -202,7 +202,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 27465
+       "sport": 55965
       }
      ],
      "soft": [],
@@ -226,7 +226,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 24342
+       "sport": 20882
       }
      ],
      "soft": [],
@@ -245,7 +245,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 49279
+       "sport": 32203
       }
      ],
      "soft": [],
@@ -264,12 +264,31 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 32768
+       "sport": 27720
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 udp 40000 -> NOTACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 30925
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
     },
     {
      "count": 1,
@@ -283,7 +302,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 26030
+       "sport": 43773
       }
      ],
      "soft": [],
@@ -302,7 +321,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 42994
+       "sport": 32764
       }
      ],
      "soft": [],
@@ -321,7 +340,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 47435
+       "sport": 36300
       }
      ],
      "soft": [],
@@ -345,7 +364,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 39314
+       "sport": 40341
       }
      ],
      "soft": [],
@@ -364,7 +383,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 30573
+       "sport": 48107
       }
      ],
      "soft": [],
@@ -383,7 +402,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 30978
+       "sport": 28746
       }
      ],
      "soft": [],

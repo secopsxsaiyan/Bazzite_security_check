@@ -56,7 +56,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 59199
+       "sport": 32407
       }
      ],
      "soft": [],
@@ -75,7 +75,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 57373
+       "sport": 42825
       }
      ],
      "soft": [],
@@ -94,7 +94,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 38812
+       "sport": 53249
       }
      ],
      "soft": [],
@@ -118,7 +118,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 42297
+       "sport": 44496
       }
      ],
      "soft": [],
@@ -137,7 +137,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 45024
+       "sport": 34410
       }
      ],
      "soft": [],
@@ -156,7 +156,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 23102
+       "sport": 50285
       }
      ],
      "soft": [],
@@ -175,7 +175,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 20178
+       "sport": 52286
       }
      ],
      "soft": [],
@@ -194,7 +194,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 41021
+       "sport": 48549
       }
      ],
      "soft": [],
@@ -218,7 +218,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 27200
+       "sport": 41965
       }
      ],
      "soft": [],
@@ -237,7 +237,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 53692
+       "sport": 38786
       }
      ],
      "soft": [],
@@ -256,7 +256,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 20391
+       "sport": 49786
       }
      ],
      "soft": [],
@@ -275,12 +275,31 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 32633
+       "sport": 44640
       }
      ],
      "soft": [],
      "sport": null,
      "src": "fd00:b5c::3"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 5000 -> REJECT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 27299
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
     },
     {
      "count": 1,
@@ -294,7 +313,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 25391
+       "sport": 32432
       }
      ],
      "soft": [],
