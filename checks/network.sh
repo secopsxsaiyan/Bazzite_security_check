@@ -989,6 +989,7 @@ fix_firewall_zone() {
             own_ports["${items[$i]}"]="${mitem_ports[${items[$i]}]}"
         else
             own_ports["${items[$i]}"]=$(_fw_item_ports "${items[$i]}")
+            [[ -n "${own_ports[${items[$i]}]}" ]] || own_ports["${items[$i]}"]=$(_fw_svc_ports "${items[$i]}")
         fi
         for p in ${own_ports[${items[$i]}]}; do done_ports["$p"]=1; done
     done

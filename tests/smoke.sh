@@ -2132,6 +2132,13 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
       fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
       [[ $n1 -eq 1 ]] && ! grep -qF -- '--add-port=10117/tcp' "$W/sshp-fw.sh" && grep -qF -- '--remove-service=ssh; }' "$W/sshp-fw.sh" \
           && echo "ssh-row-keeps-the-port-in-use"
+      # On port 22 too, the zone's own 22/tcp entry goes with the row.
+      fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||ssh|1025-65535/tcp 22/tcp|'
+      _listeners() { printf 'tcp\t*\t22\tsshd\t600\t\n'; }
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1" >> "$W/sshp-rows"; [[ "$1" == ssh ]] || echo "$1"; shift 3; done; }
+      rm -f "$W/sshp-rows"; fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      ! grep -qx 'port:22/tcp' "$W/sshp-rows" && grep -qF -- '--remove-port=22/tcp; }' "$W/sshp-fw.sh" \
+          && grep -qF -- '--remove-service=ssh; }' "$W/sshp-fw.sh" && echo "ssh-row-own-port-entry-removed"
       _listeners() { printf 'tcp\t*\t22\tsshd\t600\t\ntcp\t*\t10117\tsshd\t600\t\n'; }
       _fwr_reset; a=$(_fwr_load; _ssh_ports)
       _listeners() { :; }
@@ -5829,7 +5836,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  kdialog-not-retried nokey-listed ssh-log-by-program pkexec-explained \
  pkexec-explain-continue pkexec-no-desktop-ok verify-still verify-gone score-now-counts-verified \
  verify-reboot-kept undo-sync-ok undo-sync-once undo-body-without-header \
- dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed ssh-row-keeps-the-port-in-use ssh-ports-found \
+ dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed ssh-row-keeps-the-port-in-use ssh-row-own-port-entry-removed ssh-ports-found \
  shared-connection-not-wide firewall-cancel-cancels pending-fix-not-open \
  blocked-socket-hides-no-reachable-one \
  dependent-recheck-gone gone-labelled undo-brings-back-gone \

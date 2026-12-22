@@ -245,7 +245,9 @@ MAX_BRANCHES = 4096
 # One run's time: collecting (COLLECT_BUDGET), the walks of the report,
 # zones and unused entries (TIME_BUDGET, shared), the keepers' walks
 # (KEEP_BUDGET), and output, all inside ALARM (bash gives 60): the budgets
-# add up to 45 s, leaving 10 s for start-up and output.
+# add up to 45 s, leaving 10 s for start-up and output. verify looks for the
+# keepers twice, so in the worst case it is stopped by ALARM: the fix is then
+# taken back.
 TIME_BUDGET = 15.0
 KEEP_BUDGET = 10.0
 ALARM = 55                # whole run (collection, evaluation, output); bash gives 60
@@ -1603,7 +1605,7 @@ class Evaluator(object):
                 if "iif" in flags and local and not (b.fam == 4 and is_loop4(b.daddr)):
                     local = any(f == b.fam and a == b.daddr and i == b.iif
                                 for f, a, i, _s in self.host.addrs)
-                if b.l4 == "udp" and self.host.is_bcast(b.fam, b.daddr):
+                if self.host.is_bcast(b.fam, b.daddr):
                     return ("val", ("name", "fibtype"), "multicast" if is_mc(b.fam, b.daddr) else "broadcast")
                 return ("val", ("name", "fibtype"), "local" if local else "unicast")
             if res in ("oif", "oifname") and "saddr" in flags:
@@ -2567,11 +2569,18 @@ def foreign_addrs(ev, fam):
     if fam in ev.foreign:
         return ev.foreign[fam]
     daddr, no_one = {"payload": {"protocol": "ip" if fam == 4 else "ip6", "field": "daddr"}}, ip_int(NO_ONES[fam], fam)
-    sets, refs, odd = {}, [], []
+    sets, refs, odd, cast = {}, [], [], False
     for r in forwarding_rules(ev.rs):
         for e in r.expr:
             k, v = next(iter(e.items()))
             left = v.get({"match": "left", "vmap": "key"}.get(k)) if isinstance(v, dict) else None
+            # "fib daddr type broadcast" and the like name such addresses too;
+            # "fib daddr type local" (Podman's) does not.
+            for x in (left.get("concat") or (left,)) if isinstance(left, dict) else ():
+                fib = x.get("fib") if isinstance(x, dict) else None
+                if isinstance(fib, dict) and fib.get("result") == "type" and "daddr" in (fib.get("flags") or ()) \
+                        and not (k == "match" and v.get("op") == "==" and v.get("right") == "local"):
+                    cast = True
             if left == daddr or isinstance(left, dict) and daddr in (left.get("concat") or ()):
                 got = ev.rhs_is(v.get("right"), fam, r) if k == "match" and left == daddr else None
                 (refs if got else odd).append(r.ref())
@@ -2589,9 +2598,10 @@ def foreign_addrs(ev, fam):
         inside ^= at[a]
         # Loopback and broadcast ones too, when a rule names them: forwarded
         # before the kernel would drop them (IPv6's ::1 is dropped first).
-        loop, bcast = fam == 4 and is_loop4(a), ev.host.is_bcast(fam, a)
+        loop, bcast = fam == 4 and is_loop4(a), ev.host.is_bcast(fam, a) and (2 if is_mc(fam, a) else 1)
         kind = (inside, loop, bcast, addr_scope6(a) if fam == 6 else "global")
-        if a <= FULL[fam][1] and (kind not in out or a == no_one) and (inside or kind == (0, False, False, "global")) and (
+        if a <= FULL[fam][1] and (kind not in out or a == no_one) and (
+                inside or cast and bcast or kind == (0, False, False, "global")) and (
                 loop or (fam == 4 or a > 1) and not ev.host.is_local(fam, a)):
             out[kind] = a
     if odd or len(out) > MAX_FOREIGN:
@@ -3506,24 +3516,21 @@ def confirm_entry(ev, ex, z, entry, ifs, why=None):
 
 
 def confirm_target(ev, ex, z, ifs):
-    """True when zone z, whose target is ACCEPT, lets in ports that no entry
-    of it names, or that cannot be told (fail safe). A rule of its own may
-    reject what its services do not take before the target is reached:
-    NetworkManager's nm-shared (a shared connection, a hotspot) ends in
-    'rule priority="32767" reject'. Only classes of 1000 ports or more are
-    tried: a narrow one is a port some rule names."""
-    if ev.rs.unsure:
-        return True
-    tries = port_classes(ruleset_numbers(ev.rs), 1, 65535)
+    """True when the target of zone z, which is ACCEPT, lets a port in, or
+    that cannot be told (fail safe). A rule of the zone may reject the rest
+    before the target is reached: NetworkManager's nm-shared (a shared
+    connection, a hotspot) ends in 'rule priority="32767" reject'. One port
+    of each class the ruleset tells apart is tried."""
+    tries = None if ev.rs.unsure else port_classes(ruleset_numbers(ev.rs), 1, 65535)
     if tries is None:
         return True
-    wide = [lo for lo, nxt in zip(tries, tries[1:] + [65536]) if nxt - lo >= 1000]
     for proto in ("tcp", "udp"):
-        for port in wide:
+        for port in tries:
             res = evaluate_listener(ev, synth_listener(proto, port), ifs)
-            if res["unknowns"] or res["local"] == "unknown" or any(ex.zone_decides(b, z) for b in res["ways"]):
+            if res["unknowns"] or res["local"] == "unknown" or any(
+                    ex.zone_decides(b, z) and not ex.zone_decides(b, z, target=False) for b in res["ways"]):
                 return True
-    return not wide
+    return False
 
 
 def zone_records(st, ev, ex, lan, notes):
@@ -4213,17 +4220,33 @@ class Explainer(object):
         chains, by exact chain name (not the label owner() parses, which
         can pick another zone when one zone's name is another's plus a
         suffix: then both zones count, never neither). target=False
-        leaves out the zone's target (a rule of its main chain that is not
-        a jump)."""
+        leaves out the zone's target (a rule of its main chain, or of its
+        _to_HOST one, that is not a jump)."""
         ref = decider(b)
         if ref is None or ref[1] != "firewalld" or not isinstance(ref[2], str):
             return False
         mains = {"%s_%s" % (p, z) for p in CHAIN_PREFIXES}
         if ref[2] not in mains and not any(ref[2] == m + suf for m in mains for suf in CHAIN_SUFFIXES):
-            return False
-        if target or ref[2] not in mains:
+            return target and self.shared_target(ref, mains)
+        if target or ref[2] not in mains and not any(ref[2] == m + "_to_HOST" for m in mains):
             return True
         return bool(rule_facts(self.rules.get(ref)).get("jump"))
+
+    def shared_target(self, ref, mains):
+        """Whether the rule is the target of the zone with the main chains
+        mains, kept in the chain all zones share, as firewalld 2.3 does
+        (filter_INPUT_POLICIES: "MATCH jump filter_IN_Z", then "MATCH
+        accept"): a jump to the zone in that chain has the same match."""
+        rule = self.rules.get(ref)
+        if rule is None or rule_facts(rule)["jump"]:
+            return False
+        match = [e for e in rule.expr if "match" in e]
+        for other, r in self.rules.items():
+            if other[:3] == ref[:3] and [e for e in r.expr if "match" in e] == match \
+                    and any(isinstance(v, dict) and v.get("target") in mains
+                            for e in r.expr for k, v in e.items() if k in ("jump", "goto")):
+                return True
+        return False
 
     def decider_owner(self, b):
         ref = decider(b)

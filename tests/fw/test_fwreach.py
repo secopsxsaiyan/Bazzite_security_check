@@ -65,7 +65,7 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = set()
+AWAITING_FIXTURE = {"B8", "F6", "R20"}
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -1348,6 +1348,15 @@ class NatDetails(unittest.TestCase):
             for spec in ("1:tcp:0.0.0.0:22", "1:tcp:192.168.1.10:22"):
                 self.assertEqual(verdict(doc, spec), "open", (left, spec))
             self.assertEqual(verdict(doc, "1:tcp:10.0.0.10:22"), "closed")
+
+    def test_forward_of_broadcast_and_multicast_by_type(self):
+        # Such an address needs no "ip daddr" match to be told apart.
+        fib = {"fib": {"result": "type", "flags": ["daddr"]}}
+        for kind, want in ("broadcast", "open"), ("multicast", "open"), ({"set": ["broadcast", "multicast"]}, "open"):
+            nat = ("pre", ("nat", "prerouting", -100, "accept"),
+                   [[M(fib, kind), M(P("tcp", "dport"), 8080), {"redirect": {"port": 80}}]])
+            doc = ruleset([nat, ("in", ("filter", "input", 0, "drop"), [[M(self.ST, "dnat", "in"), ACCEPT]])])
+            self.assertEqual(verdict(doc, "1:tcp:*:80"), want, kind)
 
     def test_a_range_of_addresses_is_more_than_its_ends(self):
         # A packet to an address inside the range gets in; one to either

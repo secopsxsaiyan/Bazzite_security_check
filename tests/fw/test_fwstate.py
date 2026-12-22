@@ -353,6 +353,35 @@ class Zones(unittest.TestCase):
             z = zrec(fw.build_report(file_args("Z6", leg), rich=False), "hotspot")
             self.assertEqual((z[3], z[7], z[8]), ("ACCEPT", "", ""))
             self.assertIn("restclosed", z[2].split(","))
+        # A reject that leaves even a small gap (here 1-999) does not count.
+        for leg in ("f45", "f43"):
+            doc = replay.load_json(os.path.join(fx("Z6", leg), "ruleset.json.gz"))
+            n = 0
+            for x in doc["nftables"]:
+                r = x.get("rule") or {}
+                if "hotspot" in r.get("chain", "") and "reject" in r["expr"][-1]:
+                    r["expr"].insert(0, {"match": {"op": ">=", "left": {"payload": {"protocol": "th", "field": "dport"}}, "right": 1000}})
+                    n += 1
+            self.assertGreater(n, 0)
+            with tempfile.TemporaryDirectory() as tmp:
+                args = file_args("Z6", leg)
+                args["ruleset-file"] = os.path.join(tmp, "ruleset.json")
+                with open(args["ruleset-file"], "w", encoding="utf-8") as f:
+                    json.dump(doc, f)
+                self.assertNotIn("restclosed", zrec(fw.build_report(args, rich=False), "hotspot")[2], leg)
+        # Every other zone with that target takes all, also one bound to
+        # addresses on firewalld 2.3 (Fedora 43), whose accept is in a chain
+        # all zones share.
+        seen = 0
+        for name, _d in fixture_states():
+            leg, case = name.split("/")
+            if case == "Z6":
+                continue
+            for z in fw.build_report(file_args(case, leg), rich=False)["zones"]:
+                if z["target"] == "ACCEPT":
+                    seen += 1
+                    self.assertNotIn("restclosed", z["flags"], "%s/%s %s" % (leg, case, z["zone"]))
+        self.assertGreater(seen, 12)
         args = file_args("Z6")
         args["ruleset-file"] = os.path.join(fx("Z6"), "missing.json")
         self.assertNotIn("restclosed", zrec(fw.build_report(args, rich=False), "hotspot")[2])
