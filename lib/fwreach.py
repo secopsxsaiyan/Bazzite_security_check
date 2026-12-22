@@ -97,6 +97,7 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
   W  <id>  zone|policy|table|dnat|target|forward|unknown  <name>  <iface>
      <ipv4|ipv6>  <sources>  <what>
   K  <id>  <rich rule that keeps a single device's access>
+  G  <id>  <a device that loses access when the port is blocked>
   U  <id>|zone:<zone>  outside|unsure  <table>  <chain>  <handle>  <rule>
   N  <note>
 
@@ -128,8 +129,12 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
        evaluated, so L is then at best "unknown", never closed or limited
        ("open" when the listener itself is reached too, as over IPv6).
        A " (maybe)" at the end of what: not for sure.
-  K    for each single device that has access now, its accept as a rich
-       rule at priority -2, for the bsc-block policy (plan section 2).
+  K    for each single device that firewalld's settings let in to the port
+       (keep_plan): the accept rich rule the bsc-block
+       policy needs at priority -2 to keep its access
+  G    the other devices the settings name (a rule, a zone binding) that get
+       in now, by address or MAC; an N line "listener ID: why" when it is
+       not clear which devices should keep access (then no K or G)
   U    for an "unknown" listener (or a zone whose wide ranges were kept
        because the walk was unsure), each rule that made it so: "outside"
        (outside what this tool reads, see below) or "unsure" (it reads
@@ -4301,79 +4306,6 @@ def limit_text(rule):
 # firewalld sends it to the default zone, as nft does any name no rule names.
 OTHER_IF = "bsc-other0"
 
-# What a deciding rule may match on for its copy to be exact: the source, the
-# port and protocol and the family. Anything else (the destination address,
-# an interface, a mark, fib, ...) a copy at priority -2 in bsc-block (from
-# ANY zone) cannot carry. For the connection state see state_carried.
-COPY_FIELDS = (("payload", "ip", "saddr"), ("payload", "ip6", "saddr"), ("payload", "ether", "saddr"),
-               ("payload", "tcp", "dport"), ("payload", "udp", "dport"), ("payload", "th", "dport"),
-               ("payload", "tcp", "sport"), ("payload", "udp", "sport"), ("payload", "th", "sport"),
-               ("meta", "l4proto"), ("meta", "nfproto"), ("meta", "protocol"),
-               ("payload", "ip", "protocol"))
-CT_STATE = {"ct": {"key": "state"}}
-
-
-def _copy_field(left):
-    if not isinstance(left, dict) or len(left) != 1:
-        return False
-    k, v = next(iter(left.items()))
-    if not isinstance(v, dict):
-        return False
-    if k == "payload":
-        return (k, v.get("protocol"), v.get("field")) in COPY_FIELDS
-    return (k, v.get("key")) in COPY_FIELDS
-
-
-def state_carried(m):
-    """A copy without this "ct state" match lets nothing more in. firewalld
-    accepts established and related connections and drops invalid ones
-    before any zone or policy, so only new and untracked ones get to
-    bsc-block: the match must let both through."""
-    right = m.get("right")
-    if isinstance(right, dict):
-        right = right.get("set")
-    right = [right] if isinstance(right, str) else right
-    if not isinstance(right, list) or not all(isinstance(x, str) for x in right):
-        return False
-    if m.get("op", "==") in ("==", "in"):
-        return {"new", "untracked"} <= set(right)
-    return m.get("op") == "!=" and not {"new", "untracked", "*"} & set(right)
-
-
-def rule_qualified(rule):
-    """What the rule matches on that a copy cannot carry, in words, or None."""
-    if rule is None:
-        return "a match that cannot be read"
-    for e in rule.expr:
-        k, v = next(iter(e.items()))
-        if k not in ("match", "vmap"):
-            continue
-        if not isinstance(v, dict):
-            return "a match that cannot be read"
-        left = v.get("left" if k == "match" else "key")
-        if left == CT_STATE:
-            if k == "vmap" or not state_carried(v):
-                return "a connection state"
-            continue
-        comps = left.get("concat") if isinstance(left, dict) and "concat" in left else [left]
-        if not isinstance(comps, list) or not all(_copy_field(c) for c in comps):
-            return "a connection state" if isinstance(comps, list) and CT_STATE in comps else "an interface or address"
-    return None
-
-
-def copy_limit(ex, b):
-    """The limit text a copy of b's accept needs ("" for none), or None when
-    the branch passed a limit a copy cannot carry exactly (one in another
-    rule, an inverted "limit rate over", a byte rate): a copy at priority -2
-    would run before it and drop the device's rate limit."""
-    if not b.lims:
-        return ""
-    d = decider(b)
-    if not b.rl or set(b.lims) != {d}:
-        return None
-    return limit_text(ex.rules.get(d))
-
-
 MAX_WALK_IFS = 64
 
 
@@ -4437,278 +4369,504 @@ def walk_ifaces(ex, ev):
     return sorted(out) + [OTHER_IF]
 
 
-def device_everywhere(ex, ev, L, fam, saddr, mac, lim):
-    """The device (saddr, mac) is let in to L for sure, with the limit lim,
-    on every interface (walk_ifaces: also those with no address now, which
-    may get one later) and every address of this host it may use there:
-    then a copy of its accept, which bsc-block holds for ANY zone, lets it in
-    nowhere new."""
-    host = ev.host
+# Which single devices keep access to a port that is blocked
+#
+# What the person meant is written in firewalld's settings, so it is read
+# there (named_devices), never worked out from the compiled rules: the order
+# of those says nothing about it (a zone's port range comes before a rich
+# rule of priority 0). A device is meant to reach the port when
+#   (a) a rich accept rule, in a zone or policy that filters what comes in
+#       now, has that one device as its source (an address, a MAC, an ipset
+#       of single devices) and covers the port, whatever its priority; or
+#   (b) the device itself is bound by source to a zone that allows the port,
+#       and the home network does not arrive in that zone too (home_zones). A
+#       container or VM network bound to it does not matter.
+# The evaluator then only confirms it (device_access): the device gets in now
+# for sure, wherever the copy would let it in (bsc-block is for every zone),
+# with no limit the copy would leave out. A device that is shut out now keeps
+# nothing. Where settings and rules do not agree, or a device gets in by a
+# rule the settings do not explain, the port is left as it is, with the
+# reason. The other devices the settings name that get in now lose access
+# with everyone else; they are listed (G records).
+
+MAX_NAMED = 64          # devices meant to reach one port
+VIRTUAL_IF_RE = re.compile(r"^(lo|docker|br-|veth|virbr|vnet|podman|cni|flannel|waydroid|incusbr|lxcbr|lxdbr|tap|vmnet"
+                           r"|vboxnet|tailscale|wg|tun|zt|ts)")     # as _virtual_iface, _vpn_iface (checks/network.sh)
+
+
+def device_text(kind, val, fam):
+    return mac_str(val) if kind == "mac" else ip_str(val, fam)
+
+
+def source_devices(st, src, fam):
+    """(devices, state) of a source, {"address"|"mac"|"ipset": text}:
+    devices [(family or None, "address"|"mac", number)]; state "single" (these
+    and nobody else), "wide" (others too), "unsure" (cannot be told)."""
+    text = src.get("address") or src.get("mac")
+    if text is not None:
+        if not addr_single(text):
+            return [], "wide"
+        m = mac_int(text)
+        if m is not None:
+            return [(fam, "mac", m)], "single"
+        f = 6 if ":" in text else 4
+        return [(f, "address", ip_int(text.partition("/")[0], f))], "single"
+    if src.get("ipset") is None:
+        return [], "unsure"
+    a, b = st.ipsets.get(src["ipset"]), st.pipsets.get(src["ipset"])
+    if not a:
+        return [], "unsure"
+    out = [d for e in a["entries"] if addr_single(e) for d in source_devices(st, {"address": e}, fam)[0]]
+    if a["type"] not in ("hash:ip", "hash:mac", "hash:net") or a["options"].get("netmask", "32") not in ("32", "128") \
+            or not all(addr_single(e) for e in a["entries"]):
+        return out, "wide"
+    # Entries that time out, or are not the saved ones: not a fixed list.
+    if "timeout" in a["options"] or not b or sorted(b["entries"]) != sorted(a["entries"]):
+        return out, "unsure"
+    return out, "single"
+
+
+def binding_source(text):
+    return {"ipset": text[6:]} if text.startswith("ipset:") else {"address": text}
+
+
+def _either(got):
+    """The strongest of several answers of covers."""
+    for x in ("yes", "unread", "part"):
+        if x in got:
+            return x
+    return "no"
+
+
+def service_covers(st, name, port, proto, depth=0):
+    s = st.services.get(name)
+    if not isinstance(s, dict) or depth > 8:
+        return "unread"
+    got = [covers(st, "port", {"port": p, "protocol": q}, port, proto) for p, q in pairs(s.get("ports"))]
+    got += [covers(st, "protocol", {"value": p}, port, proto) for p in strs(s.get("protocols"))]
+    if s.get("destination"):
+        got = ["part" if x == "yes" else x for x in got]
+    got += ["part" for _p, q in pairs(s.get("source_ports")) if q == proto]
+    return _either(got + [service_covers(st, i, port, proto, depth + 1) for i in strs(s.get("includes"))])
+
+
+def covers(st, el, a, port, proto):
+    """Whether an element (of a rich rule, or a setting of a zone) is for
+    port/proto: "yes", "no", "part" (only from some source ports, or to some
+    addresses), "unread"."""
+    if el is None:
+        return "yes"
+    if el == "port":
+        r = port_range(a.get("port"))
+        return "unread" if r is None else "yes" if a.get("protocol") == proto and r[0] <= port <= r[1] else "no"
+    if el == "protocol":
+        return "yes" if norm_name(a.get("value"), "l4proto") == proto else "no"
+    if el == "service":
+        return service_covers(st, a.get("name"), port, proto)
+    return "part" if el == "source-port" and a.get("protocol") == proto else "no"
+
+
+def rich_covers(st, r, port, proto):
+    c = covers(st, *(rich_get(r, RICH_ELEMENTS) + (port, proto)))
+    return "part" if c == "yes" and rich_get(r, ("destination",))[0] is not None else c
+
+
+def rich_limit(lim):
+    """The limit of a rich rule as a copy writes it ("" for none), or None."""
+    if lim is None:
+        return ""
+    m = re.match(r"^([0-9]{1,9})/([smhd])[a-z]*\Z", lim.get("value") or "")
+    if not m or (lim.get("burst") is not None and not re.match(r"^[0-9]{1,8}\Z", lim["burst"])):
+        return None
+    return ' limit value="%s/%s"%s' % (m.group(1), m.group(2), " burst=" + lim["burst"] if lim.get("burst") else "")
+
+
+def same_limit(a, b):
+    """The limit a of a setting is the limit b of its nft rule (nft adds its
+    own burst when the setting has none)."""
+    return a == b or (bool(a) and b is not None and " burst=" not in a and b.partition(" burst=")[0] == a)
+
+
+def settings_allow(st, s, port, proto):
+    """Whether a zone or policy with the settings s lets in to port/proto
+    whoever it is for (as covers): its target, ports, services, protocols,
+    and accept rules that are not for single devices."""
+    if s.get("target") == "ACCEPT":
+        return "yes"
+    got = [covers(st, "port", {"port": p, "protocol": q}, port, proto) for p, q in pairs(s.get("ports"))]
+    got += [covers(st, "protocol", {"value": p}, port, proto) for p in strs(s.get("protocols"))]
+    got += [covers(st, "source-port", {"protocol": q}, port, proto) for _p, q in pairs(s.get("source_ports"))]
+    got += [service_covers(st, n, port, proto) for n in strs(s.get("services"))]
+    for r in [rich_parse(x) for x in rich_rules(s)]:
+        if r is None:
+            got.append("unread")
+        elif rich_action(r)[0] == "accept":
+            src = rich_get(r, ("source",))[1]
+            if src is not None and not src.get("NOT") and source_devices(st, src, None)[1] == "single":
+                continue        # for those devices, not for whoever the zone is for
+            c = rich_covers(st, r, port, proto)
+            # For a network only; or with a limit for all of them together.
+            got.append("part" if c == "yes" and (src is not None or rich_action(r)[1] is not None) else c)
+    return _either(got)
+
+
+def zone_sources(st, z):
+    s = st.zones.get(z) or {}
+    return list(dict.fromkeys(strs(s.get("sources")) + (st.active.get(z) or {}).get("sources", [])))
+
+
+def zone_ifaces(st, z):
+    s = st.zones.get(z) or {}
+    return set(strs(s.get("interfaces")) + (st.active.get(z) or {}).get("interfaces", []))
+
+
+def home_zones(st, host, lan):
+    """(zones the home network arrives in, {zone: why that cannot be told}):
+    the zone of a LAN interface, and one that a network with an address this
+    PC has on the LAN is bound to."""
+    home, maybe, bound = set(), {}, set()
+    mine = [(f, a) for f, a, i, _s in host.addrs if i in lan]
+    here = set(i for _f, _a, i, _s in host.addrs)
+    for z in set(st.zones) | set(st.active):
+        ifs = zone_ifaces(st, z)
+        bound |= ifs
+        if ifs & set(lan):
+            home.add(z)
+        away = sorted(i for i in ifs - here if not VIRTUAL_IF_RE.match(i))
+        if away:
+            maybe[z] = "zone %s is also for %s, which is not connected now" % (zname(z), clean(away[0]))
+        for s in zone_sources(st, z):
+            nets = [s]
+            if s.startswith("ipset:"):
+                x = st.ipsets.get(s[6:])
+                nets = x["entries"] if x else []
+                if not x:
+                    maybe[z] = "an address list of zone %s could not be read" % zname(z)
+            for n in nets:
+                try:
+                    n = ipaddress.ip_network(n, strict=False)
+                except ValueError:
+                    continue        # a MAC
+                if n.num_addresses > 1 and any(f == n.version and int(n[0]) <= a <= int(n[-1]) for f, a in mine):
+                    home.add(z)
+    if st.default_zone and (set(lan) - bound or not lan):
+        home.add(st.default_zone)
+    return home, maybe
+
+
+class Named(object):
+    """What firewalld's settings say about single devices and one port. The
+    keys of the dicts are (family or None for both, "address"|"mac", number)."""
+
+    def __init__(self):
+        self.all = {}       # every device a rule or a zone binding names
+        self.meant = {}     # those meant to reach the port: [(limit, None), (None, why it cannot be copied)]
+        self.denied = {}    # those a rule rejects or drops on the port
+        self.zones = {}     # device: the zones it is bound to by itself
+        self.why = []       # what cannot be told at all
+
+
+def named_devices(st, host, lan, port, proto):
+    out = Named()
+    if st.state != "running":
+        return out
+    home, maybe = home_zones(st, host, lan)
+    live = set(st.active) | set([st.default_zone] if st.default_zone else [])
+    live |= set(z for z in st.zones if zone_sources(st, z) or zone_ifaces(st, z))
+    parts = [("zone", z, st.zones.get(z)) for z in sorted(live)]
+    into = {}               # zone: the policies for what comes in from it
+    for p, s in sorted(st.policies.items()):
+        if not isinstance(s, dict):
+            out.why.append("the settings of policy %s could not be read" % zname(p))
+        elif "HOST" in strs(s.get("egress_zones")) and not s.get("disable"):
+            zs = strs(s.get("ingress_zones"))
+            if "ANY" in zs or live & set(zs):
+                parts.append(("policy", p, s))
+            for z in zs:
+                into.setdefault(z, []).append(s)
+
+    def name(devs):
+        # A long list (a blocklist) names nobody in particular.
+        out.all.update((d, True) for d in (devs if len(devs) <= MAX_NAMED else ()))
+
+    def mean(devs, limit, why):
+        out.all.update((d, True) for d in devs[:MAX_NAMED + 1])
+        for d in devs:
+            out.meant.setdefault(d, []).append((limit, why))
+
+    def unsure(what, how):
+        out.why.append("%s of %s names an address list whose devices cannot be told for sure" % (how, what))
+
+    for kind, zone, s in parts:
+        what = "%s %s" % (kind, zname(zone))
+        if not isinstance(s, dict):
+            out.why.append("the settings of %s could not be read" % what)
+            continue
+        for src in zone_sources(st, zone) if kind == "zone" else ():
+            devs, state = source_devices(st, binding_source(src), None)
+            name(devs)
+            for d in devs:
+                out.zones.setdefault(d, set()).add(zone)
+            if state == "wide" or zone in home:
+                continue        # one of a network, or blocked like everyone at home
+            c = _either([settings_allow(st, x, port, proto) for x in [s] + into.get(zone, [])])
+            if c == "no":
+                continue
+            if state == "unsure":
+                unsure(what, "a source")
+            mean(devs, "" if c == "yes" and zone not in maybe else None, maybe.get(zone) or
+                 "zone %s allows the port only in part, or its settings could not be read" % zname(zone))
+        for r in [rich_parse(x) for x in rich_rules(s)]:
+            if r is None:
+                out.why.append("a rich rule of %s could not be read" % what)
+                continue
+            src = rich_get(r, ("source",))[1]
+            if src is None:
+                continue
+            devs, state = source_devices(st, src, {"ipv4": 4, "ipv6": 6}.get(r[0][1].get("family")))
+            name(devs)
+            act, lim = rich_action(r)
+            c = rich_covers(st, r, port, proto)
+            if src.get("NOT") and state == "single" and c != "no" and act in ("reject", "drop") and lim is None:
+                mean(devs, None, "a rule refuses everyone but it, and none allows it")
+            if state == "wide" or src.get("NOT") or c == "no":
+                continue
+            if act in ("reject", "drop"):
+                if lim is None:
+                    out.denied.update((d, True) for d in devs)
+            elif act == "accept":
+                if state == "unsure":
+                    unsure(what, "a rule")
+                text = rich_limit(lim)
+                if c != "yes":
+                    mean(devs, None, "its rule is only for some source ports or addresses, or could not be read")
+                elif text is None or (text and len(devs) > 1):
+                    mean(devs, None, "the limit of its rule cannot be copied exactly")
+                else:
+                    mean(devs, text, None)
+    return out
+
+
+def device_access(ex, ev, L, dev):
+    """(state, limits) for the device dev (family, kind, number) and L's port,
+    on every interface (walk_ifaces: also those with no address now) and
+    every address of this PC it may use there: "in" (for sure, everywhere,
+    with the limits set), "part" (somewhere not, or not always), "unsure"."""
+    fam, kind, val = dev
+    one, host, need, seen = IS([(val, val)]), ev.host, set(), False
     ifs = walk_ifaces(ex, ev)
     if ifs is None or ev.tie_many:
-        return False
+        return "unsure", need
     for iif in ifs:
         for d in candidates(host, L, fam, iif):
             if fam == 4 and is_loop4(d) and host.route_localnet(iif) is not True:
                 continue
             if L.proto == "udp" and host.is_bcast(fam, d):
-                return False        # bound to a multicast or broadcast address
+                return "unsure", need       # bound to a multicast or broadcast address
             ev.reset()
-            sports = []
-            start = new_branch(fam, iif, d, L.proto, L.port, saddr, None, mac)
+            start = new_branch(fam, iif, d, L.proto, L.port, one if kind == "address" else None, None,
+                               one if kind == "mac" else None)
             start.mark = ev.start_mark
+            by, out = set(), []
             for x, o in ev.pipelines(start):
-                if lim and o == "deny" and not x.unc and x.lims and not set(x.lims) & set(x.trail):
-                    # Over the rate: the copy (with the same limit) lets
-                    # these fall through to the reject too. (One that the
-                    # rule with the limit let in, and another table's chain
-                    # then drops, is not over the rate.)
-                    continue
-                if o != "accept" or x.unc or x.dport != L.port or (x.dnat and x.odport != L.port):
-                    return False
-                if L.bind is not None and x.daddr != L.bind:
-                    return False
-                if copy_limit(ex, x) != lim:
-                    return False
-                sports.extend(x.sport.iv)
-            # Every source port (a walk may split them on another rule).
-            if IS.of(sports) != FULL_SPORT:
-                return False
-    return True
+                if x.unc or o not in ("accept", "deny"):
+                    return "unsure", need
+                if o == "deny":
+                    out.append(x)
+                elif x.dport != L.port or (L.bind is not None and x.daddr != L.bind):
+                    return "part", need
+                elif any('"ct"' in json.dumps(ex.rules[r].expr) for r in x.trail if r in ex.rules):
+                    return "unsure", need   # only some connection states
+                else:
+                    seen = True
+                    if x.rl and set(x.lims) == set([decider(x)]):
+                        by.add(decider(x))
+            for x in out:
+                # Over the rate of the rule that lets it in: that is its
+                # limit. (Let in by that rule and then dropped by another
+                # table is not.)
+                r = x.lims[0] if len(set(x.lims)) == 1 else None
+                if r not in by or r in x.trail:
+                    return "part", need
+                need.add(limit_text(ex.rules.get(r)))
+    return ("in" if seen else "part"), need
 
 
-# Whether a device's access is its own
-#
-# A device keeps access to a blocked port only when what lets it in is
-# specific to it: its own allow rule for this port, or a zone or policy only
-# single devices are bound to by source. When the rule that lets it in also
-# lets in everyone, or a network, the access is not the device's own, and the
-# block shuts it out with the rest. A rule that names the device for another
-# port, or that rejects it, gives it nothing.
-#
-# So, on each interface and for each address family (own_ways): take away the
-# rules that let in more than single devices, one after the other, until
-# none is left. A device still let in by the same rule as now has access of
-# its own. One round is not enough: after "from anyone but X accept", X gets
-# in by the next wide rule, which then seems to let in only X. (An allow rule
-# of the device's own that comes after a wide one lets nothing in: the wide
-# one does.)
-#
-# Where that does not settle it, nothing is copied and the port is left to
-# manual steps, with the reason (keepers): the device's rule lets in everyone
-# or a network on another interface (also one that is down now) or in the
-# other family; the device has access of its own on one interface or address
-# and by a wide rule on another; or some rule that names the device rejects or
-# drops it, on this port or as a whole, even if an accept comes first.
-
-MAX_OWN_ROUNDS = 32
+def names_single(ev, rule):
+    """The rule matches on single devices by their address or MAC."""
+    for e in rule.expr if rule is not None else []:
+        k, v = next(iter(e.items()))
+        if not isinstance(v, dict) or not (k == "vmap" or (k == "match" and v.get("op", "==") in ("==", "in"))):
+            continue
+        left = v.get("left" if k == "match" else "key")
+        if '"saddr"' not in json.dumps(left):
+            continue
+        pl = left.get("payload") if isinstance(left, dict) else None
+        if k == "match" and isinstance(pl, dict):
+            got = ev.rhs_is(v.get("right"), {"ip": 4, "ip6": 6}.get(pl.get("protocol"), "mac"), rule)
+            if got is not None and not got[1]:
+                continue
+        return True
+    return False
 
 
-def wide_rules(ways):
-    """The rules that let in more than single devices (None: no rule)."""
-    return set(decider(b) for b in ways if not one_device(b))
+def unexplained(ex, ev, L, named, ways, joined):
+    """The first single device that gets in by a rule the settings do not
+    explain (its text), or None. ways: as evaluate_listener lists them;
+    joined: merged_ways of them."""
+    st = ex.st
 
+    def first_odd(b, ok):
+        """The first device of the way b that is not ok, or None (by its
+        address or by its MAC, when the way is of both, is enough)."""
+        odd = None
+        for kind, s in [("address", b.saddr)] * b.src_dev + [("mac", b.mac)] * b.mac_dev:
+            bad = [x for lo, hi in s.iv[:MAX_NAMED] for x in range(lo, min(hi, lo + MAX_NAMED) + 1)
+                   if (b.fam, kind, x) not in named.meant and (None, kind, x) not in named.meant and not ok((b.fam, kind, x))]
+            if not bad:
+                return None
+            odd = odd or device_text(kind, bad[0], b.fam)
+        return odd
 
-def walk_in(ev, L, fam, iif):
-    """The ways in to L's own port from any device on iif, merged."""
-    out = []
-    ev.reset()
-    for d, _extra in start_addrs(ev, L, fam, iif, True):
-        start = new_branch(fam, iif, d, L.proto, L.port)
-        start.mark = ev.start_mark
-        out.extend(b for b, o in ev.pipelines(start)
-                   if o == "accept" and b.dport == L.port and (L.bind is None or b.daddr == L.bind))
-    return merged_ways(out)
+    ifaces = dict((i, z) for z in set(st.zones) | set(st.active) for i in zone_ifaces(st, z))
 
+    def takes(z, b, d):
+        """Zone z is for what comes in on b's interface, or for a network
+        (an address list) the device may be in."""
+        if ifaces.get(b.iif, st.default_zone) == z:
+            return True
+        for s in zone_sources(st, z):
+            if s.startswith("ipset:"):
+                return True
+            try:
+                n = ipaddress.ip_network(s, strict=False)
+            except ValueError:
+                continue
+            if d[1] == "address" and n.version == b.fam and int(n[0]) <= d[2] <= int(n[-1]):
+                return True
+        return False
 
-def own_ways(ev, L, fam, iif):
-    """The ways in to L that are the single devices' own (see above), or
-    None when there are too many wide rules to tell."""
-    e = ev
-    for _n in range(MAX_OWN_ROUNDS):
-        ways = walk_in(e, L, fam, iif)
-        wide = wide_rules(ways)
-        if not wide - {None}:
-            return [b for b in ways if one_device(b) and not b.unc and decider(b) not in wide]
-        e = Evaluator(without_rules(e.rs, wide - {None}), ev.host, clock=ev.clock, deadline=ev.deadline)
+    for b in joined:
+        if not one_device(b):
+            continue
+        # Everyone else gets in too, by another rule (one "from anyone but
+        # this device"): then a rule for everyone lets this one in.
+        wide = any(o.fam == b.fam and o.iif == b.iif and o.daddr == b.daddr and not one_device(o) for o in joined)
+        ref = decider(b)
+        o = ex.owner(ref)
+        s = st.settings_of(o[0], o[1]) if o[0] in ("zone", "policy") else None
+        plain = isinstance(s, dict) and not names_single(ev, ex.rules.get(ref)) \
+            and settings_allow(st, s, L.port, L.proto) != "no"
+
+        def ok(d):
+            bound = named.zones.get(d) or named.zones.get((None,) + d[1:]) or ()
+            return plain and (o[1] in bound if o[0] == "zone" and not takes(o[1], b, d) else wide or bound)
+        odd = first_odd(b, ok)
+        if odd is not None:
+            return odd
+    # A rule of another table that names a device, before one for everyone.
+    for b in ways:
+        if one_device(b) and any(r[1] != "firewalld" and names_single(ev, ex.rules.get(r)) for r in b.trail[b.npre:]):
+            odd = first_odd(b, lambda _d: False)
+            if odd is not None:
+                return odd
     return None
 
 
-def shuts_out(ev, key, l4, iif):
-    """The chain key (and all it jumps to) accepts nothing of protocol l4 and
-    ends in a drop or reject of everything: a zone such as drop or block."""
-    todo, seen = [key], set()
-    while todo:
-        k = todo.pop()
-        c = ev.rs.chains.get(k)
-        if c is None:
-            return False
-        if k in seen:
-            continue
-        seen.add(k)
-        names = set()
-        for r in c.rules:
-            if r.odd is not None:
-                return False
-            if any(never_met(ev, e["match"], l4, [iif], r) for e in r.expr if isinstance(e.get("match"), dict)):
+def keep_plan(ex, ev, L, res, lan):
+    """(keep, lose, why): the rules that keep the devices meant to reach L's
+    port when bsc-block rejects it (copies at priority -2, with the source and
+    the limit the setting has); the other devices the settings name that get
+    in now; and why the port has to be left as it is (then the others are
+    empty)."""
+    ways = [b for b in res.get("ways") or [] if not (b.dnat and b.odport != L.port)]
+    if not ways:
+        return [], [], []
+    named = named_devices(ex.st, ev.host, lan, L.port, L.proto)
+    why, lose, got, joined = list(named.why), [], [], merged_ways(ways)
+
+    def gets_in(f, kind, val):
+        return any(b.fam == f and (b.mac if kind == "mac" else b.saddr).has(val) for b in ways)
+
+    odd = unexplained(ex, ev, L, named, ways, joined)
+    if odd is not None:
+        why.append("%s gets in now, but no rule or zone of its own in firewalld's settings says so" % odd)
+    if len(named.meant) > MAX_NAMED:
+        why.append("your firewall settings let in more than %d single devices one by one" % MAX_NAMED)
+    # A MAC is one device whatever family its rules name.
+    for ip, kind, val in dict.fromkeys((None if d[1] == "mac" else d[0],) + d[1:] for d in named.all) if not why else ():
+        fams = [f for f in L.fams if ip in (None, f) and gets_in(f, kind, val)]     # none: shut out now
+        text = device_text(kind, val, ip)
+        # By family: what the settings mean for it with that family.
+        meant = dict((f, named.meant.get((f, kind, val), []) + named.meant.get((None, kind, val), [])) for f in (4, 6))
+        mine = {}
+        # A MAC without a family is one rule for both, when it gets in with
+        # both (also with the one this program does not listen on).
+        for f in fams + [f for f in (4, 6) if f not in L.fams and fams and (None, kind, val) in named.meant]:
+            if not meant[f]:
                 continue
-            for e in r.expr:
-                data = e["vmap"].get("data") if isinstance(e.get("vmap"), dict) else None
-                x = [e, (ev.rs.sets.get((r.family, r.table, data[1:])) or {}).get("elem")
-                     if isinstance(data, str) else None]
-                if '"accept":' in json.dumps(x):
-                    return False
-                _targets(x, names)
-        todo.extend(k[:2] + (n,) for n in names)
-    return any(("drop" in r.expr[-1] or "reject" in r.expr[-1])
-               and not any(x in e for e in r.expr for x in ("match", "limit"))
-               for r in ev.rs.chains[key].rules if r.expr)
-
-
-def named_denies(ev, L, fam, iif, daddr):
-    """(addresses, MACs) of the single devices that some rule naming them
-    rejects or drops on L's port or as a whole, wherever that rule is: also
-    after an accept that keeps packets from it. A rate limit is not one."""
-    addrs, macs = [], []
-    for key in set(k for on in ev.rs.on_hook.values() for k in on):
-        if key[0] not in ("inet", "ip" if fam == 4 else "ip6"):
-            continue
-        for rule in ev.rs.chains[key].rules:
-            ev.tick()
-            ev.reset()
-            start = new_branch(fam, iif, daddr, L.proto, L.port)
-            start.mark = ev.start_mark
-            for x, act, _r in ev.eval_rule(rule, start)[1]:
-                if not one_device(x) or x.lims:
-                    continue
-                if act not in ("drop", "reject") and not (
-                        isinstance(act, tuple) and shuts_out(ev, key[:2] + (act[1],), L.proto, iif)):
-                    continue
-                if x.src_dev:
-                    addrs.extend(x.saddr.iv)
-                if x.mac_dev:
-                    macs.extend(x.mac.iv)
-    return IS.of(addrs), IS.of(macs)
-
-
-def keepers(ex, L, res, notes, ev):
-    """Rich rules that keep each single device's own access to L when
-    bsc-block rejects the port: copies of its accept at priority -2. A copy
-    is made only when the access is the device's own (see above) and the
-    copy is exact: the device's access does not depend on the interface or
-    the address it comes in on (bsc-block takes every zone), and it passes no
-    limit but the one in its own accept. Where that is not clear, a note
-    (and the port is left to manual steps)."""
-    out = []
-    ways = [b for b in merged_ways(res.get("ways") or []) if not (b.dnat and b.odport != L.port)]
-    mine = [b for b in ways if one_device(b) and not b.unc]
-    if not mine:
-        return out
-    walked, left, denies, down = {}, {}, {}, []
-    wide = {}               # (family, interface): the rules that let in more than single devices
-    for b in merged_ways(res["ways"]):
-        if not one_device(b):
-            wide.setdefault((b.fam, b.iif), set()).add(decider(b))
-
-    def note(text):
-        text = "listener %s: %s" % (L.id, text)
-        if text not in notes:
-            notes.append(text)
-
-    def has(b, kind, x):
-        return (b.mac if kind == "mac" else b.saddr).has(x)
-
-    def own(b, kind, x):
-        """The way b is the device's own; None: too many rules to tell."""
-        k = (b.fam, b.iif)
-        if not one_device(b) or decider(b) in wide.get(k, ()):
-            return False
-        if k not in left:
-            left[k] = own_ways(ev, L, *k)
-        if left[k] is None:
-            return None
-        return any(o.daddr == b.daddr and decider(o) == decider(b) and has(o, kind, x) and (
-            b.saddr.sub(o.saddr) if kind == "mac" else b.mac.sub(o.mac)).empty() for o in left[k])
-
-    def wide_elsewhere(b):
-        """The rule of the way b lets in more than single devices on another
-        interface or in the other family."""
-        d = decider(b)
-        if any(d in refs for refs in wide.values()):
-            return True
-        if not down:
-            # The interfaces with no address now, which may get one later.
-            there = set(i for _f, _a, i, _s in ev.host.addrs)
-            down.append(set())
-            for i in walk_ifaces(ex, ev) or ():
-                for f in L.fams if i not in there else ():
-                    down[0] |= wide_rules(walk_in(ev, L, f, i))
-        return d in down[0]
-
-    def denied(b, kind, x):
-        k = (b.fam, b.iif, b.daddr)
-        if k not in denies:
-            denies[k] = named_denies(ev, L, *k)
-        return denies[k][1 if kind == "mac" else 0].has(x)
-
-    for b in mine:
-        if decider(b) in wide.get((b.fam, b.iif), ()):
-            continue
-        kind = "mac" if b.mac_dev else "address"
-        vals = [x for lo, hi in (b.mac if b.mac_dev else b.saddr).iv for x in range(lo, min(hi, lo + 64) + 1)]
-        if len(vals) > 64:
-            note("too many single devices to copy")
-            continue
-        got = [(x, own(b, kind, x)) for x in vals]
-        if any(o is None for _x, o in got):
-            note("too many rules let other devices in to tell which devices have a rule of their own")
-            continue
-        vals = [x for x, o in got if o]
-        if not vals:
-            continue
-        if b.sport != FULL_SPORT:
-            note("a device allowed only from some source ports is not copied")
-            continue
-        lim = copy_limit(ex, b)
-        if lim is None:
-            note("a device's rate limit could not be copied exactly")
-            continue
-        also = rule_qualified(ex.rules.get(decider(b)))
-        if also is not None:
-            note("a device's allow rule also names %s a copy cannot carry" % also)
-            continue
-        if wide_elsewhere(b):
-            note("the rule that lets a single device in also lets in everyone or a network on another "
-                 "interface or address family, so it is not clear that the device should keep access")
-            continue
-        for x in vals:
-            if denied(b, kind, x):
-                note("a device with an allow rule is also named by a rule that rejects or drops it, so it is "
-                     "not clear that it should keep access")
+            here = f in L.fams
+            state, need = device_access(ex, ev, L if here else synth_listener(L.proto, L.port), (f, kind, val))
+            limits = [lim for lim, no in meant[f] if lim is not None]
+            fit = sorted(x for x in limits if all(same_limit(x, n) for n in need))      # "" (no limit) first
+            denied = any((x, kind, val) in named.denied for x in (f, None))
+            if state == "in" and fit and not denied and (here or fit[0] in mine.values()):
+                mine[f] = fit[0]
+            elif not here:
                 continue
-            if any(o.fam == b.fam and not o.unc and has(o, kind, x) and not own(o, kind, x) for o in ways):
-                note("a device is let in by its own rule on one interface or address, but elsewhere only by a rule "
-                     "that lets in everyone or a network")
-                continue
-            key = (b.fam, kind, x, lim)
-            if key not in walked:
-                one = IS([(x, x)])
-                walked[key] = device_everywhere(ex, ev, L, b.fam, one if kind == "address" else None,
-                                                one if kind == "mac" else None, lim)
-            if not walked[key]:
-                note("a device allowed only on some interfaces or addresses is not copied "
-                     "(the copy would let it in on all of them)")
-                continue
-            v = mac_str(x) if kind == "mac" else ip_str(x, b.fam)
-            r = 'rule priority="-2" family="ipv%d" source %s="%s" port port="%d" protocol="%s" accept%s' \
-                % (b.fam, kind, v, L.port, L.proto, lim)
+            elif not limits:
+                why.append("%s: %s" % (text, meant[f][0][1]))
+            elif state != "in":
+                why.append("%s is allowed, but %s" % (text, "gets in only on some interfaces or with some addresses now; "
+                           "the block would have to let it in on all" if state == "part"
+                           else "it cannot be told for sure whether it gets in now"))
+            elif denied:
+                why.append("one rule allows %s and another refuses it" % text)
+            else:
+                why.append("the rate limit %s has now cannot be copied exactly" % text)
+        for f in fams:
+            # Not an address that gets in only with some device's MAC, nor a
+            # MAC that does only with one's address.
+            if not meant[f] and any(b.fam == f and not (b.src_dev if kind == "mac" else b.mac_dev)
+                                    and (b.mac if kind == "mac" else b.saddr).has(val) for b in joined):
+                lose.append("%s over IPv%d" % (text, f) if any(meant[x] for x in fams) else text)
+        both = kind == "mac" and len(mine) == 2 and mine[4] == mine[6] and (None, kind, val) in named.meant
+        for f in [None] if both else [f for f in fams if f in mine]:
+            r = 'rule priority="-2" %ssource %s="%s" port port="%d" protocol="%s" accept%s' % (
+                'family="ipv%d" ' % f if f else "", kind, text, L.port, L.proto, mine[f or fams[0]])
             if not KEEP_RE.match(r):
-                note("a device's access could not be written as a rule")
-            elif r not in out:
-                out.append(r)
-    if len(out) > 64:
-        note("too many single devices to copy")
-    return out[:64]
+                why.append("the rule for %s could not be written" % text)
+            got.append(r)
+    if len(set(k for k in ("address", "mac") for r in got if " limit " in r and " %s=" % k in r)) == 2:
+        # One device could be both, and would get the rate of both.
+        why.append("a rate limit for an address and one for a MAC address cannot both be copied exactly")
+    if why:
+        return [], [], list(dict.fromkeys(why))
+    return got, list(dict.fromkeys(lose)), []
+
+
+def keep_plans(ex, ev, results, lan):
+    """{listener id: keep_plan} for the report's results. A block is for the
+    port, whatever address a program listens on: a port where a copy made for
+    one listener would let a device in to another one it cannot reach now is
+    left as it is."""
+    out = {}
+    for L, res in results:
+        try:
+            out[L.id] = keep_plan(ex, ev, L, res, lan)
+        except Exception as e:  # never raise out of report
+            out[L.id] = [], [], ["which devices should keep access could not be worked out: %s" % type(e).__name__]
+    for L, _r in results:
+        for M, _r2 in results:
+            if (M.port, M.proto) != (L.port, L.proto):
+                continue
+            for k in out[M.id][0]:
+                fams = [f for f in L.fams if keep_key(k)[0] in (None, f)]
+                if k not in out[L.id][0] and any(
+                        not (f == 4 and is_loop4(d)) for f in fams for i in lan for d in candidates(ev.host, L, f, i)):
+                    out[L.id] = [], [], out[L.id][2] or [
+                        "a device that keeps access to this port would get in to another program on it too"]
+    return out
 
 
 # --- input and output --------------------------------------------------------
@@ -4771,9 +4929,10 @@ def _status_text(name, status):
     return "%s: %s" % (name, status if isinstance(status, str) else "exit %d" % status)
 
 
-def load_inputs(args, lan, mask, collector):
+def load_inputs(args, lan, mask, collector, raw):
     """(Ruleset, Host, FwState, engine reason or ""). Live when no
-    --ruleset-file is given; otherwise only the files named are read."""
+    --ruleset-file is given; otherwise only the files named are read. raw
+    gets the documents read: ruleset, host, sysctl, fwstate."""
     rs = host = None
     reason = ""
     live = not args.get("ruleset-file")
@@ -4785,29 +4944,35 @@ def load_inputs(args, lan, mask, collector):
             if root and (not root.startswith("/") or "/../" in root + "/"):
                 raise BadInput("--proc-root must be an absolute path")
             sysctl = read_route_localnet(lan, root.rstrip("/"))
+        raw["sysctl"] = sysctl
         if live:
             status, out, _e = collector.cmd(["nft", "-j", "list", "ruleset"])
             if status != 0:
                 raise BadInput(_status_text("nft", status))
-            rs = load_ruleset(parse_json_bytes(out), mask)
+            raw["ruleset"] = parse_json_bytes(out)
+            rs = load_ruleset(raw["ruleset"], mask)
             status, out, _e = collector.cmd(["ip", "-j", "addr", "show"], BUS_CAP)
             if status != 0:
                 raise BadInput(_status_text("ip", status))
-            host = Host.from_json(parse_json_bytes(out), sysctl)
+            raw["host"] = parse_json_bytes(out)
         else:
-            rs = load_ruleset(parse_json_bytes(read_capped(args["ruleset-file"])), mask)
+            raw["ruleset"] = parse_json_bytes(read_capped(args["ruleset-file"]))
+            rs = load_ruleset(raw["ruleset"], mask)
             if not args.get("host-file"):
                 raise BadInput("no host addresses")
-            host = Host.from_json(parse_json_bytes(read_capped(args["host-file"])), sysctl)
+            raw["host"] = parse_json_bytes(read_capped(args["host-file"]))
+        host = Host.from_json(raw["host"], sysctl)
     except (BadInput, OSError) as e:
         rs, reason = None, str(e) if isinstance(e, BadInput) else "cannot read input"
     except Exception as e:  # never raise out of report
         rs, reason = None, "internal error: %s" % type(e).__name__
     try:
         if live:
-            st = FwState.from_doc(collect_fwstate(collector))
+            raw["fwstate"] = collect_fwstate(collector)
+            st = FwState.from_doc(raw["fwstate"])
         elif args.get("fwstate-file"):
-            st = FwState.from_doc(parse_json_bytes(read_capped(args["fwstate-file"])))
+            raw["fwstate"] = parse_json_bytes(read_capped(args["fwstate-file"]))
+            st = FwState.from_doc(raw["fwstate"])
         else:
             st = FwState.unread("no firewalld state was given")
     except (BadInput, OSError) as e:
@@ -4838,7 +5003,8 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
     drop_zone, drop = args.get("zone"), parse_entries(args.get("drop") or "")   # ValueError: usage
     if drop and not ZNAME_RE.match(drop_zone or ""):
         raise ValueError("--drop needs --zone with a plain zone name")
-    rs, host, st, reason = load_inputs(args, lan, mask, collector or Collector(clock=clock))
+    raw = {}                # what was read, for verify (keep_before)
+    rs, host, st, reason = load_inputs(args, lan, mask, collector or Collector(clock=clock), raw)
     engine = "nft" if rs is not None else "unavailable"
     dropped = None
     if drop:
@@ -4895,12 +5061,15 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
             kev = Evaluator(rs, host, clock=clock, deadline=clock() + KEEP_BUDGET)
         except Exception as e:  # never raise out of report
             notes.append("keepers: internal error: %s" % type(e).__name__)
+    plans = keep_plans(ex, kev, results, lan) if kev is not None else {}
     for L, r in results:
         try:
             if rs is not None and r["verdict"] == "unknown":
                 r = dict(r, named=unsure_records(ex, r.get("unsure")))
             ways = way_records(ex, L, r) if rs is not None else []
-            keep = keepers(ex, L, r, notes, kev) if rs is not None else []
+            keep, lose, why = plans.get(L.id, ([], [], []))
+            r = dict(r, lose=lose)
+            notes.extend("listener %s: %s" % (L.id, x) for x in why[:4])
             denied = sorted(set(ex.deny_label(f, ref) for f, ref in r.get("denies") or []))
         except Exception as e:  # never raise out of report
             notes.append("listener %s: explanations failed: %s" % (L.id, type(e).__name__))
@@ -4910,7 +5079,8 @@ def build_report(args, collector=None, rich=None, clock=time.monotonic):
         out.append((B, {"verdict": "unknown", "ratelimited": False, "ways": [],
                         "reason": "bad listener: %s" % B.bad}, [], [], []))
     return {"engine": engine, "reason": reason, "fw": st, "zones": zones, "drift": dr,
-            "listeners": out, "notes": notes, "ex": ex, "stale": stale, "drop": dropped}
+            "listeners": out, "notes": notes, "ex": ex, "stale": stale, "drop": dropped,
+            "raw": raw, "lan": lan, "ev": kev}
 
 
 def report_json(doc):
@@ -4924,11 +5094,12 @@ def report_json(doc):
             "listeners": [{"id": L.id, "proto": L.proto, "addr": L.addr, "port": L.port,
                            "verdict": r["verdict"], "ratelimited": r["ratelimited"],
                            "reason": r["reason"], "ways": [way_json(b) for b in r["ways"][:256]],
-                           "explain": ways, "keepers": keep, "denied_by": denied,
-                           "outside": r.get("named") or [], "sig": listener_sig(r),
-                           "let_in": let_in(r)}
+                           "explain": ways, "keepers": keep, "lose": r.get("lose") or [], "denied_by": denied,
+                           "outside": r.get("named") or [], "sig": listener_sig(r)}
                           for L, r, ways, keep, denied in doc["listeners"]],
-            "notes": doc["notes"]}
+            "notes": doc["notes"],
+            # As text: it is long, and only verify reads it (keep_before).
+            "state": json.dumps(dict(doc["raw"], lan=doc["lan"]), separators=(",", ":"))}
 
 
 def u_line(scope, u):
@@ -4973,6 +5144,8 @@ def report_tsv(doc):
                                     w["family"], clean(w["sources"]), clean(w["what"])]))
         for k in keep:
             lines.append("\t".join(["K", L.id, clean(k)]))
+        for x in r.get("lose") or []:
+            lines.append("\t".join(["G", L.id, clean(x)]))
         for u in r.get("named") or []:
             lines.append(u_line(L.id, u))
     for n in doc["notes"]:
@@ -5287,94 +5460,83 @@ def listener_sig(res):
     return out[:256]
 
 
-def let_in(res):
-    """Which rule lets in whom for sure, for verify (own_before): [[family,
-    interface, rule, to its own port, single devices only, addresses,
-    MACs]]."""
-    return [[b.fam, b.iif, list(decider(b) or ()), not (b.dnat and b.odport != b.dport), one_device(b),
-             _ivs(b.saddr), _ivs(b.mac)] for b in merged_ways(res.get("ways") or []) if not b.unc][:1024]
-
-
-def own_before(rows, k):
-    """The kept device k (keeper_sources) had access of its own before the
-    change, by let_in of the report made then: some rule let it in, and on
-    each interface no rule that let it in let in more than single devices.
-    Told from that record of rules and sources, not from the list of
-    devices to keep (keepers)."""
-    fam, addr, mac, _r = k
-    rows = [r for r in rows if isinstance(r, list) and len(r) == 7] if isinstance(rows, list) else []
-    wide = [r[:3] for r in rows if not r[4]]
-    mine = [r for r in rows if r[3] and fam in (None, r[0])
-            and (_in_ivs(r[6], mac) if mac is not None else _in_ivs(r[5], addr))]
-    return bool(mine) and not any(r[:3] in wide for r in mine)
-
-
 def _sig_key(sig):
     return json.dumps(sig if isinstance(sig, list) else None, sort_keys=True)
 
 
-def keeper_sources(rules):
-    """[(family, address int | None, mac int | None, rule)] of bsc-block
-    accept copies (K records); ipset copies cannot be checked here."""
-    out = []
-    for r in rules if isinstance(rules, list) else []:
-        p = bsc_rule(r)
-        if p is None or p["action"] != "accept":
-            continue
-        if p["mac"]:
-            fam = 4 if p["family"] == "ipv4" else 6 if p["family"] == "ipv6" else None
-            out.append((fam, None, mac_int(p["mac"]), r))
-        elif p["addr"]:
-            fam = 4 if p["family"] == "ipv4" else 6
-            out.append((fam, ip_int(p["addr"].split("/", 1)[0], fam), None, r))
-    return out
+def keep_key(rule):
+    """A bsc-block accept copy as what it lets in: (family or None, kind,
+    number, port, protocol, limit), however its text is written; None for
+    any other rule."""
+    p = bsc_rule(rule)
+    if p is None or p["action"] != "accept" or not (p["mac"] or p["addr"]):
+        return None
+    fam = {"ipv4": 4, "ipv6": 6}.get(p["family"])
+    val = mac_int(p["mac"]) if p["mac"] else ip_int(p["addr"].split("/", 1)[0], fam)
+    return (fam, "mac" if p["mac"] else "address", val, p["port"], p["proto"], rule.partition('" accept')[2])
 
 
-def _kept(b, k):
-    fam, addr, mac, _r = k
-    if b.unc or (fam is not None and b.fam != fam):
-        return False
-    if mac is not None:
-        return b.mac.has(mac)
-    return b.saddr.has(addr)
+def keep_before(before, closed):
+    """{listener id: ([keep rules], why)} for the listeners on the closed
+    ports, worked out again from the firewall as "report --format json" read
+    it before the change: never taken from the list of kept devices in
+    that report. BadInput when it cannot be."""
+    raw = before.get("state")
+    try:
+        raw = json.loads(raw) if isinstance(raw, str) else None
+        lan = strs(raw["lan"])
+        rs, host = load_ruleset(raw["ruleset"]), Host.from_json(raw["host"], raw.get("sysctl") or {})
+        st = FwState.from_doc(raw["fwstate"]) if "fwstate" in raw else FwState.unread("not read")
+        Ls = [L for x in before.get("listeners") or [] for L in parse_listeners(
+            "%s:%s:%s:%d" % (x["id"], x["proto"], "[%s]" % x["addr"] if ":" in x["addr"] else x["addr"], x["port"]))
+              if (L.port, L.proto) in closed]
+    except (BadInput, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise BadInput("the firewall as it was before the change cannot be read")
+    end = time.monotonic() + KEEP_BUDGET
+    plans = keep_plans(Explainer(rs, st), Evaluator(rs, host, deadline=end), report(rs, host, Ls, lan, deadline=end), lan)
+    return dict((i, (keep, why)) for i, (keep, _lose, why) in plans.items())
 
 
-def _in_ivs(ivs, x):
-    for p in ivs if isinstance(ivs, list) else []:
-        try:
-            if isinstance(p, list) and len(p) == 2 and int(p[0], 16) <= x <= int(p[1], 16):
+def check_closed(doc, L, r, keeps, known, probs):
+    """After the change: L's port (blocked) lets in the devices kept and
+    nobody else, each by its address or MAC as kept, everywhere, at the
+    rate its rule sets. Adds what is not so to probs."""
+    ex, ev, name = doc.get("ex"), doc.get("ev"), "%d/%s" % (L.port, L.proto)
+    keys = [(keep_key(k), k) for k in keeps]
+    bad, maybe = [], r["verdict"] == "unknown"
+
+    def kept(b):
+        # The one accept that lets b in is as the copy: no wider source, no
+        # other limit.
+        for (fam, kind, val, _p, _q, lim), _k in keys:
+            s = b.mac if kind == "mac" else b.saddr
+            if fam in (None, b.fam) and s.sub(IS([(val, val)])).empty() \
+                    and (not lim or (b.rl and same_limit(lim, limit_text(ex.rules.get(decider(b)))))):
                 return True
-        except (TypeError, ValueError):
-            return False
-    return False
-
-
-def _had(sig, b, k):
-    """The kept device k was let in before (listener_sig of the report
-    before the change) as the way b lets it in now: same family, interface,
-    address, forwarded-from port and rate limit, for sure."""
-    fam, addr, mac, _r = k
-    want = [b.fam, b.iif, ip_str(b.daddr, b.fam), b.odport if b.dnat else None, True, bool(b.rl)]
-    for g in sig if isinstance(sig, list) else []:
-        if not isinstance(g, list) or len(g) != 9 or g[:6] != want:
-            continue
-        if mac is not None and _in_ivs(g[7], mac):
-            return True
-        if mac is None and addr is not None and _in_ivs(g[6], addr):
-            return True
-    return False
-
-
-def _covered(b, keeps):
-    """True when an accepting branch is only devices the plan kept."""
-    if not (b.src_dev or b.mac_dev):
         return False
-    if b.mac_dev:
-        macs = IS.of([(m, m) for f, _a, m, _r in keeps if m is not None and f in (None, b.fam)])
-        if b.mac.sub(macs).empty():
-            return True
-    addrs = IS.of([(a, a) for f, a, _m, _r in keeps if a is not None and f == b.fam])
-    return b.src_dev and b.saddr.sub(addrs).empty()
+
+    for b in r.get("ways") or []:
+        if b.unc:
+            maybe = True
+        elif not (b.dnat and b.odport != L.port and (L.port, L.proto, b.odport) in known) and not kept(b):
+            bad.append(b)
+    if bad:
+        try:
+            labels = [w["label"] for w in way_records(ex, L, {"ways": bad})]
+        except Exception:  # labels are words only
+            labels = []
+        probs[3].append("%s is still reachable%s" % (name, (": " + "; ".join(labels[:4])) if labels else ""))
+    elif maybe:
+        fwd = sorted(set(ip_str(b.daddr, b.fam) for b in r.get("forwards") or []))
+        why = "; ".join(x for x in (r.get("reason"), fwd and "it is forwarded to " + ", ".join(fwd[:4])) if x)
+        probs[5].append("%s: cannot tell whether it is closed%s" % (name, (" (%s)" % clean(why)) if why else ""))
+    for (fam, kind, val, _p, _q, lim), k in keys if ev is not None else ():
+        for f in [f for f in L.fams if fam in (None, f)]:
+            state, need = device_access(ex, ev, L, (f, kind, val))
+            if state != "in":
+                probs[4].append("%s: a device that had access lost it: %s" % (name, clean(k)))
+            elif len(need) != (1 if lim else 0) or not all(same_limit(lim, n) for n in need):
+                probs[4].append("%s: a device that was kept has access with another rate limit: %s" % (name, clean(k)))
 
 
 def with_closed_ports(spec, closed):
@@ -5400,9 +5562,10 @@ def with_closed_ports(spec, closed):
 def verify_check(before, doc, closed, known=(), policy=None, zone=None):
     """(exit status, [lines]) after a bsc-block change (plan 2.4):
     3 a closed port still has a way in that is not a known forwarded port
-      or a device that was kept, or a device was kept that had no access of
-      its own before the change (own_before);
-    4 another listener changed, or a kept device lost its access;
+      or a device that keeps access (keep_before: worked out again from the
+      firewall before the change, whatever the plan said), or the devices
+      kept, their address or MAC, or their limit are not those;
+    4 another listener changed, or a device that keeps access lost it;
     5 something could not be told (unknown, unread);
     6 the policy differs between the running firewall and the saved
       settings, or is not as this tool writes it (with zone: the zone does
@@ -5437,46 +5600,29 @@ def verify_check(before, doc, closed, known=(), policy=None, zone=None):
     for x in before.get("listeners") or []:
         if isinstance(x, dict) and isinstance(x.get("id"), str):
             blist[x["id"]] = x
-    ex = doc.get("ex")
+    planned = {}
+    if closed and zone is None and before:
+        try:
+            planned = keep_before(before, closed)
+        except (BadInput, Budget) as e:
+            probs[5].append(clean(e))
     for L, r, _ways, _keep, _denied in doc["listeners"]:
         name = "%d/%s" % (L.port, L.proto)
         b4 = blist.get(L.id)
-        if (L.port, L.proto) in closed:
-            keeps = keeper_sources((b4 or {}).get("keepers"))
-            bad, maybe = [], r["verdict"] == "unknown"
-            for b in r.get("ways") or []:
-                if b.unc:
-                    maybe = True
-                elif b.dnat and b.odport != L.port and (L.port, L.proto, b.odport) in known:
-                    continue
-                elif _covered(b, keeps):
-                    continue
-                else:
-                    bad.append(b)
-            if bad:
-                labels = []
-                if ex is not None:
-                    try:
-                        labels = [w["label"] for w in way_records(ex, L, {"ways": bad})]
-                    except Exception:  # labels are words only
-                        labels = []
-                probs[3].append("%s is still reachable%s" % (name, (": " + "; ".join(labels[:4])) if labels else ""))
-            elif maybe:
-                fwd = sorted(set(ip_str(b.daddr, b.fam) for b in r.get("forwards") or []))
-                why = "; ".join(x for x in (r.get("reason"), fwd and "it is forwarded to " + ", ".join(fwd[:4])) if x)
-                probs[5].append("%s: cannot tell whether it is closed%s" % (name, (" (%s)" % clean(why)) if why else ""))
-            direct = [b for b in r.get("ways") or [] if not (b.dnat and b.odport != L.port)]
-            for k in keeps:
-                if not own_before((b4 or {}).get("let_in"), k):
-                    # Never on the word of the plan alone.
-                    probs[3].append("%s is still reachable from a device that had no access of its own before: %s"
-                                    % (name, clean(k[3])))
-                if not any(_kept(b, k) for b in direct):
-                    probs[4].append("%s: a device that had access lost it: %s" % (name, clean(k[3])))
-                elif any(_kept(b, k) and not _had(b4.get("sig"), b, k) for b in direct):
-                    probs[4].append("%s: a device that was kept has access it did not have (another "
-                                    "interface or address, or without its rate limit): %s" % (name, clean(k[3])))
+        if (L.port, L.proto) in closed and zone is None:
+            keeps, why = planned.get(L.id, ([], []))
+            if why:
+                probs[5].append("%s: cannot tell which devices should keep access: %s" % (name, clean(why[0])))
+            if set(map(keep_key, strs((b4 or {}).get("keepers")))) != set(map(keep_key, keeps)):
+                probs[3].append("%s: the devices to keep are not those the firewall settings name" % name)
+            check_closed(doc, L, r, keeps, known, probs)
             continue
+        if (L.port, L.proto) in closed:
+            # Without the zone's entry, as it was worked out before.
+            wide = r if b4 is None else dict(r, ways=[b for b in r.get("ways") or [] if b.unc or not one_device(b)])
+            check_closed(doc, L, wide, [], known, probs)
+            if b4 is None:
+                continue
         if any(p == L.proto and lo <= L.port <= hi for p, lo, hi in opened):
             # Unknown only because a broadcast or multicast datagram may get
             # in (an added mdns or ssdp service lets in nothing else): that
@@ -5532,6 +5678,11 @@ def verify_check(before, doc, closed, known=(), policy=None, zone=None):
                 if keys:
                     probs[6].append("policy %s differs between the running firewall and the saved settings: %s"
                                     % (policy, ", ".join(keys)))
+                # It keeps the devices planned, by the same source and limit.
+                want = set(keep_key(k) for keeps, _why in planned.values() for k in keeps)
+                have = set(k for k in map(keep_key, rich_rules(rt or {})) if k and k[3:5] in closed)
+                if have != want:
+                    probs[3].append("policy %s does not keep exactly the devices the firewall settings name" % policy)
     for code in (3, 4, 5, 6):
         if probs[code]:
             return code, probs[3] + probs[4] + probs[5] + probs[6]
@@ -5561,8 +5712,9 @@ def cmd_verify(args, collector=None, rich=None, out=None):
     if policy is not None and not ZNAME_RE.match(policy):
         raise ValueError("bad policy name")
     try:
-        before = parse_json_bytes(read_capped(args["before"]))
-    except (BadInput, OSError):
+        # It holds the ruleset and the settings read then, as text.
+        before = json.loads(read_capped(args["before"], 4 * MAX_INPUT))
+    except (BadInput, OSError, ValueError, RecursionError):
         before = None
     a = dict(args, listeners=with_closed_ports(args["listeners"], closed))
     doc = build_report(a, collector, rich)

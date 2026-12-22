@@ -465,83 +465,12 @@ class Ways(unittest.TestCase):
 
     def test_keepers(self):
         k = [r[2] for r in recs(build("S5c"), "K")]
-        self.assertEqual(k, ['rule priority="-2" family="ipv4" source mac="02:b5:c0:00:00:02" port port="2222" protocol="tcp" accept',
-                             'rule priority="-2" family="ipv6" source mac="02:b5:c0:00:00:02" port port="2222" protocol="tcp" accept'])
+        # Bound by its MAC, for both families: one rule, as the binding is.
+        self.assertEqual(k, ['rule priority="-2" source mac="02:b5:c0:00:00:02" port port="2222" protocol="tcp" accept'])
         self.assertEqual([r[2] for r in recs(build("P4"), "K")],
                          ['rule priority="-2" family="ipv4" source address="198.18.0.2" port port="22" protocol="tcp" accept'])
         self.assertEqual(recs(build("Z2"), "K"), [])            # nobody single: nothing to keep
         self.assertEqual(recs(build("S5b"), "K"), [])           # a /24 is the whole network
-
-    def test_keeper_with_a_rate_limit(self):
-        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
-        doc = t.input_chain([[t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22,
-                              {"limit": {"rate": 1, "burst": 3, "per": "second"}}, t.ACCEPT]])
-        rs = fw.load_ruleset(doc)
-        host = fw.Host.from_json(t.HOST, t.RLN0)
-        L = fw.parse_listeners("1:tcp:0.0.0.0:22")[0]
-        r = fw.report(rs, host, [L], ["eth0"])[0][1]
-        notes = []
-        k = fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host))
-        self.assertEqual(k, ['rule priority="-2" family="ipv4" source address="192.168.1.5" port port="22" '
-                             'protocol="tcp" accept limit value="1/s" burst=3'])
-        self.assertEqual(notes, [])
-        # A source-port restriction cannot be copied: a note, no keeper.
-        doc = t.input_chain([[t.M(t.P("ip", "saddr"), "192.168.1.5"), t.M(t.P("tcp", "sport"), 53),
-                              t.DPORT22, t.ACCEPT]])
-        rs = fw.load_ruleset(doc)
-        r = fw.report(rs, host, [L], ["eth0"])[0][1]
-        self.assertEqual(fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host)), [])
-        self.assertEqual(len(notes), 1)
-
-    def keep(self, rules, extra=(), lan=("eth0",), spec="1:tcp:0.0.0.0:22"):
-        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
-        rs = fw.load_ruleset(t.input_chain(rules, extra=extra))
-        host = fw.Host.from_json(t.HOST, t.RLN0)
-        L = fw.parse_listeners(spec)[0]
-        r = fw.report(rs, host, [L], list(lan))[0][1]
-        notes = []
-        return fw.keepers(fw.Explainer(rs, None), L, r, notes, fw.Evaluator(rs, host)), notes, r
-
-    def test_too_many_keepers_is_noted(self):
-        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
-        rules = [[t.M(t.P("ip", "saddr"), {"set": ["192.168.%d.%d" % (n, i) for i in range(1, 41)]}),
-                  t.DPORT22, t.ACCEPT] for n in (2, 3)]
-        k, notes, r = self.keep(rules)
-        self.assertEqual(r["verdict"], "limited")
-        self.assertEqual(len(k), 64)
-        self.assertEqual(notes, ["listener 1: too many single devices to copy"])
-
-    def test_keeper_only_when_it_lets_in_nowhere_new(self):
-        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
-        dev, d22 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22
-        # Let in on every interface: copied.
-        k, notes, r = self.keep([[dev, d22, t.ACCEPT]])
-        self.assertEqual(r["verdict"], "limited")
-        self.assertEqual(len(k), 1)
-        self.assertEqual(notes, [])
-        # Only on eth0 (an interface in the rule, or a zone bound to it that
-        # the input chain jumps to): the copy, for ANY zone, would let it in
-        # on wl0 and any other interface too. No copy, a note.
-        for rules, extra, why in (([[t.M(t.META("iifname"), "eth0"), dev, d22, t.ACCEPT]], (),
-                                   "names an interface or address"),
-                                  ([[t.M(t.META("iifname"), "eth0"), {"jump": {"target": "home"}}]],
-                                   [("home", None, [[dev, d22, t.ACCEPT]])], "only on some interfaces")):
-            k, notes, r = self.keep(rules, extra)
-            self.assertEqual(r["verdict"], "limited")
-            self.assertEqual(k, [])
-            self.assertEqual(len(notes), 1)
-            self.assertIn(why, notes[0])
-        # An interface with no address now (Wi-Fi bound to a stricter zone,
-        # not connected) that the rules drop: walked too, so no copy.
-        for name in ("wlp9s0", "wlp*"):
-            k, notes, r = self.keep([[t.M(t.META("iifname"), name), t.DROP], [dev, d22, t.ACCEPT]])
-            self.assertEqual(r["verdict"], "limited")
-            self.assertEqual(k, [], name)
-            self.assertIn("only on some interfaces", notes[0])
-        # Only to one of this host's addresses: the copy cannot say that.
-        k, notes, _r = self.keep([[dev, t.M(t.P("ip", "daddr"), "192.168.1.10"), d22, t.ACCEPT]])
-        self.assertEqual(k, [])
-        self.assertIn("names an interface or address", notes[0])
 
     def test_a_rule_for_another_port_keeps_nothing(self):
         # The recorded B5: fd00:b5c::3 has a rule for 2222 only, 198.18.0.2
@@ -550,6 +479,7 @@ class Ways(unittest.TestCase):
         only2 = ['rule priority="-2" family="ipv4" source address="198.18.0.2" port port="8000" protocol="tcp" accept']
         doc = build("B5", listeners="1:tcp:*:8000,2:tcp:*:2222")
         self.assertEqual(listener(doc, "1")[2], only2)
+        self.assertEqual(listener(doc, "1")[0]["lose"], ["fd00:b5c::3"])
         self.assertEqual(len(listener(doc, "2")[2]), 2)
         # The same with a device a rich rule rejects on 22: it is one of
         # those the block shuts out, and so is every other.
@@ -567,77 +497,6 @@ class Ways(unittest.TestCase):
         self.assertEqual(listener(doc, "1")[2], only2)
         self.assertFalse([n for n in doc["notes"] if n.startswith("listener ")])
 
-    def test_only_a_devices_own_access_is_kept(self):
-        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
-        dev, d22, p80 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22, t.M(t.P("tcp", "dport"), 80)
-        mac = t.M(t.P("ether", "saddr"), "02:00:00:00:00:05")
-        net = t.M(t.P("ip", "saddr"), {"prefix": {"addr": "192.168.1.0", "len": 24}})
-        notdev = t.M(t.P("ip", "saddr"), "192.168.1.5", "!=")
-        devs = t.M(t.P("ip", "saddr"), {"set": ["192.168.1.5", "192.168.1.6"]})
-        wide = t.M(t.P("tcp", "dport"), {"range": [20, 65535]})
-        lim = {"limit": {"rate": 1, "per": "second"}}
-        to = lambda z: {"goto": {"target": z}}      # noqa: E731
-        zone = [("home", None, [[d22, t.ACCEPT]])]
-        redirect = [("pre", ("nat", "prerouting", -100, "accept"),
-                     [[dev, t.M(t.P("tcp", "dport"), 80), {"redirect": {"port": 443}}]])]
-        for name, rules, extra in (
-                ("reject of another port", [[dev, p80, t.REJECT], [wide, t.ACCEPT]], ()),
-                ("accept of another port", [[dev, p80, t.ACCEPT], [wide, t.ACCEPT]], ()),
-                ("MAC accept of another port", [[mac, p80, t.ACCEPT], [wide, t.ACCEPT]], ()),
-                ("set of devices, another port", [[devs, p80, t.ACCEPT], [wide, t.ACCEPT]], ()),
-                ("limit on another port", [[dev, p80, lim, t.ACCEPT], [wide, t.ACCEPT]], ()),
-                ("limit on the wide rule", [[dev, p80, t.ACCEPT], [wide, lim, t.ACCEPT]], ()),
-                ("redirect of another port", [[wide, t.ACCEPT]], redirect),
-                ("one of a network let in", [[dev, p80, t.REJECT], [net, d22, t.ACCEPT]], ()),
-                ("a zone shared with a network", [[dev, to("home")], [net, to("home")]], zone),
-                ("let in by the rule after the one that leaves it out", [[notdev, d22, t.ACCEPT], [wide, t.ACCEPT]], ()),
-                ("left out twice", [[notdev, d22, t.ACCEPT], [notdev, wide, t.ACCEPT], [wide, t.ACCEPT]], ())):
-            k, notes, r = self.keep(rules, extra)
-            self.assertEqual((r["verdict"], k, notes), ("open", [], []), name)
-        one = 'rule priority="-2" family="ipv4" source address="192.168.1.%d" port port="22" protocol="tcp" accept'
-        bymac = 'rule priority="-2" family="ipv4" source mac="02:00:00:00:00:05" port port="22" protocol="tcp" accept'
-        for name, rules, extra, want in (
-                ("its own rule", [[dev, d22, t.ACCEPT], [wide, t.ACCEPT]], (), [one % 5]),
-                ("its own rule, and a MAC's for another port",
-                 [[mac, p80, t.REJECT], [dev, d22, t.ACCEPT], [wide, t.ACCEPT]], (), [one % 5]),
-                ("its MAC's rule, and an address's for another port",
-                 [[dev, p80, t.REJECT], [mac, d22, t.ACCEPT], [wide, t.ACCEPT]], (), [bymac]),
-                ("a zone it is alone in", [[dev, to("home")], [wide, t.ACCEPT]], zone, [one % 5]),
-                ("a zone of single devices", [[dev, to("home")], [t.M(t.P("ip", "saddr"), "192.168.1.6"), to("home")],
-                                              [wide, t.ACCEPT]], zone, [one % 5, one % 6]),
-                ("a set of devices", [[devs, d22, t.ACCEPT], [wide, t.ACCEPT]], (), [one % 5, one % 6])):
-            k, notes, r = self.keep(rules, extra)
-            self.assertEqual((r["verdict"], sorted(k), notes), ("open", want, []), name)
-
-    def test_unclear_own_access_goes_to_manual_steps(self):
-        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
-        dev, d22, p80 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22, t.M(t.P("tcp", "dport"), 80)
-        to = lambda z: {"goto": {"target": z}}      # noqa: E731
-        zone = [("home", None, [[d22, t.ACCEPT]])]
-        eth, wl, down = (t.M(t.META("iifname"), i) for i in ("eth0", "wl0", "wlp9s0"))
-        net6 = t.M(t.P("ip6", "saddr"), {"prefix": {"addr": "fd00::", "len": 64}})
-        shared, partly, denied = "also lets in everyone or a network", "elsewhere only by a rule", "rejects or drops"
-        both = ("eth0", "wl0")
-        for name, rules, extra, lan, why in (
-                ("its zone has another interface", [[dev, to("home")], [wl, to("home")]], zone, both, shared),
-                ("its zone has an interface that is down", [[dev, to("home")], [down, to("home")]], zone, both, shared),
-                ("its zone has an IPv6 network", [[dev, to("home")], [net6, to("home")]], zone, both, shared),
-                ("its own rule on one interface only", [[eth, dev, to("home")], [d22, t.ACCEPT]], zone, both, partly),
-                ("rejected on the port after its accept", [[dev, d22, t.ACCEPT], [dev, d22, t.REJECT]], (), both, denied),
-                ("dropped as a whole after its accept", [[dev, d22, t.ACCEPT], [dev, t.DROP], [d22, t.ACCEPT]], (),
-                 both, denied),
-                ("in a zone that drops all", [[dev, d22, t.ACCEPT], [dev, to("none")], [d22, t.ACCEPT]],
-                 [("none", None, [[t.M(t.META("l4proto"), "icmp"), t.ACCEPT], [t.DROP]])], both, denied)):
-            k, notes, _r = self.keep(rules, extra, lan, "1:tcp:*:22")
-            self.assertEqual(k, [], name)
-            self.assertEqual(len(notes), 1, (name, notes))
-            self.assertIn(why, notes[0], name)
-        # A deny that does not name the device, or is for another port, is
-        # what its accept is an exception to.
-        for rest in ([d22, t.REJECT], [dev, p80, t.DROP], [t.M(t.P("ip", "saddr"), "192.168.1.6"), t.DROP], [t.DROP]):
-            k, notes, _r = self.keep([[dev, d22, t.ACCEPT], rest])
-            self.assertEqual((len(k), notes), (1, []), rest)
-
     def test_ways_do_not_name_a_device_for_another_ports_rule(self):
         # What the user reads as "only from": a rule for another port that
         # names a MAC splits the walk, but gives that MAC no way in here.
@@ -653,36 +512,6 @@ class Ways(unittest.TestCase):
                 self.assertEqual(r["verdict"], verdict)
                 w = fw.way_records(fw.Explainer(rs, None), L, r)
                 self.assertEqual([(x["sources"], x["single"]) for x in w], want)
-
-    def test_keeper_not_made_past_another_limit(self):
-        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
-        dev, d22 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22
-        over = {"limit": {"rate": 10, "per": "second", "inv": True}}
-        # "limit rate over 10/second drop" before the device's accept: under
-        # the rate the device gets in; a copy at -2 would run before the drop.
-        for first in ([d22, over, t.DROP], [over, t.DROP], [d22, {"limit": {"rate": 10, "per": "second"}},
-                                                           {"jump": {"target": "nop"}}]):
-            k, notes, r = self.keep([first, [dev, d22, t.ACCEPT]], extra=[("nop", None, [])])
-            self.assertEqual(r["verdict"], "limited", first)
-            self.assertEqual(k, [], first)
-            self.assertIn("rate limit could not be copied exactly", notes[0])
-
-    def test_keeper_and_connection_states(self):
-        # What gets to bsc-block is new or untracked (see the next test): a
-        # copy carries a state match only when it lets both through.
-        t = _load("fwtest", os.path.join(HERE, "test_fwreach.py"))
-        dev, d22, state = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22, {"ct": {"key": "state"}}
-        both = {"set": ["new", "untracked"]}
-        for m in (t.M(state, both), t.M(state, both, "in"), t.M(state, ["new", "untracked"], "in"),
-                  t.M(state, "invalid", "!="), t.M(state, {"set": ["established", "invalid"]}, "!=")):
-            k, notes, r = self.keep([[dev, d22, m, t.ACCEPT]])
-            self.assertEqual((r["verdict"], len(k), notes), ("limited", 1, []), m)
-        for m in (t.M(state, "new", "in"), t.M(state, {"set": ["new", "established"]}), t.M(state, "untracked", "!="),
-                  {"vmap": {"key": state, "data": {"set": [["new", t.ACCEPT], ["invalid", t.DROP]]}}}):
-            k, notes, r = self.keep([[dev, d22, m] + ([t.ACCEPT] if "match" in m else [])])
-            self.assertEqual((r["verdict"], k), ("limited", []), m)
-            self.assertEqual(notes, ["listener 1: a device's allow rule also names a connection state a copy "
-                                     "cannot carry"], m)
 
     def test_firewalld_gives_its_policies_only_new_connections(self):
         # In every recorded ruleset of both firewalld versions: established
@@ -824,6 +653,8 @@ class Live(unittest.TestCase):
                 spec = ",".join(case_doc(case)["listen"])
                 live = fw.report_json(live_build(fake, spec, os.path.join(fx(case), "sysctl.json")))
                 offline = fw.report_json(build(case))
+                # The fixture's record of firewalld holds more than is asked live.
+                self.assertEqual(sorted(json.loads(live.pop("state"))), sorted(json.loads(offline.pop("state"))))
                 self.assertEqual(live, offline)
                 self.assertEqual(replay.compare_live(1, offline, live), [])
 

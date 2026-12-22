@@ -23,15 +23,14 @@ without a catch-all element ("*"). Five properties are checked:
           names a rule or chain
   added   a rule it does not read, put anywhere on the way in, never turns
           "open" or "unknown" into "closed" or "limited"
-  block   the fix that blocks a port, applied as it is written (the accept
-          copies for the devices it keeps, then the reject, first in the
-          input chain): each device let in afterwards had an accept of its
-          own before (one that stays when the rules that let in devices no
-          rule names are taken away, one after the other), keeps exactly the
-          access it had, is rejected or dropped by no rule that names it,
-          and every other device is shut out; a device with an accept of its
-          own is kept, or a note says why not. Half of
-          these cases are rulesets shaped like firewalld's zones.
+  block   random firewalld settings (zones with interfaces and sources,
+          policies, ipsets, rich rules of any priority), with two LAN
+          interfaces: the devices that keep access when a port is blocked,
+          those that lose it, and the ports left as they are, are the ones
+          the definition gives (Meant below); with the policy bsc-block added
+          as the fix writes it, the devices kept get in as before, everyone
+          else is shut out, and verify agrees (and does not when the policy
+          keeps other devices). For open and limited ports.
 
 What is independent: the truth comes from Kernel below, a separate, plain
 interpreter of concrete packets (one source, one destination, one port at a
@@ -39,6 +38,12 @@ time) that shares no code with lib/fwreach.py, and it finds the legal chain
 orders by trying every permutation. What is not: both were written from the
 same reading of the kernel sources, so a misreading of what a statement does
 could be in both. The harness (tests/fw/harness.sh, real packets) covers that.
+For "block", fwcompile.py turns the settings into a ruleset and Meant reads
+the same settings objects; neither shares code with lib/fwreach.py, which
+reads them as firewalld's D-Bus answers. The order of firewalld's chains in
+fwcompile.py is taken from its source and the recorded rulesets, and the
+definition of who is meant is the one in the comment above keep_plan, written
+down a second time: a wrong definition would be in both.
 
 The cases are the same on every run (fixed seed). For a longer search:
     BSC_FW_META_CASES=20000 BSC_FW_META_SEED=7 python3 -I tests/fw/test_fwmeta.py
@@ -70,6 +75,7 @@ def _load(name, path):
 
 
 fw = _load("fwreach", LIB)
+fc = _load("fwcompile", os.path.join(HERE, "fwcompile.py"))
 
 HOST = [
     {"ifname": "lo", "addr_info": [
@@ -102,8 +108,7 @@ class Pkt(object):
     def __init__(self, fam, saddr, daddr, l4, dport, mac=None):
         self.fam, self.saddr, self.daddr, self.l4, self.dport = fam, saddr, daddr, l4, dport
         self.odport, self.mark, self.nat, self.status, self.ct = dport, 0, False, set(), False
-        self.by, self.trail = None, []      # the rule of the last accept; those of the input hook
-        self.mac = mac or MACS.get(saddr, OTHER_MAC)
+        self.mac, self.iif = mac or MACS.get(saddr, OTHER_MAC), "eth0"
 
 
 class Kernel(object):
@@ -147,7 +152,7 @@ class Kernel(object):
             vals = tuple(Kernel.value(x, p) for x in v)
             return None if None in vals else vals
         if k == "meta":
-            return {"iifname": "eth0", "iif": "eth0", "mark": p.mark, "l4proto": p.l4,
+            return {"iifname": p.iif, "iif": p.iif, "mark": p.mark, "l4proto": p.l4,
                     "nfproto": "ipv4" if p.fam == 4 else "ipv6"}[v["key"]]
         if k == "payload":
             pr, f = v["protocol"], v["field"]
@@ -199,7 +204,6 @@ class Kernel(object):
     def chain(self, key, p):
         """"accept", "drop" or None (back to the caller)."""
         for handle, expr in self.rules[key]:
-            p.by = handle
             for e in expr:
                 k, v = next(iter(e.items()))
                 if k == "match":
@@ -257,8 +261,6 @@ class Kernel(object):
                 got = self.chain((c["family"], c["table"], c["name"]), p)
                 if (got or c["policy"]) == "drop":
                     return None
-                if got and hook == "input":
-                    p.trail.append((c["table"], p.by))
         return p.daddr, p.dport, True
 
     def walks(self, spec, swapped=False):
@@ -300,17 +302,6 @@ class Kernel(object):
         verdict = "closed" if not who else "limited" if all(
             w[1] in SINGLE[w[0]] or w[2] != OTHER_MAC for w in who) else "open"
         return verdict, who, sent
-
-    def let_in(self, spec):
-        """{(family, device): {(address, port, limits it is over): the rules that
-        let it in}} of the packets that get to the listener."""
-        out = {}
-        for p, to in self.walks(spec):
-            if to[2]:
-                own = [h for t, h in p.trail if t == "firewalld"] or [h for _t, h in p.trail] or [None]
-                out.setdefault((p.fam, p.saddr), {}).setdefault((p.to, p.odport, p.over), set()).add(own[-1])
-        return out
-
 
 # --- the generator -----------------------------------------------------------
 
@@ -507,48 +498,6 @@ def gen_ruleset(R):
     return {"nftables": out}
 
 
-def gen_zones(R):
-    """A ruleset shaped like firewalld's own: sources sent to zones, rules
-    for single devices (for this port or another), networks, everyone, and
-    everyone but one device; sometimes another table's chain too."""
-    def dev(f):
-        return R.choice((M(P("ip" if f == 4 else "ip6", "saddr"), R.choice(SINGLE[f] + ({"set": list(SINGLE[f])},))),
-                         M(P("ip" if f == 4 else "ip6", "saddr"), SINGLE[f][0]),
-                         M(P("ether", "saddr"), MACS[SINGLE[4][0]])))
-
-    def rule(zones):
-        f = R.choice((4, 4, 4, 6))
-        ip, pick = "ip" if f == 4 else "ip6", R.randrange(10)
-        port = M(P("tcp", "dport"), R.choice((PORT, PORT, 8080)))
-        wide = R.choice((port, M(P("tcp", "dport"), {"range": [20, 65535]})))
-        lim = [{"limit": {"rate": 5, "per": "minute"}}] if R.random() < 0.07 else []
-        act = R.choice(({"accept": None}, {"accept": None}, {"reject": None}, {"drop": None}))
-        net = M(P(ip, "saddr"), {"prefix": {"addr": NETS[f][0], "len": NETS[f][1]}})
-        if zones and pick < 3:
-            return [R.choice((dev(f), dev(f), net, M(META("iifname"), "eth0"))), {R.choice(("goto", "jump")): {"target": R.choice(zones)}}]
-        if pick < 6:
-            return [dev(f), port] + lim + [act]
-        if pick == 6:
-            return [dev(f), act]
-        if pick == 7:
-            return [M(P(ip, "saddr"), R.choice(SINGLE[f]), "!="), wide, act]
-        if pick == 8:
-            return [net, wide, act]
-        return [wide] + lim + [{"accept": None}]
-    out, h = [{"metainfo": {"json_schema_version": 1}}, {"table": {"family": "inet", "name": "firewalld", "handle": 1}}], 1
-    chains = [("z0", None, ()), ("z1", None, ()), ("in", 10, ("z0", "z1"))]
-    todo = [("firewalld", c) for c in chains] + [("t1", ("in", R.choice((0, 20)), ()))] * (R.random() < 0.3)
-    for table, (name, prio, zones) in todo:
-        base = {} if prio is None else {"type": "filter", "hook": "input", "prio": prio,
-                                        "policy": "drop" if table == "firewalld" else R.choice(("accept", "drop"))}
-        out.append({"chain": dict({"family": "inet", "table": table, "name": name, "handle": h}, **base)})
-        for expr in [rule(zones) for _x in range(R.choice((1, 2, 3, 4) if base else (0, 1, 2)))]:
-            h += 1
-            out.append({"rule": {"family": "inet", "table": table, "chain": name, "handle": h, "expr": expr}})
-        h += 1
-    return {"nftables": out}
-
-
 UNREAD = ({"frobnicate": {}}, {"queue": {"num": 0}}, {"xt": {"type": "target", "name": "REDIRECT"}})
 UNREAD_MATCH = ({"xt": {"type": "match", "name": "time"}}, M({"socket": {"key": "transparent"}}, 1))
 
@@ -590,156 +539,319 @@ def unlisted(res, who, sent):
 
 # --- the block fix ------------------------------------------------------------
 
-KEEP = re.compile(r'^rule priority="-2" family="ipv([46])" source (address|mac)="([^"]+)" port port="%d" '
-                  r'protocol="(tcp|udp)" accept( limit value="[0-9]+/[smhd]"( burst=[0-9]+)?)?$' % PORT)
+LANS = ("eth0", "wl0")
+MAC5 = MACS[SINGLE[4][0]]
+CONTAINERS = "10.88.0.0/16"
+STRANGERS = {4: OTHER[4] + ("203.0.113.9", "192.168.1.200", "10.88.0.7"), 6: OTHER[6]}   # the last two: in a network a rule or zone may name
 
 
-def as_firewalld(doc):
-    """The ruleset with its first inet table that has one input chain called
-    "firewalld" (bsc-block is a policy of that table), or None."""
-    base = [o["chain"]["table"] for o in doc["nftables"] if "chain" in o and o["chain"].get("hook") == "input"
-            and o["chain"]["family"] == "inet"]
-    base = [t for t in base if base.count(t) == 1]
-    if not base:
-        return None
-    doc = copy.deepcopy(doc)
-    for o in doc["nftables"]:
-        for k, x in o.items():
-            if x.get("name" if k == "table" else "table") == base[0]:
-                x["name" if k == "table" else "table"] = "firewalld"
-    return doc
+def gen_settings(R):
+    """(settings, other tables, rich rules before the ports) as fwcompile.py
+    takes them."""
+    def source():
+        return R.choice((("address", SINGLE[4][0]), ("address", SINGLE[4][0]), ("address", SINGLE[4][1]), ("address", SINGLE[6][0]),
+                         ("mac", MAC5), ("mac", MAC5), ("ipset", "both"), ("ipset", "macs"), ("ipset", "nets"),
+                         ("address", "192.168.1.0/24")))
+
+    def element():
+        return R.choice((("port", (str(PORT), "tcp")),) * 4 + (("port", ("20-30", "tcp")), ("port", (str(PORT), "udp")),
+                        ("port", ("8080", "tcp")), ("port", ("80", "tcp")), ("service", "here"), ("service", "there"),
+                        ("protocol", "tcp"), None))
+
+    def rules():
+        out = []
+        for _x in range(R.choice((0, 0, 1, 1, 2, 3))):
+            src = source() if R.random() < 0.9 else None
+            act = R.choice(("accept",) * 5 + ("reject", "drop"))
+            el = element() or (None if src else ("protocol", "tcp"))
+            fam = R.choice((None, None, 4, 6)) if src is None or src[0] == "mac" else 4 if src[0] == "ipset" and src[1] != "macs" else None
+            r = fc.rule(act, el, src, R.choice((0, 0, 0, -1, -5, 3)), fam,
+                        (R.choice((5, 9)), "m") if act == "accept" and R.random() < 0.08 else None,
+                        bool(src) and src[0] == "address" and "/" not in src[1] and R.random() < 0.08)
+            if fc.rule_text(r) not in [fc.rule_text(x) for x in out]:
+                out.append(r)
+        return out
+
+    def opened():
+        return {"ports": R.choice(([], [], [("20-65535", "tcp")], [(str(PORT), "tcp"), (str(PORT), "udp")], [("8080", "tcp")])),
+                "services": R.choice(([], [], ["here"], ["there"])), "protocols": ["tcp"] if R.random() < 0.06 else [], "rules": rules()}
+
+    zones = {z: dict(opened(), target=R.choice(("default",) * 5 + ("DROP", "ACCEPT")), ifaces=[], sources=[]) for z in ("lan", "work")}
+    zones["trusted"] = {"target": "ACCEPT", "ifaces": [], "sources": []}
+    if R.random() < 0.6:
+        zones["lan"].update(ports=[("20-65535", "tcp"), ("20-65535", "udp")], target="default")
+    for i, share in (("eth0", 0.5), ("wl0", 0.6), ("podman0", 0.1), ("wlp9", 0.08)):
+        if R.random() < share:
+            zones[R.choice(("lan", "lan", "work", "trusted"))]["ifaces"].append(i)
+    left = [SINGLE[4][0], SINGLE[4][1] + "/32", SINGLE[6][0], MAC5, "ipset:both", "ipset:macs", "192.168.1.0/24", "10.9.9.0/24", CONTAINERS]
+    R.shuffle(left)
+    for s in left[:R.choice((0, 1, 1, 2, 3))]:
+        zones[R.choice(("trusted", "trusted", "work", "lan"))]["sources"].append(s)
+    policies = {}
+    if R.random() < 0.3:
+        policies["mine"] = dict(opened(), priority=R.choice((-7, 7)), target="CONTINUE", egress=["HOST"] if R.random() < 0.9 else ["work"],
+                                ingress=R.choice((["ANY"], ["lan"], ["work"], ["work", "trusted"])))
+    st = {"default": "lan", "zones": zones, "policies": policies,
+          "services": {"here": [("8080", "tcp"), (str(PORT), "tcp")], "there": [("8080", "tcp")]},
+          "ipsets": {"both": ("hash:ip", list(SINGLE[4])), "macs": ("hash:mac", [MAC5]), "nets": ("hash:net", [SINGLE[4][0], "192.168.1.128/25"])}}
+    others = []
+    if R.random() < 0.1:
+        dev = M(P("ip", "saddr"), SINGLE[4][R.randrange(2)], R.choice(("==", "==", "!=")))
+        base = {"family": "inet", "table": "t1", "handle": 9000}
+        others = [{"table": {"family": "inet", "name": "t1", "handle": 2}},
+                  {"chain": dict(base, name="in", type="filter", hook="input", prio=R.choice((0, 20)), policy=R.choice(("accept", "drop")))},
+                  {"rule": dict(base, chain="in", expr=[dev, M(P("tcp", "dport"), R.choice((PORT, 8080))),
+                                                        R.choice(({"accept": None}, {"accept": None}, {"drop": None}))])}]
+    return st, others, R.random() < 0.3
 
 
-def without(doc, handles):
-    return {"nftables": [o for o in doc["nftables"] if "rule" not in o or o["rule"]["handle"] not in handles]}
+class Meant(object):
+    """The definition of who keeps access, read off the settings objects.
+    Devices are (kind, text)."""
 
+    def __init__(self, st, l4):
+        self.st, self.l4 = st, l4
+        self.live = [z for z, s in st["zones"].items() if s["ifaces"] or s["sources"] or z == st["default"]]
+        self.pol = [p for p in st["policies"].values() if "HOST" in p["egress"] and ("ANY" in p["ingress"] or set(p["ingress"]) & set(self.live))]
+        bound = [i for s in st["zones"].values() for i in s["ifaces"]]
+        self.home = set(z for z, s in st["zones"].items() if set(s["ifaces"]) & set(LANS) or "192.168.1.0/24" in s["sources"]
+                        or (z == st["default"] and not set(LANS) <= set(bound)))
 
-def own_access(doc, spec):
-    """The (family, device) with an accept of its own: the rule that lets it
-    in still does when the rules that let in devices no rule names are taken
-    away, one after the other."""
-    now, out = Kernel(doc).let_in(spec), set()
-    for fam in (4, 6):
-        d2 = doc
-        while True:
-            got = Kernel(d2).let_in(spec)
-            rules = set().union(*[r for k, v in got.items() if k[0] == fam and k[1] not in SINGLE[fam]
-                                  for r in v.values()])
-            if not rules - {None}:
-                break
-            d2 = without(d2, rules)
-        # By its own port: a forwarded one is not what a copy keeps.
-        out |= {k for k, v in got.items() if k[0] == fam and k[1] in SINGLE[fam]
-                and any(x[1] == PORT and (r & now[k].get(x, set())) - {None} for x, r in v.items())}
-    return out
+    def singles(self, src):
+        """(the devices a source names one by one, nobody else)."""
+        k, v = src
+        if k != "ipset":
+            return ([], False) if "/" in v and not v.endswith("/32") else ([(k, v.replace("/32", ""))], True)
+        kind, entries = self.st["ipsets"][v]
+        one = [("mac" if kind == "hash:mac" else "address", e) for e in entries if "/" not in e]
+        return one, len(one) == len(entries)
 
+    def covers(self, el):
+        if el is None:
+            return True
+        k, v = el
+        if k == "service":
+            return any(self.covers(("port", p)) for p in self.st["services"][v])
+        if k == "protocol":
+            return v == self.l4
+        lo, _s, hi = v[0].partition("-")
+        return v[1] == self.l4 and int(lo) <= PORT <= int(hi or lo)
 
-def denied_by(doc, fam, l4, addr, mac):
-    """A rule on the way in that rejects or drops the device's packets to the
-    port, and not those of a device no rule names (one that only limits their
-    rate is not one), wherever it is; None for none. Rules that jump are not
-    looked into."""
-    k = Kernel(doc)
-    todo = [(c["family"], c["table"], c["name"]) for c in k.base if c["family"] in ("inet", "ip" if fam == 4 else "ip6")]
-    seen = set()
-    while todo:
-        key = todo.pop()
-        if key in seen:
-            continue
-        seen.add(key)
-        rules, text = k.rules[key], json.dumps([r[1] for r in k.rules[key]] + [
-            x for (f, t, _n), x in k.sets.items() if (f, t) == key[:2]])
-        todo += [x for x in k.rules if x[:2] == key[:2] and '{"target": "%s"}' % x[2] in text]
-        for handle, expr in rules:
-            text = json.dumps(expr)
-            if '"target"' in text or '"limit"' in text or ('"data": "@' in text):
+    def opens(self, s):
+        """True, False or "partly": the zone or policy lets everyone it is
+        for in to the port."""
+        if s["target"] == "ACCEPT" or any(self.covers((k[:-1], v)) for k in ("ports", "services", "protocols") for v in s.get(k, ())):
+            return True
+        got = [r for r in s.get("rules", ()) if r["act"] == "accept" and self.covers(r["el"]) and (
+            r["src"] is None or r["not"] or not self.singles(r["src"])[1])]
+        return any(not r["lim"] and r["src"] is None for r in got) or ("partly" if got else False)
+
+    def read(self):
+        """(named, {(device, family or None): [limit, or "no" (cannot be copied)]}, {(device, family)} refused)."""
+        named, meant, refused = set(), {}, set()
+        for z in self.live:
+            s = self.st["zones"][z]
+            for text in s["sources"]:
+                src = ("ipset", text[6:]) if text.startswith("ipset:") else ("mac" if text == MAC5 else "address", text)
+                devs, only = self.singles(src)
+                named |= set((d, None) for d in devs)
+                doors = [self.opens(x) for x in [s] + [p for p in self.pol if z in p["ingress"]]]
+                if only and z not in self.home and any(doors):
+                    for d in devs:
+                        meant.setdefault((d, None), []).append(None if True in doors and "wlp9" not in s["ifaces"] else "no")
+        for r in [r for s in [self.st["zones"][z] for z in self.live] + self.pol for r in s.get("rules", ()) if r["src"]]:
+            devs, only = self.singles(r["src"])
+            fam = r["fam"] if r["src"][0] == "mac" or r["src"][1] == "macs" else None
+            named |= set((d, fam) for d in devs)
+            if r["not"] and r["act"] != "accept" and self.covers(r["el"]):
+                meant.setdefault((devs[0], fam), []).append("no")   # refuses everyone but the device
+            if not only or r["not"] or not self.covers(r["el"]):
                 continue
-            k.rules[key] = [(handle, expr)]
-            got = []
-            for s, m in ((addr or OTHER[fam][0], mac or OTHER_MAC), (OTHER[fam][0], OTHER_MAC), (OTHER[fam][1], OTHER_MAC)):
-                p = Pkt(fam, s, LOCAL[fam][0], l4, PORT)
-                p.mac, p.ct = m, True
-                got.append(k.chain(key, p) == "drop")
-            if got == [True, False, False]:
-                return handle
-        k.rules[key] = rules
+            for d in devs:
+                if r["act"] == "accept":
+                    meant.setdefault((d, fam), []).append(r["lim"] if not r["lim"] or len(devs) == 1 else "no")
+                elif not r["lim"]:
+                    refused.add((d, fam))
+        return named, meant, refused
+
+
+def ways_in(doc, spec, ifaces):
+    """{(family, address, MAC, interface, to): the sets of limits over whose
+    rate the packet still gets in} for the port (each with every order)."""
+    k, out = Kernel(doc), {}
+    _i, l4, rest = spec.split(":", 2)
+    addr = rest.rsplit(":", 1)[0]
+    for fam in {"*": (4, 6), "[::]": (6,)}.get(addr, (4,)):
+        devs = itertools.product(SINGLE[fam] + STRANGERS[fam], (MAC5, OTHER_MAC))
+        for (s, m), i, d in itertools.product(devs, ifaces, LOCAL[fam]):
+            if addr not in ("*", "0.0.0.0", "[::]", d):
+                continue
+            got = set()
+            for k.over in k.overs:
+                ok = True
+                for inp in k.orders("input", fam):
+                    p = Pkt(fam, s, d, l4, PORT, m)
+                    p.iif = i
+                    ok = ok and k.reaches((), inp, p) is not None
+                if ok:
+                    got.add(k.over)
+            out[(fam, s, m, i, d)] = got
+    return out, k.overs
+
+
+def is_dev(dev, key):
+    return dev[1] == key[2 if dev[0] == "mac" else 1]
+
+
+def limit_of(doc, handle):
+    e = [r["expr"] for r in rules_of(doc) if r["handle"] == handle][0]
+    return next((x["limit"]["rate"], x["limit"]["per"][0]) for x in e if "limit" in x)
+
+
+def expected(st, doc, spec, before, overs):
+    """(keep {(kind, text, family, limit)}, lose {text}, manual) by the
+    definition; before and overs from ways_in."""
+    m = Meant(st, spec.split(":")[1])
+    named, meant, refused = m.read()
+    keep, lose = set(), set()
+    manual = False
+    for dev in set(d for d, _f in named):
+        on = [f for f in (4, 6) if any(got for key, got in before.items() if key[0] == f and key[3] in LANS and is_dev(dev, key))]
+        mean = {f: meant.get((dev, f), []) + meant.get((dev, None), []) for f in on}
+        for f in on:
+            mine = {key: got for key, got in before.items() if key[0] == f and is_dev(dev, key)}
+            if not mean[f]:
+                # As itself: not only with another device's MAC or address.
+                if any(got for key, got in mine.items() if key[3] in LANS and (
+                        key[1] in STRANGERS[f] if dev[0] == "mac" else key[2] == OTHER_MAC)):
+                    lose.add(dev[1] + (" over IPv%d" % f if any(mean.values()) else ""))
+                continue
+            limits = [x for x in mean[f] if x != "no"]
+            if not limits or refused & {(dev, f), (dev, None)}:
+                manual = True
+            elif all(len(got) == len(overs) for got in mine.values()):
+                keep.add(dev + (f, None if None in limits else sorted(limits)[0]))
+            else:
+                # Some rule's limit, and nothing else, keeps it out at times.
+                hs = [h for h in set(x for o in overs for x in o) if all(
+                    len(got) == len(overs) or got == set(o for o in overs if h not in o) for got in mine.values())]
+                if len(hs) == 1 and limit_of(doc, hs[0]) in limits:
+                    keep.add(dev + (f, limit_of(doc, hs[0])))
+                else:
+                    manual = True
+    # A limit by address and one by MAC: one device could be both.
+    return keep, lose, manual or len(set(k[0] for k in keep if k[3])) == 2
+
+
+KEEP = re.compile(r'^rule priority="-2" (?:family="ipv([46])" )?source (address|mac)="([^"]+)" port port="%d" '
+                  r'protocol="(tcp|udp)" accept(?: limit value="([0-9]+)/([smhd])")?$' % PORT)
+
+
+def as_rule(k):
+    m = KEEP.match(k)
+    assert m, "odd rule " + k
+    return fc.rule("accept", ("port", (str(PORT), m.group(4))), (m.group(2), m.group(3)), -2, int(m.group(1)) if m.group(1) else None,
+                   (int(m.group(5)), m.group(6)) if m.group(5) else None)
+
+
+def say(doc, st, spec):
+    """What report says of these, as verify takes it."""
+    raw = {"ruleset": doc, "host": HOST, "sysctl": RLN0, "fwstate": fc.fwstate(st), "lan": list(LANS)}
+    rs, host, state = fw.load_ruleset(doc), fw.Host.from_json(HOST, RLN0), fw.FwState.from_doc(raw["fwstate"])
+    L = fw.parse_listeners(spec)[0]
+    res = fw.report(rs, host, [L], list(LANS))[0][1]
+    ex, ev = fw.Explainer(rs, state), fw.Evaluator(rs, host)
+    keep, lose, why = fw.keep_plans(ex, ev, [(L, res)], list(LANS))[L.id]
+    rep = {"engine": "nft", "reason": "", "listeners": [(L, res, [], keep, [])], "ex": ex, "ev": ev, "fw": state}
+    b4 = {"engine": {"state": "nft"}, "state": json.dumps(raw), "listeners": [
+        {"id": L.id, "proto": L.proto, "addr": L.addr, "port": L.port, "keepers": keep}]}
+    return res, keep, lose, why, rep, b4
+
+
+def block_case(R, st, others, first, spec, seen):
+    """What is wrong with the plan for one port, or None."""
+    doc = fc.ruleset(st, others, first)
+    res, keep, lose, why, _rep, b4 = say(doc, st, spec)
+    if res["verdict"] not in ("open", "limited") or res["unsure"] or any(b.unc for b in res["ways"]):
+        return None             # nothing to block, or manual steps for another reason
+    fams = {"*": (4, 6), "[::]": (6,)}.get(spec.split(":", 2)[2].rsplit(":", 1)[0], (4,))
+    ifaces = LANS + ("other0",) + tuple(i for s in st["zones"].values() for i in s["ifaces"] if i not in LANS)
+    before, overs = ways_in(doc, spec, ifaces)
+    want, gone, manual = expected(st, doc, spec, before, overs)
+    if others and not manual:
+        # A rule by hand that names a device for the port, and no setting
+        # does: left as it is. (More may be: a hand-made table is not judged.)
+        dev, port, act = others[-1]["rule"]["expr"]
+        x = ("address", dev["match"]["right"])
+        named = dev["match"]["op"] == "==" and port["match"]["right"] == PORT and spec.startswith("1:tcp") and "accept" in act
+        if named and not why and (x, None) not in Meant(st, "tcp").read()[1] and any(
+                got for key, got in before.items() if key[3] in LANS and is_dev(x, key) and key[2] == OTHER_MAC):
+            return "%s gets in by a rule by hand, and nothing is said" % x[1]
+        manual = bool(why)
+    if manual != bool(why):
+        return "left as it is: %s, should be %s" % (why, manual)
+    if why:
+        seen["manual"] += 1
+        return None
+    rules = [as_rule(k) for k in keep]
+    have = set(r["src"] + (f, r["lim"]) for r in rules for f in fams if r["fam"] in (None, f))
+    if have != want or set(lose) != gone:
+        return "keeps %s, should keep %s; loses %s, should lose %s" % (sorted(have, key=str), sorted(want, key=str), sorted(lose), sorted(gone))
+    seen["kept"] += bool(keep)
+    seen["lost"] += bool(lose)
+    seen[res["verdict"]] += 1
+
+    def blocked(rules):
+        st2 = fc.blocked(st, PORT, spec.split(":")[1], rules)
+        return st2, fc.ruleset(st2, others, first)
+    st2, doc2 = blocked(rules)
+    now, overs2 = ways_in(doc2, spec, ifaces)
+    for key, got in now.items():
+        mine = [k for k in want if k[2] == key[0] and is_dev(k, key)]
+        if not mine and got:
+            return "%s gets in after the block" % (key,)
+        if got and not before[key]:
+            return "%s gets in where it did not before" % (key,)
+        if mine and () not in got:
+            return "%s was kept, and lost access" % (key,)
+        if mine and all(k[3] for k in mine) != (len(got) < len(overs2)):
+            return "%s was kept, with another limit" % (key,)
+    after = say(doc2, st2, spec)[4]
+    closed = [(PORT, spec.split(":")[1])]
+    code, lines = fw.verify_check(b4, after, closed, policy="bsc-block")
+    if code:
+        return "verify says %d: %s" % (code, lines)
+    # A policy that keeps other devices than planned never passes, whatever
+    # the list of devices to keep says.
+    pick = R.randrange(3)
+    wrong = rules[1:] if pick == 0 and rules else rules + [fc.rule("accept", ("port", (str(PORT), closed[0][1])), src, -2) for src in (
+        ("address", R.choice(SINGLE[4] + OTHER[4])), ("mac", R.choice((MAC5, OTHER_MAC))))[pick == 1:][:1]]
+    if sorted(map(fc.rule_text, wrong)) == sorted(map(fc.rule_text, rules)) or (
+            len(rules) != len(wrong) and set(map(fc.rule_text, wrong)) == set(map(fc.rule_text, rules))):
+        return None
+    st3, doc3 = blocked(wrong)
+    code, _l = fw.verify_check(dict(b4, listeners=[dict(b4["listeners"][0], keepers=[fc.rule_text(r) for r in wrong])]),
+                               say(doc3, st3, spec)[4], closed, policy="bsc-block")
+    if code not in (3, 4, 5):
+        return "verify says %d with %s kept" % (code, [fc.rule_text(r) for r in wrong])
+    seen["wrong plans"] += 1
     return None
 
 
-def blocked(doc, spec):
-    """What is wrong with the block of the port, or None; and whether a
-    device was kept, and whether the fix goes ahead at all."""
-    host, L = fw.Host.from_json(HOST, RLN0), fw.parse_listeners(spec)[0]
-    rs = fw.load_ruleset(doc)
-    res, notes = fw.report(rs, host, [L], ["eth0"])[0][1], []
-    keep = fw.keepers(fw.Explainer(rs, None), L, res, notes, fw.Evaluator(rs, host))
-    go = res["verdict"] == "open" and not (notes or res["unsure"] or res["unknowns"] or res["forwards"]
-                                           or any(b.unc for b in res["ways"]))
-    if not keep and not go:
-        return None, 0, False
-    own, before = own_access(doc, spec), Kernel(doc).let_in(spec)
-    kept, copies = set(), []
-    for n, k in enumerate(keep):
-        m = KEEP.match(k)
-        if not m:
-            return "odd rule " + k, 0, go
-        fam, l4 = int(m.group(1)), m.group(4)
-        dev = set((fam, s) for s in SINGLE[fam] + OTHER[fam] if m.group(3) in (s, MACS.get(s)))
-        if not dev or not dev <= own:
-            return "%s: that device has no accept of its own" % k, 0, go
-        deny = denied_by(doc, fam, l4, *((None, m.group(3)) if m.group(2) == "mac" else (m.group(3), None)))
-        if deny is not None:
-            return "%s: odd, rule %s rejects or drops that device" % (k, deny), 0, go
-        kept |= dev
-        for k2 in dev:
-            # Over the rate of some limit it did not get in: then the copy
-            # needs a limit too (and only then).
-            had = [x for x in before[k2] if x[1] == PORT]
-            if (len(had) < len(set(x[0] for x in had)) * len(Kernel(doc).overs)) != bool(m.group(5)):
-                return "odd limit of " + k, 0, go
-        copies.append([M(META("nfproto"), "ipv%d" % fam), M(
-            P("ether" if m.group(2) == "mac" else "ip" if fam == 4 else "ip6", "saddr"), m.group(3)),
-            M(P(l4, "dport"), PORT)] + ([{"limit": {"rate": 1, "per": "second"}}] if m.group(5) else []) + [{"accept": None}])
-    if not go:
-        return None, len(kept), False
-    if own - kept:
-        return "%s has an accept of its own, is not kept, and no note says so" % sorted(own - kept), 0, go
-    chain = [o["chain"] for o in doc["nftables"] if "chain" in o and o["chain"]["table"] == "firewalld"
-             and o["chain"].get("hook") == "input"][0]
-    at = [i for i, o in enumerate(doc["nftables"]) if "chain" in o][-1] + 1
-    first = [{"rule": {"family": chain["family"], "table": "firewalld", "chain": chain["name"], "handle": 90000 + i,
-                       "expr": e}} for i, e in enumerate(copies + [[M(P(L.proto, "dport"), PORT), {"reject": None}]])]
-    head = [o for o in doc["nftables"][:at] if "rule" not in o]
-    rest = [o for o in doc["nftables"] if "rule" in o or o not in head]
-    now = Kernel({"nftables": head + first + rest}).let_in(spec)
-    for k in sorted(set(now) - kept):
-        return "%s gets in after the block, and was not kept" % (k,), 0, go
-    for k in sorted(kept):
-        got, had = ({x[:2] for x in y.get(k, {})} for y in (now, before))
-        if got - had:
-            return "%s gets in where it did not before: %s" % (k, sorted(got - had)), 0, go
-        if {x for x in had if x[1] == PORT} - got:
-            return "%s was kept, and lost access: %s" % (k, sorted(had - got)), 0, go
-    return None, len(kept), go
-
-
 class Metamorphic(unittest.TestCase):
-    def test_a_block_keeps_only_a_devices_own_access(self):
+    def test_a_block_keeps_the_devices_that_are_meant(self):
         R = random.Random(SEED + 1)
-        ran = kept = 0
+        seen = {"kept": 0, "lost": 0, "manual": 0, "open": 0, "limited": 0, "wrong plans": 0}
         for n in range(CASES):
-            doc = gen_zones(R) if n % 2 else as_firewalld(gen_ruleset(R))
+            st, others, first = gen_settings(R)
             spec = R.choice(SPECS)
-            if doc is None:
-                continue
-            bad, k, go = blocked(doc, spec)
-            ran += go
-            kept += go and k > 0
+            bad = block_case(R, st, others, first, spec, seen)
             if bad:
-                self.fail("case %d of seed %d: %s\n%s" % (n, SEED, bad, show(doc, spec)))
-        sys.stderr.write("\n  blocks of a port: %d, %d of them with a device kept\n" % (ran, kept))
-        self.assertGreaterEqual(ran, CASES // 10)
-        self.assertGreaterEqual(kept, CASES // 100)
+                self.fail("case %d of seed %d: %s\n%s\n%s\nothers: %s, rules first: %s" % (
+                    n, SEED, bad, spec, json.dumps(st, indent=1), json.dumps(others), first))
+        sys.stderr.write("\n  blocks from random settings: %d (%s)\n" % (CASES, ", ".join("%s %d" % x for x in seen.items())))
+        for k, share in (("kept", 10), ("lost", 10), ("manual", 50), ("open", 5), ("limited", 100), ("wrong plans", 20)):
+            self.assertGreaterEqual(seen[k], CASES // share, k)
 
     def test_never_falsely_closed(self):
         R = random.Random(SEED)

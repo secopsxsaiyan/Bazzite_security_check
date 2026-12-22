@@ -40,7 +40,8 @@ test-ui:
 # fixtures in tests/fw/fixtures/ offline and runs synthetic rulesets
 # (test_fwreach.py), then firewalld state, zones, drift, explanations and
 # the TSV output with nft, ip and busctl answered from the fixtures
-# (test_fwstate.py), then the bsc-block fix: gate, verify and bindings over
+# (test_fwstate.py), then which devices keep access to a blocked port, from
+# firewalld settings (test_fwkeep.py), then the bsc-block fix: gate, verify and bindings over
 # the fixtures, and the fix and undo scripts run with stand-ins for
 # firewall-cmd and the helper (test_fwfix.py), then the zone fixes: entries
 # mapped to their rules, unused port entries, gate narrow, verify --zone and
@@ -51,6 +52,7 @@ test-ui:
 test-fw-unit:
 	python3 -I tests/fw/test_fwreach.py
 	python3 -I tests/fw/test_fwstate.py
+	python3 -I tests/fw/test_fwkeep.py
 	python3 -I tests/fw/test_fwfix.py
 	python3 -I tests/fw/test_fwzone.py
 	python3 -I tests/fw/test_fwmeta.py

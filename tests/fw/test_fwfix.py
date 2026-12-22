@@ -436,54 +436,6 @@ class Verify(unittest.TestCase):
         code, _l = fw.verify_check(b, after("P4", "1:tcp:*:22", [(22, "tcp")]), [(22, "tcp")])
         self.assertEqual(code, 3)
 
-    def test_kept_device_with_new_access(self):
-        # Before: 192.168.1.5 let in to 22 on eth0 only. After: a copy that
-        # lets it in on every interface (wl0 too), and the reject.
-        dev, d22 = t.M(t.P("ip", "saddr"), "192.168.1.5"), t.DPORT22
-        keep = 'rule priority="-2" family="ipv4" source address="192.168.1.5" port port="22" protocol="tcp" accept'
-        host = fw.Host.from_json(t.HOST, t.RLN0)
-        L = fw.parse_listeners("1:tcp:0.0.0.0:22")[0]
-        lan = ["eth0", "wl0"]
-
-        def res(rules):
-            rs = fw.load_ruleset(t.input_chain(rules))
-            return rs, fw.report(rs, host, [L], lan)[0][1]
-
-        def b4(rules):
-            _rs, r = res(rules)
-            return json.loads(json.dumps({"engine": {"state": "nft"}, "listeners": [
-                {"id": "1", "verdict": r["verdict"], "ratelimited": r["ratelimited"],
-                 "keepers": [keep], "sig": fw.listener_sig(r), "let_in": fw.let_in(r)}]}))
-
-        def now(rules):
-            rs, r = res(rules)
-            return {"engine": "nft", "reason": "", "listeners": [(L, r, [], [], [])], "ex": fw.Explainer(rs, None)}
-
-        after_rules = [[dev, d22, t.ACCEPT], [d22, t.REJECT]]
-        # A plan that keeps a device only the rule for everyone let in (its
-        # own rule is for another port, and even rejects it) fails, whatever
-        # the list of kept devices says; so does a record with no rules.
-        p80, every = t.M(t.P("tcp", "dport"), 80), t.M(t.P("tcp", "dport"), {"range": [20, 65535]})
-        for act in (t.REJECT, t.ACCEPT):
-            code, lines = fw.verify_check(b4([[dev, p80, act], [every, t.ACCEPT]]), now(after_rules), [(22, "tcp")])
-            self.assertEqual((code, lines), (3, ["22/tcp is still reachable from a device that had no access of its "
-                                                 "own before: " + keep]))
-        self.assertEqual(fw.verify_check(b4([[dev, d22, t.ACCEPT], [every, t.ACCEPT]]), now(after_rules),
-                                         [(22, "tcp")]), (0, []))
-        old = b4([[dev, d22, t.ACCEPT]])
-        del old["listeners"][0]["let_in"]
-        self.assertEqual(fw.verify_check(old, now(after_rules), [(22, "tcp")])[0], 3)
-        self.assertEqual(fw.verify_check(b4([[dev, d22, t.ACCEPT]]), now(after_rules), [(22, "tcp")]), (0, []))
-        code, lines = fw.verify_check(b4([[t.M(t.META("iifname"), "eth0"), dev, d22, t.ACCEPT]]),
-                                      now(after_rules), [(22, "tcp")])
-        self.assertEqual(code, 4)
-        self.assertIn("22/tcp: a device that was kept has access it did not have", lines[0])
-        # Rate-limited before, not now.
-        lim = {"limit": {"rate": 1, "per": "second"}}
-        code, lines = fw.verify_check(b4([[dev, d22, lim, t.ACCEPT]]), now(after_rules), [(22, "tcp")])
-        self.assertEqual(code, 4)
-        self.assertIn("without its rate limit", lines[0])
-
     def test_unknown(self):
         # G4: an xt match on IPv4 2222: for an IPv4-only listener it cannot
         # tell whether the port is closed.
