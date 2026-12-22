@@ -33,6 +33,8 @@
   "APPLY b16b -> 0 0",
   "ASSERT [ \"$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules | wc -l)\" = 3 ]",
   "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
+  "PROBE 198.18.0.3 tcp 2222 -> REJECT",
+  "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
   "PROBE 198.18.0.2 tcp 5000 -> REJECT",
   "PROBE 198.18.0.3 tcp 5000 -> REJECT",
   "PROBE fd00:b5c::2 tcp 5000 -> REJECT",

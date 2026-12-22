@@ -50,7 +50,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 43207
+       "sport": 33705
       }
      ],
      "soft": [],
@@ -69,7 +69,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 42700
+       "sport": 53540
       }
      ],
      "soft": [],
@@ -88,7 +88,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 59697
+       "sport": 30901
       }
      ],
      "soft": [],
@@ -112,7 +112,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 60051
+       "sport": 50903
       }
      ],
      "soft": [],
@@ -131,7 +131,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 44464
+       "sport": 53729
       }
      ],
      "soft": [],
@@ -150,7 +150,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 31743
+       "sport": 55102
       }
      ],
      "soft": [],
@@ -169,7 +169,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 57702
+       "sport": 29393
       }
      ],
      "soft": [],
@@ -193,12 +193,50 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 51031
+       "sport": 23617
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 36679
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 44007
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
     },
     {
      "count": 1,
@@ -212,7 +250,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 20173
+       "sport": 25633
       }
      ],
      "soft": [],
@@ -231,7 +269,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 44705
+       "sport": 33144
       }
      ],
      "soft": [],
@@ -250,7 +288,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 53942
+       "sport": 22392
       }
      ],
      "soft": [],

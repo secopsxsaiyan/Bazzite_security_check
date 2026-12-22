@@ -65,7 +65,7 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = {"B16", "F6", "G1c", "P1"}
+AWAITING_FIXTURE = set()
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -113,6 +113,8 @@ class FixtureReplay(unittest.TestCase):
                 v1 = any(ln.strip() == "V1" for ln in f)
             with self.subTest(case=cid):
                 if cid in AWAITING_FIXTURE:
+                    if v1:
+                        self.assertIn(("f43", cid), have, "%s: a new V1 case cannot wait for its fixture" % cid)
                     if ("f45", cid) in have:
                         self.assertNotEqual(self.recorded_lines(os.path.join(FIXTURES, "f45", cid)), self.case_lines(cid),
                                             "%s is recorded now: take it off AWAITING_FIXTURE" % cid)
@@ -2024,7 +2026,7 @@ class OrdinarySoftware(unittest.TestCase):
         for name, d, listeners in self.recorded():
             was = self.say(d, listeners, ())
             for overlay in self.OVERLAYS:
-                if "F5" in name and "netavark" in overlay or "B14" in name and "podman" in overlay:
+                if name.split("/")[1] in ("F5", "F6") and "netavark" in overlay or "B14" in name and "podman" in overlay:
                     continue        # has it already
                 now = self.say(d, listeners, overlay)
                 for i in was:

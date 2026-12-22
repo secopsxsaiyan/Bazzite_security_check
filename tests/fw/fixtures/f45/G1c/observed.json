@@ -19,7 +19,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 21462
+       "sport": 26248
       }
      ],
      "soft": [],
@@ -38,7 +38,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 56716
+       "sport": 22858
       }
      ],
      "soft": [],
@@ -57,7 +57,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 55008
+       "sport": 42213
       }
      ],
      "soft": [],
@@ -76,7 +76,7 @@
       {
        "class": "DROP",
        "detail": "timeout",
-       "sport": 23474
+       "sport": 24673
       }
      ],
      "soft": [],
@@ -95,7 +95,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 58320
+       "sport": 26556
       }
      ],
      "soft": [],
@@ -114,12 +114,50 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 29954
+       "sport": 45770
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 80 -> REJECT",
+     "port": 80,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 41947
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::3 tcp 80 -> REJECT",
+     "port": 80,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 57876
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::3"
     }
    ],
    "step": 1

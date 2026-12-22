@@ -1,0 +1,8 @@
++ nft add table inet netavark && nft add chain inet netavark PREROUTING '{ type nat hook prerouting priority dstnat; policy accept; }' && nft add chain inet netavark NETAVARK-HOSTPORT-DNAT && nft add chain inet netavark nv_dnat
++ nft add rule inet netavark nv_dnat ip saddr 10.88.0.0/16 tcp dport 5000 meta mark set meta mark or 0x2000 && nft add rule inet netavark nv_dnat tcp dport 5000 dnat ip to 10.88.0.2:5000
++ nft add rule inet netavark NETAVARK-HOSTPORT-DNAT tcp dport 5000 jump nv_dnat && nft add rule inet netavark PREROUTING fib daddr type local jump NETAVARK-HOSTPORT-DNAT
++ firewall-cmd --permanent --zone=trusted --add-source=10.88.0.0/16 && firewall-cmd --zone=trusted --add-source=10.88.0.0/16
+success
+success
++ PLAN f6 2222/tcp
+rule	rule port port="2222" protocol="tcp" reject
