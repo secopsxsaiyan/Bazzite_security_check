@@ -92,7 +92,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 40974
+       "sport": 27259
       }
      ],
      "soft": [],
@@ -116,7 +116,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 56525
+       "sport": 20341
       }
      ],
      "soft": [],
@@ -135,7 +135,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 32499
+       "sport": 36126
       }
      ],
      "soft": [],
@@ -154,7 +154,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 46779
+       "sport": 22823
       }
      ],
      "soft": [],
@@ -173,7 +173,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 44118
+       "sport": 26897
       }
      ],
      "soft": [],
@@ -197,7 +197,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 58191
+       "sport": 35598
       }
      ],
      "soft": [],
@@ -216,7 +216,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 50048
+       "sport": 45808
       }
      ],
      "soft": [],
@@ -235,7 +235,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 60588
+       "sport": 26020
       }
      ],
      "soft": [],
@@ -254,7 +254,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 30587
+       "sport": 36384
       }
      ],
      "soft": [],
@@ -278,7 +278,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 34841
+       "sport": 41306
       }
      ],
      "soft": [],
@@ -297,7 +297,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 60715
+       "sport": 38246
       }
      ],
      "soft": [],
@@ -316,7 +316,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 32214
+       "sport": 31386
       }
      ],
      "soft": [],
@@ -340,7 +340,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 55158
+       "sport": 42204
       }
      ],
      "soft": [],
@@ -359,7 +359,45 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 39885
+       "sport": 53056
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 43066
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 55878
       }
      ],
      "soft": [],
@@ -383,7 +421,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 38406
+       "sport": 56069
       }
      ],
      "soft": [],
@@ -402,7 +440,45 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 48062
+       "sport": 57289
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 25342
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 udp 40000 -> ACCEPT",
+     "port": 40000,
+     "proto": "udp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 32371
       }
      ],
      "soft": [],

@@ -49,16 +49,22 @@
   "APPLY b8 -> 0 1",
   "PROBE 198.18.0.2 tcp 2222 -> REJECT",
   "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+  "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+  "PROBE fd00:b5c::2 udp 40000 -> ACCEPT",
   "VERDICT 1 open",
   "VERDICT 2 closed",
+  "VERDICT 3 open",
   "UNDO b8 -> 0 0",
   "SETUP firewall-cmd --reload",
   "ASSERT rc=140 firewall-cmd --info-policy=bsc-block",
   "ASSERT rc=140 firewall-cmd --permanent --info-policy=bsc-block",
   "PROBE 198.18.0.2 tcp 2222 -> ACCEPT",
   "PROBE fd00:b5c::2 tcp 2222 -> ACCEPT",
+  "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+  "PROBE fd00:b5c::2 udp 40000 -> ACCEPT",
   "VERDICT 1 open",
-  "VERDICT 2 open"
+  "VERDICT 2 open",
+  "VERDICT 3 open"
  ],
  "listen": [
   "1:tcp:*:22",
@@ -119,12 +125,20 @@
    "text": "2 closed"
   },
   {
+   "step": 5,
+   "text": "3 open"
+  },
+  {
    "step": 6,
    "text": "1 open"
   },
   {
    "step": 6,
    "text": "2 open"
+  },
+  {
+   "step": 6,
+   "text": "3 open"
   }
  ],
  "versions": {
@@ -134,7 +148,7 @@
   "image": "registry.fedoraproject.org/fedora@sha256:086bb30fc7dd0f84b266b9c93d14298f06e30d04421dcd6813629ea00542fa8a",
   "iproute": "iproute-6.14.0-2.fc43.x86_64",
   "iptables-nft": "iptables-nft-1.8.11-12.fc43.x86_64",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "leg": "f43",
   "mode": "v1",
   "nftables": "nftables-1.1.3-6.fc43.1.x86_64",

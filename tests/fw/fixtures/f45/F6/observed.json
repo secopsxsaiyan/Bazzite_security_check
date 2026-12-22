@@ -26,7 +26,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 50113
+       "sport": 32691
       }
      ],
      "soft": [],
@@ -45,7 +45,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 38068
+       "sport": 57199
       }
      ],
      "soft": [],
@@ -64,7 +64,7 @@
       {
        "class": "REJECT",
        "detail": "icmp-3-0",
-       "sport": 21604
+       "sport": 40891
       }
      ],
      "soft": [],
@@ -88,7 +88,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 33674
+       "sport": 55091
       }
      ],
      "soft": [],
@@ -107,7 +107,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 45709
+       "sport": 29016
       }
      ],
      "soft": [],
@@ -126,7 +126,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 28782
+       "sport": 32873
       }
      ],
      "soft": [],
@@ -145,7 +145,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 52809
+       "sport": 24029
       }
      ],
      "soft": [],
@@ -164,7 +164,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 35357
+       "sport": 38128
       }
      ],
      "soft": [],
@@ -183,7 +183,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 41948
+       "sport": 41788
       }
      ],
      "soft": [],
@@ -202,12 +202,31 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 23619
+       "sport": 44851
       }
      ],
      "soft": [],
      "sport": null,
      "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 5000 -> NOTACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "icmp-3-0",
+       "sport": 27084
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
     }
    ],
    "step": 2
