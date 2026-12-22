@@ -435,7 +435,8 @@ expect "$MD" "The Docker API listens on the network (port 2376)" "Docker API on 
 reject "$MD" "2375" "loopback-only Docker API not reported"
 expect "$MD" "postgres: 0.0.0.0:5432" "published container"
 reject "$MD" "redis" "localhost-only container not reported"
-expect "$MD" "podman (${U}) web: 0.0.0.0:8080" "rootless Podman container the firewall lets through"
+expect "$MD" "publish ports: web: 0.0.0.0:8080" "rootless Podman container named by the containers check"
+reject "$MD" "rootless container(s) are reachable" "a rootless container's port is no problem of the containers check"
 reject "$MD" "localonly" "localhost-only rootless container not reported"
 expect "$W/calls.log" "journalctl -b --no-pager -q _TRANSPORT=audit" "SELinux denials are also read from audit records"
 expect "$MD" "2 access(es) were logged as 'would be denied'" "SELinux denials counted"
@@ -2195,9 +2196,9 @@ EOF
         _reachable() { [[ "$1/$3" == udp/27015 ]]; }
         check_containers
         for i in "${!F_TITLE[@]}"; do printf '%s|%s|%s\n' "${F_TITLE[$i]}" "${F_FIX[$i]}" "${F_DETAIL[$i]//$'\n'/ }"; done > "$W/rootless.txt"
-        grep -qF "1 rootless container(s) are reachable from your network||- podman (${U}) game: 0.0.0.0:27015" "$W/rootless.txt" \
-            && ! grep -qF "web: 0.0.0.0:8080" "$W/rootless.txt" && ! grep -qF "fix_docker_default_ip" "$W/rootless.txt" \
-            && echo "rootless-by-protocol-no-docker-fix"
+        ! grep -qF "fix_docker_default_ip" "$W/rootless.txt" && ! grep -qF "0.0.0.0" "$W/rootless.txt" \
+            && [[ "${CHECK_NOTE["check_containers"]}" == *"Rootless containers of ${U} that publish ports: game: 0.0.0.0:27015; web: 0.0.0.0:8080. "* ]] \
+            && echo "rootless-only-named-no-docker-fix"
     )
 
     # undo-all.sh runs every step, newest first, in a folder with a space.
@@ -3504,8 +3505,8 @@ PODMAN
                  [[ "${CHECK_NOTE["check_listening_services"]}" != *"saved answers are from before"* ]] ) && echo "media-unasked-note"
         # A container's published port on the ports of a media server found
         # here is named, with the note; other container ports are not. With
-        # no containers check (no Docker, no development use) both are judged
-        # like any program's port; with it they are only pointed to there.
+        # or without the containers check (Docker, or development use) both
+        # are judged like any program's port.
         _media_servers() { printf 'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin)\tctr cid:0123456789ab\n'; }
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tpasta\t5300\ntcp\t0.0.0.0\t5432\tpasta\t5300\n'; }
         _has_docker() { return 1; }; udev="$USE_DEV"; USE_DEV=0
@@ -3521,8 +3522,9 @@ PODMAN
         USE_DEV=1
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         check_listening_services
-        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"8096/tcp Container port (see the containers check) - Jellyfin media server, 5432/tcp Container port (see the containers check)"$'\n'* ]] \
-            && echo "media-container-port-left-to-containers-check"
+        [[ "${F_TITLE[*]}" == "2 service(s) can be reached from your network" \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"containers check"* ]] \
+            && echo "rootless-ports-same-with-containers-check"
         _media_servers() { :; }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         check_listening_services
@@ -5183,9 +5185,9 @@ DOCKER
     )
 
     # Jellyfin in a rootless container: its port comes in as any program's
-    # does. Without the containers check and the media use it is a problem the
-    # port fix can block; Expected with the media use, or when it is marked;
-    # listed once, by the containers check, with development use or Docker.
+    # does. Without the media use it is a problem the port fix can block;
+    # Expected with the media use, or when it is marked; the same with
+    # development use or Docker, and no problem of the containers check too.
     (
         FINDINGS_FILE=""; USE_SHARING=0; USE_DEV=0; USE_MEDIA=0; CURRENT_CHECK=check_listening_services
         rl_clear() { F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=()
@@ -5214,14 +5216,14 @@ DOCKER
         USE_MEDIA=1; rl_clear; check_listening_services
         [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Jellyfin media server in a container"$'\n'* ]] \
             && echo "rootless-media-port-expected-with-use"
-        # Development use, then Docker: one problem, of the containers check.
+        # Development use, then Docker: one problem, of this check.
         USE_MEDIA=0; rl_ok=1
         for rl_n in 1 2; do
             USE_DEV=$((2 - rl_n)); RL_DOCKER=$((2 - rl_n))
             rl_clear; check_listening_services
-            [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Container port (see the containers check) - Jellyfin media server"$'\n'* ]] || rl_ok=0
+            [[ "${F_TITLE[*]}" == "1 service(s) can be reached from your network" && "${F_FIX[0]}" == "fix_close_ports 8096/tcp"* && "${F_KEYX[0]}" == "$rl_key" ]] || rl_ok=0
             rl_clear; CURRENT_CHECK=check_containers; check_containers; CURRENT_CHECK=check_listening_services
-            [[ "${F_TITLE[*]}" == *"1 rootless container(s) are reachable from your network"* && "${F_DETAIL[*]}" == *"- podman (${U}) jellyfin: 0.0.0.0:8096"* ]] || rl_ok=0
+            [[ "${F_TITLE[*]}" != *rootless* && "${CHECK_NOTE["check_containers"]}" == *"Rootless containers of ${U} that publish ports: jellyfin: 0.0.0.0:8096. "* ]] || rl_ok=0
         done
         [[ $rl_ok -eq 1 ]] && echo "rootless-port-listed-once"
     )
@@ -5772,7 +5774,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \
  sysctl-source-order undo-all-ok \
  choice3-tty-default dashboard-answer-checked dashboard-input-json dashboard-input-one-line dashboard-actions-offered-only progress-90-until-done busy-no-percent update-verified update-tamper-rejected settings-answer-checked settings-saved-and-loaded settings-saved-through-own-temp-file wizard-answer-checked wizard-input-json front-end-not-without-kde anticheat-lockdown-with-secure-boot anticheat-pending-and-gaming-only anticheat-staged-lockdown-sb-off anticheat-kargs-read-failed anticheat-all-active-ok anticheat-runtime-only-not-enough anticheat-conf-lockdown-sb-off anticheat-runtime-mismatch-no-noop-fix anticheat-staged-deletion-caught anticheat-bios-iommu-off anticheat-unreadable-cmdline anticheat-conflicting-kargs anticheat-handheld-skips-iommu anticheat-non-ostree-manual anticheat-fix-and-undo ctr-unsafe-cases-manual ctr-run-kept-old ctr-compose-all-files ctr-compose-manual-forms ctr-rollback-touches-nothing ctr-docker-undo-gated ctr-compose-shared-file flatpak-host-forms flatpak-risk-graded flatpak-low-preset exposed-port-fix-offered close-ports-fix-and-undo app-installed app-removed-copy-kept copy-removed-when-unused runtime-only-port-and-bad-zone sysctl-mask-honoured sysctl-conf-in-place \
- avc-count-sources rootless-by-protocol-no-docker-fix pkexec-error-shown \
+ avc-count-sources rootless-only-named-no-docker-fix pkexec-error-shown \
  undo-ignores-swapped-symlink root-chmod-on-root-path chmod-by-hand-left-out undo-ignores-swapped-folder undo-ignores-swapped-file \
  interrupt-keeps-undo password-line-break-refused md-text-not-markup copy-changeable-noted ctr-other-account-warned \
  fix-args-kept repo-section-not-run fix-umask-022 fix-after-note-shown fix-after-note-in-report \
@@ -5780,7 +5782,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
  media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-all-expected-nothing-blocked ports-blocked-by-policy-except-expected outside-rule-named-in-finding outside-rule-fix-left-to-manual zone-outside-rule-named listeners-read-from-helper forwarded-container-port-not-blocked forwarded-media-port-expected-with-use \
  forwarded-port-left-to-the-containers-check forwarded-port-not-offered-a-block rootless-port-is-a-problem-with-a-fix \
- rootless-port-expected-only-when-marked rootless-media-port-expected-with-use rootless-port-listed-once media-container-port-left-to-containers-check zone-other-container-port-own-row-unticked port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+ rootless-port-expected-only-when-marked rootless-media-port-expected-with-use rootless-port-listed-once rootless-ports-same-with-containers-check zone-other-container-port-own-row-unticked port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
  odd-zone-name-left-to-manual unread-zone-noted-not-tight port-entry-out-of-span-refused zone-ticked-range-cover-and-inside wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
  yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
  undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \

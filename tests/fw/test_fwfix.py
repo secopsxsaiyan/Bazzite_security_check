@@ -665,11 +665,11 @@ case "$*" in
     "--info-policy=bsc-block") exit "${STUB_RT_EXISTS:-0}" ;;
     *--query-rich-rule=*) exit "${STUB_QUERY:-1}" ;;
     *--remove-rich-rule=*) exit "${STUB_REMOVE:-0}" ;;
-    *--list-*|*--query-masquerade)
+    *--list-*|*--query-masquerade|*--query-disable)
         # STUB_LIST_FAIL: one that fails; STUB_LIST_HAS: one with an entry.
         [ -z "${STUB_LIST_FAIL:-}" ] || case "$*" in *"$STUB_LIST_FAIL") exit 252 ;; esac
         [ -z "${STUB_LIST_HAS:-}" ] || case "$*" in *"$STUB_LIST_HAS") echo entry; exit 0 ;; esac
-        case "$*" in *--query-masquerade) exit 1 ;; esac
+        case "$*" in *--query-masquerade) exit 1 ;; *--query-disable) exit "${STUB_DISABLE:-1}" ;; esac
         exit 0 ;;
     "--reload")
         # STUB_KILL: the script that called it gets this signal meanwhile.
@@ -1102,7 +1102,7 @@ class Scripts(unittest.TestCase):
     def test_undo_is_not_finished_when_a_list_fails(self):
         rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
         lists = ("rich-rules", "ports", "source-ports", "services", "protocols", "icmp-blocks", "forward-ports")
-        for what in ["--list-" + x for x in lists] + ["--query-masquerade"]:
+        for what in ["--list-" + x for x in lists] + ["--query-masquerade", "--query-disable"]:
             with self.subTest(what=what):
                 self.record("t1", "p1", "t2", "p2")
                 rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_LIST_FAIL=what)
@@ -1114,6 +1114,10 @@ class Scripts(unittest.TestCase):
                 rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_LIST_HAS=what)
                 self.assertEqual(rc, 0, err)
                 self.assertNotIn("firewall-cmd --permanent --delete-policy=bsc-block", calls)
+        # A firewall-cmd older than "disable" for policies: no such option.
+        rc, calls, err = self.run_fix(u, STUB_EXISTS=0, STUB_DISABLE=2)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("firewall-cmd --permanent --delete-policy=bsc-block", calls)
         # Whether the policy is there at all is not answered.
         rc, calls, err = self.run_fix(u, STUB_EXISTS=252)
         self.assertEqual(rc, 1)
@@ -1121,6 +1125,14 @@ class Scripts(unittest.TestCase):
         # Gone already: done.
         rc, calls, err = self.run_fix(u, STUB_EXISTS=140)
         self.assertEqual(rc, 0, err)
+
+    def test_undo_asks_about_all_that_must_be_empty(self):
+        _rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
+        for f in fw.BSC_EMPTY:
+            if f == "icmp_block_inversion":
+                continue        # a zone's: firewall-cmd takes it for no policy
+            opt = f.replace("_", "-")
+            self.assertTrue("_bsc_empty %s\n" % opt in u or "--query-%s" % opt in u, f)
 
     def test_undo_takes_out_only_what_the_block_added(self):
         rc, u = self.build("_bsc_undo_script", self.rec, KEEP2, REJ2)
@@ -1200,6 +1212,88 @@ class FixGuards(unittest.TestCase):
                 self.assertIn("no network connection to other devices was found", out)
                 self.assertNotIn("APPLIED", out)
                 self.assertNotIn("ASKED", out)
+
+    # Records of the helper for the fixes below: ID:proto:address:port items.
+    RUN = r"""
+_fw_running() { return 0; }; _lan_ifaces() { echo eth0; }; _have() { return 1; }; pgrep() { return 1; }
+_unit_active() { return 1; }; _unit_state() { echo missing; }; _flatpak_installed() { return 1; }; _steam_installed() { return 1; }
+_media_servers() { printf 'jellyfin\tJellyfin runs in a container\tctr cid:0123456789ab cport:0123456789ab:9000/tcp\n'; }
+_ctr_stopped_media() { :; }; _ctr_ps_load() { _CTR_OUT=(); }; _proc_what() { :; }; _fw_has_service() { return 0; }
+feature_status() { printf 'in\tfound here'; }; ui_item() { printf '%s [%s]' "$2" "$3"; }
+print_status() { echo "STATUS $*"; }; ui_msg() { :; }; firewall-cmd() { return 1; }
+_fwr_gate() { printf 'ok\tuse\n'; }; _fwr_gate_narrow() { printf 'ok\tnarrow\n'; }
+_bk_path() { printf '/nonexistent%s' "$1"; }; RUN_TMP=/nonexistent; USE_MEDIA=1; USE_SSH=0; DESKTOP_USER=""
+expected_pick() { local -n _t="$1"; shift 2; while (( $# >= 4 )); do echo "ROW $1 $4 $3"; _t+=("$1"); shift 4; done; }
+apply_change() { echo "AFTER ${CHANGE_AFTER}"; printf 'WARN %s\n' "${CHANGE_WARN[@]}"; }
+"""
+
+    def fix(self, listeners, records, call):
+        body = ('source %s; source %s; %s _listeners() { printf %s; }; _fwr_run() { printf %s; }; %s' % (
+            os.path.join(ROOT, "lib", "features.sh"), os.path.join(ROOT, "checks", "devgaming.sh"), self.RUN,
+            fw_q(listeners), fw_q("S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tpublic\n" + records), call))
+        rc, out, err = self.sh(body)
+        self.assertEqual((rc, err), (0, ""), out)
+        return out
+
+    def test_who_keeps_and_who_loses_access_is_said_for_each_port(self):
+        w = "L\t%d\topen\t0\nW\t%d\tzone\tpublic\teth0\tipv4\tany\tport range 1025-65535/tcp\n"
+        copy = 'K\t%d\trule priority="-2" family="ipv4" source address="%s" port port="%d" protocol="tcp" accept%s\n'
+        recs = (w % (1, 1) + copy % (1, "192.168.1.50", 3000, "") + "G\t1\t192.168.1.60\n" + w % (2, 2)
+                + "".join("G\t2\t192.168.1.%d\n" % n for n in range(61, 68)) + w % (3, 3)
+                + copy % (3, "192.168.1.50", 5000, ' limit value="5/m"') + copy % (3, "192.168.1.51", 5000, ""))
+        ls = "".join("tcp\t0.0.0.0\t%d\tnode\t%d\n" % (p, 9) for p in (3000, 4000, 5000))
+        one = "192.168.1.50 keeps access; 192.168.1.60 loses access"
+        many = "192.168.1.61, 192.168.1.62, 192.168.1.63, 192.168.1.64, 192.168.1.65 and 2 more lose access"
+        both = "192.168.1.50, 192.168.1.51 keep access, at the rate your rules set"
+        out = self.fix(ls, recs, 'fix_close_ports "3000/tcp|node|3000/tcp node" "4000/tcp|node|4000/tcp node" "5000/tcp|node|5000/tcp node"')
+        self.assertIn("ROW 3000/tcp off node · " + one, out)
+        self.assertIn("AFTER blocked: 3000/tcp (%s), 4000/tcp (%s), 5000/tcp (%s)\n" % (one, many, both), out)
+        self.assertIn("WARN devices keep access|3000/tcp: 192.168.1.50 keeps access; 5000/tcp: %s. A rule or a zone of their "
+                      "own allows them to this port." % both, out)
+        self.assertIn("WARN devices you named lose access|3000/tcp: 192.168.1.60 loses access; 4000/tcp: %s. Your firewall "
+                      "settings name them, but no rule or zone of their own allows them to this port." % many, out)
+        # The problem itself says so too, before any fix is chosen.
+        out = self.fix(ls, recs, 'FINDINGS_FILE=""; USE_DEV=0; USE_SHARING=0; _have() { [[ "$1" == ss ]]; }; _stale_port_entries() { :; }; '
+                                 'CURRENT_CHECK=check_listening_services; check_listening_services; echo "${F_AFTER[0]}"')
+        self.assertIn("; 3000/tcp: %s; 4000/tcp: %s; 5000/tcp: %s" % (one, many, both), out)
+
+    def test_a_port_where_it_is_not_clear_is_left_to_manual_steps(self):
+        out = self.fix("tcp\t0.0.0.0\t3000\tnode\t9\n",
+                       "L\t1\topen\t0\nW\t1\tzone\tpublic\teth0\tipv4\tany\tport range 1025-65535/tcp\n"
+                       "N\tlistener 1: one rule allows 192.168.1.50 and another refuses it\n",
+                       'fix_close_ports "3000/tcp|node|3000/tcp node" || true')
+        self.assertIn("left to manual steps: 3000/tcp (one rule allows 192.168.1.50 and another refuses it)", out)
+        self.assertNotIn("AFTER", out)
+
+    def test_a_container_on_a_media_port_does_not_start_ticked(self):
+        # Jellyfin publishes 9000; another container has its usual 8096.
+        w = "L\t1\topen\t0\nW\t1\tzone\tpublic\teth0\tipv4\tany\tport range 1025-65535/tcp\n"
+        call = 'fix_close_ports "8096/tcp|x|8096/tcp x"'
+        out = self.fix("tcp\t0.0.0.0\t8096\trootlessport\t9\n", w, call)
+        self.assertIn("ROW 8096/tcp off x · usually Jellyfin or Emby [low]", out)
+        # A program that is no container's, and the media server's own.
+        self.assertIn("ROW 8096/tcp on x", self.fix("tcp\t0.0.0.0\t8096\tnode\t9\n", w, call))
+        out = self.fix("tcp\t0.0.0.0\t8096\trootlessport\t9\n", w, "_media_servers() { printf "
+                       "'jellyfin\\tx\\tctr cid:0123456789ab cport:0123456789ab:8096/tcp\\n'; }; " + call)
+        self.assertIn("ROW 8096/tcp on x", out)
+
+    def test_the_zone_fix_does_not_say_a_forwarded_port_is_closed(self):
+        recs = ("Z\tpublic\tdefault,active\tdefault\teth0\t\t0\t1025-65535/tcp\t\t\t1025-65535/tcp\t\n"
+                "L\t1\topen\t0\nW\t1\tzone\tpublic\teth0\tipv6\tany\tport range 1025-65535/tcp\n%s"
+                "L\t2\topen\t0\nW\t2\tzone\tpublic\teth0\tipv4\tany\tport range 1025-65535/tcp\n")
+        ls = "tcp\t*\t5000\tconmon\t9\ntcp\t0.0.0.0\t3000\tnode\t9\n"
+        sent = "W\t1\tforward\t10.88.0.2\teth0\tipv4\tany\tport 5000/tcp\n"
+        call = "fix_firewall_zone public public eth0"
+        out = self.fix(ls, recs % sent, call)
+        gone = [x for x in out.splitlines() if x.startswith("WARN no longer reachable")]
+        self.assertEqual(len(gone), 1, out)
+        self.assertIn("3000/tcp", gone[0])
+        self.assertNotIn("5000/tcp", gone[0])
+        self.assertIn("WARN still forwarded|Not ticked, but this fix does not close: 5000/tcp (it is forwarded to a container or "
+                      "another device at 10.88.0.2 (port 5000/tcp)", out)
+        out = self.fix(ls, recs % "", call)
+        self.assertIn("5000/tcp (conmon)", [x for x in out.splitlines() if x.startswith("WARN no longer reachable")][0])
+        self.assertNotIn("still forwarded", out)
 
     def test_sockets_left_out_of_the_list_are_counted(self):
         body = ('_listeners() { printf "tcp\t0.0.0.0\t22\tsshd\t1\n"; '
@@ -1382,26 +1476,39 @@ show() { local i; for i in "${!F_TITLE[@]}"; do printf 'TITLE %s\nDETAIL %s\nMAN
         self.assertIn("NOTE Expected: 8096/tcp Jellyfin media server in a container\n", out)
         self.assertNotIn("TITLE", out)
 
-    def test_rootless_listed_once_by_the_containers_check(self):
-        for media in (0, 1):
-            out, err = self.run_checks(self.ROOTLESS, self.LISTEN, user=self.USER, rules=self.LET, dev=1, media=media)
-            self.assertEqual(err, "")
-            self.assertIn("Expected: 8096/tcp Container port (see the containers check) - Jellyfin media server\n", out)
-            self.assertNotIn("TITLE", out)
+    def test_rootless_is_always_a_listening_service(self):
+        # With development use or without, and whether or not the containers
+        # check runs: the same problem, with the same fix.
+        for dev, skip in ((0, ""), (1, ""), (1, "check_containers")):
+            for spec, name in ((self.ROOTLESS, "gamer's container jellyfin"),
+                               (self.ROOTLESS.replace("0.0.0.0", "192.168.1.10").replace("8096", "9001"), "gamer's container jellyfin"),
+                               (self.ROOTLESS.replace("8096", "7000"), "a container")):
+                out, err = self.run_checks(spec, self.LISTEN, user=self.USER, rules=self.LET, dev=dev, skip=skip)
+                self.assertEqual(err, "")
+                self.assertIn("TITLE 1 service(s) can be reached from your network", out)
+                self.assertIn("rootlessport (pid 1) for " + name + "  on ", out)
+                self.assertIn("FIX fix_close_ports", out)
+        out, err = self.run_checks(self.ROOTLESS, self.LISTEN, user=self.USER, rules=self.LET, dev=1, media=1)
+        self.assertEqual(err, "")
+        self.assertIn("NOTE Expected: 8096/tcp Jellyfin media server in a container\n", out)
+        self.assertNotIn("TITLE", out)
+
+    def test_the_containers_check_only_names_rootless_ones(self):
         out, err = self.run_checks(self.ROOTLESS, self.CTRS, user=self.USER, rules=self.LET, dev=1)
         self.assertEqual(err, "")
-        self.assertIn("rootless container(s) are reachable from your network", out)
-        self.assertIn("- podman (gamer) jellyfin: 0.0.0.0:8096\n", out)
-        # That check left out, or a port it does not list (on one address,
-        # another account's container): a problem here.
-        for spec, skip, name in ((self.ROOTLESS, "check_containers", "gamer's container jellyfin"),
-                                 (self.ROOTLESS.replace("0.0.0.0", "192.168.1.10").replace("8096", "9001"), "",
-                                  "gamer's container jellyfin"),
-                                 (self.ROOTLESS.replace("8096", "7000"), "", "a container")):
-            out, err = self.run_checks(spec, self.LISTEN, user=self.USER, rules=self.LET, dev=1, skip=skip)
-            self.assertEqual(err, "")
-            self.assertIn("rootlessport (pid 1) for " + name + "  on ", out)
-            self.assertIn("FIX fix_close_ports", out)
+        self.assertNotIn("TITLE", out)
+        note = "NOTE Rootless containers of gamer that publish ports: jellyfin: 0.0.0.0:8096; db: 0.0.0.0:5432. "
+        self.assertIn(note + 'Whether other devices reach them is said under "Services reachable from the network" (each port other '
+                      "devices can reach is listed there, with its fix).", out)
+        self.assertNotIn("earlier version", out)
+        # That check left out: no word that it lists them.
+        out, _e = self.run_checks(self.ROOTLESS, self.CTRS, user=self.USER, rules=self.LET, dev=1, skip="check_listening_services")
+        self.assertIn("(that check did not run this time)", out)
+        # Marked Expected in 1.6, which listed no containers in the mark.
+        old = "KEPT[$'check_containers\\t# rootless container(s) are reachable from your network']=x; "
+        out, err = self.run_checks(self.ROOTLESS, old + self.CTRS, user=self.USER, rules=self.LET, dev=1)
+        self.assertEqual(err, "")
+        self.assertIn("You marked the reachable rootless containers as Expected in an earlier version.", out)
 
     def test_rootless_blocked_or_limited(self):
         for dev in (0, 1):

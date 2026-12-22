@@ -40,12 +40,17 @@ All notable changes to this project are listed here. The format follows
     reaches it, so it cannot be blocked there; publish it on 127.0.0.1 only if
     other devices should not reach it. With the "media server" use it is
     expected.
-  - A port of a rootless container that other devices can reach is a problem
-    the port fix can block, also on a PC without Docker; no check listed it
-    there before.
+  - A port of a rootless container that other devices can reach is listed
+    with the other open ports, and the port fix can block it. It is no longer
+    a problem of the containers check. If you marked it Expected there, mark
+    the port.
   - Any single port can be blocked, also one inside the wide range Fedora's
-    desktop zone opens (1025-65535). Devices you allowed one by one keep their
-    access, and this PC can always reach itself.
+    desktop zone opens (1025-65535). This PC can always reach itself. A single
+    device keeps access when a firewall rule allows it to that port, or when
+    you put it in a zone that allows the port and that is not your home
+    network's. The fix names the devices that keep access, and those in your
+    settings that lose it. Where that is not clear, the port is left to
+    manual steps.
   - The firewall zone fix closes the wide port ranges of the zone you have and
     opens only what you tick. It no longer builds a zone of its own, and
     nothing is reloaded.

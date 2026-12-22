@@ -368,33 +368,13 @@ _ctr_of_port() {
     return 1
 }
 
-# _ctr_rootless_shown PORTS — the containers check lists a rootless container
-# with these ports (_published_all_ifaces): another device may reach one of
-# them. Each binding is judged by the firewall rule of its protocol.
-_ctr_rootless_shown() {
-    local pp
-    for pp in $1; do _reachable "${pp#*/}" "0.0.0.0" "${pp%/*}" && return 0; done
-    return 1
-}
-
-# _ctr_listed PORT PROTO ADDRESS VERDICT — the containers check lists the
-# container whose port this is (_CTR_OUT loaded): it runs, and the container
+# _ctr_listed PORT PROTO ADDRESS — the containers check lists the container
+# whose port this is (_CTR_OUT loaded): it runs, and Docker's or root's Podman
 # publishes the port on every address (ADDRESS, as ss has it, is one of
-# those). Docker's and root's Podman's are listed whatever the firewall
-# says; a rootless one when other devices may reach it, and then VERDICT
-# (_fwr_verdict of this port) must not be closed either.
+# those). A rootless container's port is one of the listening services.
 _ctr_listed() {
-    local eng name line
     [[ "$3" == 0.0.0.0 || "$3" == :: || "$3" == "*" ]] && _ctr_check_runs || return 1
-    IFS=$'\t' read -r eng name < <(_ctr_of_port "$1" "$2") || true
-    case "${eng:-}" in
-        docker|podman) return 0 ;;
-        rootless)
-            [[ "$4" != closed ]] || return 1
-            line=$(_published_all_ifaces "${_CTR_OUT[rootless]}" | awk -F'\t' -v n="$name" '$1 == n && !d { print $3; d = 1 }')
-            _ctr_rootless_shown "$line" ;;
-        *) return 1 ;;
-    esac
+    [[ "$(_ctr_of_port "$1" "$2")" =~ ^(docker|podman)$'\t' ]]
 }
 
 # _ctr_for PORT PROTO — " for container NAME" (" for USER's container NAME" of
@@ -458,8 +438,9 @@ for remote access instead."
     fi
 
     # Containers that publish ports on every interface: Docker and rootful
-    # Podman (their own firewall rules), and rootless Podman (through the
-    # firewall, like any program).
+    # Podman, with their own firewall rules. A rootless container's port goes
+    # through the firewall like any program's: a listening service, only
+    # named here.
     local -a pub=() rootless=() ctr_fix=()
     local name hosts ports why ndocker=0
     _ctr_ps_load
@@ -488,28 +469,21 @@ for remote access instead."
         if [[ -n "${_CTR_OUT[rootless]+x}" ]]; then
             out="${_CTR_OUT[rootless]}"
             while IFS=$'\t' read -r name hosts ports; do
-                [[ -n "$name" ]] || continue
-                _ctr_rootless_shown "$ports" && rootless+=("podman (${DESKTOP_USER}) ${name}: ${hosts}")
+                [[ -n "$name" ]] && rootless+=("${name}: ${hosts}")
             done < <(_published_all_ifaces "$out")
         fi
     fi
     if [[ ${#rootless[@]} -gt 0 ]]; then
-        finding "$(_ctx high medium)" "${#rootless[@]} rootless container(s) are reachable from your network" \
-"$(printf -- '- %s\n' "${rootless[@]}")
-These rootless Podman containers publish ports on every interface, and the
-firewall lets other devices reach them. Development databases and admin panels
-often run with default passwords." \
-"Publish on localhost only: podman run -p 127.0.0.1:8080:80 ... (or \"127.0.0.1:8080:80\" in compose files),
-or close the port in the firewall (see the firewall finding)."
-        finding_change "${#rootless[@]} rootless container(s) reachable through the firewall" \
-            "published on 127.0.0.1 only, or blocked by the firewall (manual)"
-        finding_affects \
-            "containers!|Other devices can no longer reach these containers. A game server or media server in one stops working for other players and devices." \
-            "game_server!|A game server running in one of these containers can no longer be joined from other PCs."
-        local r
-        local -a rkeys=()
-        for r in "${rootless[@]}"; do rkeys+=("$(_ctr_item_key "${r%%: *}" "${r#*: }")"); done
-        finding_keep_key "${rkeys[@]}"
+        why="that check did not run this time"
+        _selected check_listening_services && _have ss && why="each port other devices can reach is listed there, with its fix"
+        check_note "Rootless containers of ${DESKTOP_USER} that publish ports: $(_join '; ' "${rootless[@]}"). Whether other devices reach them is said under \"Services reachable from the network\" (${why})."
+        # A mark of an earlier version was for these containers as a whole,
+        # and named none: it does not cover the ports now listed one by one.
+        for name in "${!KEPT[@]}"; do
+            [[ "$name" == check_containers$'\t'*"rootless container(s) are reachable from your network"* ]] || continue
+            check_note "You marked the reachable rootless containers as Expected in an earlier version. That mark does not cover their ports in that list: mark the ones you expect there."
+            break
+        done
     fi
     if [[ ${#pub[@]} -gt 0 ]]; then
         local daemon_ip="" want_ip=0

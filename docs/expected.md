@@ -37,10 +37,10 @@ firewall range was checked.
   Items an earlier version wrote with ";" for ",", "(" and ")" for brackets
   and spaces for tabs are carried over to the new form at the first
   check-up that lists the same item.
-- When a port is blocked, single devices that have an allow rule of their
-  own for it keep access: the block holds a copy of their allow rule
-  before its reject (see "How a port is blocked" below). A network that had
-  access, even a home /24, loses it; mark the port Expected to keep it.
+- When a port is blocked, single devices with an allow rule for it, or in a
+  zone of their own that allows it, keep access (see "How a port is blocked"
+  below). A network that had access, even a home /24, loses it; mark the port
+  Expected to keep it.
 
 ## Inventory
 
@@ -58,7 +58,6 @@ firewall range was checked.
 | Keys and secrets | N private key or credential file(s) are readable by others | files | `fix_chmod_files` | **Converted** (the fix had no list before). |
 | SUID/SGID files (deep) | N SUID/SGID program(s) outside the system image | files, each with owner, mode, inode, size and ctime | `fix_strip_suid` | **Converted.** Every file starts unticked (only one marked Expected before stays ticked). The search covers /etc, /var and /opt, outside the system image, where a SUID file is suspicious whoever owns it: root's folders there are 0755, so a backdoor planted as root looks the same as a real helper, and neither its name nor its owner says which. Expected is the user's own choice. |
 | World-writable files (deep) | N file(s) anyone can change | files | `fix_remove_world_write` | **Converted** (the fix had no list before). |
-| Docker and containers | N rootless container(s) are reachable from your network | containers | none | No fix. Its items count for Expected: a new container counts again. |
 | World-writable files (deep) | N folder(s) anyone can write to | folders | none | No fix. Items count for Expected. |
 | Keys and secrets | N SSH private key(s) have no passphrase | key files | none | No fix (a passphrase is set by hand). Items count for Expected: a new key counts again. |
 | Autostart (deep) | Autostart entries run code from suspicious places | each entry's file with a hash of its content (a cron line as it is) | none | No fix. Another entry, or one that changed, counts again. The "N entries to review" note does not count. |
@@ -107,29 +106,45 @@ for IPv4 and IPv6:
 rule port port="8080" protocol="tcp" reject
 ```
 
-Single devices that a rule of their own lets in to that port keep access:
-before the reject, the policy holds a copy of their allow rule for this port
-alone (an address, one MAC address or an ipset that holds only single
-devices). A zone only single devices are bound to by their address counts as
-a rule of their own. A device that gets in by a rule that also lets in
-everyone or a network (a port range of the zone, a zone it shares with a
-network) is blocked with the rest, also when it has a rule for another port or
-when its own rule comes after that one. Where it is not clear (its rule lets
-in everyone on another interface or address family, or another rule rejects
-the device), nothing is copied and the port gets manual steps.
-A limit on the copied rule is copied too, so such a device keeps access at the
-rate it sets. Because the policy comes first, the copy also comes before
-your other policies for that device and port; the fix says so before it is
-applied. A copy is made only when it is exact: the device must get in on
-every interface (the policy is for every zone, so a copy of a rule for one
-zone or interface would let it in on the others too), its rule must not
-also name an address of this PC, an interface, or a connection state that
-leaves out new or untracked connections, and it must pass no other
-rate limit on the way. The interfaces with no address now count too, such as
-a Wi-Fi bound to a stricter zone that is not connected. Otherwise the port gets manual steps, with the
-reason. A network that had access, even a home /24, loses it; mark the
-port Expected to keep it. The item's row says "devices your rules allow
-(10.0.0.5) keep access".
+Which single devices keep access to a blocked port is read from firewalld's
+settings as they run now, not worked out from the compiled rules. A device
+(an address, one MAC address, or each member of an ipset that holds only
+single devices) keeps access when one of these is so:
+
+- a rich accept rule in a zone or policy in use names it for this port (a
+  port, a range, a service, a protocol, or no element at all), whatever the
+  rule's priority;
+- the device itself is bound to a zone that allows the port, and your home
+  network does not arrive in that zone too: it is not the zone of a network
+  connection, and no network this PC is in is bound to it. A container or VM
+  network in the same zone (Podman binds its own to `trusted`) makes no
+  difference.
+
+Before the reject, the policy then holds a copy of that for this port alone:
+an address stays an address, a MAC address stays a MAC address, and a limit
+of the rule is copied too. Because the policy comes first, the copy also
+comes before your other policies for that device and port.
+
+The live rules have to confirm it. A device that is shut out now keeps
+nothing. The port is left to manual steps, with the reason, when a device
+the settings mean to let in
+
+- is also rejected or dropped on this port by a rule that names it;
+- gets in only on some interfaces or with some addresses (the policy is for
+  every zone, so the copy would let it in on all of them; interfaces with no
+  address now count too), or it is not certain that it gets in;
+- has a rate limit, a source port or an address of this PC in its rule that
+  a copy cannot carry exactly;
+
+and when a single device gets in that no setting explains (a table of your
+own, a rule added by hand to firewalld's).
+
+Everyone else loses access, also a device that has a rule for another port
+only, or that is bound to the zone your home network is in. The problem, the
+port's row and the fix say for each port which devices keep access, and which
+of those your settings name lose it ("192.168.1.50 keeps access; 192.168.1.60
+loses access"). A network that had access, even a home /24, loses it; mark the
+port Expected to keep it.
 
 The first time, the policy is made in the saved settings and the firewall
 is reloaded once to load it. Interfaces and addresses bound to a zone for
@@ -140,8 +155,9 @@ in the saved settings, with no reload.
 
 Before it changes anything, the fix's script checks again that it may go
 ahead (for example, that nobody changed the policy by hand). Afterwards it asks the live rules again: each
-blocked port must be closed, the devices that kept access must still get
-in (and nowhere new), and nothing else may have changed. Otherwise it takes
+blocked port must let in exactly the devices that the settings from before
+the change name, each by the same address or MAC address and at the same
+rate, and nobody else, and nothing else may have changed. Otherwise it takes
 back what it added and says why. Undo (`--undo`) removes exactly the rules
 it added (it keeps a record of them; a rule that was there already stays),
 now and in the saved settings, then the policy once it is empty, using
@@ -284,16 +300,18 @@ other program. So it gets the same verdicts, and `bsc-block` can block it:
 
 Its Expected key is the port with that program, whichever container it is for.
 An earlier version never listed such a port, so a mark it saved for the bare
-port number was for another program and does not cover it.
+port number was for another program and does not cover it. Nor does a mark
+for the containers problem "N rootless container(s) are reachable from your
+network" of version 1.6: it named no container. The ports count again, and
+the containers check says so.
 
-Each container port is listed once. When the containers check runs (Docker is
-installed, or this PC is used for development) and lists this port, it is a
-problem of that check, and here only a note that points to it. That check lists
-ports published on every address: Docker's and root's Podman's always, those of
-your own rootless containers when other devices can reach them. In every other
-case the port is judged here: as an item of the reachable-ports problem, which
-can be marked Expected; as expected when it is a media server's and the "media
-server" use is on; or as blocked or limited.
+It is judged here on every PC, with Docker, development use or without: an
+item of the reachable-ports problem, with its fix; expected when it is a media
+server's and the "media server" use is on; or a note when it is blocked, or
+limited to single devices. The containers check only names your rootless
+containers that publish ports, and points here. A container on a port a media
+server often uses (8096) does not start ticked in the port fix unless it is
+that media server's.
 
 ### Ports forwarded to a container
 
@@ -312,8 +330,12 @@ says so and never calls such a port closed or limited:
 What happens to the packets after that is not evaluated, hence "may be". When
 IPv4 is forwarded and IPv6 reaches a program here, both are said.
 
-Which check lists it is as for a rootless container above. To keep other devices out, publish the port on this PC only (`-p
-127.0.0.1:8096:8096`) and create the container again.
+The containers check lists it when it runs (Docker is installed, or this PC is
+used for development) and the port is published on every address; here is then
+only a note that points to it. Else it is an item here. To keep other devices
+out, publish the port on this PC only (`-p 127.0.0.1:8096:8096`) and create the
+container again. Unticking such a port in the firewall zone fix does not close
+it, and the fix says so.
 
 ### Rules the check does not read
 
