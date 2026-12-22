@@ -26,7 +26,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 36874
+       "sport": 50113
       }
      ],
      "soft": [],
@@ -45,12 +45,31 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 28424
+       "sport": 38068
       }
      ],
      "soft": [],
      "sport": null,
      "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 5000 -> NOTACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "icmp-3-0",
+       "sport": 21604
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
     }
    ],
    "step": 1
@@ -69,7 +88,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 30178
+       "sport": 33674
       }
      ],
      "soft": [],
@@ -88,7 +107,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 47529
+       "sport": 45709
       }
      ],
      "soft": [],
@@ -107,7 +126,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 49669
+       "sport": 28782
       }
      ],
      "soft": [],
@@ -126,7 +145,7 @@
       {
        "class": "REJECT",
        "detail": "port-unreach",
-       "sport": 50359
+       "sport": 52809
       }
      ],
      "soft": [],
@@ -145,7 +164,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 46588
+       "sport": 35357
       }
      ],
      "soft": [],
@@ -164,7 +183,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 46311
+       "sport": 41948
       }
      ],
      "soft": [],
@@ -183,7 +202,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 34296
+       "sport": 23619
       }
      ],
      "soft": [],

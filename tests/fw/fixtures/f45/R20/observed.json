@@ -10,16 +10,16 @@
     {
      "count": 1,
      "dst": "198.18.0.1",
-     "expect": "NOTACCEPT",
+     "expect": "REJECT:admin-prohib",
      "hard": [],
-     "line": "PROBE 198.18.0.2 udp 5353 -> NOTACCEPT",
+     "line": "PROBE 198.18.0.2 udp 5353 -> REJECT:admin-prohib",
      "port": 5353,
      "proto": "udp",
      "results": [
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 55598
+       "sport": 46253
       }
      ],
      "soft": [],
@@ -38,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 53585
+       "sport": 51708
       }
      ],
      "soft": [],
@@ -57,7 +57,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 43816
+       "sport": 38900
       }
      ],
      "soft": [],
