@@ -49,7 +49,7 @@ firewall range was checked.
 | Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. Every other port is blocked by this tool's firewall policy `bsc-block`, in every zone at once, also a port inside a range a zone opens (Fedora's 1025-65535). A port reached only through a forwarded port, or one the check is not sure about, is left to manual steps; a port open both directly and through a forwarded port is blocked on the direct path, and the forward gets manual steps. A port this PC sends on to a container or another device gets manual steps too (see "Ports forwarded to a container"). |
 | Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** An entry is listed only when removing it closes the port. The fix removes it from its zone, now and in the saved settings, with no reload. |
 | Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. The fix narrows each wide zone in place (no new zone, no reload): its wide port ranges and whole protocols go, so do its own services and port entries left unticked (an unticked app's own ports too, such as 1714-1764 added by hand for KDE Connect), and what is ticked is added, now and in the saved settings. A wide range counts unless no port of it lets anyone in through the zone, and so does a zone that accepts by default (target ACCEPT): the one NetworkManager uses for a shared connection or a hotspot rejects all but DHCP, DNS, SSH and ping by a rule of its own, and is not listed. The change is checked on the live rules afterwards and taken back when the result is not what was planned. Its rich rules, sources, forwarded ports and connections stay as they are. A zone that accepts everything (target ACCEPT), one made wide only by a service (or one it includes) or a rich rule, or one with other characters in its name is left to manual steps, said in the problem. |
-| Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices (of any type, by what is in them now) was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem. Another address or a wider zone counts again. |
+| Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices (of any type, by what is in them now) was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem, unless only this PC's own containers or virtual machines have those addresses (Podman's network in `trusted`). Another address or a wider zone counts again. |
 | Flatpak app permissions | N Flatpak app(s) are not really sandboxed | apps | `fix_flatpak_restrict` | **Converted.** Apps likely to break (medium and high risk) start ticked; low-risk apps are restricted. |
 | Layered packages | N package(s) layered on top of the system image | packages | `fix_layered_remove` | **Converted.** High-risk packages (drivers, running services, Security Check's own window) start ticked. |
 | Kernel arguments | CPU vulnerability protections are turned off | kernel arguments | `fix_kargs_delete` | **Converted** (the fix had no list before). |
@@ -269,7 +269,7 @@ Each port gets one verdict:
 - **closed**: no rule lets it in.
 - **unknown**: nothing lets everyone in for sure, but a rule the check
   cannot evaluate might, or the port is sent on to a container or another
-  device (see "Ports forwarded to a container"). It is never shown as closed: it reads "may be
+  device (see "Ports forwarded to a container"). It is never shown as closed or limited: it reads "may be
   reachable", counts as reachable, and the fix does not touch it. Every
   port is unknown when the rules cannot be read. So is a port another port
   may be forwarded or redirected to when the check cannot tell which ports
@@ -451,7 +451,8 @@ manual steps: `firewall-cmd --runtime-to-permanent` to keep what runs, or
 `--reload` to go back to the saved settings), and the reachable-ports
 problem repeats it: "The saved firewall settings differ from what runs now
 (…); after a restart, what is reachable may differ." Interfaces
-bound for this session only do not count. While they differ, the port fix
+bound for this session only do not count, nor does the empty `bsc-block`
+policy an undo leaves running until then. While they differ, the port fix
 does not create `bsc-block`, since its one reload would bring back the
 saved settings: the ports get manual steps with that reason. The policy's
 own rules are checked in both, so a blocked port stays blocked after a

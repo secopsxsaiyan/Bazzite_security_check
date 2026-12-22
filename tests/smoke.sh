@@ -2144,26 +2144,40 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
       _listeners() { :; }
       _fwr_reset; b=$(_fwr_load; _ssh_ports)
       [[ "$a" == "22/tcp 10117/tcp" && "$b" == "22/tcp" ]] && echo "ssh-ports-found" )
-    # ss fails: the ports were not checked, which is not "nothing open".
+    # A known program on a port no row stands for (Spotify) gets a row; one
+    # whose port a row has (Steam, KDE Connect in a range, mDNS) does not.
+    ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp 1025-65535/udp|||1025-65535/tcp 1025-65535/udp|'
+      eval "$(declare -f _fwr_run | sed '1s/_fwr_run/_fwr_run_zones/')"
+      _fwr_run() { local i; _fwr_run_zones; for i in 1 2 3 4 5 6; do printf 'L\t%s\topen\t0\nW\t%s\tzone\tFedoraWorkstation\tenp5s0\tboth\tany\tport 1025-65535\n' "$i" "$i"; done; }
+      _have() { [[ "$1" == kdeconnectd ]] || command -v "$1" > /dev/null 2>&1; }
+      _steam_installed() { return 0; }
+      _listeners() { printf '%s\t*\t%s\t%s\t900\t\n' tcp 57621 spotify udp 27036 steam tcp 27036 steam tcp 1716 kdeconnectd udp 5353 spotify udp 40404 avahi-daemon; }
+      apply_change() { return 1; }
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/known-rows"; shift 3; done; }
+      rm -f "$W/known-rows"; fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      [[ "$(grep '^port:' "$W/known-rows")" == "port:57621/tcp=off" ]] && echo "known-program-own-port-listed" )
+    # ss fails: the ports were not checked, which is not "nothing open", and
+    # no firewall fix goes ahead.
     ( ss() { return 1; }
       CURRENT_CHECK=check_listening_services; CHECK_SKIPPED=(); F_TITLE=()
       _fwr_reset; check_listening_services
-      [[ "${CHECK_SKIPPED[check_listening_services]:-}" == *"could not list the open ports"* && ${#F_TITLE[@]} -eq 0 ]] && echo "ss-failure-is-not-nothing-open" )
+      [[ "${CHECK_SKIPPED[check_listening_services]:-}" == *"could not list the open ports"* && ${#F_TITLE[@]} -eq 0 ]] \
+          && [[ "$(_FWR_LAN=enp5s0; _fwr_unverifiable)" == *"could not be listed"* ]] && echo "ss-failure-is-not-nothing-open" )
     # Podman binds its containers' network to trusted: no other device has
     # those addresses, so it is no problem. The home network there is.
     ( _have() { return 0; }
       _fw_running() { return 0; }
       _lan_ifaces() { echo enp5s0; }
       ip() { [[ "$*" == "-o route show proto kernel" ]] || return 0
-          printf '10.88.0.0/16 dev podman0 scope link src 10.88.0.1 \n192.168.1.0/24 dev enp5s0 scope link src 192.168.1.50 metric 100 \n'; }
+          printf '10.88.0.0/16 dev podman0 scope link src 10.88.0.1 \n192.168.1.0/24 dev enp5s0 scope link src 192.168.1.50 metric 100 \n10.89.0.0/16 dev podman1 scope link src 10.89.0.1 \n10.89.4.0/24 dev wlp3s0 scope link src 10.89.4.7 \n10.8.0.0/24 dev tap0 scope link src 10.8.0.2 \n'; }
       CURRENT_CHECK=check_firewall; FWR_FAKE_DEF=public; out=""
-      for src in 10.88.0.0/16 192.168.1.0/24 '10.88.0.0/16 192.168.1.0/24' 10.0.0.0/8; do
+      for src in 10.88.0.0/16 192.168.1.0/24 '10.88.0.0/16 192.168.1.0/24' 10.0.0.0/8 10.89.0.0/16 10.8.0.0/24; do
           F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=()
           fwr_zones "trusted|active|ACCEPT||${src}|0|||||" 'public|default,active|default|enp5s0||0|||ssh||'
           check_firewall
           out+="${#F_TITLE[@]}${F_SEV[0]:-} "
       done
-      [[ "$out" == "0 1high 1high 1high " ]] && echo "own-container-network-not-wide" )
+      [[ "$out" == "0 1high 1high 1high 1high 1high " ]] && echo "own-container-network-not-wide" )
     # A shared connection (NetworkManager's nm-shared: target ACCEPT, but a
     # last rule rejects the rest) does not accept everything; the same zone
     # without that rule does.
@@ -5857,7 +5871,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  pkexec-explain-continue pkexec-no-desktop-ok verify-still verify-gone score-now-counts-verified \
  verify-reboot-kept undo-sync-ok undo-sync-once undo-body-without-header \
  dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed ssh-row-keeps-the-port-in-use ssh-row-own-port-entry-removed ssh-ports-found \
- shared-connection-not-wide own-container-network-not-wide ss-failure-is-not-nothing-open firewall-cancel-cancels pending-fix-not-open \
+ shared-connection-not-wide own-container-network-not-wide ss-failure-is-not-nothing-open known-program-own-port-listed firewall-cancel-cancels pending-fix-not-open \
  blocked-socket-hides-no-reachable-one \
  dependent-recheck-gone gone-labelled undo-brings-back-gone \
  checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \

@@ -33,8 +33,8 @@ All notable changes to this project are listed here. The format follows
   - A port only single devices can reach, because you allowed them, is a note
     and not a problem.
   - When the check cannot be sure, it says a port "may be reachable" and
-    names the firewall rule behind it. It does not call such a port closed,
-    and leaves it to manual steps.
+    names the firewall rule behind it. It does not call such a port closed
+    or limited, and leaves it to manual steps.
   - A port that Podman sends on to a container, such as Jellyfin on 8096, is
     said to be forwarded, and where to. The firewall zone does not decide who
     reaches it, so it cannot be blocked there; publish it on 127.0.0.1 only if
@@ -65,6 +65,12 @@ All notable changes to this project are listed here. The format follows
     PC is offline, since the result could not be checked.
   - Firewall settings that will be different after a restart, and a zone that
     cannot be read, are now said as low problems of their own.
+  - Podman's own network in the `trusted` zone is not a problem: only
+    containers on this PC have those addresses.
+  - When the open ports cannot be listed, that is said, and no firewall fix
+    runs.
+  - The zone fix lists Steam, Spotify and other known programs that listen on
+    a port no other row covers.
 - What a fix leaves to do by hand is kept with its problem in the report
   also when the fix failed or was skipped.
 - In the window, a problem's title and other text from the PC is spoken

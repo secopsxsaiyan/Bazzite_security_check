@@ -313,14 +313,29 @@ _fw_own_nets() {
     local net dev s own=" " other=" "
     while read -r net dev; do
         [[ "$net" == */* && -n "$dev" ]] || continue
-        if _virtual_iface "$dev"; then own+="${net} "; else other+="${net} "; fi
+        # A tap device may be a VPN's: other people's PCs, not this one's.
+        if [[ "$dev" != tap* ]] && _virtual_iface "$dev"; then own+="${net} "; else other+="${net} "; fi
     done < <({ ip -o route show proto kernel; ip -6 -o route show proto kernel; } 2>/dev/null \
         | awk '{ for (i = 2; i < NF; i++) if ($i == "dev") print $1, $(i + 1) }' || true)
     [[ -n "${1// /}" ]] || return 1
     for s in $1; do
-        [[ "$own" == *" ${s} "* && "$other" != *" ${s} "* ]] || return 1
+        [[ "$own" == *" ${s} "* ]] || return 1
     done
-    return 0
+    # None that a network of another connection overlaps.
+    python3 -I -c '
+import ipaddress, sys
+a, b = ([ipaddress.ip_network(n, strict=False) for n in x.split()] for x in sys.argv[1:3])
+sys.exit(any(m.version == n.version and m.overlaps(n) for m in a for n in b))' "$1" "$other" 2>/dev/null
+}
+
+# _own_row_program PROCESS — a known program people choose to run and that
+# may listen on ports of its own (not a part of the system, such as avahi,
+# NetworkManager or the SSH server, whose row names its ports).
+_own_row_program() {
+    case "$1" in
+        steam|steamwebhelper|sunshine|Sunshine|spotify|kdeconnectd|kdeconnect*|localsend*|LocalSend*|syncthing|tailscaled|zerotier-one) return 0 ;;
+    esac
+    return 1
 }
 
 # _fwr_zone_problem ZONE — why ZONE lets in too much (status 1 when it does
@@ -1039,6 +1054,10 @@ fix_firewall_zone() {
     # with a way in through one of them (lib/fwreach.py's W records).
     local lpid lid lo wk wn lfor ctrs=0
     local -A ctr_rows=()        # rows of a container's port that is no media server's
+    # The ports the rows above stand for (mDNS is any program's; firewalld's
+    # steam-streaming service also opens 10400-10401).
+    local rows_ports="5353/udp ${own_ports[*]}"
+    [[ -z "${own_ports[steam]:-}" ]] || rows_ports+=" 10400-10401/udp"
     for lid in "${!_FWR_LST[@]}"; do
         IFS=$'\x1f' read -r proto _ port proc lpid lo <<< "$(_fwr_sock "$lid")"
         [[ -n "$port" && -z "$lo" ]] || continue
@@ -1051,7 +1070,13 @@ fix_firewall_zone() {
             (( ctrs )) || { _ctr_ps_load; ctrs=1; }
             lfor=$(_ctr_for "$port" "$proto")
         else
-            _listener_known "$proc" "$port" "$proto" "$lpid" >/dev/null && { done_ports["$key"]=1; continue; }
+            # A program known here is left out when a row above stands for
+            # the port; on another port (Spotify's have no row) it gets one
+            # of its own, or narrowing would close it unsaid.
+            if _listener_known "$proc" "$port" "$proto" "$lpid" >/dev/null \
+                && { ! _own_row_program "$proc" || _ports_cover "$rows_ports" "$port" "$proto"; }; then
+                done_ports["$key"]=1; continue
+            fi
             lfor=""
         fi
         while IFS=$'\x1f' read -r wk wn _; do
@@ -1379,7 +1404,7 @@ $(_expected_pick_text "is closed in the firewall")" "${items[@]}" || { _fwr_rese
     [[ -n "$script" ]] || { _fwr_reset; return 1; }
     CHANGE_AFTER="closed: $(_join ', ' "${closed[@]}")"
     # What closing these ports (not the Expected ones) stops.
-    CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${sz_ports[@]}")
+    CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed (a connection open now stays until it closes). Programs on this PC still can." "${sz_ports[@]}")
     CHANGE_AFFECT_SET=1
     _fwr_reset
     apply_change "$script" "$undo" \
@@ -1400,11 +1425,12 @@ $(_expected_pick_text "is closed in the firewall")" "${items[@]}" || { _fwr_rese
 # lines of their own with a sixth field "lo" (lib/fwreach.py is asked about
 # them: with route_localnet on, other devices can reach 127.0.0.0/8).
 _listeners() {
-    _have ss || return 0
-    local lo=0 v6only
+    local lo=0 v6only out
+    # Status 1 when they could not be listed: no list is not an empty one.
+    out=$(ss -H -tulpn 2>/dev/null) || return 1
     [[ "${1:-}" == lo ]] && lo=1
     v6only=$(cat "$(_r /proc/sys/net/ipv6/bindv6only)" 2>/dev/null) || v6only=""
-    ss -H -tulpn 2>/dev/null | awk -v lo="$lo" '
+    awk -v lo="$lo" '
         {
             proto = substr($1, 1, 3); addr = $5
             port = addr; sub(/^.*:/, "", port)
@@ -1444,7 +1470,7 @@ _listeners() {
             else if ($2 == "*") any = 1
             else own = 1
         }
-        END { flush() }' || true
+        END { flush() }' <<< "$out"
 }
 
 # _media_proc PROCESS — the media server (jellyfin, plex, emby, navidrome or
@@ -1842,6 +1868,7 @@ _FWR_WHY=""
 _FWR_SPEC=""
 _FWR_LAN=""
 _FWR_LEFT=0
+_FWR_NOLIST=0      # 1 when the listening sockets could not be listed (ss failed)
 
 # _fwr_run SPEC IFACES — the helper's TSV report for these sockets ("ID:proto:
 # address:port,...") and LAN interfaces (comma-separated). Nothing when it
@@ -1897,6 +1924,10 @@ _fwr_unverifiable() {
         printf '%s' "no network connection to other devices was found (this PC is offline, or has only VPN or virtual connections), so whether other devices can reach a port cannot be checked; connect to your network and run the fix again"
         return 0
     fi
+    if (( _FWR_NOLIST )); then
+        printf '%s' "the open ports could not be listed (ss failed), so the change could not be checked for them"
+        return 0
+    fi
     if (( _FWR_LEFT > 0 )); then
         printf '%s' "${_FWR_LEFT} of the listening sockets could not be checked (more than 512, or ones the check cannot read), so the change could not be checked for them"
         return 0
@@ -1922,7 +1953,7 @@ _fwr_refuse_unverifiable() {
 _fwr_reset() {
     _FWR_DONE=0; _FWR_LST=(); _FWR_ID=(); _FWR_V=(); _FWR_W=(); _FWR_K=(); _FWR_G=(); _FWR_ONE=(); _FWR_U=(); _FWR_ZU=()
     _FWR_DRIFT=(); _FWR_NOTES=(); _FWR_ENGINE=""; _FWR_WHY=""; _FWR_SPEC=""; _FWR_LAN=""; _FWR_KEY=""; _FWR_FWD=""
-    _FWR_LEFT=0
+    _FWR_LEFT=0; _FWR_NOLIST=0
     _FWR_ZN=(); _FWR_E=(); _FWR_DEF=""
     _FWR_ZFLAGS=(); _FWR_ZTARGET=(); _FWR_ZIF=(); _FWR_ZSRC=(); _FWR_ZSINGLE=(); _FWR_ZWIDE=()
     _FWR_ZWRICH=(); _FWR_ZSVC=(); _FWR_ZPORTS=(); _FWR_ZPROTO=()
@@ -1938,10 +1969,12 @@ _fwr_load() {
     local line proto addr port proc pid lo n=0 pp spec="" sid lst z u
     local -a rec=()
     local -A have=() inspec=()
-    lst=$(_listeners lo)
+    local nols=0
+    lst=$(_listeners lo) || nols=1
     [[ "$_FWR_DONE" == 1 && "$_FWR_KEY" == "${lst}"$'\n'"$*" ]] && return 0
     _fwr_reset
     _FWR_DONE=1
+    _FWR_NOLIST=$nols
     _FWR_KEY="${lst}"$'\n'"$*"
     while IFS= read -r line; do
         IFS=$'\x1f' read -r proto addr port proc pid lo <<< "${line//$'\t'/$'\x1f'}"
@@ -2413,11 +2446,6 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    # An empty list must mean that nothing listens, not that ss failed.
-    if ! ss -H -tulpn > /dev/null 2>&1; then
-        mark_skip "ss could not list the open ports, so they were not checked"
-        return 0
-    fi
     local id proto addr port proc pid lo label what pkey m k v vc pp wlab how sk cfor mlab ctrs=0
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=() outside=() sentl=()
     local -A media=() media_root=() cids=() cwhat=() ckey=()
@@ -2427,6 +2455,11 @@ check_listening_services() {
     local -A seen=()
     # What lib/fwreach.py says about every listening socket (once per run).
     _fwr_load
+    # An empty list must mean that nothing listens, not that ss failed.
+    if (( _FWR_NOLIST )); then
+        mark_skip "ss could not list the open ports, so they were not checked"
+        return 0
+    fi
     for id in "${!_FWR_LST[@]}"; do
         IFS=$'\x1f' read -r proto addr port proc pid lo <<< "$(_fwr_sock "$id")"
         [[ -n "$port" && "$lo" != x ]] || continue
@@ -2619,7 +2652,7 @@ named above.${sent_steps}" \
         for c in "${close[@]}"; do cports+=("${c%%|*}"); done
         # Closed ports first: finding_affects keeps the first entry per
         # feature, so "stops it" wins over a port left to manual steps.
-        mapfile -t aff < <(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${cports[@]}"
+        mapfile -t aff < <(_ports_affects "!" "Other devices can no longer reach it once its port is closed (a connection open now stays until it closes). Programs on this PC still can." "${cports[@]}"
                            _ports_affects "~" "The fix does not close this port; only the manual steps would." "${manual[@]}")
         finding_affects "${aff[@]}"
         # Expected covers these ports (a subset of the Expected ones): a new
@@ -3338,7 +3371,7 @@ _fcp_block() {
         && CHANGE_WARN+=("firewall reload|The first time you block a port, the firewall reloads once to add this tool's own list of blocked ports (policy bsc-block). Firewall zones set for this session only are put back afterwards.")
     CHANGE_AFTER="blocked: $(_join ', ' "${closed[@]}")"
     # What blocking these ports (not the Expected ones) stops.
-    CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed. Programs on this PC still can." "${ok_ports[@]}")
+    CHANGE_AFFECT=$(_ports_affects "!" "Other devices can no longer reach it once its port is closed (a connection open now stays until it closes). Programs on this PC still can." "${ok_ports[@]}")
     CHANGE_AFFECT_SET=1
     apply_change "$script" "$undo" \
         "To open a port again, undo this with --undo. ${_BSC_BY_HAND}"
