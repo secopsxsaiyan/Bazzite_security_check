@@ -175,7 +175,10 @@ EOF
 # recorded state (harness case Z2) with the zones of $W/fw-state.json on
 # top (FedoraWorkstation as below). firewall-cmd's zone entry changes
 # ([--permanent] --zone=Z --query-|--add-|--remove-port|service|protocol=)
-# change that file; the nft stub writes the zone's rules from it again.
+# change that file; the nft stub writes the zone's rules from it again. It
+# has no policy, so asking about bsc-block fails as firewalld does
+# (INVALID_POLICY, 140); so does any command this stub does not know (2, as
+# firewall-cmd for an option it does not have).
 FWFX="$HERE/fw/fixtures/f45/Z2"
 cat > "$W/fw-state0.json" << 'EOF'
 {"default_zone": "FedoraWorkstation",
@@ -205,6 +208,8 @@ esac
 case "\$*" in
   --state) echo running ;;
   --get-services) echo "dhcpv6-client mdns kdeconnect steam-streaming ssh samba syncthing" ;;
+  --info-policy=*|"--permanent --info-policy="*) echo "Error: INVALID_POLICY: \${*##*=}" >&2; exit 140 ;;
+  *) echo "firewall-cmd stub: no answer for \$*" >&2; exit 2 ;;
 esac
 exit 0
 EOF
@@ -233,7 +238,7 @@ EOF
 stub ip << 'EOF'
 #!/bin/bash
 if [[ "$1" == -j ]]; then
-  printf '%s\n' '[{"ifindex":2,"ifname":"enp5s0","addr_info":[{"family":"inet","local":"192.168.1.50","prefixlen":24,"scope":"global"}]},' \
+  printf '%s\n' '[{"ifindex":2,"ifname":"enp5s0","addr_info":[{"family":"inet","local":"192.168.1.50","prefixlen":24,"scope":"global"},{"family":"inet6","local":"fd00:50::50","prefixlen":64,"scope":"global"}]},' \
     '{"ifindex":3,"ifname":"docker0","addr_info":[{"family":"inet","local":"172.17.0.1","prefixlen":16,"scope":"global"}]}]'
   exit 0
 fi
@@ -3943,8 +3948,12 @@ DOCKER
         ( fwr_fake open
           _listeners() { printf 'tcp\t0.0.0.0\t3000\tnode\t4000\ntcp\t0.0.0.0\t8080\tjellyfin\t5\n'; }
           ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == 8080/tcp ]] && echo "$1"; shift 3; done; }
-          : > "$KS/ports-fix.txt"
+          : > "$KS/ports-fix.txt"; CHANGE_WARN=()
+          _fwr_gate() { printf '%s' "$1" > "$KS/gate-mode"; printf 'ok\t%s\n' "$1"; }
           fix_close_ports "3000/tcp|node (pid 4000, unit dev.service)|3000/tcp /usr/bin/node|1" "8080/tcp|jellyfin (pid 5)|8080/tcp /usr/bin/jellyfin|2"
+          # There is no bsc-block yet: it is made, with one reload, which is said.
+          [[ "$(cat "$KS/gate-mode")" == create && "${CHANGE_WARN[*]}" == *"firewall reload|The first time you block a port, the firewall reloads once"* ]] \
+              && echo "first-block-makes-the-policy-and-says-the-reload"
           r=$(_q 'rule port port="3000" protocol="tcp" reject')
           grep -qxF "    _bsc_p1=1; echo p1 >> \"\$_bsc_rec\"; _fc --permanent --policy=bsc-block --add-rich-rule=${r}" "$KS/ports-fix.txt" \
               && grep -qxF "if _bsc_added p1; then _fc --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$KS/ports-fix.txt" \
@@ -4621,6 +4630,18 @@ DOCKER
            && "${F_MANUAL[0]}" == "firewall-cmd --zone=UZ --list-all" && "${F_DETAIL[0]}" == *"(the default zone)"* \
            && "${CHECK_NOTE[check_firewall]}" == *"zone UZ could not be read"* \
            && "$(grep -c 'could not be read' <<< "${CHECK_NOTE[check_firewall]}")" == 1 ]] && echo "unread-zone-noted-not-tight"
+        # One of its rules cannot be read: said so, unless what was read is
+        # wide already, which stays the problem (by hand, no fix).
+        fwr_zones 'UZ|default,active,partly|default||||||||'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "Could not check firewall zone UZ" \
+           && "${F_DETAIL[0]}" == "some of the rules of the zone UZ (the default zone) could not be read, so"* ]] && echo "partly-read-zone-said"
+        fwr_zones 'UZ|default,active,partly|default|||0|1025-65535/tcp|||1025-65535/tcp|'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"opens 1025-65535/tcp"*"some of its rules could not be read"* ]] && echo "partly-read-wide-zone-is-wide"
         _fwr_run() { printf 'S\tengine\tunavailable\tnft: exit 1\nS\tfirewalld\tunread\t\t\t\n'; }; _fwr_reset
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
@@ -5781,10 +5802,10 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  fix-args-kept repo-section-not-run fix-umask-022 fix-after-note-shown fix-after-note-in-report \
  fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
  affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
- media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-all-expected-nothing-blocked ports-blocked-by-policy-except-expected outside-rule-named-in-finding outside-rule-fix-left-to-manual zone-outside-rule-named listeners-read-from-helper forwarded-container-port-not-blocked forwarded-media-port-expected-with-use \
+ media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-all-expected-nothing-blocked ports-blocked-by-policy-except-expected first-block-makes-the-policy-and-says-the-reload outside-rule-named-in-finding outside-rule-fix-left-to-manual zone-outside-rule-named listeners-read-from-helper forwarded-container-port-not-blocked forwarded-media-port-expected-with-use \
  forwarded-port-left-to-the-containers-check forwarded-port-not-offered-a-block rootless-port-is-a-problem-with-a-fix \
  rootless-port-expected-only-when-marked rootless-media-port-expected-with-use rootless-port-listed-once rootless-ports-same-with-containers-check zone-other-container-port-own-row-unticked port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
- odd-zone-name-left-to-manual unread-zone-noted-not-tight port-entry-out-of-span-refused zone-ticked-range-cover-and-inside wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
+ odd-zone-name-left-to-manual unread-zone-noted-not-tight partly-read-zone-said partly-read-wide-zone-is-wide port-entry-out-of-span-refused zone-ticked-range-cover-and-inside wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
  yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
  undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
  kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
@@ -5858,7 +5879,8 @@ done
         esac
     done <<< "$bs"
     [[ $bn -eq 1 && "$bseen" == egsrf ]] && echo "bsc-reload-only-when-created"
-    [[ "$bu" != *fwreach* && "$bu" != *--reload* && "$bu" == *"_fc --permanent --delete-policy=bsc-block"* \
+    # (but for zone bindings a failed block could not put back).
+    [[ "${bu/"python3 -I /opt/bsc-t6/lib/fwreach.py bindings restore"/}" != *fwreach* && "$bu" != *--reload* && "$bu" == *"_fc --permanent --delete-policy=bsc-block"* \
        && "$bu" == *"--remove-rich-rule=$(_q "$br40")"*"--remove-rich-rule=$(_q "$bk")"* ]] && echo "bsc-undo-firewall-cmd-only"
     # The undo takes out only what the block recorded it added itself.
     [[ "$bs" == *"_bsc_rec=${brec}"* && "$bu" == *"_bsc_rec=${brec}"* \
