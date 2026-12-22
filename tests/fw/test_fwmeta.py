@@ -563,10 +563,10 @@ def ask(doc, spec):
 
 def named(res, spec):
     """An unknown verdict names a rule or chain, or the address the port is
-    sent on to, or says that rules name more addresses than are walked. (A UDP port on every address may be unknown only because a
+    sent on to. (A UDP port on every address may be unknown only because a
     broadcast datagram may pass where a unicast one does not: that is said
     as a way in, "maybe".)"""
-    return res["unsure"] or "name more addresses" in res["reason"] or (res["forwards"] and res["local"] != "unknown") or (spec.startswith("1:udp:0.0.0.0") and any(b.unc for b in res["ways"]))
+    return res["unsure"] or (res["forwards"] and res["local"] != "unknown") or (spec.startswith("1:udp:0.0.0.0") and any(b.unc for b in res["ways"]))
 
 
 def unlisted(res, who, sent):

@@ -13,6 +13,8 @@ PROBE fd00:b5c::2 tcp 2222 -> DROP
 PROBE fd00:b5c::3 tcp 2222 -> DROP
 PROBE 198.18.0.2 tcp 80 -> ACCEPT
 PROBE 198.18.0.3 tcp 80 -> REJECT
+PROBE fd00:b5c::2 tcp 80 -> REJECT
+PROBE fd00:b5c::3 tcp 80 -> REJECT
 VERDICT 1 closed
 VERDICT 2 limited
 LABEL 2 198.18.0.2/32

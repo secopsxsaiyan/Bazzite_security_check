@@ -102,7 +102,8 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
   N  <note>
 
   Z    the default zone and every active zone. flags: default, active,
-       unread, oddname, toolong (a list field past 512 entries or 32 KiB;
+       unread, partly (some of its rules or services could not be read; what
+       it is known to open is listed), oddname, toolong (a list field past 512 entries or 32 KiB;
        the zone is then unread too, and its list fields are never cut
        otherwise). single: bound only to sources that are each one
        device (a /24 or /64 is the whole network). wide-entries: port
@@ -1243,27 +1244,33 @@ def _targets(v, out, depth=0):
             _targets(x, out, depth + 1)
 
 
+def reachable(rs, todo):
+    """The keys of the chains in todo and of every chain they lead to."""
+    todo, seen = list(todo), set()
+    while todo:
+        c = todo.pop()
+        k = (c.family, c.table, c.name)
+        if k in seen:
+            continue
+        seen.add(k)
+        names = set()
+        for r in c.rules:
+            for e in r.expr:
+                _targets(e, names)
+                for x in e.values():
+                    if isinstance(x, dict) and isinstance(x.get("data"), str) and x["data"].startswith("@"):
+                        st = rs.sets.get((r.family, r.table, x["data"][1:]))
+                        _targets(st.get("elem") if st else None, names)
+        todo.extend(rs.chains[k[:2] + (n,)] for n in names if k[:2] + (n,) in rs.chains)
+    return seen
+
+
 def classify(rs):
     """Rule.odd for every rule of a chain the walk can reach (see above)."""
     for hook, seen in rs.on_hook.items():
-        todo = [c for c in rs.chains.values() if c.base and c.hook == hook
-                and c.family in ("inet", "ip", "ip6")]
-        while todo:
-            c = todo.pop()
-            k = (c.family, c.table, c.name)
-            if k in seen:
-                continue
-            seen.add(k)
-            names = set()
-            for r in c.rules:
-                r.odd = 0 if r.bad else next((i for i, e in enumerate(r.expr) if not known_expr(e, r, rs)), None)
-                for e in r.expr:
-                    _targets(e, names)
-                    for x in e.values():
-                        if isinstance(x, dict) and isinstance(x.get("data"), str) and x["data"].startswith("@"):
-                            st = rs.sets.get((r.family, r.table, x["data"][1:]))
-                            _targets(st.get("elem") if st else None, names)
-            todo.extend(rs.chains[k[:2] + (n,)] for n in names if k[:2] + (n,) in rs.chains)
+        seen |= reachable(rs, [c for c in rs.chains.values() if c.base and c.hook == hook and c.family in ("inet", "ip", "ip6")])
+        for r in (r for k in seen for r in rs.chains[k].rules):
+            r.odd = 0 if r.bad else next((i for i, e in enumerate(r.expr) if not known_expr(e, r, rs)), None)
 
 
 # Statements outside the known set that still cannot send a packet to another
@@ -1433,8 +1440,8 @@ class Evaluator(object):
         self.frags = self.branches = 0
         self.is_cache = {}      # rhs_is of each named set, per kind
         self.foreign = {}       # foreign_addrs, per family
-        self.foreign_cut = set()        # the families it has not all of them for
-        self.foreign_many = False       # the listener walked last is one of those
+        self.foreign_cut = {}   # the families it has not all of them for: {family: the rules that make it so}
+        self.foreign_many = []  # those rules, for the listener walked last
         # The mark every walk starts with: unknown once an ingress chain
         # may set it (ingress_effect).
         self.start_mark = None if rs.ingress_mark else 0
@@ -2458,37 +2465,70 @@ def candidates(host, L, fam, iif):
     return out
 
 
+# Statements that leave a packet as it is: a base chain of nothing else
+# (firewalld's dispatch by zone, while no zone forwards a port) forwards none.
+PASSES = ("match", "counter", "log", "limit", "accept", "continue", "return", "jump", "goto")
+# Where the kernel starts to treat addresses in another way (loopback,
+# multicast and the reserved ones; link-local, site-local, multicast).
+EDGES = {4: (127 << 24, 128 << 24, 224 << 24, 240 << 24, 0xffffffff), 6: (0xfe80 << 112, 0xfec0 << 112, 0xff00 << 112)}
+
+
+def forwarding_rules(rs):
+    """The rules of every base chain on prerouting that does anything to a
+    packet, and of the chains it leads to."""
+    keys = set()
+    for c in rs.chains.values():
+        if c.base and c.hook == "prerouting" and c.family in ("inet", "ip", "ip6"):
+            ks = reachable(rs, [c])
+            if c.policy != "accept" or any(r.odd is not None or any(next(iter(e)) not in PASSES for e in r.expr)
+                                           for k in ks for r in rs.chains[k].rules):
+                keys |= ks
+    return [r for k, c in rs.chains.items() if k in keys for r in c.rules]
+
+
 def foreign_addrs(ev, fam):
     """Addresses that are not this PC's, to walk when a dnat, redirect or
     tproxy may take a packet sent to one (a LAN device can send that to this
-    PC as if it were its router): one no rule names, and those a "daddr"
-    match on the prerouting hook names. Not all of them when there are more
-    than MAX_FOREIGN, or a rule names a network or range (only its ends are
-    walked), or names them another way (a verdict map, a concatenation): fam
-    is then in ev.foreign_cut, and the listener is unknown unless open."""
-    if fam not in ev.foreign:
-        out, daddr = {ip_int(NO_ONES[fam], fam): True}, {"payload": {"protocol": "ip" if fam == 4 else "ip6", "field": "daddr"}}
-        for key in ev.rs.on_hook["prerouting"]:
-            for r in ev.rs.chains[key].rules:
-                for e in r.expr:
-                    k, v = next(iter(e.items()))
-                    left = v.get({"match": "left", "vmap": "key"}.get(k)) if isinstance(v, dict) else None
-                    got = ev.rhs_is(v.get("right"), fam, r) if k == "match" and left == daddr else None
-                    if got is None and (left == daddr or isinstance(left, dict) and daddr in (left.get("concat") or ())):
-                        ev.foreign_cut.add(fam)
-                    ivs = got[0].iv if got else ()
-                    if any(hi - lo > 1 for lo, hi in ivs):
-                        ev.foreign_cut.add(fam)
-                    for a in (a for iv in ivs for a in iv):
-                        # Loopback and broadcast ones too: forwarded before
-                        # the kernel would drop them (IPv6's ::1 is dropped
-                        # first).
-                        if fam == 4 and is_loop4(a) or (fam == 4 or a > 1) and not ev.host.is_local(fam, a):
-                            out[a] = True
-                        if len(out) > MAX_FOREIGN:
-                            ev.foreign_cut.add(fam)
-                            break
-        ev.foreign[fam] = list(out)
+    PC as if it were its router): one no rule names, and one of each kind
+    that the "daddr" matches of the rules that may matter for a forward
+    (forwarding_rules) tell apart: addresses in the same of their networks
+    and ranges meet the same rules. When there are more than MAX_FOREIGN, or
+    a rule names them another way (a verdict map, a concatenation), fam is
+    in ev.foreign_cut, with those rules, and the listener is unknown unless
+    open."""
+    if fam in ev.foreign:
+        return ev.foreign[fam]
+    daddr, no_one = {"payload": {"protocol": "ip" if fam == 4 else "ip6", "field": "daddr"}}, ip_int(NO_ONES[fam], fam)
+    sets, refs, odd = {}, [], []
+    for r in forwarding_rules(ev.rs):
+        for e in r.expr:
+            k, v = next(iter(e.items()))
+            left = v.get({"match": "left", "vmap": "key"}.get(k)) if isinstance(v, dict) else None
+            if left == daddr or isinstance(left, dict) and daddr in (left.get("concat") or ()):
+                got = ev.rhs_is(v.get("right"), fam, r) if k == "match" and left == daddr else None
+                (refs if got else odd).append(r.ref())
+                if got:
+                    sets.setdefault(got[0], 1 << len(sets))
+    # Every address where one kind may end and another start, with the sets
+    # (as bits) that start or end there.
+    at = dict.fromkeys(EDGES[fam] + (no_one,) + tuple(a + 1 for f, a, _i, _s in ev.host.addrs if f == fam)
+                       + tuple(b + x for b in ev.host.bcasts if fam == 4 for x in (0, 1)), 0)
+    for s, bit in sets.items():
+        for a in (a for lo, hi in s.iv for a in (lo, hi + 1)):
+            at[a] = at.get(a, 0) ^ bit
+    out, inside = {}, 0
+    for a in sorted(at):
+        inside ^= at[a]
+        # Loopback and broadcast ones too, when a rule names them: forwarded
+        # before the kernel would drop them (IPv6's ::1 is dropped first).
+        loop, bcast = fam == 4 and is_loop4(a), ev.host.is_bcast(fam, a)
+        kind = (inside, loop, bcast, addr_scope6(a) if fam == 6 else "global")
+        if a <= FULL[fam][1] and (kind not in out or a == no_one) and (inside or kind == (0, False, False, "global")) and (
+                loop or (fam == 4 or a > 1) and not ev.host.is_local(fam, a)):
+            out[kind] = a
+    if odd or len(out) > MAX_FOREIGN:
+        ev.foreign_cut[fam] = list(dict.fromkeys(odd or refs))[:8]
+    ev.foreign[fam] = list(out.values())[:MAX_FOREIGN]
     return ev.foreign[fam]
 
 
@@ -2506,7 +2546,7 @@ def start_addrs(ev, L, fam, iif, nat):
     if not nat or not base or (L.bind is not None and L.proto == "udp" and host.is_bcast(fam, L.bind)):
         return out
     out += [(a, True) for a in foreign_addrs(ev, fam)]
-    ev.foreign_many = ev.foreign_many or fam in ev.foreign_cut
+    ev.foreign_many += [x for x in ev.foreign_cut.get(fam, ()) if x not in ev.foreign_many]
     if L.bind is None:
         return out
     W = Listener()
@@ -2587,6 +2627,8 @@ def evaluate_listener(ev, L, lan):
             alt = _evaluate_listener(ev, L, lan)
             if alt["verdict"] != res["verdict"] or accepts(alt) != accepts(res):
                 return tied(res, "chains at the same priority may run in either order", alt["unsure"])
+            # Open in both: what only this order leaves unsure is kept too.
+            res = dict(res, **{k: list(dict.fromkeys(res[k] + alt[k])) for k in ("unsure", "unknowns")})
     finally:
         ev.walk = 0
     if ev.tie_many:
@@ -2600,7 +2642,7 @@ def evaluate_listener(ev, L, lan):
 
 def _evaluate_listener(ev, L, lan):
     ev.reset()
-    ev.foreign_many = False
+    ev.foreign_many = []
     ways, maybe, reasons, unknowns, denies, unsure, forwards = [], False, [], [], [], [], []
 
     def named(u):
@@ -2671,6 +2713,8 @@ def _evaluate_listener(ev, L, lan):
     if ev.foreign_many:
         maybe = True
         reasons.append("the rules that forward ports name more addresses than can be checked")
+        for ref in ev.foreign_many:
+            named((ref, "outside"))
     certain = [b for b in ways if not b.unc]
     wide = [b for b in certain if (b.dnat and b.odport != L.port) or not (b.src_dev or b.mac_dev)]
     if wide:
@@ -4751,6 +4795,19 @@ def named_devices(st, host, lan, port, proto):
     return out
 
 
+def elsewhere(host, b):
+    """None of the branch b's source addresses is in a network this PC has
+    an address in."""
+    for f, a, i, _s in host.addrs:
+        pl = host.prefixes.get((f, a, i))
+        if f == b.fam and pl is None:
+            return False
+        low = (1 << ((32 if f == 4 else 128) - (pl or 0))) - 1
+        if f == b.fam and low and not b.saddr.inter(IS([(a & ~low, a | low)])).empty():
+            return False
+    return True
+
+
 def device_access(ex, ev, L, dev):
     """(state, limits) for the device dev (family, kind, number) and L's port,
     on every interface (walk_ifaces: also those with no address now) and
@@ -4776,7 +4833,11 @@ def device_access(ex, ev, L, dev):
                 if x.unc or o not in ("accept", "deny"):
                     return "unsure", need
                 if o == "deny":
-                    out.append(x)
+                    # A device named by its MAC has an address of the home
+                    # network: that another table refuses others (Tailscale's
+                    # does) takes nothing from it, with the copy as without.
+                    if not (kind == "mac" and x.why and x.why[1] != "firewalld" and not x.lims and elsewhere(host, x)):
+                        out.append(x)
                 elif x.dport != L.port or (L.bind is not None and x.daddr != L.bind):
                     return "part", need
                 elif any('"ct"' in json.dumps(ex.rules[r].expr) for r in x.trail if r in ex.rules):

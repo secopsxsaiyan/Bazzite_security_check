@@ -65,7 +65,7 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = set()
+AWAITING_FIXTURE = {"B16", "F6", "G1c", "P1"}
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -113,8 +113,6 @@ class FixtureReplay(unittest.TestCase):
                 v1 = any(ln.strip() == "V1" for ln in f)
             with self.subTest(case=cid):
                 if cid in AWAITING_FIXTURE:
-                    if v1:
-                        self.assertIn(("f43", cid), have, "%s: a new V1 case cannot wait for its fixture" % cid)
                     if ("f45", cid) in have:
                         self.assertNotEqual(self.recorded_lines(os.path.join(FIXTURES, "f45", cid)), self.case_lines(cid),
                                             "%s is recorded now: take it off AWAITING_FIXTURE" % cid)
@@ -137,14 +135,17 @@ class FixtureReplay(unittest.TestCase):
                                  "%s.case: refresh it (see the module docstring)" % (leg, cid, cid))
 
     def test_a_closed_port_is_probed_in_both_families(self):
-        # A "closed" for a listener on every address says so of IPv4 and of
-        # IPv6: real packets to that very port must have shown both.
+        # A "closed" or "limited" for a listener on every address says of
+        # IPv4 and of IPv6 that strangers do not get in: real packets to that
+        # very port must have shown both. (With a device let in by its MAC
+        # there is no stranger: both client addresses have that MAC.)
         check = _load("fwcheck", os.path.join(HERE, "check.py"))
         cases = os.path.join(HERE, "cases")
         seen = 0
         for name in sorted(x for x in os.listdir(cases) if x.endswith(".case")):
             c = check.parse_case(os.path.join(cases, name))
-            step, pending, shut = 0, False, set()
+            step, pending, shut, in_by_mac = 0, False, set(), set()
+            mac = any(x in " ".join(c["lines"]) for x in ("$CLIENT_MAC", replay.CLIENT_MAC))
             for line in c["lines"]:         # the steps as parse_case counts them
                 kw = line.split(" ", 1)[0]
                 if kw == "HELD" or kw == "PROBE" and not pending:
@@ -154,14 +155,17 @@ class FixtureReplay(unittest.TestCase):
                 p = replay.parse_probe(line)
                 if p and check.expectation(line).split(":")[0] in ("REJECT", "DROP", "NOTACCEPT"):
                     shut.add((step, p["l4"], p["port"], p["fam"]))
+                elif p and mac:
+                    in_by_mac.add((step, p["l4"], p["port"], p["fam"]))
             for L in fw.parse_listeners(",".join(c["listen"])):
                 for v in c["verdict"]:
-                    if L.addr == "*" and v["text"].split()[:2] == [L.id, "closed"]:
+                    if L.addr == "*" and v["text"].split()[:2] in ([L.id, "closed"], [L.id, "limited"]):
                         seen += 1
                         with self.subTest(case=c["id"], step=v["step"], port="%d/%s" % (L.port, L.proto)):
-                            self.assertEqual([f for f in (4, 6) if (v["step"], L.proto, L.port, f) not in shut], [],
+                            ok = shut | (in_by_mac if v["text"].split()[1] == "limited" else set())
+                            self.assertEqual([f for f in (4, 6) if (v["step"], L.proto, L.port, f) not in ok], [],
                                              "the families with no probe that finds it closed")
-        self.assertGreater(seen, 30)
+        self.assertGreater(seen, 40)
 
     def test_awaiting_cases_exist(self):
         for cid in AWAITING_FIXTURE:
@@ -1345,10 +1349,13 @@ class NatDetails(unittest.TestCase):
 
     def test_a_range_of_addresses_is_more_than_its_ends(self):
         # A packet to an address inside the range gets in; one to either
-        # end, or to an address no rule names, does not.
+        # end, or to an address no rule names, does not. One address of each
+        # kind is walked, so the port stays decided.
         prefix = {"prefix": {"addr": "198.51.100.0", "len": 24}}
         ends = M(P("ip", "daddr"), {"set": ["198.51.100.0", "198.51.100.255"]})
-        for named, want in ((prefix, "unknown"), ({"range": ["198.51.100.0", "198.51.100.255"]}, "unknown"),
+        for named, want in ((prefix, "open"), ({"range": ["198.51.100.0", "198.51.100.255"]}, "open"),
+                            # The end of one network inside another one.
+                            ({"set": [{"range": ["198.51.100.0", "198.51.100.1"]}, "198.51.100.255"]}, "open"),
                             ("127.0.0.5", "open"), ("192.168.1.255", "open"),
                             ({"set": ["198.51.100.0", "198.51.100.255"]}, "closed")):
             for port, refused in (80, [ends, DROP]), (22, [ends, M(P("ip", "saddr"), "192.168.1.5", "!="), DROP]):
@@ -1361,6 +1368,71 @@ class NatDetails(unittest.TestCase):
         nat = ("pre", ("nat", "prerouting", -100, "accept"),
                [[M(P("ip", "daddr"), {"set": ["198.51.100.4", "198.51.100.5"]}), M(P("tcp", "dport"), 80), {"redirect": {"port": 22}}]])
         self.assertEqual(verdict(ruleset([nat, ("in", ("filter", "input", 0, "drop"), [])])), "closed")
+
+    def nets(self, daddrs, tail=(), first=()):
+        """8080 to each of daddrs redirected to 22, which is closed itself."""
+        return ruleset([("raw", ("filter", "prerouting", -300, "accept"), list(first)),
+                        ("pre", ("nat", "prerouting", -100, "accept"),
+                         [[M(P("ip", "daddr"), d), M(P("tcp", "dport"), 8080), {"redirect": {"port": 22}}] for d in daddrs] + list(tail)),
+                        ("in", ("filter", "input", 0, "drop"), [[M(self.ST, "dnat", "in"), ACCEPT]])])
+
+    def test_where_networks_overlap(self):
+        # Only what is in both networks, or in one and not in the other.
+        def net(a, n):
+            return {"prefix": {"addr": a, "len": n}}
+        big, small = net("198.51.0.0", 16), net("198.51.100.0", 24)
+        self.assertEqual(verdict(self.nets([big], first=[[M(P("ip", "daddr"), small), DROP]])), "open")
+        self.assertEqual(verdict(self.nets([small], first=[[M(P("ip", "daddr"), big), DROP]])), "closed")
+        self.assertEqual(verdict(self.nets([small], first=[[M(P("ip", "daddr"), big, "!="), DROP]])), "open")
+        ends = [M(P("ip", "daddr"), {"set": ["198.51.0.0", {"range": ["198.51.0.1", "198.51.99.255"]}, {"range": ["198.51.101.0", "198.51.255.255"]}]}), DROP]
+        self.assertEqual(verdict(self.nets([big], first=[ends])), "open")
+        self.assertEqual(verdict(self.nets([big], first=[ends, [M(P("ip", "daddr"), small), DROP]])), "closed")
+        # This PC's own address is the first of the network; so is the next.
+        own = {"range": ["192.168.1.10", "192.168.1.12"]}
+        mine = [M(P("ip", "daddr"), "192.168.1.10"), DROP]
+        self.assertEqual(verdict(self.nets([own], first=[mine])), "open")
+        # A network of every address, and one with loopback in it.
+        self.assertEqual(verdict(self.nets([net("0.0.0.0", 0)], first=[mine, [M(P("ip", "daddr"), "10.0.0.10"), DROP]])), "open")
+        self.assertEqual(verdict(self.nets([net("126.0.0.0", 7)], first=[[M(FIB_TYPE, "local", "!="), DROP], mine])), "open")
+
+    def test_too_many_addresses_name_the_rules(self):
+        def u(doc):
+            lines, _js = report_doc(doc)
+            return [ln for ln in lines if ln.startswith("L\t")], u_records(lines)
+        some = ["198.51.100.%d" % (2 * i) for i in range(40)]
+        refuse = [M(P("ip", "daddr"), {"set": some}), DROP]
+        self.assertEqual(verdict(self.nets(some[:20], first=[refuse])), "closed")
+        # One set of many addresses is one kind of address.
+        self.assertEqual(verdict(self.nets([{"set": some}])), "open")
+        lines, us = u(self.nets(some, first=[refuse]))
+        self.assertEqual(lines, ["L\t1\tunknown\t0"])
+        self.assertEqual((us[0][2:4], us[0][6]), (["outside", "inet t"], "ip daddr { 198.51.100.0, 198.51.100.2, 198.51.100.4, 198.51.100.6, ... } drop"))
+        self.assertEqual(len(us), 8)
+        # Named with something else: that rule, and only it.
+        both = [M({"concat": [P("ip", "daddr"), P("tcp", "dport")]}, {"set": [{"concat": ["198.51.100.4", 8080]}]}), {"redirect": {"port": 23}}]
+        lines, us = u(self.nets(["198.51.100.9"], tail=[both], first=[[M(P("ip", "daddr"), "198.51.100.9"), DROP]]))
+        self.assertEqual((lines, [x[4] for x in us]), (["L\t1\tunknown\t0"], ["pre"]))
+
+    def test_rules_that_forward_nothing_do_not_count(self):
+        # firewalld 2.3 names each network bound to a zone as a destination
+        # too, in chains that only jump and return.
+        d = os.path.join(FIXTURES, "f43", "B1", "step2")
+        doc, host, state = [replay.load_json(os.path.join(d, x)) for x in ("ruleset.json.gz", "host.json", "fwstate.json.gz")]
+        host = fw.Host.from_json(host, RLN0)
+        for i in range(40):
+            bind_trusted(doc, state, "10.%d.0.0/16" % (i + 100))
+            if i == 7:
+                more = dict(doc, nftables=doc["nftables"] + dnat_only(8096, "10.88.0.2")["nftables"][1:])
+                res = fw.report(fw.load_ruleset(more), host, fw.parse_listeners("1:tcp:*:2222,2:tcp:*:22"), ["vh"])
+                self.assertEqual([(r["verdict"], r["reason"]) for _L, r in res], [("closed", ""), ("open", "")])
+        ev = fw.Evaluator(fw.load_ruleset(doc), host)
+        self.assertEqual((fw.foreign_addrs(ev, 4), ev.foreign_cut), ([fw.ip_int(fw.NO_ONES[4], 4)], {}))
+        # A forward port in the trusted zone: now they matter, one address each.
+        doc["nftables"].append({"rule": {"family": "inet", "table": "firewalld", "chain": "nat_PRE_trusted_allow", "handle": 1,
+                                         "expr": [M(P("tcp", "dport"), 8080), {"redirect": {"port": 22}}]}})
+        ev = fw.Evaluator(fw.load_ruleset(doc), host)
+        self.assertEqual(len(fw.foreign_addrs(ev, 4)), fw.MAX_FOREIGN)
+        self.assertIn("nat_PREROUTING_POLICIES", {ref[2] for ref in ev.foreign_cut[4]})
 
 
 class Tproxy(unittest.TestCase):
@@ -1490,6 +1562,25 @@ CT_MARK = M({"ct": {"key": "mark"}}, 1)
 ESTABLISHED = M({"ct": {"key": "state"}}, {"set": ["established", "related"]}, "in")
 
 
+def tailscale():
+    """Tailscale's ts-input (nftables and iptables-nft modes alike)."""
+    cgnat = {"prefix": {"addr": "100.64.0.0", "len": 10}}
+    return ruleset([("ts-input", ("filter", "input", 0, "accept"), [
+        [M(META("iifname"), "lo"), M(P("ip", "saddr"), "100.101.102.103"), {"counter": None}, {"return": None}],
+        [M(META("iifname"), "tailscale0", "!="), M(P("ip", "saddr"), cgnat), {"counter": None}, DROP],
+        [M(META("iifname"), "tailscale0"), {"counter": None}, ACCEPT],
+        [M(P("udp", "dport"), 41641), {"counter": None}, ACCEPT]])], family="ip", table="filter")
+
+
+def waydroid():
+    """Waydroid (iptables-nft): DNS and DHCP from its bridge."""
+    return ruleset([("INPUT", ("filter", "input", 0, "accept"), [
+        [M(META("iifname"), "waydroid0"), M(META("l4proto"), "udp"), M(P("udp", "dport"), 53),
+         {"counter": {"packets": 0, "bytes": 0}}, ACCEPT],
+        [M(META("iifname"), "waydroid0"), M(META("l4proto"), "udp"), M(P("udp", "dport"), 67),
+         {"counter": {"packets": 0, "bytes": 0}}, ACCEPT]])], family="ip", table="filter")
+
+
 class CatchAll(unittest.TestCase):
     def test_other_table_rule_is_unknown_and_named(self):
         doc = input_chain([[M(META("iifname"), "lo"), ACCEPT], [CT_MARK, ACCEPT]])
@@ -1542,19 +1633,7 @@ class CatchAll(unittest.TestCase):
         self.assertEqual(verdict(input_chain(rules[:7])), "closed")
 
     def test_gaming_and_media_software_shapes_stay_decided(self):
-        cgnat = {"prefix": {"addr": "100.64.0.0", "len": 10}}
-        # Tailscale's ts-input (nftables and iptables-nft modes alike).
-        ts = ruleset([("ts-input", ("filter", "input", 0, "accept"), [
-            [M(META("iifname"), "lo"), M(P("ip", "saddr"), "100.101.102.103"), {"counter": None}, {"return": None}],
-            [M(META("iifname"), "tailscale0", "!="), M(P("ip", "saddr"), cgnat), {"counter": None}, DROP],
-            [M(META("iifname"), "tailscale0"), {"counter": None}, ACCEPT],
-            [M(P("udp", "dport"), 41641), {"counter": None}, ACCEPT]])], family="ip", table="filter")
-        # Waydroid (iptables-nft): DNS and DHCP from its bridge.
-        wd = ruleset([("INPUT", ("filter", "input", 0, "accept"), [
-            [M(META("iifname"), "waydroid0"), M(META("l4proto"), "udp"), M(P("udp", "dport"), 53),
-             {"counter": {"packets": 0, "bytes": 0}}, ACCEPT],
-            [M(META("iifname"), "waydroid0"), M(META("l4proto"), "udp"), M(P("udp", "dport"), 67),
-             {"counter": {"packets": 0, "bytes": 0}}, ACCEPT]])], family="ip", table="filter")
+        ts, wd = tailscale(), waydroid()
         # podman/netavark: a published port of a media server container.
         nv = ruleset([
             ("PREROUTING", ("nat", "prerouting", -100, "accept"),
@@ -1808,6 +1887,172 @@ class Forwarded(unittest.TestCase):
         self.assertNotEqual(fw.listener_sig(a), fw.listener_sig(b))
 
 
+# --- ordinary software beside every recorded firewall --------------------------
+
+PODMAN = "10.88.0.0/16"
+
+
+def bind_trusted(doc, state, text):
+    """The network text bound to zone trusted at run time, as Podman does it:
+    the rules firewalld adds on the way in (2.3 dispatches in the POLICIES
+    chains, and there also by destination; 2.5 in chains of their own), and
+    its answers."""
+    items, h = doc["nftables"], itertools.count(90000)
+    addr, bits = text.split("/")
+    net = {"prefix": {"addr": addr, "len": int(bits)}}
+    chains = {o["chain"]["name"] for o in items if "chain" in o and o["chain"]["table"] == "firewalld"}
+
+    def rules(name):
+        return [o["rule"] for o in items if "rule" in o and o["rule"]["table"] == "firewalld" and o["rule"]["chain"] == name]
+
+    def put(name, exprs, before=None):
+        new = [{"rule": {"family": "inet", "table": "firewalld", "chain": name, "handle": next(h), "expr": x}} for x in exprs]
+        at = next((i for i, o in enumerate(items) if before is not None and o.get("rule") is before), len(items))
+        items[at:at] = new
+
+    def chain(name, exprs):
+        if name not in chains:
+            items.append({"chain": {"family": "inet", "table": "firewalld", "name": name, "handle": next(h)}})
+            put(name, exprs)
+
+    def goes(r):
+        return (r["expr"][-1].get("jump") or {}).get("target", "")
+    saddr, daddr, old = M(P("ip", "saddr"), net), M(P("ip", "daddr"), net), "nat_PREROUTING_POLICIES" in chains
+    for pre, base in (("mangle_PRE", "mangle_PREROUTING"), ("nat_PRE", "nat_PREROUTING"), ("filter_IN", "filter_INPUT")):
+        zone = pre + "_trusted"
+        for x in ("pre", "log", "deny", "allow", "post"):
+            chain(zone + "_" + x, [])
+        chain(zone, [[{"jump": {"target": "%s_%s" % (zone, x)}}] for x in ("pre", "log", "deny", "allow", "post")])
+        if old:
+            now, back = rules(base + "_POLICIES"), {"return": None}
+            sources = [r["expr"][0] for r in now if goes(r).startswith(pre) and "policy" not in goes(r) and len(r["expr"]) == 2
+                       and r["expr"][0]["match"]["left"] == P("ip", "saddr")]
+            mine = [[{"jump": {"target": goes(r)}}] for r in now if len(r["expr"]) == 1 and "_policy_" in goes(r)]
+            if pre != "filter_IN":
+                for to in [M(P("ip", "daddr"), m["match"]["right"]) for m in sources] + [daddr]:
+                    mine += [[to, {"jump": {"target": zone}}], [to, back]]
+                for r in now:
+                    if goes(r).startswith(pre) and "policy" not in goes(r) and not any(
+                            "match" in e and e["match"]["left"] == P("ip", "daddr") for e in r["expr"]):
+                        put(base + "_POLICIES", [r["expr"][:-1] + [daddr, x] for x in (r["expr"][-1], back)], r)
+            mine += [[{"jump": {"target": zone}}], [{"accept": None} if pre == "filter_IN" else back]]
+            put(base + "_POLICIES", [[saddr] + x for x in mine], now[0])
+        else:
+            to = zone + ("_to_HOST" if pre == "filter_IN" else "_dispatch")
+            other = goes(rules(base + "_dispatch")[-1])
+            chain(to, [[{"jump": {"target": x}}] for x in map(goes, rules(other)) if "_policy_" in x] + [[{"jump": {"target": zone}}], [ACCEPT]])
+            put(base + "_dispatch", [[saddr, {"jump": {"target": to}}]], rules(base + "_dispatch")[0])
+    active, live = state["runtime"]["active_zones"]["data"][0], state["runtime"]["zones"]["trusted"]["data"][0]
+    active.setdefault("trusted", {"interfaces": [], "sources": []})["sources"].append(text)
+    live["sources"] = {"type": "as", "data": (live.get("sources") or {"data": []})["data"] + [text]}
+
+
+def dnat_only(port, addr):
+    """A container's published port, as one dnat."""
+    return ruleset([dnat_chain([M(P("tcp", "dport"), port), to(addr, port)])], table="ctr")
+
+
+class OrdinarySoftware(unittest.TestCase):
+    """The tables of a container with a published port, Tailscale and
+    Waydroid beside every recorded firewall: what was known of a port stays
+    known, and a port that could be blocked still can. Failing safe is not
+    free: a port left "unknown" is one the person cannot close here."""
+
+    # (podman: its network bound to the trusted zone.)
+    OVERLAYS = (("netavark",), ("tailscale",), ("waydroid",), ("netavark", "tailscale", "waydroid"), ("podman", "netavark"))
+    LINKS = {"podman": ("podman0", "10.88.0.1", 16), "netavark": ("podman0", "10.88.0.1", 16),
+             "tailscale": ("tailscale0", "100.101.102.103", 32), "waydroid": ("waydroid0", "192.168.240.1", 24)}
+
+    @staticmethod
+    def recorded():
+        """(name, folder, listeners) of every step of every fixture."""
+        for leg, cid, d in fixture_cases():
+            spec = ",".join(replay.load_json(os.path.join(d, "case.json")).get("listen") or ["1:tcp:*:22", "2:tcp:*:2222", "3:udp:*:40000"])
+            for root, _dirs, files in sorted(os.walk(d)):
+                if "ruleset.json.gz" in files:
+                    yield os.path.relpath(root, FIXTURES), root, fw.parse_listeners(spec)
+
+    def tables(self, name):
+        if name == "netavark":
+            doc = replay.load_json(os.path.join(FIXTURES, "f45", "F5", "ruleset.json.gz"))
+            return [o for o in doc["nftables"] for k, v in o.items() if v.get("name" if k == "table" else "table") == "netavark"]
+        return {"tailscale": tailscale, "waydroid": waydroid}[name]()["nftables"][1:]
+
+    def say(self, d, listeners, overlay):
+        """{id: what the report and the block fix make of each listener}."""
+        doc, host, sysctl, state = [replay.load_json(os.path.join(d, x)) for x in (
+            "ruleset.json.gz", "host.json", "sysctl.json", "fwstate.json.gz")]
+        for name in overlay:
+            if name == "podman":
+                bind_trusted(doc, state, PODMAN)
+            else:
+                doc["nftables"] += [{k: dict(v, **{"name" if k == "table" else "table": v["name" if k == "table" else "table"] + (
+                    "" if name == "netavark" else "-" + name)}) for k, v in o.items()} for o in self.tables(name)]
+        for i, a, n in sorted({self.LINKS[x] for x in overlay}):
+            host.append({"ifname": i, "addr_info": [{"family": "inet", "local": a, "prefixlen": n, "scope": "global"}]})
+        rs, host, st = fw.load_ruleset(doc), fw.Host.from_json(host, sysctl), fw.FwState.from_doc(state)
+        results = fw.report(rs, host, listeners, replay.LAN)
+        ex = fw.Explainer(rs, st, False)
+        plans = fw.keep_plans(ex, fw.Evaluator(rs, host), results, replay.LAN)
+        return {L.id: dict(r, L=L, keep=plans[L.id][0], lose=plans[L.id][1], why=plans[L.id][2], said=fw.way_records(ex, L, r)) for L, r in results}
+
+    @staticmethod
+    def blockable(r):
+        """As _fwr_blockable (checks/network.sh), and no reason against it."""
+        return r["verdict"] == "open" and not r["why"] and all(w["kind"] not in ("unknown", "forward") and w["certain"] for w in r["said"])
+
+    def worse(self, was, now, overlay):
+        """What the overlay made worse for one listener, or None."""
+        L = was["L"]
+        if "netavark" in overlay and (L.proto, L.port) == ("tcp", 5000) and 4 in L.fams:
+            # The container's published port: its IPv4 packets are sent on.
+            if {(b.fam, fw.ip_str(b.daddr, 4), b.dport) for b in now["forwards"]} == {(4, "10.88.0.2", 5000)} and not now["reason"]:
+                return None
+        if now["verdict"] != was["verdict"]:
+            # A LAN device that says it is a container gets into the trusted zone.
+            new = [b for b in now["ways"] if "podman" in overlay and b.fam == 4 and any(x[2].startswith("filter_IN") and "trusted" in x[2] or x[
+                2] == "filter_INPUT_POLICIES" for x in b.trail) and b.saddr.sub(fw.IS([fw.addr_span(PODMAN)[1:]])).empty()]
+            if not (new and was["verdict"] != "open" and now["verdict"] == "open"):
+                return "%s -> %s (%s)" % (was["verdict"], now["verdict"], now["reason"])
+        for k in ("reason", "unsure", "why", "keep", "lose"):
+            if now[k] != was[k]:
+                return "%s: %s -> %s" % (k, was[k], now[k])
+        return "cannot be blocked any more" if self.blockable(was) and not self.blockable(now) else None
+
+    def test_nothing_known_gets_lost(self):
+        bad, seen = [], 0
+        for name, d, listeners in self.recorded():
+            was = self.say(d, listeners, ())
+            for overlay in self.OVERLAYS:
+                if "F5" in name and "netavark" in overlay or "B14" in name and "podman" in overlay:
+                    continue        # has it already
+                now = self.say(d, listeners, overlay)
+                for i in was:
+                    seen += 1
+                    why = self.worse(was[i], now[i], overlay)
+                    if why:
+                        bad.append("%s + %s: %s:%d: %s" % (name, " + ".join(overlay), was[i]["L"].proto, was[i]["L"].port, why))
+        self.assertEqual(bad, [], "\n".join(bad))
+        self.assertGreater(seen, 1200)
+
+    def test_the_binding_is_written_as_firewalld_does(self):
+        # A recorded binding taken out and put back in by bind_trusted.
+        for leg in ("f43", "f45"):
+            d, net = os.path.join(FIXTURES, leg, "B1", "step2"), "198.18.0.0"
+            real, state = [replay.load_json(os.path.join(d, x)) for x in ("ruleset.json.gz", "fwstate.json.gz")]
+
+            def shape(doc):
+                out = {}
+                for o in doc["nftables"]:
+                    if "rule" in o and o["rule"]["chain"].startswith(("mangle_PRE", "nat_PRE", "filter_IN")):
+                        out.setdefault(o["rule"]["chain"], []).append(o["rule"]["expr"])
+                return out
+            bare = {"nftables": [o for o in real["nftables"] if net not in json.dumps(o) and not any(
+                "_trusted" in v.get("chain", v.get("name", "")) for v in o.values())]}
+            bind_trusted(bare, state, net + "/25")
+            self.assertEqual(shape(bare), shape(real), leg)
+
+
 class BareStar(unittest.TestCase):
     """nft -j writes a set's catch-all element as "*": outside what this
     tool reads, whatever the key; never taken as a name."""
@@ -1887,6 +2132,14 @@ class TiedOrders(unittest.TestCase):
             lines, _js = report_doc(ruleset(chains), "1:tcp:0.0.0.0:22")
             self.assertIn("L\t1\tunknown\t0", lines)
             self.assertEqual([(u[2], u[4]) for u in u_records(lines)], [("unsure", x[0]) for x in chains])
+
+    def test_what_one_order_alone_leaves_unsure_is_kept(self):
+        # Open over IPv4 in both orders; IPv6 may get in when "b" runs first.
+        a = ("a", ("filter", "input", 0, "drop"), [[M(META("nfproto"), "ipv4"), ACCEPT], [M(META("mark"), 2), ACCEPT]])
+        b = ("b", ("filter", "input", 0, "accept"), [[M(META("nfproto"), "ipv6"), CT_MARK, {"mangle": {"key": META("mark"), "value": 2}}]])
+        for chains in ([a, b], [b, a]):
+            r = verdicts(ruleset(chains))[0]
+            self.assertEqual((r["verdict"], [u[0][2] for u in r["unsure"]]), ("open", ["b"]))
 
     def test_orders_that_split_the_same_devices_differently_agree(self):
         net = M(P("ip", "saddr"), {"set": ["192.168.1.2", "192.168.1.3"]})

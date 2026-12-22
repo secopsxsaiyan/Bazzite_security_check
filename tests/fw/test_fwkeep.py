@@ -346,6 +346,18 @@ class Keep(unittest.TestCase):
         st["zones"]["trusted"]["sources"] = ["ipset:many"]
         self.check("too many", st, why="more than 64 single devices")
 
+    def test_a_mac_and_what_another_table_refuses(self):
+        # Tailscale refuses its own addresses from anywhere but its own
+        # interface: a device at home, named by its MAC, has none of those.
+        def refuses(addr, bits, *more):
+            return table([fc.match(SADDR, {"prefix": {"addr": addr, "len": bits}})] + list(more) + [DROP])
+        st, part = desktop([fc.rule("accept", P, ("mac", MAC))]), "only on some interfaces"
+        self.check("not home", st, [copy_rule(MAC)], others=refuses("100.64.0.0", 10))
+        self.check("home", st, why=part, others=refuses("192.168.1.128", 25))
+        self.check("home and more", st, why=part, others=refuses("192.0.0.0", 8))
+        # By firewalld itself, the copy would let them in.
+        self.check("firewalld", desktop([fc.rule("drop", P, ("address", "100.64.0.0/10")), fc.rule("accept", P, ("mac", MAC))]), why=part)
+
     def test_settings_that_cannot_be_read(self):
         st = desktop([fc.rule("accept", P, ("address", TV))])
         for part, name, why in (("zones", "FedoraWorkstation", "settings of zone FedoraWorkstation"),
@@ -491,7 +503,6 @@ class Caps(unittest.TestCase):
     def test_exceeded(self):
         decoys = ["198.51.100.%d" % n for n in range(1, 101, 2)]
         away = [forward(a, 9, 8096) for a in decoys]
-        many = [forward({"set": decoys[:17] + ["203.0.113.5"]}, 8096)]
         state = lambda **more: fc.fwstate(dict(self.MEANT, **more))      # noqa: E731
         zones = dict(self.MEANT["zones"], **{"z%03d" % n: {} for n in range(300)})
         bound = dict(self.MEANT["zones"], **{"z%03d" % n: {"sources": ["10.1.%d.0/24" % (n % 256)]} for n in range(300)})
@@ -515,7 +526,6 @@ class Caps(unittest.TestCase):
                 ("addresses forwarded from", {}, self.SHUT, nat(*away, forward("203.0.113.5", 8096)), None),
                 ("the same, few let in", {}, self.FEW, nat(*away, forward("203.0.113.5", 8096)), None),
                 ("the same, open", {}, self.MEANT, nat(*away, forward("203.0.113.5", 8096)), None),
-                ("addresses in one rule", {"MAX_FOREIGN": 10}, self.SHUT, nat(*many), None),
                 ("addresses in a verdict map", {}, self.SHUT, by_map({"vmap": {"key": daddr, "data": {"set": [["203.0.113.5", go]]}}}), None),
                 ("addresses with a port", {}, self.SHUT, by_map(fc.match({"concat": [daddr, fc.payload("tcp", "dport")]}, {
                     "set": [{"concat": ["203.0.113.5", 8096]}]}), go), None),
