@@ -13,7 +13,7 @@
  "lines": [
   "ID B5",
   "DESC single devices that had access keep it (owner answer 3): 198.18.0.2 in trusted, fd00:b5c::3 by a rich rule; the range opens 2222 to the rest",
-  "NOTE the rich rule has priority -1 (the zone's pre chain): one at priority 0 comes after the 1025-65535 range in the allow chain, so the range lets that device in, not the rule, and it is not a single-device way",
+  "NOTE the rich rule has priority -1 (the zone's pre chain, before the range); B13 has one of priority 0",
   "SETUP firewall-cmd --permanent --zone=trusted --add-source=198.18.0.2/32",
   "SETUP firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule='rule priority=\"-1\" family=\"ipv6\" source address=\"fd00:b5c::3\" port port=\"2222\" protocol=\"tcp\" accept'",
   "SETUP firewall-cmd --reload",
@@ -40,7 +40,7 @@
   "1:tcp:*:2222"
  ],
  "notes": [
-  "the rich rule has priority -1 (the zone's pre chain): one at priority 0 comes after the 1025-65535 range in the allow chain, so the range lets that device in, not the rule, and it is not a single-device way"
+  "the rich rule has priority -1 (the zone's pre chain, before the range); B13 has one of priority 0"
  ],
  "steps": 2,
  "strict": false,

@@ -3528,7 +3528,8 @@ PODMAN
         _media_servers() { :; }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         check_listening_services
-        [[ "${CHECK_NOTE["check_listening_services"]}" != *"media server"* && "${CHECK_NOTE["check_listening_services"]}" != *"Media server"* ]] \
+        [[ "${F_TITLE[*]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" != *"media server"* \
+           && "${CHECK_NOTE["check_listening_services"]:-}" != *[Mm]"edia server"* ]] \
             && echo "media-container-port-unnamed-without-server"
         # The forwarder is matched to the container by ID (its own control
         # group or its parent's, conmon for rootlessport): another
@@ -3562,7 +3563,7 @@ PODMAN
         _media_servers() { printf 'jellyfin\tJellyfin is set up as a service (jellyfin.service)\tunit:jellyfin.service\n'; }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         check_listening_services
-        [[ "${CHECK_NOTE["check_listening_services"]}" != *"- Jellyfin media server"* ]] && ! _ctr_media_for_port 8096 tcp > /dev/null \
+        [[ "${F_TITLE[*]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" != *"Jellyfin media server"* ]] && ! _ctr_media_for_port 8096 tcp > /dev/null \
             && echo "media-forwarded-port-only-for-container-server"
         USE_DEV="$udev"
         # The firewall zone fix lists each server found, ticked with the media
