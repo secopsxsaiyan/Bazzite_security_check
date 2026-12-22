@@ -19,7 +19,7 @@
       {
        "class": "REJECT",
        "detail": "icmp-3-0",
-       "sport": 34118
+       "sport": 22230
       }
      ],
      "soft": [],
@@ -38,7 +38,7 @@
       {
        "class": "REJECT",
        "detail": "icmp-3-0",
-       "sport": 43168
+       "sport": 34450
       }
      ],
      "soft": [],
@@ -57,7 +57,7 @@
       {
        "class": "REJECT",
        "detail": "admin-prohib",
-       "sport": 31916
+       "sport": 22759
       }
      ],
      "soft": [],
@@ -76,7 +76,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 49665
+       "sport": 24002
       }
      ],
      "soft": [],
@@ -100,7 +100,7 @@
       {
        "class": "REJECT",
        "detail": "icmp-3-0",
-       "sport": 36048
+       "sport": 42190
       }
      ],
      "soft": [],
@@ -119,7 +119,7 @@
       {
        "class": "ACCEPT",
        "detail": "ok",
-       "sport": 57370
+       "sport": 42026
       }
      ],
      "soft": [],

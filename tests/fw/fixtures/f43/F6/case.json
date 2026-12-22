@@ -22,10 +22,12 @@
   "ID F6",
   "DESC a container publishes 5000 (dnat to another address) while its network is bound to trusted, as podman has it: 2222 blocked is closed, and every other port stays decided",
   "V1",
+  "NOTE the rules as netavark of Podman 6.2 writes them (read on a PC): its dnat rule also sets the connection's mark",
   "NOTE firewalld 2.3 names a network bound to a zone as a destination too, in the nat chains a packet meets; those rules forward nothing",
   "SETUP nft add table inet netavark && nft add chain inet netavark PREROUTING '{ type nat hook prerouting priority dstnat; policy accept; }' && nft add chain inet netavark NETAVARK-HOSTPORT-DNAT && nft add chain inet netavark nv_dnat",
-  "SETUP nft add rule inet netavark nv_dnat ip saddr 10.88.0.0/16 tcp dport 5000 meta mark set meta mark or 0x2000 && nft add rule inet netavark nv_dnat tcp dport 5000 dnat ip to 10.88.0.2:5000",
+  "SETUP nft add rule inet netavark nv_dnat ip saddr 10.88.0.0/16 tcp dport 5000 meta mark set meta mark or 0x2000 && nft add rule inet netavark nv_dnat tcp dport 5000 ct mark set meta mark or 0x1000 dnat ip to 10.88.0.2:5000",
   "SETUP nft add rule inet netavark NETAVARK-HOSTPORT-DNAT tcp dport 5000 jump nv_dnat && nft add rule inet netavark PREROUTING fib daddr type local jump NETAVARK-HOSTPORT-DNAT",
+  "SETUP nft add chain inet netavark INPUT '{ type filter hook input priority filter; policy accept; }' && nft add rule inet netavark INPUT ip saddr 10.88.0.0/16 meta l4proto '{ tcp, udp }' th dport 53 accept",
   "SETUP firewall-cmd --permanent --zone=trusted --add-source=10.88.0.0/16 && firewall-cmd --zone=trusted --add-source=10.88.0.0/16",
   "LISTEN 1:tcp:*:22",
   "LISTEN 2:tcp:*:2222",
@@ -63,6 +65,7 @@
   "4:tcp:0.0.0.0:5000"
  ],
  "notes": [
+  "the rules as netavark of Podman 6.2 writes them (read on a PC): its dnat rule also sets the connection's mark",
   "firewalld 2.3 names a network bound to a zone as a destination too, in the nat chains a packet meets; those rules forward nothing"
  ],
  "steps": 2,
@@ -109,7 +112,7 @@
   "image": "registry.fedoraproject.org/fedora@sha256:086bb30fc7dd0f84b266b9c93d14298f06e30d04421dcd6813629ea00542fa8a",
   "iproute": "iproute-6.14.0-2.fc43.x86_64",
   "iptables-nft": "iptables-nft-1.8.11-12.fc43.x86_64",
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "7.0.0-1020-azure",
   "leg": "f43",
   "mode": "v1",
   "nftables": "nftables-1.1.3-6.fc43.1.x86_64",
