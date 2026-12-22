@@ -48,8 +48,8 @@ firewall range was checked.
 | --- | --- | --- | --- | --- |
 | Services reachable from the network | N service(s) can be reached from your network | ports, with the process, PID and what it is (systemd unit, Flatpak app, container) | `fix_close_ports` | **Converted.** Ports of a feature in use start ticked. Every other port is blocked by this tool's firewall policy `bsc-block`, in every zone at once, also a port inside a range a zone opens (Fedora's 1025-65535). A port reached only through a forwarded port, or one the check is not sure about, is left to manual steps; a port open both directly and through a forwarded port is blocked on the direct path, and the forward gets manual steps. A port this PC sends on to a container or another device gets manual steps too (see "Ports forwarded to a container"). |
 | Services reachable from the network | The firewall opens N port(s) that nothing uses | port entries | `fix_close_ports` | **Converted.** An entry is listed only when removing it closes the port. The fix removes it from its zone, now and in the saved settings, with no reload. |
-| Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. The fix narrows each wide zone in place (no new zone, no reload): its wide port ranges and whole protocols go, so do its own services and port entries left unticked (an unticked app's own ports too, such as 1714-1764 added by hand for KDE Connect), and what is ticked is added, now and in the saved settings. A wide range counts unless no port of it lets anyone in through the zone. The change is checked on the live rules afterwards and taken back when the result is not what was planned. Its rich rules, sources, forwarded ports and connections stay as they are. A zone that accepts everything (target ACCEPT), one made wide only by a service or a rich rule, or one with other characters in its name is left to manual steps, said in the problem. |
-| Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem. Another address or a wider zone counts again. |
+| Firewall | The firewall lets in far more than this PC needs | each zone with what it opens and its services, the connections using it | `fix_firewall_zone` | **Converted.** It was already "tick what stays reachable"; those ticks are remembered apart, under "(what stays reachable)", and ticked again the next time. They do not make the problem Expected; its own items do. The fix narrows each wide zone in place (no new zone, no reload): its wide port ranges and whole protocols go, so do its own services and port entries left unticked (an unticked app's own ports too, such as 1714-1764 added by hand for KDE Connect), and what is ticked is added, now and in the saved settings. A wide range counts unless no port of it lets anyone in through the zone. The change is checked on the live rules afterwards and taken back when the result is not what was planned. Its rich rules, sources, forwarded ports and connections stay as they are. A zone that accepts everything (target ACCEPT), one made wide only by a service (or one it includes) or a rich rule, or one with other characters in its name is left to manual steps, said in the problem. |
+| Firewall | A few devices get a wide firewall zone | each zone with what it opens, and the addresses bound to it | none | No fix (manual steps only): a wide zone bound only to single addresses, MAC addresses or ipsets of single devices (of any type, by what is in them now) was set up on purpose. A zone bound to a network (even a /24, every device on a home LAN) is not a few devices: it counts as the wide-zone problem. Another address or a wider zone counts again. |
 | Flatpak app permissions | N Flatpak app(s) are not really sandboxed | apps | `fix_flatpak_restrict` | **Converted.** Apps likely to break (medium and high risk) start ticked; low-risk apps are restricted. |
 | Layered packages | N package(s) layered on top of the system image | packages | `fix_layered_remove` | **Converted.** High-risk packages (drivers, running services, Security Check's own window) start ticked. |
 | Kernel arguments | CPU vulnerability protections are turned off | kernel arguments | `fix_kargs_delete` | **Converted** (the fix had no list before). |
@@ -109,16 +109,16 @@ rule port port="8080" protocol="tcp" reject
 Which single devices keep access to a blocked port is read from firewalld's
 settings as they run now, not worked out from the compiled rules. A device
 (an address, one MAC address, or each member of an ipset that holds only
-single devices) keeps access when one of these is so:
+single devices now, whatever its type) keeps access when one of these is so:
 
 - a rich accept rule in a zone or policy in use names it for this port (a
   port, a range, a service, a protocol, or no element at all), whatever the
   rule's priority;
 - the device itself is bound to a zone that allows the port, and your home
   network does not arrive in that zone too: it is not the zone of a network
-  connection, and no network this PC is in is bound to it. A container or VM
-  network in the same zone (Podman binds its own to `trusted`) makes no
-  difference.
+  connection, and no network or address range that overlaps your home network
+  is bound to it. A container or VM network in the same zone (Podman binds
+  its own to `trusted`) makes no difference.
 
 Before the reject, the policy then holds a copy of that for this port alone:
 an address stays an address, a MAC address stays a MAC address, and a limit
@@ -130,6 +130,11 @@ nothing. The port is left to manual steps, with the reason, when a device
 the settings mean to let in
 
 - is also rejected or dropped on this port by a rule that names it;
+- is allowed for this session only: its rule, or its address in the zone, is
+  not in the saved settings too. The block is saved, so it would make that
+  permanent;
+- is in a zone that a network or range is bound to as well, and the size of
+  your home network cannot be read;
 - gets in only on some interfaces or with some addresses (the policy is for
   every zone, so the copy would let it in on all of them; interfaces with no
   address now count too), or it is not certain that it gets in;
@@ -137,8 +142,8 @@ the settings mean to let in
   a copy cannot carry exactly, or a service that cannot be read;
 
 and when a single device gets in that no setting explains (a table of your
-own, a rule added by hand to firewalld's), or one rule lets in more than 64
-of them.
+own, a rule added by hand to firewalld's), one rule lets in more than 64
+of them, or not every way in could be checked.
 
 Everyone else loses access, also a device that has a rule for another port
 only, or that is bound to the zone your home network is in. The problem, the
@@ -276,8 +281,9 @@ Each port gets one verdict:
   from every address of this PC as well when a forwarded port may end at
   it: a rule for another address of this PC may send packets to that one
   (also to 127.0.0.1, with `route_localnet` on). Then every program is also
-  checked from an address that is not this PC's, which a device on the
-  network can send here too. A program bound to one
+  checked from addresses that are not this PC's, which a device on the
+  network can send here too; when the rules name more than 32 of those, or
+  name them together with something else, the port is unknown unless open. A program bound to one
   address is unknown, not closed, when no address of this PC could be read.
   A program on a loopback address (127.0.0.1) is listed when `route_localnet`
   is on, or could not be read ("may be reachable"). A table that is switched
@@ -292,7 +298,8 @@ Each port gets one verdict:
   combinations, when several priorities or hooks have such chains), a port
   they disagree on (the verdict, or which devices get in) is unknown, and
   the chains are named. With more than 24
-  orders a port is unknown unless open.
+  orders a port is unknown unless open. firewalld's settings count as not
+  read when it has more than 256 zones, policies or ipsets.
 
 ### Ports of a rootless container
 

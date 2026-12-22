@@ -235,7 +235,14 @@ class SingleDevices(unittest.TestCase):
         self.assertTrue(fw.sources_single(self.ipsets(), ["ipset:s"]))
         self.assertTrue(fw.sources_single(self.ipsets("hash:mac", "hash:mac", rt_ents=["02:00:00:00:00:01"],
                                                       pm_ents=["02:00:00:00:00:01"]), ["ipset:s"]))
-        self.assertFalse(fw.sources_single(self.ipsets("hash:net", "hash:net"), ["ipset:s"]))
+        # A type for networks counts by what is in it now: every check
+        # reads it again.
+        self.assertTrue(fw.sources_single(self.ipsets("hash:net", "hash:net"), ["ipset:s"]))
+        for more in ("10.0.1.0/24", "10.0.0.2-10.0.0.9"):
+            for rt, pm in (((more,), ()), ((), (more,))):
+                self.assertFalse(fw.sources_single(self.ipsets("hash:net", "hash:net", rt_ents=("10.0.0.1",) + rt,
+                                                               pm_ents=("10.0.0.1",) + pm), ["ipset:s"]))
+        self.assertFalse(fw.sources_single(self.ipsets("hash:net", "hash:ip"), ["ipset:s"]))
         self.assertFalse(fw.sources_single(self.ipsets(opts={"timeout": "60"}), ["ipset:s"]))
         self.assertFalse(fw.sources_single(self.ipsets(opts={"netmask": "24"}), ["ipset:s"]))
         self.assertTrue(fw.sources_single(self.ipsets(opts={"netmask": "32"}), ["ipset:s"]))
@@ -292,7 +299,8 @@ class Zones(unittest.TestCase):
                     self.assertEqual(sorted(fw.strs(s.get("services"))), services)
                     want = list(oracle_field(text, "ports"))
                     for svc in services:
-                        want += [fw.port_text(p) for p in fw.pairs((st.services.get(svc) or {}).get("ports"))]
+                        for n in [svc] + fw.strs((st.services.get(svc) or {}).get("includes")):
+                            want += [fw.port_text(p) for p in fw.pairs((st.services.get(n) or {}).get("ports"))]
                     want += ["1-65535/" + p for p in oracle_field(text, "protocols") if p in fw.WIDE_PROTOS]
                     if oracle_field(text, "target") == ["ACCEPT"]:
                         want = "ALL"
@@ -465,11 +473,23 @@ class Ways(unittest.TestCase):
                          [("outside", "inet t", "in", "tcp dport 22 queue")])
 
     def test_keepers(self):
-        k = [r[2] for r in recs(build("S5c"), "K")]
+        def keeps(case, saved):
+            with tempfile.TemporaryDirectory() as d:
+                a, doc = file_args(case), fwstate(case)
+                if saved:
+                    doc["permanent"]["zones"] = doc["runtime"]["zones"]
+                a["fwstate-file"] = os.path.join(d, "st")
+                with open(a["fwstate-file"], "w") as f:
+                    json.dump(doc, f)
+                doc = fw.build_report(a, rich=False)
+            return [r[2] for r in recs(doc, "K")], [r[1] for r in recs(doc, "N") if "this session only" in r[1]]
         # Bound by its MAC, for both families: one rule, as the binding is.
-        self.assertEqual(k, ['rule priority="-2" source mac="02:b5:c0:00:00:02" port port="2222" protocol="tcp" accept'])
-        self.assertEqual([r[2] for r in recs(build("P4"), "K")],
-                         ['rule priority="-2" family="ipv4" source address="198.18.0.2" port port="22" protocol="tcp" accept'])
+        for case, rule in (("S5c", 'rule priority="-2" source mac="02:b5:c0:00:00:02" port port="2222" protocol="tcp" accept'),
+                           ("P4", 'rule priority="-2" family="ipv4" source address="198.18.0.2" port port="22" protocol="tcp" accept')):
+            self.assertEqual(keeps(case, True), ([rule], []))
+            # As recorded: bound for the session only, which a block must not make permanent.
+            got = keeps(case, False)
+            self.assertEqual((got[0], len(got[1])), ([], 1))
         self.assertEqual(recs(build("Z2"), "K"), [])            # nobody single: nothing to keep
         self.assertEqual(recs(build("S5b"), "K"), [])           # a /24 is the whole network
 
@@ -624,7 +644,7 @@ class Tsv(unittest.TestCase):
         self.assertEqual(kinds[:2], ["S", "S"])
         self.assertEqual(kinds[2:4], ["Z", "Z"])
         first_l = kinds.index("L")
-        self.assertTrue(all(k in ("L", "W", "K") for k in kinds[first_l:]))
+        self.assertTrue(all(k in ("L", "W", "K", "N") for k in kinds[first_l:]))
 
     def test_cli_with_files(self):
         out = io.StringIO()

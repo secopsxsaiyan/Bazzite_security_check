@@ -408,7 +408,9 @@ _fw_wide_finding() {
             for ifc in "${bad_ifaces[@]}"; do [[ "$(_others_local "$ifc" 1 1 "$srcs")" == 1 ]] && others=1; done
             if (( ! others )); then
                 sev=$(_ctx medium low)
-                where+="; devices on your own network do not get it (their addresses are all in ${srcs// /, }, which has a zone of its own), only ones behind a router"
+                local own="which has a zone of its own"
+                [[ "$srcs" == *" "* ]] && own="which have zones of their own"
+                where+="; devices on your own network do not get it (their addresses are all in ${srcs// /, }, ${own}), only ones behind a router"
             fi
         fi
     fi
@@ -2803,9 +2805,9 @@ _bsc_rec_ok() {
 # and the firewall reloaded once, with the bindings kept ("gate create").
 # Then "verify"; on any failure an EXIT trap takes back, in reverse order,
 # exactly what this run added (and a policy it created; after the reload,
-# first the zone bindings, kept next to REC when they cannot be put back;
-# the rules count as in the running firewall from before the reload on, so
-# a script stopped during it leaves none behind unsaid),
+# first the zone bindings, kept next to REC (or where they are) when they
+# cannot be put back; the rules count as in the running firewall from before
+# the reload on, so a script stopped during it leaves none behind unsaid),
 # names what it could not take back, and the script exits 1; the record
 # then names only what could not be taken back.
 # Status 1 (nothing printed) when any argument is refused.
@@ -2840,7 +2842,8 @@ _bsc_block_script() {
         "_bsc_new=0 _bsc_done=0 _bsc_rl=0 _bsc_rh=0 _bsc_rb=0 _bsc_bad=0 _bsc_rec=${qrec}"
     for ((i = 1; i <= n; i++)); do printf '_bsc_t%d=0 _bsc_p%d=0\n' "$i" "$i"; done
     printf '%s\n' "_bsc_before=\$(mktemp ${tmp}/bsc-before.XXXXXX)" \
-        "_bsc_bind=\$(mktemp ${tmp}/bsc-bind.XXXXXX)" \
+        "# Not in the tool's own folder: it may have to outlive the tool (see below)." \
+        '_bsc_bind=$(mktemp /var/tmp/bsc-bind.XXXXXX)' \
         '_bsc_lft() { _bsc_bad=1; echo "Could not be taken out of $1: $2" >&2; }' \
         "# On any failure: take back, newest first, what this run added." \
         '_bsc_end() {' \
@@ -2852,7 +2855,8 @@ _bsc_block_script() {
         '            elif cp -- "$_bsc_bind" "${_bsc_rec}.bindings"; then' \
         '                echo "After the reload, not every connection and address got its firewall zone back. The list is in ${_bsc_rec}.bindings: set those zones again in the Firewall app (firewall-config), or restart the firewall." >&2' \
         '            else' \
-        "                echo $(_q "After the reload, not every connection and address got its firewall zone back, and the list of them could not be saved: set those zones again in the Firewall app (firewall-config), or restart the firewall.") >&2" \
+        '                echo "After the reload, not every connection and address got its firewall zone back. The list could not be copied and is still in ${_bsc_bind}: set those zones again in the Firewall app (firewall-config), or restart the firewall." >&2' \
+        '                _bsc_bind=""' \
         '            fi' \
         '        fi'
     # _bsc_rh: 1 from the reload on, until it is known how it ended; 2 when
@@ -2889,7 +2893,7 @@ _bsc_block_script() {
         '        fi' \
         '        [ "$_bsc_rc" -ne 0 ] || _bsc_rc=1' \
         '    fi' \
-        '    rm -f -- "$_bsc_before" "$_bsc_bind"' \
+        '    rm -f -- "$_bsc_before" ${_bsc_bind:+"$_bsc_bind"}' \
         '    exit "$_bsc_rc"' \
         '}' \
         'trap _bsc_end EXIT' \
@@ -3020,10 +3024,11 @@ _bsc_undo_script() {
 # program), IDS the sockets the check saw (for the record: every port is
 # checked again here, as the firewall is now). The person ticks the ports
 # that are Expected to stay open (those of a feature in use start ticked, as
-# do ports marked Expected before); every other port is blocked. The script checks again that it may go ahead, and afterwards
-# that each port is closed and nothing else changed; otherwise it takes
-# back what it added (_bsc_block_script). The firewall is reloaded only
-# the first time, when the policy is made.
+# do ports marked Expected before); every other port is blocked. The script
+# checks again that it may go ahead, and afterwards that each port is closed
+# and nothing else changed; otherwise it takes back what it added
+# (_bsc_block_script). The firewall is reloaded only the first time, when the
+# policy is made.
 # Lines of 1.6 ("ZONE|PORT/PROTO|WHAT|HOW|KEY|ADDRESSES") are still taken:
 # ZONE and HOW are ignored. Lines of the unused ports finding
 # ("ZONE|ENTRY|nothing listening now|port") remove that entry from its zone
@@ -3253,7 +3258,7 @@ _fcp_block() {
         who=$(_fwr_who lose "${idl[@]}"); [[ -z "$who" ]] || nlost+="${nlost:+; }${e}: ${who}"
     done
     [[ -z "$nkept" ]] \
-        || CHANGE_WARN+=("devices keep access|${nkept}. Your firewall settings allow these devices to use the port, so the block makes an exception for them. It is checked before your other firewall rules.")
+        || CHANGE_WARN+=("devices keep access|${nkept}. Your firewall settings allow these devices to use the port, so the block makes an exception for them. It is checked before firewalld's other rules.")
     [[ -z "$nlost" ]] \
         || CHANGE_WARN+=("devices you named lose access|${nlost}. Your firewall settings mention these devices, but have no rule that lets just them use this port. To keep one connected, first add that rule in the Firewall app: a rich rule for its address and this port.")
     [[ "$mode" == create ]] \

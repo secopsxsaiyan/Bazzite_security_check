@@ -219,6 +219,7 @@ matching "ip daddr" of another address may send them to it).
 """
 
 import gzip
+import hashlib
 import io
 import ipaddress
 import itertools
@@ -274,6 +275,7 @@ NAT_SRC_PRIO = 100
 STALE_RANGE_MAX = 64     # an unused port range is checked port by port up to this
 CONFIRM_CLASSES = 512    # a wide range is confirmed on at most this many ports
 CONNTRACK_PRIO = -200    # before this, ct state is not known yet
+MAX_FOREIGN = 32         # addresses not this PC's that a listener is walked from (foreign_addrs)
 MAX_ORDERS = 24          # orders of same-priority chains walked, per family (4 chains tied)
 
 
@@ -546,7 +548,7 @@ def _filled_sets(v, fam, tbl, out, depth=0):
     """Add to out every set of the table a set, map or meter statement in v
     changes at run time ("add @ok { ip saddr }", "update @m ...")."""
     if depth > 16:
-        return
+        raise BadInput("a rule is nested too deeply")
     if isinstance(v, list):
         for x in v:
             _filled_sets(x, fam, tbl, out, depth + 1)
@@ -723,13 +725,14 @@ class Host(object):
         self.addrs = addrs                      # list of (fam, int, ifname, scope)
         self.rln = route_localnet               # {ifname or "all": "0"|"1"|other}
         self.bcasts = set(bcasts)               # IPv4 interface broadcast addresses
+        self.prefixes = {}                      # {(fam, int, ifname): prefix length}, where ip -j says it
         # An IPv4 address (not loopback) with neither a usable prefix length
         # nor a broadcast address: its subnet's broadcast is not known.
         self.bcast_unread = False
 
     @classmethod
     def from_json(cls, doc, sysctl=None):
-        addrs, bc, unread = [], set(), False
+        addrs, bc, unread, prefixes = [], set(), False, {}
         if not isinstance(doc, list):
             raise BadInput("host address list is not a list")
         for i in doc:
@@ -748,6 +751,8 @@ class Host(object):
                     if x is not None:
                         bc.add(x)
                 pl = a.get("prefixlen")
+                if n is not None and isinstance(pl, int) and not isinstance(pl, bool) and 0 <= pl <= (32 if fam == 4 else 128):
+                    prefixes[(fam, n, ifn)] = pl
                 if fam == 4 and n is not None and isinstance(pl, int) and not isinstance(pl, bool) \
                         and 0 < pl <= 30 and not is_loop4(n):
                     # The subnet's directed broadcast, whether or not ip -j
@@ -764,7 +769,7 @@ class Host(object):
                 if isinstance(k, str) and k.endswith(".route_localnet"):
                     rln[k[:-len(".route_localnet")]] = str(v)
         h = cls(addrs, rln, bc)
-        h.bcast_unread = unread
+        h.bcast_unread, h.prefixes = unread, prefixes
         return h
 
     def is_local(self, fam, n):
@@ -1428,6 +1433,8 @@ class Evaluator(object):
         self.frags = self.branches = 0
         self.is_cache = {}      # rhs_is of each named set, per kind
         self.foreign = {}       # foreign_addrs, per family
+        self.foreign_cut = set()        # the families it has not all of them for
+        self.foreign_many = False       # the listener walked last is one of those
         # The mark every walk starts with: unknown once an ingress chain
         # may set it (ingress_effect).
         self.start_mark = None if rs.ingress_mark else 0
@@ -2455,21 +2462,27 @@ def foreign_addrs(ev, fam):
     """Addresses that are not this PC's, to walk when a dnat, redirect or
     tproxy may take a packet sent to one (a LAN device can send that to this
     PC as if it were its router): one no rule names, and the ends of each
-    range a "daddr" match on the prerouting hook names, up to 32."""
+    range a "daddr" match on the prerouting hook names. Not all of them when
+    there are more than MAX_FOREIGN, or a rule names them another way (a
+    verdict map, a concatenation): fam is then in ev.foreign_cut, and the
+    listener is unknown."""
     if fam not in ev.foreign:
-        out = [ip_int(NO_ONES[fam], fam)]
+        out, daddr = {ip_int(NO_ONES[fam], fam): True}, {"payload": {"protocol": "ip" if fam == 4 else "ip6", "field": "daddr"}}
         for key in ev.rs.on_hook["prerouting"]:
             for r in ev.rs.chains[key].rules:
                 for e in r.expr:
-                    m = e.get("match")
-                    left = m.get("left") if isinstance(m, dict) else None
-                    if left != {"payload": {"protocol": "ip" if fam == 4 else "ip6", "field": "daddr"}}:
-                        continue
-                    got = ev.rhs_is(m.get("right"), fam, r)
-                    out.extend(a for iv in (got[0].iv[:16] if got else ()) for a in iv)
-        out = [a for a in dict.fromkeys(out) if not ev.host.is_local(fam, a) and not ev.host.is_bcast(fam, a)
-               and a > 1]
-        ev.foreign[fam] = out[:32]
+                    k, v = next(iter(e.items()))
+                    left = v.get({"match": "left", "vmap": "key"}.get(k)) if isinstance(v, dict) else None
+                    got = ev.rhs_is(v.get("right"), fam, r) if k == "match" and left == daddr else None
+                    if got is None and (left == daddr or isinstance(left, dict) and daddr in (left.get("concat") or ())):
+                        ev.foreign_cut.add(fam)
+                    for a in (a for iv in (got[0].iv if got else ()) for a in iv):
+                        if a > 1 and not ev.host.is_local(fam, a) and not ev.host.is_bcast(fam, a):
+                            out[a] = True
+                        if len(out) > MAX_FOREIGN:
+                            ev.foreign_cut.add(fam)
+                            break
+        ev.foreign[fam] = list(out)
     return ev.foreign[fam]
 
 
@@ -2487,6 +2500,7 @@ def start_addrs(ev, L, fam, iif, nat):
     if not nat or not base or (L.bind is not None and L.proto == "udp" and host.is_bcast(fam, L.bind)):
         return out
     out += [(a, True) for a in foreign_addrs(ev, fam)]
+    ev.foreign_many = ev.foreign_many or fam in ev.foreign_cut
     if L.bind is None:
         return out
     W = Listener()
@@ -2580,6 +2594,7 @@ def evaluate_listener(ev, L, lan):
 
 def _evaluate_listener(ev, L, lan):
     ev.reset()
+    ev.foreign_many = False
     ways, maybe, reasons, unknowns, denies, unsure, forwards = [], False, [], [], [], [], []
 
     def named(u):
@@ -2647,6 +2662,9 @@ def _evaluate_listener(ev, L, lan):
         # address is not among them).
         maybe = True
         reasons.append("no address of this PC could be read for the LAN")
+    if ev.foreign_many:
+        maybe = True
+        reasons.append("the rules that forward ports name more addresses than can be checked")
     certain = [b for b in ways if not b.unc]
     wide = [b for b in certain if (b.dnat and b.odport != L.port) or not (b.src_dev or b.mac_dev)]
     if wide:
@@ -2848,7 +2866,7 @@ def bus_names(ans):
         return []
     # A name is passed to busctl as an argument: one starting with "-"
     # could read as an option, so it is not asked about (it stays unread).
-    return [n for n in d if isinstance(n, str) and 0 < len(n) <= 256 and not n.startswith("-")][:MAX_NAMES]
+    return [n for n in d if isinstance(n, str) and 0 < len(n) <= 256 and not n.startswith("-")][:MAX_NAMES + 1]
 
 
 def service_names(s):
@@ -3022,6 +3040,12 @@ class FwState(object):
         for k in ("FirewallBackend", "DefaultZone", "LogDenied"):
             if not isinstance(pprops.get(k), str):
                 pprops[k] = None
+        # The collector reads one more than MAX_NAMES of each: a zone, policy
+        # or ipset left out would be taken for one that is not there.
+        for what, names in [("active zones", answer(rt.get("active_zones")))] + [
+                (k, v.get(k)) for v in (rt, pm) for k in ("zones", "policies", "ipsets")]:
+            if isinstance(names, dict) and len(names) > MAX_NAMES:
+                return cls.unread("more than %d %s" % (MAX_NAMES, what))
         st.backend = pprops["FirewallBackend"] or ""
         st.p_default_zone, st.p_log_denied = pprops["DefaultZone"], pprops["LogDenied"]
         dz, ld = answer(rt.get("default_zone")), answer(rt.get("log_denied"))
@@ -3029,7 +3053,7 @@ class FwState(object):
         st.log_denied = ld if isinstance(ld, str) else None
         act = answer(rt.get("active_zones"))
         if isinstance(act, dict):
-            for z, a in list(act.items())[:MAX_NAMES]:
+            for z, a in act.items():
                 if isinstance(a, dict):
                     st.active[z] = {"interfaces": strs(a.get("interfaces")),
                                     "sources": strs(a.get("sources"))}
@@ -3037,15 +3061,15 @@ class FwState(object):
                          (rt.get("policies"), st.policies), (pm.get("policies"), st.ppolicies),
                          (rt.get("services"), st.services), (pm.get("services"), st.pservices)):
             if isinstance(src, dict):
-                for n, a in list(src.items())[:MAX_NAMES]:
+                for n, a in src.items():
                     s = answer(a)
                     dst[n] = s if isinstance(s, dict) else None
         if isinstance(rt.get("ipsets"), dict):
-            for n, a in list(rt["ipsets"].items())[:MAX_NAMES]:
+            for n, a in rt["ipsets"].items():
                 a = a if isinstance(a, dict) else {}
                 st.ipsets[n] = ipset_info(answer(a.get("settings")), answer(a.get("entries")))
         if isinstance(pm.get("ipsets"), dict):
-            for n, a in list(pm["ipsets"].items())[:MAX_NAMES]:
+            for n, a in pm["ipsets"].items():
                 st.pipsets[n] = ipset_info(answer(a))
         d = rt.get("direct") if isinstance(rt.get("direct"), dict) else {}
         parts = [answer(d.get(k)) for k in ("chains", "rules", "passthroughs")]
@@ -3088,21 +3112,20 @@ def addr_single(s):
     return False
 
 
-def ipset_single(st, name):
-    """The ipset holds single devices only, saved and as it runs now: type
-    hash:ip or hash:mac in both, no timeout, no netmask other than 32/128,
-    some saved entry, and every entry (saved and running) one device."""
+def ipset_devices(x):
+    """An ipset's entries (ipset_info) are all single devices now. A
+    hash:net one can get a network later: every check reads it again."""
+    return x["type"] in ("hash:ip", "hash:mac", "hash:net") and x["options"].get("netmask", "32") in ("32", "128") \
+        and all(addr_single(e) for e in x["entries"])
+
+
+def ipset_single(st, name, empty=False):
+    """The ipset holds single devices only, saved and as it runs now: the
+    same type in both, no timeout, every entry one device (ipset_devices),
+    and some saved entry (or empty)."""
     rt, pm = st.ipsets.get(name), st.pipsets.get(name)
-    if not rt or not pm or rt["type"] != pm["type"] or rt["type"] not in ("hash:ip", "hash:mac"):
-        return False
-    for x in (rt, pm):
-        if "timeout" in x["options"]:
-            return False
-        if x["options"].get("netmask", "32") not in ("32", "128"):
-            return False
-    if not pm["entries"]:
-        return False
-    return all(addr_single(e) for e in rt["entries"] + pm["entries"])
+    return bool(rt and pm) and rt["type"] == pm["type"] and (empty or bool(pm["entries"])) \
+        and all(ipset_devices(x) and "timeout" not in x["options"] for x in (rt, pm))
 
 
 def source_single(st, s):
@@ -3192,17 +3215,29 @@ def port_text(p):
     return "%s/%s" % p
 
 
+def service_ports(st, name):
+    """The port entries of a service and of the services it includes."""
+    out, todo, seen = [], [name], set()
+    while todo:
+        n = todo.pop(0)
+        if n not in seen:
+            seen.add(n)
+            svc = st.services.get(n) or {}
+            out += [port_text(p) for p in pairs(svc.get("ports"))]
+            todo += strs(svc.get("includes"))
+    return out
+
+
 def zone_open(st, s):
     """Every port entry the zone opens, the way 1.6's _fw_zone_open spelled
     them: its own ports (as saved), each service's ports (services sorted, as
-    --list-all prints them), then "1-65535/P" for each whole protocol
-    (sorted). "ALL" for target ACCEPT."""
+    --list-all prints them, with those they include), then "1-65535/P" for
+    each whole protocol (sorted). "ALL" for target ACCEPT."""
     if s.get("target") == "ACCEPT":
         return "ALL"
     out = [port_text(p) for p in pairs(s.get("ports"))]
     for name in sorted(strs(s.get("services"))):
-        svc = st.services.get(name) or {}
-        out += [port_text(p) for p in pairs(svc.get("ports"))]
+        out += service_ports(st, name)
     for p in sorted(strs(s.get("protocols"))):
         if p in WIDE_PROTOS:
             out.append("1-65535/" + p)
@@ -3244,7 +3279,7 @@ def rich_wide(st, s):
         elif el == "port":
             cands = wide_ranges(["%s/%s" % (a.get("port"), a.get("protocol"))])
         elif el == "service":
-            cands = wide_ranges([port_text(p) for p in pairs((st.services.get(a.get("name")) or {}).get("ports"))])
+            cands = wide_ranges(service_ports(st, a.get("name")))
         elif el == "protocol" and a.get("value") in WIDE_PROTOS:
             cands = ["1-65535/" + a["value"]]
         else:
@@ -3364,7 +3399,9 @@ def zone_records(st, ev, ex, lan, notes):
             flags.append("default")
         if z in st.active:
             flags.append("active")
-        if not isinstance(s, dict):
+        # Also with a rich rule that cannot be read, or more services than
+        # fetch_services reads: those may open anything.
+        if not isinstance(s, dict) or len(st.services) >= MAX_NAMES or None in map(rich_parse, rich_rules(s)):
             flags.append("unread")
         if not ZNAME_RE.match(z):
             flags.append("oddname")
@@ -4223,6 +4260,10 @@ def way_records(ex, L, res):
         g["mac"] = IS.of(list(g["mac"].iv) + list(b.mac.iv))
         g["single"] = g["single"] and one_device(b)
     out = []
+    if len(order) > 64:
+        # Not all listed: never blocked as if they were (_fwr_blockable).
+        out.append({"kind": "unknown", "name": "more ways in than are listed", "iface": order[0][2], "family": "ipv%d" % order[0][3],
+                    "sources": "any", "single": False, "certain": False, "what": "", "label": "more ways in", "rule": None})
     for key in order[:64]:
         g = groups[key]
         kind, name, iif, fam, what, mac_dev, certain = key
@@ -4230,7 +4271,8 @@ def way_records(ex, L, res):
         label = "ipv%d %s%s" % (fam, (src + " ") if narrow else "", g["e"]["core"])
         out.append({"kind": kind, "name": name, "iface": iif, "family": "ipv%d" % fam,
                     "sources": src, "single": g["single"], "certain": certain,
-                    "what": what if certain else (what + " (maybe)").strip(),
+                    # "(maybe)" must outlive the cut of the field (clean).
+                    "what": what if certain else (what[:FIELD_MAX - 8] + " (maybe)").strip(),
                     "label": label, "rule": g["e"]["rule"]})
     sent = {}
     for b in merged_ways(res.get("forwards") or []):
@@ -4418,11 +4460,10 @@ def source_devices(st, src, fam):
     if not a:
         return [], "unsure"
     out = [d for e in a["entries"] if addr_single(e) for d in source_devices(st, {"address": e}, fam)[0]]
-    if a["type"] not in ("hash:ip", "hash:mac", "hash:net") or a["options"].get("netmask", "32") not in ("32", "128") \
-            or not all(addr_single(e) for e in a["entries"]):
+    if not ipset_devices(a):
         return out, "wide"
     # Entries that time out, or are not the saved ones: not a fixed list.
-    if "timeout" in a["options"] or not b or sorted(b["entries"]) != sorted(a["entries"]):
+    if not ipset_single(st, src["ipset"], empty=True) or sorted(b["entries"]) != sorted(a["entries"]):
         return out, "unsure"
     return out, "single"
 
@@ -4551,10 +4592,15 @@ def addr_span(text):
 
 def home_zones(st, host, lan):
     """(zones the home network arrives in, {zone: why that cannot be told}):
-    the zone of a LAN interface, and one that a network with an address this
-    PC has on the LAN is bound to."""
-    home, maybe, bound = set(), {}, set()
-    mine = [(f, a) for f, a, i, _s in host.addrs if i in lan]
+    the zone of a LAN interface, and one that a network or range is bound to
+    that overlaps the network of an address this PC has on the LAN."""
+    home, maybe, bound, mine = set(), {}, set(), []
+    for f, a, i, _s in host.addrs:
+        if i in lan:
+            bits = 32 if f == 4 else 128
+            pl = host.prefixes.get((f, a, i))
+            low = (1 << (bits - (bits if pl is None else pl))) - 1
+            mine.append((f, a & ~low, a | low, pl is None))
     here = set(i for _f, _a, i, _s in host.addrs)
     for z in set(st.zones) | set(st.active):
         ifs = zone_ifaces(st, z)
@@ -4575,8 +4621,11 @@ def home_zones(st, host, lan):
                 span = addr_span(n)
                 if span is None and mac_int(n) is None:
                     maybe[z] = "an address list of zone %s has an entry this tool cannot read (%s)" % (zname(z), clean(n)[:64])
-                elif span and span[1] < span[2] and any(f == span[0] and span[1] <= a <= span[2] for f, a in mine):
-                    home.add(z)
+                elif span and span[1] < span[2]:
+                    if any(f == span[0] and span[1] <= hi and lo <= span[2] for f, lo, hi, _u in mine):
+                        home.add(z)
+                    elif any(f == span[0] and unread for f, _lo, _hi, unread in mine):
+                        maybe[z] = "zone %s is for %s too, and the size of your home network could not be read" % (zname(z), clean(n)[:64])
     if st.default_zone and (set(lan) - bound or not lan):
         home.add(st.default_zone)
     return home, maybe
@@ -4630,6 +4679,11 @@ def named_devices(st, host, lan, port, proto):
         if not isinstance(s, dict):
             out.why.append("the settings of %s could not be read" % what)
             continue
+        # What a block keeps is saved: a permission that is not (it ends with
+        # the session) is not kept.
+        pm = (st.pzones if kind == "zone" else st.ppolicies).get(zone) or {}
+        saved = [rich_parse(x) for x in rich_rules(pm)] + [source_devices(st, binding_source(x), None) for x in strs(pm.get("sources"))]
+        session = "allowed for this session only (not in the saved firewall settings)"
         for src in zone_sources(st, zone) if kind == "zone" else ():
             devs, state = source_devices(st, binding_source(src), None)
             name(devs)
@@ -4643,8 +4697,9 @@ def named_devices(st, host, lan, port, proto):
                 continue
             if state == "unsure":
                 unsure(what, "a source")
-            mean(devs, "" if c == "yes" and zone not in maybe else None, maybe.get(zone) or
-                 part_why(st, c, what, [n for x in doors for n in service_names(x)]))
+            kept = (devs, state) in saved
+            mean(devs, "" if c == "yes" and zone not in maybe and kept else None, maybe.get(zone) or (session if not kept else
+                 part_why(st, c, what, [n for x in doors for n in service_names(x)])))
         for r in [rich_parse(x) for x in rich_rules(s)]:
             if r is None:
                 out.why.append("a rich rule of %s could not be read" % what)
@@ -4670,7 +4725,9 @@ def named_devices(st, host, lan, port, proto):
                 if state == "unsure":
                     unsure(what, "a rule")
                 text = rich_limit(lim)
-                if c != "yes":
+                if r not in saved:
+                    mean(devs, None, session)
+                elif c != "yes":
                     mean(devs, None, part_why(st, c, "its rule", names))
                 elif text is None or (text and len(devs) > 1):
                     mean(devs, None, "the limit of its rule cannot be copied exactly")
@@ -4774,11 +4831,8 @@ def unexplained(ex, ev, L, named, ways, joined):
         for s in zone_sources(st, z):
             if s.startswith("ipset:"):
                 return True
-            try:
-                n = ipaddress.ip_network(s, strict=False)
-            except ValueError:
-                continue
-            if d[1] == "address" and n.version == b.fam and int(n[0]) <= d[2] <= int(n[-1]):
+            span = addr_span(s)
+            if span and d[1] == "address" and span[0] == b.fam and span[1] <= d[2] <= span[2]:
                 return True
         return False
 
@@ -4820,6 +4874,8 @@ def keep_plan(ex, ev, L, res, lan):
         return [], [], []
     named = named_devices(ex.st, ev.host, lan, L.port, L.proto)
     why, lose, got, joined = list(named.why), [], [], merged_ways(ways)
+    # Not every way in was looked at: one may be a device's own.
+    why += [x for x in (ev.tie_many, res.get("reason")) if x]
 
     def gets_in(f, kind, val):
         return any(b.fam == f and (b.mac if kind == "mac" else b.saddr).has(val) for b in ways)
@@ -5466,7 +5522,13 @@ def parse_known_dnat(text):
 
 
 def _ivs(s):
-    return [["%x" % lo, "%x" % hi] for lo, hi in s.iv[:256]]
+    return _sig_short([["%x" % lo, "%x" % hi] for lo, hi in s.iv])
+
+
+def _sig_short(items):
+    """items, or their hash when there are many: a change past any place
+    where the list is cut would not be seen."""
+    return items if len(items) <= 256 else ["sha256", hashlib.sha256(json.dumps(items).encode()).hexdigest()]
 
 
 def listener_sig(res):
@@ -5493,7 +5555,7 @@ def listener_sig(res):
     for k, g in groups.items():
         out.append(list(k) + [_ivs(IS.of(g[0])), _ivs(IS.of(g[1])), _ivs(IS.of(g[2]))])
     out.sort(key=lambda x: json.dumps(x, sort_keys=True))
-    return out[:256]
+    return _sig_short(out)
 
 
 def _sig_key(sig):

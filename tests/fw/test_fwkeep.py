@@ -15,6 +15,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.join(os.path.dirname(os.path.dirname(HERE)), "lib", "fwreach.py")
@@ -153,6 +154,8 @@ class Keep(unittest.TestCase):
         self.check("MACs", st, [copy_rule(MAC)])
         st["ipsets"] = {"tvs": ("hash:net", [TV, "192.168.7.0/24"])}
         self.check("a network in it", st, lose=[TV])
+        st["ipsets"] = {"tvs": ("hash:net", [TV, PHONE + "/32"])}
+        self.check("single devices in a list for networks", st, [copy_rule(TV), copy_rule(PHONE)])
         # More devices than are looked at one by one: never the first ones only.
         many = ["192.168.1.%d" % n for n in range(1, 130, 2)]
         st["ipsets"] = {"tvs": ("hash:ip", many[:64])}
@@ -218,6 +221,49 @@ class Keep(unittest.TestCase):
         st = desktop(home={"sources": [PHONE]})
         st["policies"]["phones"] = {"priority": 5, "ingress": ["home"], "egress": ["HOST"], "services": ["jellyfin"]}
         self.check("its zone gets the port by a policy", st, [copy_rule(PHONE)])
+
+    def test_a_network_that_overlaps_the_home_network(self):
+        """Not only one that this PC's own address is in."""
+        for net, keep in (("192.168.1.100-192.168.1.254", False), ("192.168.1.128/25", False), ("fd00::100-fd00::1ff", False),
+                          ("192.168.2.0/24", True), ("10.88.0.0/16", True), ("fd01::/64", True)):
+            st = desktop(trusted={"sources": [PHONE, "ipset:pool"]})
+            st["ipsets"] = {"pool": ("hash:net", [net])}
+            self.check(net, st, *(([copy_rule(PHONE)],) if keep else ([], [PHONE])))
+        # The size of the home network is not known: it may overlap.
+        host = copy.deepcopy(HOST)
+        del host[1]["addr_info"][0]["prefixlen"]
+        for net, lose, why in (("192.168.1.128/25", [], "the size of your home network could not be read"), ("192.168.0.0/16", [PHONE], None)):
+            self.check(net, desktop(trusted={"sources": [PHONE, net]}), lose=lose, why=why, host=host)
+        self.check("no network", desktop(trusted={"sources": [PHONE]}), [copy_rule(PHONE)], host=host)
+
+    def test_a_permission_for_this_session_only(self):
+        """It ends at the next restart: a block must not keep it for good."""
+        why = "allowed for this session only"
+        yes = fc.rule("accept", P, ("address", TV))
+        policy = {"priority": -5, "ingress": ["ANY"], "egress": ["HOST"], "rules": [yes]}
+
+        def state(now, saved):
+            return dict(fc.fwstate(now), permanent=fc.fwstate(saved)["permanent"])
+        both = dict(desktop([yes]), policies={"mine": policy})
+        for name, now, saved in (("a rule", desktop([yes]), desktop()), ("another limit saved", desktop([yes]), desktop([dict(yes, lim=(5, "m"))])),
+                                 ("a policy", dict(desktop(), policies={"mine": policy}), desktop()),
+                                 ("an address in trusted", desktop(trusted={"sources": [PHONE]}), desktop()),
+                                 ("a MAC in trusted", desktop(trusted={"sources": [MAC, "10.88.0.0/16"]}), desktop())):
+            self.check(name, now, why=why, state=state(now, saved))
+        self.check("saved in one place", both, [copy_rule(TV)], state=state(both, desktop([yes])))
+        # Podman's network, for the session only, is no device.
+        now, saved = desktop(trusted={"sources": [PHONE, "10.88.0.0/16"]}), desktop(trusted={"sources": [PHONE + "/32"]})
+        self.check("Podman's network", now, [copy_rule(PHONE)], state=state(now, saved))
+        self.check("shut out now", desktop([yes, fc.rule("reject", P, ("address", TV))]), state=state(desktop([yes]), desktop()))
+        now = desktop(FedoraWorkstation={"sources": [PHONE]})
+        self.check("in the LAN's zone", now, lose=[PHONE], state=state(now, desktop()))
+
+    def test_a_zone_for_a_range_explains_its_device(self):
+        # Another table keeps the zone's other addresses out: the zone still
+        # is for all of them, not for that device by itself.
+        only = [fc.match(SADDR, {"prefix": {"addr": "192.168.7.0", "len": 24}}), fc.match(SADDR, "192.168.7.5", "!="), DROP]
+        for src in ("192.168.7.1-192.168.7.9", "192.168.7.0/24"):
+            self.check(src, desktop(home={"sources": [src], "ports": [("8096", "tcp")]}), others=table(only))
 
     def test_a_device_that_a_rule_refuses(self):
         no = lambda act="reject", el=P, prio=0, src=TV: fc.rule(act, el, ("address", src), prio)       # noqa: E731
@@ -318,6 +364,15 @@ class Keep(unittest.TestCase):
         st = desktop([fc.rule("accept", ("service", "wide"))])
         state = fw.FwState.from_doc(collected(firewalld(st))[0])
         self.assertEqual(fw.rich_wide(state, state.zones["FedoraWorkstation"]), ["2000-9000/tcp"])
+        # One that only includes it, and is included by it.
+        st = desktop([fc.rule("accept", ("service", "outer"))], home={"services": ["outer"]})
+        st["services"] = dict(SERVICES, outer=[("22", "tcp")])
+        doc = firewalld(st)
+        for n, inc in (("outer", "wide"), ("wide", "outer")):
+            doc["runtime"]["services"][n]["data"][0]["includes"] = {"type": "as", "data": [inc]}
+        state = fw.FwState.from_doc(collected(doc)[0])
+        self.assertEqual(fw.rich_wide(state, state.zones["FedoraWorkstation"]), ["2000-9000/tcp"])
+        self.assertEqual(fw.wide_ranges(fw.zone_open(state, state.zones["home"])), ["2000-9000/tcp"])
 
     def test_a_service_that_cannot_be_read(self):
         yes = fc.rule("accept", ("service", "jellyfin"), ("address", TV))
@@ -391,6 +446,134 @@ class Keep(unittest.TestCase):
         doc = report(desktop([fc.rule("accept", P, ("address", TV))], FedoraWorkstation={"sources": [PHONE]}))
         recs = [ln.split("\t") for ln in fw.report_tsv(doc).splitlines()]
         self.assertEqual([r for r in recs if r[0] in "KG"], [["K", "1", copy_rule(TV)], ["G", "1", PHONE]])
+
+
+# --- more than is looked at ---------------------------------------------------
+
+def nat(*exprs):
+    """A table that forwards ports, written by hand."""
+    base = {"family": "ip", "table": "nat", "handle": 1}
+    return [{"table": {"family": "ip", "name": "nat", "handle": 9}},
+            {"chain": dict(base, name="pre", type="nat", hook="prerouting", prio=-100, policy="accept")}] + [
+        {"rule": dict(base, chain="pre", handle=8000 + i, expr=e)} for i, e in enumerate(exprs)]
+
+
+def forward(daddr, port, dport=8096):
+    return [fc.match(fc.payload("ip", "daddr"), daddr), fc.match(fc.payload("tcp", "dport"), dport),
+            {"dnat": {"family": "ip", "addr": "192.168.1.10", "port": port}}]
+
+
+def tied(n):
+    """n more input chains at one priority."""
+    out = []
+    for i in range(n):
+        t = table([fc.match(SADDR, "10.9.9.%d" % i), DROP])
+        out += json.loads(json.dumps(t).replace('"mine"', '"mine%d"' % i))
+    return out
+
+
+class Caps(unittest.TestCase):
+    """Every limit of what is looked at, exceeded: never "closed" or
+    "limited" for it, and never a block that says nothing of it."""
+
+    MEANT = desktop([fc.rule("accept", P, ("address", TV))])
+    SHUT = desktop(FedoraWorkstation={"ports": []})
+    FEW = desktop([fc.rule("accept", P, ("address", TV))], FedoraWorkstation={"ports": []})
+
+    def test_exceeded(self):
+        decoys = ["198.51.100.%d" % n for n in range(1, 101, 2)]
+        away = [forward(a, 9, 8096) for a in decoys]
+        many = [forward({"set": decoys[:17] + ["203.0.113.5"]}, 8096)]
+        state = lambda **more: fc.fwstate(dict(self.MEANT, **more))      # noqa: E731
+        zones = dict(self.MEANT["zones"], **{"z%03d" % n: {} for n in range(300)})
+        bound = dict(self.MEANT["zones"], **{"z%03d" % n: {"sources": ["10.1.%d.0/24" % (n % 256)]} for n in range(300)})
+        policies = {"p%03d" % n: {"priority": 5, "ingress": ["ANY"], "egress": ["HOST"]} for n in range(300)}
+        jumps = table([{"jump": {"target": "c0"}}])
+        base = {"family": "inet", "table": "mine", "handle": 1}
+        for i in range(100):
+            jumps += [{"chain": dict(base, name="c%d" % i)}, {"rule": dict(base, chain="c%d" % i, handle=9000 + i, expr=[
+                {"jump": {"target": "c%d" % (i + 1)}} if i < 99 else DROP])}]
+        daddr, go = fc.payload("ip", "daddr"), {"jump": {"target": "to"}}
+
+        def by_map(*expr):
+            one = {"family": "ip", "table": "nat", "chain": "to", "handle": 8500, "expr": forward("203.0.113.5", 8096)[1:]}
+            return nat(expr) + [{"chain": {"family": "ip", "table": "nat", "name": "to", "handle": 2}}, {"rule": one}]
+        nested = [{"counter": None}]
+        for _ in range(20):
+            nested = [{"x": nested}]
+        # name, limits set lower (to keep the test small), settings, more
+        # of the ruleset, firewalld's answers when they are not the settings'.
+        for name, low, st, others, answers in (
+                ("addresses forwarded from", {}, self.SHUT, nat(*away, forward("203.0.113.5", 8096)), None),
+                ("the same, few let in", {}, self.FEW, nat(*away, forward("203.0.113.5", 8096)), None),
+                ("the same, open", {}, self.MEANT, nat(*away, forward("203.0.113.5", 8096)), None),
+                ("addresses in one rule", {"MAX_FOREIGN": 10}, self.SHUT, nat(*many), None),
+                ("addresses in a verdict map", {}, self.SHUT, by_map({"vmap": {"key": daddr, "data": {"set": [["203.0.113.5", go]]}}}), None),
+                ("addresses with a port", {}, self.SHUT, by_map(fc.match({"concat": [daddr, fc.payload("tcp", "dport")]}, {
+                    "set": [{"concat": ["203.0.113.5", 8096]}]}), go), None),
+                ("ports forwarded from", {}, self.SHUT, nat(
+                    [fc.match(fc.payload("tcp", "dport"), {"range": [2000, 2127]}), DROP],
+                    forward("192.168.1.10", 8096, {"set": list(range(2000, 2200, 2))})), None),
+                ("orders", {}, self.SHUT, tied(5), None), ("orders, few let in", {}, self.FEW, tied(5), None),
+                ("orders, open", {}, self.MEANT, tied(5), None),
+                ("jumps", {}, self.SHUT, jumps, None), ("jumps, few let in", {}, self.FEW, jumps, None),
+                ("nesting", {}, self.SHUT, table(nested), None),
+                ("branches", {"MAX_BRANCHES": 0}, self.FEW, table([fc.match({"ct": {"key": "mark"}}, 1), DROP]), None),
+                ("fragments", {"MAX_FRAGMENTS": 0}, self.FEW, (), None),
+                ("rules", {"MAX_RULES": 5}, self.SHUT, (), None),
+                ("elements", {"MAX_SET_ELEMS": 1}, dict(self.SHUT, ipsets={"x": ("hash:ip", [TV, PHONE])}), (), None),
+                ("interfaces", {"MAX_WALK_IFS": 1}, self.MEANT, (), None),
+                ("devices", {"MAX_NAMED": 1}, desktop([fc.rule("accept", P, ("address", x)) for x in (TV, PHONE)]), (), None),
+                ("zones", {}, self.MEANT, (), state(zones=zones)), ("zones in use", {}, self.MEANT, (), state(zones=bound)),
+                ("policies", {}, self.MEANT, (), state(policies=policies)),
+                ("ipsets", {}, self.MEANT, (), state(ipsets={"i%03d" % n: ("hash:ip", [TV]) for n in range(300)})),
+                ("a long rich rule", {}, self.MEANT, (), json.loads(json.dumps(state()).replace(
+                    'protocol=\\"tcp\\" accept', 'protocol=\\"tcp\\" log prefix=\\"%s\\" accept' % ("x" * 5000))))):
+            with self.subTest(name), mock.patch.multiple(fw, **(low or {"MAX_FOREIGN": fw.MAX_FOREIGN})):
+                doc = report(st, state=answers, others=others)
+                _L, r, _w, keep, _d = doc["listeners"][0]
+                why = [n for n in doc["notes"] if n.startswith("listener 1: ")]
+                self.assertIn(r["verdict"], ("open", "unknown"))
+                self.assertEqual((keep, r["lose"]), ([], []))
+                # Said for the port, or no fix may change the firewall at all.
+                if r["verdict"] == "open":
+                    self.assertTrue(why or fw.gate_common(doc["fw"], doc["raw"]["ruleset"]))
+
+    def test_firewalld_has_more_than_is_asked(self):
+        st = dict(self.MEANT, zones=dict(self.MEANT["zones"], **{"z%03d" % n: {} for n in range(300)}))
+        doc, _c = collected(firewalld(st))
+        self.assertEqual(len(doc["runtime"]["zones"]), fw.MAX_NAMES + 1)
+        self.assertEqual(fw.FwState.from_doc(doc).reason, "more than 256 zones")
+        # Too many services: no zone is said to be tight.
+        st = desktop()
+        st["zones"]["FedoraWorkstation"].update(ports=[], services=["s%03d" % n for n in range(300)])
+        st["services"] = dict(SERVICES, **{"s%03d" % n: [("22", "tcp")] for n in range(300)})
+        z = [z for z in report(st, state=collected(firewalld(st))[0])["zones"] if z["zone"] == "FedoraWorkstation"][0]
+        self.assertIn("unread", z["flags"])
+
+    def test_a_field_that_is_cut_keeps_its_doubt(self):
+        ways = lambda doc: [ln.split("\t")[2:] for ln in fw.report_tsv(doc).splitlines() if ln.startswith("W\t1\t")]   # noqa: E731
+        real = fw.Explainer.way
+        maybe = table([fc.match({"ct": {"key": "mark"}}, 1), DROP], [TO, ACCEPT], policy="drop")
+        with mock.patch.object(fw.Explainer, "way", lambda *a: dict(real(*a), what="x" * 400)):
+            got = ways(report(desktop(), others=maybe))
+        self.assertTrue(got)
+        self.assertTrue(all(w[5].endswith("(maybe)") for w in got if w[0] != "unknown"), got)
+        # More ways in than are listed: one of them is said to be unsure.
+        with mock.patch.object(fw, "merged_ways", lambda ways: [mock.Mock(iif="i%d" % n, fam=4, mac_dev=False, unc=False, src_dev=False,
+                                                                          saddr=fw.IS([fw.FULL[4]]), mac=fw.IS([fw.MAC_FULL]))
+                                                                for n in range(len(ways) and 65)]), \
+                mock.patch.object(fw.Explainer, "way", lambda *a: {"kind": "zone", "name": "z", "what": "w", "core": "c", "rule": None}):
+            recs = fw.way_records(fw.Explainer(None, None), None, {"ways": [1]})
+        self.assertEqual(recs[0]["kind"], "unknown")
+
+    def test_a_change_past_the_listed_part_is_a_change(self):
+        way = lambda s: {"ways": [mock.Mock(saddr=s, mac=fw.IS([fw.MAC_FULL]), sport=fw.FULL_SPORT, fam=4, iif="e", daddr=1, dnat=False,     # noqa: E731
+                                            unc=False, rl=False)]}
+        many = [(n, n) for n in range(0, 2000, 2)]
+        a, b = fw.listener_sig(way(fw.IS(many))), fw.listener_sig(way(fw.IS(many[:-1])))
+        self.assertNotEqual(a, b)
+        self.assertLess(len(json.dumps(a)), 400)
 
 
 # --- after the change ---------------------------------------------------------

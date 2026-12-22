@@ -9,11 +9,13 @@ root, nothing live, no firewall touched.
 """
 
 import copy
+import glob
 import gzip
 import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -60,8 +62,19 @@ def ruleset_doc(case, leg="f45", step=1):
     return gz(os.path.join(fx(case, leg, step), "ruleset.json.gz"))
 
 
-def args(case, spec=SPEC, leg="f45", step=1):
+SAVED = tempfile.TemporaryDirectory()
+
+
+def args(case, spec=SPEC, leg="f45", step=1, saved=False):
+    """saved: with what the case set for the session only (its zones) in the
+    saved settings too, so its devices are kept."""
     d = fx(case, leg, step)
+    if saved:
+        doc = fwstate(case, leg, step)
+        doc["permanent"]["zones"] = doc["runtime"]["zones"]
+        with open(os.path.join(SAVED.name, case), "w") as f:
+            json.dump(doc, f)
+        return dict(args(case, spec, leg, step), **{"fwstate-file": f.name})
     return {"listeners": spec, "lan": "vh", "ruleset-file": os.path.join(d, "ruleset.json.gz"),
             "host-file": os.path.join(d, "host.json"), "sysctl-file": os.path.join(d, "sysctl.json"),
             "fwstate-file": os.path.join(d, "fwstate.json.gz")}
@@ -419,21 +432,22 @@ class Verify(unittest.TestCase):
     def test_kept_devices(self):
         # P4: 198.18.0.2 (bound to home) is the only way in to 22; it was
         # kept, so the port counts as closed to the rest.
-        b = before("P4", "1:tcp:*:22")
+        saved = {"bkw": {"saved": True}, "akw": {"saved": True}}
+        self.assertEqual(before("P4", "1:tcp:*:22")["listeners"][0]["keepers"], [])     # bound for the session only
+        b = before("P4", "1:tcp:*:22", saved=True)
         self.assertEqual(b["listeners"][0]["keepers"],
                          ['rule priority="-2" family="ipv4" source address="198.18.0.2" port port="22" protocol="tcp" accept'])
-        self.assertEqual(verify("P4", "P4", [(22, "tcp")], spec="1:tcp:*:22"), (0, []))
+        self.assertEqual(verify("P4", "P4", [(22, "tcp")], spec="1:tcp:*:22", **saved), (0, []))
         # S5c: a MAC, both families.
-        self.assertEqual(verify("S5c", "S5c", [(2222, "tcp")], spec="1:tcp:*:2222"), (0, []))
+        self.assertEqual(verify("S5c", "S5c", [(2222, "tcp")], spec="1:tcp:*:2222", **saved), (0, []))
         # The kept device lost its access (F1: only the forwarded port is left).
-        code, lines = verify("P4", "F1", [(22, "tcp")], spec="1:tcp:*:22", known={(22, "tcp", 8080)})
+        code, lines = verify("P4", "F1", [(22, "tcp")], spec="1:tcp:*:22", known={(22, "tcp", 8080)}, **saved)
         self.assertEqual(code, 4)
         self.assertEqual(lines, ['22/tcp: a device that had access lost it: rule priority="-2" family="ipv4" '
                                  'source address="198.18.0.2" port port="22" protocol="tcp" accept'])
         # A device that has access but was not kept: still reachable.
-        b = before("P4", "1:tcp:*:22")
         b["listeners"][0]["keepers"] = []
-        code, _l = fw.verify_check(b, after("P4", "1:tcp:*:22", [(22, "tcp")]), [(22, "tcp")])
+        code, _l = fw.verify_check(b, after("P4", "1:tcp:*:22", [(22, "tcp")], saved=True), [(22, "tcp")])
         self.assertEqual(code, 3)
 
     def test_unknown(self):
@@ -920,6 +934,17 @@ class Scripts(unittest.TestCase):
         self.assertIn("The list is in " + kept, err)
         os.unlink(kept)
 
+    def test_the_only_list_of_the_bindings_is_kept(self):
+        """It cannot be copied next to the record: it stays, and is named."""
+        rc, _c, err = self.run_fix("cp() { return 1; }\n" + self.block(REJ2.replace('priority="-1" ', "")), STUB_RESTORE=1)
+        self.assertEqual(rc, 1)
+        m = re.search(r"The list could not be copied and is still in (\S+): set those zones", err)
+        self.assertTrue(m, err)
+        self.assertTrue(os.path.exists(m.group(1)))
+        # Not in the tool's own folder, which goes when it ends.
+        self.assertTrue(m.group(1).startswith("/var/tmp/"), m.group(1))
+        os.unlink(m.group(1))
+
     def test_bindings_put_back_by_the_trap(self):
         once = os.path.join(self.d, "restore-once")
         if os.path.exists(once):
@@ -989,7 +1014,10 @@ class Scripts(unittest.TestCase):
         self.assertEqual([x for x in self.recorded() if x[0] == "t"], ["t1", "t2"])
         self.assertNotIn("Nothing was blocked", err)
         # Stopped so hard that no rollback runs: the record says both.
+        there = set(glob.glob("/var/tmp/bsc-bind.*"))
         rc, calls, _e = self.run_fix(self.block(KEEP2, REJ2), STUB_KILL="KILL")
+        for f in set(glob.glob("/var/tmp/bsc-bind.*")) - there:     # the list of the bindings, left too
+            os.unlink(f)
         self.assertNotEqual(rc, 0)
         self.assertEqual(sorted(self.recorded()), ["p1", "p2", "t1", "t2"])
 
@@ -1609,12 +1637,12 @@ class Fixgen(unittest.TestCase):
     """tests/fw/fixgen.sh (what the harness's PLAN runs) on a fixture's
     report: keepers and forwarded ports of the ports to close."""
 
-    def plan(self, case, spec, closed):
+    def plan(self, case, spec, closed, **kw):
         d = tempfile.mkdtemp()
         try:
             rep = os.path.join(d, "report.tsv")
             with open(rep, "w") as f:
-                f.write(fw.report_tsv(fw.build_report(args(case, spec), rich=False)))
+                f.write(fw.report_tsv(fw.build_report(args(case, spec, **kw), rich=False)))
             p = subprocess.run(["bash", os.path.join(HERE, "fixgen.sh"), "block", "--listeners", spec,
                                 "--lan", "vh", "--closed", closed, "--tmp", d, "--script", os.path.join(d, "fix"),
                                 "--undo", os.path.join(d, "undo"), "--report", rep],
@@ -1629,7 +1657,7 @@ class Fixgen(unittest.TestCase):
             shutil.rmtree(d)
 
     def test_keeper(self):
-        out, fix, undo = self.plan("P4", "1:tcp:*:22", "22/tcp")
+        out, fix, undo = self.plan("P4", "1:tcp:*:22", "22/tcp", saved=True)
         self.assertEqual(out, ['rule\trule priority="-2" family="ipv4" source address="198.18.0.2" port port="22" '
                                'protocol="tcp" accept', 'rule\trule priority="-1" port port="22" protocol="tcp" reject'])
         # As _run_change and _undo_record write them.

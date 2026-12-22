@@ -79,6 +79,8 @@ def source_match(text, st, inv=False):
         return match(payload("ether", "saddr"), text.lower(), op)
     addr, sep, n = text.partition("/")
     left = payload("ip6" if ":" in addr else "ip", "saddr")
+    if "-" in text:
+        return match(left, {"range": text.split("-")}, op)
     if not sep or int(n) == (128 if ":" in addr else 32):
         return match(left, addr, op)
     return match(left, {"prefix": {"addr": addr, "len": int(n)}}, op)
