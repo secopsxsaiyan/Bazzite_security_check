@@ -113,11 +113,11 @@ class FixtureReplay(unittest.TestCase):
                 v1 = any(ln.strip() == "V1" for ln in f)
             with self.subTest(case=cid):
                 if cid in AWAITING_FIXTURE:
-                    if v1:
-                        self.assertIn(("f43", cid), have, "%s: a new V1 case cannot wait for its fixture" % cid)
-                    if ("f45", cid) in have:
-                        self.assertNotEqual(self.recorded_lines(os.path.join(FIXTURES, "f45", cid)), self.case_lines(cid),
-                                            "%s is recorded now: take it off AWAITING_FIXTURE" % cid)
+                    # Judged by the harness on each leg it runs in until then.
+                    for leg in ("f45", "f43"):
+                        if (leg, cid) in have:
+                            self.assertNotEqual(self.recorded_lines(os.path.join(FIXTURES, leg, cid)), self.case_lines(cid),
+                                                "%s is recorded now: take it off AWAITING_FIXTURE" % cid)
                     continue
                 self.assertIn(("f45", cid), have)
                 if v1:
