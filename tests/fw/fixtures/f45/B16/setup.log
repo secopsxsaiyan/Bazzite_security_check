@@ -1,0 +1,13 @@
++ firewall-cmd --permanent --new-service=bsctest
+success
++ firewall-cmd --permanent --service=bsctest --add-port=2222/tcp
+success
++ firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule='rule family="ipv4" source address="198.18.0.2" service name="bsctest" accept'
+success
++ firewall-cmd --reload
+success
++ PLAN b16 2222/tcp
+rule	rule priority="-2" family="ipv4" source address="198.18.0.2" port port="2222" protocol="tcp" accept
+rule	rule priority="-1" port port="2222" protocol="tcp" reject
++ PLAN b16b 5000/tcp
+rule	rule port port="5000" protocol="tcp" reject
