@@ -4021,6 +4021,10 @@ def drift(st):
             if kind == "service" and (n not in rt or n not in pm):
                 continue    # only referenced services are read, per view
             if n not in pm:
+                # The empty bsc-block an undo leaves running until the next
+                # reload does nothing, and the reload drops it.
+                if kind == "policy" and n == BSC_POLICY and bsc_shape(rt[n]) is None and not rich_rules(rt[n]):
+                    continue
                 out.append((what, ["only in the running firewall"]))
             elif n not in rt:
                 out.append((what, ["only in the saved settings"]))
@@ -4182,7 +4186,7 @@ class Explainer(object):
     def __init__(self, rs, st, rich=None):
         self.rs, self.st = rs, st if st is not None else FwState.unread("none")
         self.Rich = rich
-        self.rules = {}
+        self.rules, self.shared = {}, {}
         if rs is not None:
             for c in rs.chains.values():
                 for r in c.rules:
@@ -4201,7 +4205,8 @@ class Explainer(object):
             return ("table", "%s %s" % (fam, table), "")
         m = CHAIN_RE.match(chain)
         if not m:
-            return ("firewalld", chain, "")
+            z = self.shared_zone(ref)
+            return ("zone", z, "") if z is not None else ("firewalld", chain, "")
         rest, kind, known = m.group(2), "zone", self.zones
         if rest.startswith("policy_"):
             rest, kind, known = rest[7:], "policy", self.policies
@@ -4227,26 +4232,30 @@ class Explainer(object):
             return False
         mains = {"%s_%s" % (p, z) for p in CHAIN_PREFIXES}
         if ref[2] not in mains and not any(ref[2] == m + suf for m in mains for suf in CHAIN_SUFFIXES):
-            return target and self.shared_target(ref, mains)
+            return target and self.shared_zone(ref) == z
         if target or ref[2] not in mains and not any(ref[2] == m + "_to_HOST" for m in mains):
             return True
         return bool(rule_facts(self.rules.get(ref)).get("jump"))
 
-    def shared_target(self, ref, mains):
-        """Whether the rule is the target of the zone with the main chains
-        mains, kept in the chain all zones share, as firewalld 2.3 does
-        (filter_INPUT_POLICIES: "MATCH jump filter_IN_Z", then "MATCH
-        accept"): a jump to the zone in that chain has the same match."""
-        rule = self.rules.get(ref)
-        if rule is None or rule_facts(rule)["jump"]:
-            return False
-        match = [e for e in rule.expr if "match" in e]
-        for other, r in self.rules.items():
-            if other[:3] == ref[:3] and [e for e in r.expr if "match" in e] == match \
-                    and any(isinstance(v, dict) and v.get("target") in mains
-                            for e in r.expr for k, v in e.items() if k in ("jump", "goto")):
-                return True
-        return False
+    def shared_zone(self, ref):
+        """The zone whose target the rule is, when that is kept in the chain
+        all zones share, as firewalld 2.3 does (filter_INPUT_POLICIES:
+        "MATCH jump filter_IN_Z", then "MATCH accept"): the zone that chain
+        jumps to with the same match. None for any other rule."""
+        if ref not in self.shared:
+            rule, z = self.rules.get(ref), None
+            if rule is not None and not rule_facts(rule)["jump"]:
+                match = [e for e in rule.expr if "match" in e]
+                for other, r in self.rules.items():
+                    if other[:3] != ref[:3] or [e for e in r.expr if "match" in e] != match:
+                        continue
+                    for e in r.expr:
+                        to = e.get("jump") or e.get("goto")
+                        m = CHAIN_RE.match(to["target"]) if isinstance(to, dict) and isinstance(to.get("target"), str) else None
+                        if m and m.group(2) in self.zones:
+                            z = m.group(2)
+            self.shared[ref] = z
+        return self.shared[ref]
 
     def decider_owner(self, b):
         ref = decider(b)
@@ -5618,14 +5627,7 @@ def gate_check(mode, st, ruleset_doc, policy=BSC_POLICY):
     if mode == "create":
         if policy in st.ppolicies:
             return False, "policy %s exists already" % policy, notes
-        dr = []
-        for d in drift(st):
-            # The empty copy an undo leaves until the next reload: the
-            # reload replaces it with the new policy.
-            if d[0] == "policy %s" % policy and policy not in st.ppolicies \
-                    and bsc_shape(rt) is None and not rich_rules(rt):
-                continue
-            dr.append(d)
+        dr = drift(st)
         if dr:
             return False, "the running firewall differs from the saved settings: %s" \
                 % "; ".join(drift_text(d) for d in dr[:12]), notes

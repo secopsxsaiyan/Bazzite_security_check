@@ -168,6 +168,11 @@ treat its ports as reachable." \
         # by hand. A network, even a /24, is every device on a home LAN.
         if ! prob=$(_fwr_zone_problem "$z"); then
             srcnote+="${srcnote:+ }Devices from ${src} get the zone ${zs} instead (it is bound to those addresses)."
+        elif _fw_own_nets "${_FWR_ZSRC[$z]}"; then
+            # Podman binds its containers' network to trusted: not other
+            # devices, and moving it would cut the containers off.
+            check_note "zone ${z}: only this PC's own containers or virtual machines (${src}) get it"
+            srcnote+="${srcnote:+ }This PC's own containers or virtual machines (${src}) get the zone ${zs} instead."
         elif [[ "${_FWR_ZSINGLE[$z]:-0}" == 1 ]]; then
             # A finding of its own only when no connection has the zone and
             # it is not the unused default zone (decided below).
@@ -299,6 +304,23 @@ _fwr_zone_of() {
         [[ " ${_FWR_ZIF[$z]:-} " == *" ${1} "* ]] && { printf '%s' "$z"; return 0; }
     done
     printf '%s' "$_FWR_DEF"
+}
+
+# _fw_own_nets SOURCES — every one of them is the network of a virtual
+# interface of this PC (podman0, virbr0) and of no other connection: only
+# containers and virtual machines here have such addresses.
+_fw_own_nets() {
+    local net dev s own=" " other=" "
+    while read -r net dev; do
+        [[ "$net" == */* && -n "$dev" ]] || continue
+        if _virtual_iface "$dev"; then own+="${net} "; else other+="${net} "; fi
+    done < <({ ip -o route show proto kernel; ip -6 -o route show proto kernel; } 2>/dev/null \
+        | awk '{ for (i = 2; i < NF; i++) if ($i == "dev") print $1, $(i + 1) }' || true)
+    [[ -n "${1// /}" ]] || return 1
+    for s in $1; do
+        [[ "$own" == *" ${s} "* && "$other" != *" ${s} "* ]] || return 1
+    done
+    return 0
 }
 
 # _fwr_zone_problem ZONE — why ZONE lets in too much (status 1 when it does
@@ -1231,7 +1253,7 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || { _fwr
         CHANGE_WARN+=("still let in|The fix does not close these, so other devices can still reach them: $(_join '; ' "${stillw[@]}"). Close them in the Firewall app (firewall-config) if you do not need them.")
     fi
     if [[ ${#dropped[@]} -gt 0 ]]; then
-        CHANGE_WARN+=("no longer reachable|No longer reachable from other devices: $(_join ', ' "${dropped[@]}").")
+        CHANGE_WARN+=("no longer reachable|No longer reachable from other devices: $(_join ', ' "${dropped[@]}"). Connections that are open now stay until they close.")
     fi
     if [[ ${#fwdl[@]} -gt 0 ]]; then
         CHANGE_WARN+=("still forwarded|You left these unticked, but this fix cannot close them: $(_join '; ' "${fwdl[@]}"). To close one by hand, publish the container's port on 127.0.0.1 only, or remove the port forward.")
@@ -2391,6 +2413,11 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
+    # An empty list must mean that nothing listens, not that ss failed.
+    if ! ss -H -tulpn > /dev/null 2>&1; then
+        mark_skip "ss could not list the open ports, so they were not checked"
+        return 0
+    fi
     local id proto addr port proc pid lo label what pkey m k v vc pp wlab how sk cfor mlab ctrs=0
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=() outside=() sentl=()
     local -A media=() media_root=() cids=() cwhat=() ckey=()
@@ -2545,11 +2572,11 @@ A port forwarded to a container or another device: publish the container's port 
         fi
         if [[ ${#_FWR_DRIFT[@]} -gt 0 ]]; then
             mtext+="
-The saved firewall settings differ from what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")); after a restart, other ports may be open."
+The saved firewall settings differ from what runs now ($(_join '; ' "${_FWR_DRIFT[@]:0:5}")); after a restart, what is reachable may differ."
         fi
         if [[ ${#close[@]} -gt 0 ]]; then
             fixargs=(fix_close_ports "${close[@]}")
-            warn="other devices lose access|Other devices on your network can no longer connect to the ports you close. Programs on this PC (and containers using host networking) still can."
+            warn="other devices lose access|Other devices on your network can no longer connect to the ports you close. Programs on this PC (and containers using host networking) still can. Connections that are open now stay until they close."
         fi
         # More than single devices (a network counts as everyone on it), or
         # may be: every device on the network, as far as anyone can tell.

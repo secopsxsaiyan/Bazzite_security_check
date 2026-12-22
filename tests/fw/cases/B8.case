@@ -41,13 +41,19 @@ PLAN b8 2222/tcp
 APPLY b8 -> 0 1
 PROBE 198.18.0.2 tcp 2222 -> REJECT
 PROBE fd00:b5c::2 tcp 2222 -> REJECT
+PROBE 198.18.0.2 udp 40000 -> ACCEPT
+PROBE fd00:b5c::2 udp 40000 -> ACCEPT
 VERDICT 1 open
 VERDICT 2 closed
+VERDICT 3 open
 UNDO b8 -> 0 0
 SETUP firewall-cmd --reload
 ASSERT rc=140 firewall-cmd --info-policy=bsc-block
 ASSERT rc=140 firewall-cmd --permanent --info-policy=bsc-block
 PROBE 198.18.0.2 tcp 2222 -> ACCEPT
 PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.2 udp 40000 -> ACCEPT
+PROBE fd00:b5c::2 udp 40000 -> ACCEPT
 VERDICT 1 open
 VERDICT 2 open
+VERDICT 3 open

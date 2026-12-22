@@ -447,6 +447,25 @@ class Drift(unittest.TestCase):
         z["interfaces"] = {"type": "as", "data": ["vh", "podman0"]}
         self.assertEqual(fw.drift(fw.FwState.from_doc(doc)), [])
 
+    def test_the_empty_policy_an_undo_leaves_is_not_drift(self):
+        # B8 undoes its only block: bsc-block goes from the saved settings
+        # and stays, empty, in the running ones until the next reload.
+        seen = 0
+        for leg in ("f45", "f43"):
+            for step in range(1, 7):
+                st = fw.FwState.from_doc(replay.load_json(os.path.join(fx("B8", leg, step), "fwstate.json.gz")))
+                seen += fw.BSC_POLICY in st.policies and fw.BSC_POLICY not in st.ppolicies
+                self.assertEqual(recs(build("B8", leg, step), "D"), [], (leg, step))
+        self.assertGreaterEqual(seen, 2)
+
+    def test_a_target_in_the_shared_chain_is_named(self):
+        # firewalld 2.3 keeps a zone's accept in a chain all zones share.
+        for leg in ("f45", "f43"):
+            ways = [r for r in recs(build("F6", leg), "W") if "trusted" in "\t".join(r)]
+            self.assertTrue(ways, leg)
+            self.assertTrue(all(r[2] == "target" and r[3] == "trusted" for r in ways), (leg, ways))
+            self.assertFalse([r for r in recs(build("F6", leg), "W") if "filter_INPUT" in "\t".join(r)], leg)
+
     def test_kinds_of_drift(self):
         doc = fwstate("S5a")
         rt, pm = doc["runtime"], doc["permanent"]

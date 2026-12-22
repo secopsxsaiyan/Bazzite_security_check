@@ -2144,6 +2144,26 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
       _listeners() { :; }
       _fwr_reset; b=$(_fwr_load; _ssh_ports)
       [[ "$a" == "22/tcp 10117/tcp" && "$b" == "22/tcp" ]] && echo "ssh-ports-found" )
+    # ss fails: the ports were not checked, which is not "nothing open".
+    ( ss() { return 1; }
+      CURRENT_CHECK=check_listening_services; CHECK_SKIPPED=(); F_TITLE=()
+      _fwr_reset; check_listening_services
+      [[ "${CHECK_SKIPPED[check_listening_services]:-}" == *"could not list the open ports"* && ${#F_TITLE[@]} -eq 0 ]] && echo "ss-failure-is-not-nothing-open" )
+    # Podman binds its containers' network to trusted: no other device has
+    # those addresses, so it is no problem. The home network there is.
+    ( _have() { return 0; }
+      _fw_running() { return 0; }
+      _lan_ifaces() { echo enp5s0; }
+      ip() { [[ "$*" == "-o route show proto kernel" ]] || return 0
+          printf '10.88.0.0/16 dev podman0 scope link src 10.88.0.1 \n192.168.1.0/24 dev enp5s0 scope link src 192.168.1.50 metric 100 \n'; }
+      CURRENT_CHECK=check_firewall; FWR_FAKE_DEF=public; out=""
+      for src in 10.88.0.0/16 192.168.1.0/24 '10.88.0.0/16 192.168.1.0/24' 10.0.0.0/8; do
+          F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=()
+          fwr_zones "trusted|active|ACCEPT||${src}|0|||||" 'public|default,active|default|enp5s0||0|||ssh||'
+          check_firewall
+          out+="${#F_TITLE[@]}${F_SEV[0]:-} "
+      done
+      [[ "$out" == "0 1high 1high 1high " ]] && echo "own-container-network-not-wide" )
     # A shared connection (NetworkManager's nm-shared: target ACCEPT, but a
     # last rule rejects the rest) does not accept everything; the same zone
     # without that rule does.
@@ -5837,7 +5857,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  pkexec-explain-continue pkexec-no-desktop-ok verify-still verify-gone score-now-counts-verified \
  verify-reboot-kept undo-sync-ok undo-sync-once undo-body-without-header \
  dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed ssh-row-keeps-the-port-in-use ssh-row-own-port-entry-removed ssh-ports-found \
- shared-connection-not-wide firewall-cancel-cancels pending-fix-not-open \
+ shared-connection-not-wide own-container-network-not-wide ss-failure-is-not-nothing-open firewall-cancel-cancels pending-fix-not-open \
  blocked-socket-hides-no-reachable-one \
  dependent-recheck-gone gone-labelled undo-brings-back-gone \
  checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \

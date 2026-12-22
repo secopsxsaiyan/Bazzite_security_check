@@ -118,7 +118,8 @@ single devices now, whatever its type) keeps access when one of these is so:
   network does not arrive in that zone too: it is not the zone of a network
   connection, and no network or address range that overlaps your home network
   is bound to it. A container or VM network in the same zone (Podman binds
-  its own to `trusted`) makes no difference.
+  its own to `trusted`) makes no difference. The firewall check does not
+  count a zone only such a network is bound to.
 
 Before the reject, the policy then holds a copy of that for this port alone:
 an address stays an address, a MAC address stays a MAC address, and a limit
