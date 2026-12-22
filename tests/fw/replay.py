@@ -39,6 +39,7 @@ SRV_PORTS = {22, 80, 546, 2222, 3773, 5000, 40000}
 MAY_BE_UNDECIDED = {
     "G4": 2,    # IPv4 2222 meets the xt time match
     "F4": 2,    # 9090 meets the xt REDIRECT target
+    "N3": 4,    # a redirected packet meets "ct status" with == or !=
 }
 DEFAULT_DST = {4: "198.18.0.1", 6: "fd00:b5c::1"}
 
