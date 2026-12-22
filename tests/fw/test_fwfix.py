@@ -1444,6 +1444,9 @@ for a in "*" 0.0.0.0 :: 198.18.0.1; do
     _fcp_block todo ids keep who || true
 done"""
 
+    # The container network is Podman's own (_fw_own_nets).
+    ROUTES = """ ip() { [[ "$*" != "-o route show proto kernel" ]] || printf '10.88.0.0/16 dev podman0 scope link\\n198.18.0.0/24 dev vh\\n'; }; """
+
     def offers(self, d, overlay):
         """{(address, port): (verdict, _fwr_blockable, what the fix does with
         it: "blocked", "closed" or why it is left to manual steps, how it is
@@ -1461,7 +1464,7 @@ done"""
             with open(os.path.join(tmp, "listeners"), "w") as f:
                 f.writelines("%s\t%s\t%d\tprog\t9\n" % (l4, addr.strip("[]"), p) for l4, addr, p in socks)
             p = bash(SOURCE + "source %s; %s D=%s; declare -a todo=(); declare -A ids=() keep=() who=(); %s" % (
-                os.path.join(ROOT, "lib", "features.sh"), FixGuards.RUN, fw_q(tmp), self.BODY))
+                os.path.join(ROOT, "lib", "features.sh"), FixGuards.RUN + self.ROUTES, fw_q(tmp), self.BODY))
         self.assertEqual((p.returncode, p.stderr), (0, ""), p.stdout)
         out, says = {}, {}
         for line in p.stdout.splitlines():
@@ -1479,20 +1482,22 @@ done"""
                 out[(at, e)] = why.strip("()")
             m = re.search(r"Already closed: ([^.]*)\.", line)
             out.update({(at, e): "closed" for e in (m.group(1).split(", ") if m else ())})
+            m = re.search(r"Already open only to single devices you allowed or this PC's own containers: ([^.]*)\.", line)
+            out.update({(at, e): "limited" for e in (m.group(1).split(", ") if m else ())})
         self.assertEqual(sorted(says), sorted(out), p.stdout)
         return {k: v[:2] + (out[k], v[2]) for k, v in says.items()}
 
     def expected(self, wide, overlay, addr, port, l4):
         """(verdict, _fwr_blockable, what the fix does with it)."""
-        # The container network is in the trusted zone: a LAN device with
-        # such an address gets in (OrdinarySoftware.worse).
+        # The container network is in the trusted zone, and only this PC's
+        # own containers are on it: nothing to block.
         trusted = "podman" in overlay and addr != "::"
         if wide and port > 1024:
             return "open", True, "blocked"
         if (port, l4) == (5353, "udp") and addr != "198.18.0.1":
             # The mdns service of zone public: multicast only, "maybe".
             return "open" if trusted else "unknown", False, "the check cannot tell for sure how other devices reach it"
-        return ("open", True, "blocked") if trusted else ("closed", False, "closed")
+        return ("limited", False, "limited") if trusted else ("closed", False, "closed")
 
     def test_every_port_gets_the_fix_it_should(self):
         bad, seen = [], 0

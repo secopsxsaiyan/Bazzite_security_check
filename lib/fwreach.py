@@ -1047,6 +1047,7 @@ OTHER_L4 = ("icmp", "icmpv6", "sctp", "dccp", "udplite", "igmp", "esp", "ah", "c
 REJECT_TYPES = (None, "icmp", "icmpv6", "icmpx", "tcp reset")
 VERDICTS = ("accept", "drop", "continue", "return")
 MARK = {"meta": {"key": "mark"}}
+CT_MARK = {"ct": {"key": "mark"}}
 CT_STATUS = {"ct": {"key": "status"}}
 META_L4 = {"meta": {"key": "l4proto"}}
 IP_PROTO = {"payload": {"protocol": "ip", "field": "protocol"}}
@@ -1204,7 +1205,10 @@ def known_expr(e, rule, rs):
     if k == "reject":
         return v is None or (isinstance(v, dict) and set(v) <= {"type", "expr"} and v.get("type") in REJECT_TYPES)
     if k == "mangle":
-        return isinstance(v, dict) and v.get("key") == MARK and known_mark(v.get("value"))
+        # The connection's mark too (netavark's "ct mark set meta mark or
+        # 0x1000" before its dnat): it changes nothing for the packet, and a
+        # rule that reads it is not known.
+        return isinstance(v, dict) and v.get("key") in (MARK, CT_MARK) and known_mark(v.get("value"))
     if k == "dnat":
         # To one address (and port) given in the rule: a port forward.
         if not isinstance(v, dict) or not set(v) <= {"addr", "port", "family"} or not v:
@@ -2064,6 +2068,8 @@ class Evaluator(object):
                     lb.mark = mark_value(v.get("value"), lb.mark)
                     nl.append((lb, lim))
                 live = nl
+            elif k == "mangle" and isinstance(v, dict) and v.get("key") == CT_MARK and known_mark(v.get("value")):
+                pass
             elif k == "vmap":
                 out_l, cont_l = self.vmap(v, live, rule)
                 out.extend(out_l)
@@ -3520,14 +3526,16 @@ def confirm_target(ev, ex, z, ifs):
     that cannot be told (fail safe). A rule of the zone may reject the rest
     before the target is reached: NetworkManager's nm-shared (a shared
     connection, a hotspot) ends in 'rule priority="32767" reject'. One port
-    of each class the ruleset tells apart is tried."""
+    of each class the ruleset tells apart is tried; what cannot be told
+    counts for a class of 1000 ports or more (a port of its own, such as one
+    a rule not read here names, says nothing about the target)."""
     tries = None if ev.rs.unsure else port_classes(ruleset_numbers(ev.rs), 1, 65535)
     if tries is None:
         return True
     for proto in ("tcp", "udp"):
-        for port in tries:
+        for port, end in zip(tries, tries[1:] + [65536]):
             res = evaluate_listener(ev, synth_listener(proto, port), ifs)
-            if res["unknowns"] or res["local"] == "unknown" or any(
+            if end - port >= 1000 and (res["unknowns"] or res["local"] == "unknown") or any(
                     ex.zone_decides(b, z) and not ex.zone_decides(b, z, target=False) for b in res["ways"]):
                 return True
     return False

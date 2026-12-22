@@ -2144,18 +2144,35 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
       _listeners() { :; }
       _fwr_reset; b=$(_fwr_load; _ssh_ports)
       [[ "$a" == "22/tcp 10117/tcp" && "$b" == "22/tcp" ]] && echo "ssh-ports-found" )
+    # Let in only from single devices and this PC's own containers: limited.
+    # From the home network, from anywhere, or by a way not sure: still open.
+    ( ip() { [[ "$*" == "-o route show proto kernel" ]] || return 0
+          printf '10.88.0.0/16 dev podman0 scope link src 10.88.0.1 \n192.168.1.0/24 dev enp5s0 scope link src 192.168.1.50 \n'; }
+      out=""
+      while IFS='|' read -r src what; do
+          _FWR_W=([1]=$'target\ttrusted\t\tipv4\t'"${src}"$'\t'"${what}"$'\n')
+          if _fwr_own_only 1; then out+="own "; else out+="no "; fi
+      done <<< $'10.88.0.0/16|target ACCEPT\n10.88.0.0/16,192.168.1.5/32|x\n192.168.1.5/32|x\n10.88.0.0/16,192.168.1.0/24|x\nany|x\nany except 10.88.0.0/16|x\n10.88.0.0/16|x (maybe)'
+      _FWR_W=(); _fwr_own_only 1 || out+="none"
+      fwr_zones 'public|default|default|enp5s0||0|||ssh||'
+      eval "$(declare -f _fwr_run | sed '1s/_fwr_run/_fwr_run_zones/')"
+      _fwr_run() { _fwr_run_zones; printf 'L\t1\topen\t0\nW\t1\ttarget\ttrusted\t\tipv4\t10.88.0.0/16\ttarget ACCEPT\nL\t2\topen\t0\nW\t2\tzone\tpublic\tenp5s0\tboth\tany\tport 81/tcp\n'; }
+      _listeners() { printf 'tcp\t*\t80\thttpd\t1\t\ntcp\t*\t81\thttpd\t2\t\n'; }
+      _fwr_load
+      [[ "$out" == "own own no no no no no none" && "$(_fwr_verdict 1) $(_fwr_verdict 2)" == "limited open" ]] && echo "own-containers-only-is-not-reachable" )
     # A known program on a port no row stands for (Spotify) gets a row; one
     # whose port a row has (Steam, KDE Connect in a range, mDNS) does not.
     ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp 1025-65535/udp|||1025-65535/tcp 1025-65535/udp|'
       eval "$(declare -f _fwr_run | sed '1s/_fwr_run/_fwr_run_zones/')"
-      _fwr_run() { local i; _fwr_run_zones; for i in 1 2 3 4 5 6; do printf 'L\t%s\topen\t0\nW\t%s\tzone\tFedoraWorkstation\tenp5s0\tboth\tany\tport 1025-65535\n' "$i" "$i"; done; }
+      _fwr_run() { local i; _fwr_run_zones; for i in 1 2 3 4 5 6 7 8; do printf 'L\t%s\topen\t0\nW\t%s\tzone\tFedoraWorkstation\tenp5s0\tboth\tany\tport 1025-65535\n' "$i" "$i"; done; }
       _have() { [[ "$1" == kdeconnectd ]] || command -v "$1" > /dev/null 2>&1; }
       _steam_installed() { return 0; }
-      _listeners() { printf '%s\t*\t%s\t%s\t900\t\n' tcp 57621 spotify udp 27036 steam tcp 27036 steam tcp 1716 kdeconnectd udp 5353 spotify udp 40404 avahi-daemon; }
+      _listeners() { printf '%s\t*\t%s\t%s\t900\t\n' tcp 57621 spotify udp 27036 steam tcp 27036 steam tcp 1716 kdeconnectd udp 5353 spotify udp 40404 avahi-daemon udp 3702 wsdd tcp 47990 sunshine; }
+      USE_SHARING=1
       apply_change() { return 1; }
       ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/known-rows"; shift 3; done; }
       rm -f "$W/known-rows"; fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
-      [[ "$(grep '^port:' "$W/known-rows")" == "port:57621/tcp=off" ]] && echo "known-program-own-port-listed" )
+      [[ "$(grep '^port:' "$W/known-rows" | sort | paste -sd' ')" == "port:3702/udp=off port:47990/tcp=off port:57621/tcp=off" ]] && echo "known-program-own-port-listed" )
     # ss fails: the ports were not checked, which is not "nothing open", and
     # no firewall fix goes ahead.
     ( ss() { return 1; }
@@ -2171,13 +2188,13 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
       ip() { [[ "$*" == "-o route show proto kernel" ]] || return 0
           printf '10.88.0.0/16 dev podman0 scope link src 10.88.0.1 \n192.168.1.0/24 dev enp5s0 scope link src 192.168.1.50 metric 100 \n10.89.0.0/16 dev podman1 scope link src 10.89.0.1 \n10.89.4.0/24 dev wlp3s0 scope link src 10.89.4.7 \n10.8.0.0/24 dev tap0 scope link src 10.8.0.2 \n'; }
       CURRENT_CHECK=check_firewall; FWR_FAKE_DEF=public; out=""
-      for src in 10.88.0.0/16 192.168.1.0/24 '10.88.0.0/16 192.168.1.0/24' 10.0.0.0/8 10.89.0.0/16 10.8.0.0/24; do
+      for src in 10.88.0.0/16 192.168.1.0/24 '10.88.0.0/16 192.168.1.0/24' 10.0.0.0/8 10.89.0.0/16 10.8.0.0/24 '192.168.1.5 10.88.0.0/16'; do
           F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=()
           fwr_zones "trusted|active|ACCEPT||${src}|0|||||" 'public|default,active|default|enp5s0||0|||ssh||'
           check_firewall
           out+="${#F_TITLE[@]}${F_SEV[0]:-} "
       done
-      [[ "$out" == "0 1high 1high 1high 1high 1high " ]] && echo "own-container-network-not-wide" )
+      [[ "$out" == "0 1high 1high 1high 1high 1high 1low " ]] && echo "own-container-network-not-wide" )
     # A shared connection (NetworkManager's nm-shared: target ACCEPT, but a
     # last rule rejects the rest) does not accept everything; the same zone
     # without that rule does.
@@ -5871,7 +5888,7 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  pkexec-explain-continue pkexec-no-desktop-ok verify-still verify-gone score-now-counts-verified \
  verify-reboot-kept undo-sync-ok undo-sync-once undo-body-without-header \
  dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed ssh-row-keeps-the-port-in-use ssh-row-own-port-entry-removed ssh-ports-found \
- shared-connection-not-wide own-container-network-not-wide ss-failure-is-not-nothing-open known-program-own-port-listed firewall-cancel-cancels pending-fix-not-open \
+ shared-connection-not-wide own-container-network-not-wide ss-failure-is-not-nothing-open known-program-own-port-listed own-containers-only-is-not-reachable firewall-cancel-cancels pending-fix-not-open \
  blocked-socket-hides-no-reachable-one \
  dependent-recheck-gone gone-labelled undo-brings-back-gone \
  checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \

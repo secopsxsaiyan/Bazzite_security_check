@@ -65,8 +65,9 @@ All notable changes to this project are listed here. The format follows
     PC is offline, since the result could not be checked.
   - Firewall settings that will be different after a restart, and a zone that
     cannot be read, are now said as low problems of their own.
-  - Podman's own network in the `trusted` zone is not a problem: only
-    containers on this PC have those addresses.
+  - Podman's own network in the `trusted` zone is not a problem, and a port
+    only it can reach is a note: only containers on this PC have those
+    addresses.
   - When the open ports cannot be listed, that is said, and no firewall fix
     runs.
   - The zone fix lists Steam, Spotify and other known programs that listen on

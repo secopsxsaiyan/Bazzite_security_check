@@ -173,7 +173,7 @@ treat its ports as reachable." \
             # devices, and moving it would cut the containers off.
             check_note "zone ${z}: only this PC's own containers or virtual machines (${src}) get it"
             srcnote+="${srcnote:+ }This PC's own containers or virtual machines (${src}) get the zone ${zs} instead."
-        elif [[ "${_FWR_ZSINGLE[$z]:-0}" == 1 ]]; then
+        elif [[ "${_FWR_ZSINGLE[$z]:-0}" == 1 ]] || _fw_singles_and_own "${_FWR_ZSRC[$z]}"; then
             # A finding of its own only when no connection has the zone and
             # it is not the unused default zone (decided below).
             few_cand+=("$z")
@@ -328,12 +328,23 @@ a, b = ([ipaddress.ip_network(n, strict=False) for n in x.split()] for x in sys.
 sys.exit(any(m.version == n.version and m.overlaps(n) for m in a for n in b))' "$1" "$other" 2>/dev/null
 }
 
+# _fw_singles_and_own SOURCES — each is one address, or the network of this
+# PC's own containers (a NAS in trusted, where Podman's network is too).
+_fw_singles_and_own() {
+    local s
+    [[ -n "${1// /}" ]] || return 1
+    for s in $1; do
+        [[ "$s" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/32)?$ || "$s" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:]*(/128)?$ ]] || _fw_own_nets "$s" || return 1
+    done
+    return 0
+}
+
 # _own_row_program PROCESS — a known program people choose to run and that
 # may listen on ports of its own (not a part of the system, such as avahi,
 # NetworkManager or the SSH server, whose row names its ports).
 _own_row_program() {
     case "$1" in
-        steam|steamwebhelper|sunshine|Sunshine|spotify|kdeconnectd|kdeconnect*|localsend*|LocalSend*|syncthing|tailscaled|zerotier-one) return 0 ;;
+        steam|steamwebhelper|sunshine|Sunshine|spotify|kdeconnectd|kdeconnect*|localsend*|LocalSend*|syncthing|tailscaled|zerotier-one|smbd|nmbd|samba-dcerpcd|wsdd|wsdd2) return 0 ;;
     esac
     return 1
 }
@@ -1052,7 +1063,7 @@ fix_firewall_zone() {
 
     # Other services listening right now that the zone(s) let in: a socket
     # with a way in through one of them (lib/fwreach.py's W records).
-    local lpid lid lo wk wn lfor ctrs=0
+    local lpid lid lo wk wn lfor lnote ctrs=0
     local -A ctr_rows=()        # rows of a container's port that is no media server's
     # The ports the rows above stand for (mDNS is any program's; firewalld's
     # steam-streaming service also opens 10400-10401).
@@ -1082,7 +1093,10 @@ fix_firewall_zone() {
         while IFS=$'\x1f' read -r wk wn _; do
             [[ "$wk" == zone || "$wk" == target ]] && [[ " ${zones_str} " == *" ${wn} "* ]] || continue
             done_ports["$key"]=1
-            items+=("port:${key}" "Keep ${key} open for $(_proc_label "$proc" "$lpid")${lfor} (listening now - only if other devices must reach it)" off)
+            lnote="listening now - only if other devices must reach it"
+            # Sunshine's admin page: pairing and settings work from this PC.
+            [[ "$key" != 47990/tcp ]] || lnote="Sunshine's admin page, best kept closed"
+            items+=("port:${key}" "Keep ${key} open for $(_proc_label "$proc" "$lpid")${lfor} (${lnote})" off)
             short["port:${key}"]="${key} (${proc})"
             [[ -z "$lfor" ]] || ctr_rows["port:${key}"]=1
             break
@@ -1816,7 +1830,8 @@ _listener_known() {
 #                  for a loopback one, or "x" for a port nothing listens on
 #                  (the port fix asks about those too), tab-separated
 #   _FWR_ID[KEY]   the first ID of "proto|address|port"
-#   _FWR_V[ID]     open, limited (single devices only), closed or unknown
+#   _FWR_V[ID]     open, limited (single devices only, or this PC's own
+#                  containers), closed or unknown
 #   _FWR_W[ID]     its ways in (W records without "W" and the ID), one a line;
 #                  kind "forward": the port is sent on to another address (a
 #                  container that publishes it, or another device) before
@@ -2040,7 +2055,27 @@ _fwr_load() {
             N) _FWR_NOTES+=("${rec[1]:-}") ;;
         esac
     done < <(_fwr_run "$spec" "$_FWR_LAN")
+    for sid in "${!_FWR_V[@]}"; do
+        [[ "${_FWR_V[$sid]}" != open ]] || ! _fwr_own_only "$sid" || _FWR_V["$sid"]=limited
+    done
     return 0
+}
+
+# _fwr_own_only ID — every way in to socket ID is from single devices or
+# from networks only this PC's own containers and virtual machines are on
+# (_fw_own_nets), and one is: no other device on the network gets in by it.
+# A way that is not sure, or from anything else, says no.
+_fwr_own_only() {
+    local kind src what s nets=""
+    while IFS=$'\x1f' read -r kind _ _ _ src what; do
+        [[ -n "$kind" ]] || continue
+        [[ "$kind" =~ ^(zone|policy|target|table)$ && -n "$src" && "${src}${what}" != *maybe* ]] || return 1
+        for s in ${src//,/ }; do
+            [[ "$s" =~ ^[0-9a-fA-F.:]+/[0-9]{1,3}$ ]] || return 1
+            [[ "$s" == */32 && "$s" != *:* || "$s" == */128 ]] || nets+="${nets:+ }${s}"
+        done
+    done <<< "$(_fwr_ways "$1")"
+    [[ -n "$nets" ]] && _fw_own_nets "$nets"
 }
 
 # _fwr_ways ID — the W records of socket ID, their fields split by \x1f
@@ -3343,7 +3378,7 @@ _fcp_block() {
     # script, so it is there even when a later step fails.
     [[ ${#lmanual[@]} -gt 0 ]] && lnote="Not blocked, left to manual steps: $(_join '; ' "${lmanual[@]}"). The fix cannot block these safely, for the reasons given. To block one by hand, see the problem's steps."
     [[ ${#already[@]} -gt 0 ]] && lnote+="${lnote:+ }Already closed: $(_join ', ' "${already[@]}")."
-    [[ ${#single[@]} -gt 0 ]] && lnote+="${lnote:+ }Already open only to single devices you allowed: $(_join ', ' "${single[@]}")."
+    [[ ${#single[@]} -gt 0 ]] && lnote+="${lnote:+ }Already open only to single devices you allowed or this PC's own containers: $(_join ', ' "${single[@]}")."
     if [[ -n "$lnote" ]]; then
         if [[ -z "$script" ]]; then
             print_status "WARN" "$lnote"

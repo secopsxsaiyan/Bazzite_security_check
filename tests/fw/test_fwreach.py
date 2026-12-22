@@ -65,7 +65,7 @@ replay = _load("fwreplay", os.path.join(HERE, "replay.py"))
 FIXTURE_LIMIT = 2.0
 
 # Case files newer than the recorded fixtures (see the module docstring).
-AWAITING_FIXTURE = set()
+AWAITING_FIXTURE = {"F5", "F6"}
 
 
 # --- fixture replay ----------------------------------------------------------
@@ -1657,7 +1657,8 @@ class CatchAll(unittest.TestCase):
             ("nv_dnat", None,
              [[M(P("ip", "saddr"), {"prefix": {"addr": "10.88.0.0", "len": 16}}), M(P("tcp", "dport"), 8096),
                {"jump": {"target": "NETAVARK-HOSTPORT-SETMARK"}}],
-              [M(P("tcp", "dport"), 8096), {"dnat": {"family": "ip", "addr": "10.88.0.2", "port": 8096}}]]),
+              [M(P("tcp", "dport"), 8096), {"mangle": {"key": {"ct": {"key": "mark"}}, "value": {"|": [META("mark"), 4096]}}},
+               {"dnat": {"family": "ip", "addr": "10.88.0.2", "port": 8096}}]]),
             ("INPUT", ("filter", "input", 0, "accept"),
              [[M(P("ip", "saddr"), {"prefix": {"addr": "10.88.0.0", "len": 16}}),
                M(META("l4proto"), {"set": ["tcp", "udp"]}), M(P("th", "dport"), 53), ACCEPT]])],
