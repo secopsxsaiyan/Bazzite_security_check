@@ -1,0 +1,18 @@
+ID Z6
+DESC a shared connection, as NetworkManager's nm-shared: target ACCEPT, but a last rich rule rejects what its services do not take, so 2222 is closed
+SETUP firewall-cmd --permanent --new-zone=hotspot && firewall-cmd --permanent --zone=hotspot --set-target=ACCEPT && firewall-cmd --permanent --zone=hotspot --add-service=dhcp --add-service=dns --add-service=ssh --add-protocol=icmp --add-protocol=ipv6-icmp && firewall-cmd --permanent --zone=hotspot --add-rich-rule='rule priority="32767" reject' && firewall-cmd --reload
+ZONE vh hotspot
+LISTEN 1:tcp:*:22
+LISTEN 2:tcp:*:2222
+LISTEN 3:udp:*:40000
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+PROBE fd00:b5c::2 tcp 22 -> ACCEPT
+PROBE 198.18.0.2 tcp 2222 -> REJECT:port-unreach
+PROBE 198.18.0.3 tcp 2222 -> REJECT:port-unreach
+PROBE fd00:b5c::2 tcp 2222 -> REJECT:port-unreach
+PROBE 198.18.0.2 udp 40000 -> REJECT:port-unreach
+PROBE fd00:b5c::2 udp 40000 -> REJECT:port-unreach
+VERDICT 1 open
+VERDICT 2 closed
+VERDICT 3 closed
+LABEL 1 zone hotspot service ssh

@@ -53,6 +53,11 @@ All notable changes to this project are listed here. The format follows
   - The firewall zone fix closes the wide port ranges of the zone you have and
     opens only what you tick. It no longer builds a zone of its own, and
     nothing is reloaded.
+  - The zone fix keeps SSH open on the port your SSH server uses. It only
+    opened port 22, which ended remote logins on any other port.
+  - A shared connection or hotspot is no longer said to accept all incoming
+    connections: NetworkManager's zone for it turns away everything but DHCP,
+    DNS, SSH and ping.
   - Port entries that nothing uses are listed, and removed, only when that
     really closes the port.
   - Every firewall fix checks the result, takes its change back when it is not

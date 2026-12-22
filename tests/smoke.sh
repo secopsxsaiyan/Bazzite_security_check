@@ -2115,6 +2115,43 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
       CHANGE_WARN=(); fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
       [[ $n1 -eq 1 ]] && ! grep -qF -- '--remove-port=1714-1764/' "$W/kdc-fw.sh" && ! grep -qF -- '--remove-service=kdeconnect' "$W/kdc-fw.sh" \
           && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/kdc-fw.sh" && echo "unticked-app-own-port-entries-removed" )
+    # An SSH server on another port than 22: its row names that port and
+    # opens it (firewalld's ssh service does not), so narrowing the zone
+    # does not end remote logins. A port forwarded by one login (listened on
+    # by sshd-session) is not the server's. Unticked, the zone's ssh
+    # service goes too.
+    ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||ssh|1025-65535/tcp|'
+      _listeners() { printf 'tcp\t*\t10117\tsshd\t7615\t\ntcp\t*\t5555\tsshd-session\t7700\t\ntcp\t127.0.0.1\t2022\tsshd\t7615\tlo\n'; }
+      apply_change() { printf '%s\n' "$1" > "$W/sshp-fw.sh"; return 1; }
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 0)" >> "$W/sshp-rows"; echo "$1"; shift 3; done; }
+      rm -f "$W/sshp-rows"; fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      n1=0; grep -qxF 'ssh|SSH logins to this PC (port 10117)' "$W/sshp-rows" && grep -qF -- '--add-port=10117/tcp' "$W/sshp-fw.sh" \
+          && ! grep -qF -- '--add-port=5555/tcp' "$W/sshp-fw.sh" && ! grep -qF -- '--add-port=2022/tcp' "$W/sshp-fw.sh" \
+          && ! grep -qF -- '--remove-service=ssh' "$W/sshp-fw.sh" && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/sshp-fw.sh" && n1=1
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == ssh ]] || echo "$1"; shift 3; done; }
+      fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      [[ $n1 -eq 1 ]] && ! grep -qF -- '--add-port=10117/tcp' "$W/sshp-fw.sh" && grep -qF -- '--remove-service=ssh; }' "$W/sshp-fw.sh" \
+          && echo "ssh-row-keeps-the-port-in-use"
+      _listeners() { printf 'tcp\t*\t22\tsshd\t600\t\ntcp\t*\t10117\tsshd\t600\t\n'; }
+      _fwr_reset; a=$(_fwr_load; _ssh_ports)
+      _listeners() { :; }
+      _fwr_reset; b=$(_fwr_load; _ssh_ports)
+      [[ "$a" == "22/tcp 10117/tcp" && "$b" == "22/tcp" ]] && echo "ssh-ports-found" )
+    # A shared connection (NetworkManager's nm-shared: target ACCEPT, but a
+    # last rule rejects the rest) does not accept everything; the same zone
+    # without that rule does.
+    ( _have() { return 0; }
+      _fw_running() { return 0; }
+      _lan_ifaces() { echo enp5s0; }
+      F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=(); CURRENT_CHECK=check_firewall
+      FWR_FAKE_DEF=public
+      fwr_zones 'nm-shared|active,restclosed|ACCEPT|enp5s0||0|||dhcp dns ssh||icmp ipv6-icmp' 'public|default|default|||0|||ssh||'
+      check_firewall
+      n1=${#F_TITLE[@]}
+      fwr_zones 'nm-shared|active|ACCEPT|enp5s0||0|||dhcp dns ssh||icmp ipv6-icmp' 'public|default|default|||0|||ssh||'
+      check_firewall
+      [[ $n1 -eq 0 && ${#F_TITLE[@]} -eq 1 && "${F_DETAIL[0]}" == *"zone 'nm-shared' accepts all incoming connections"* ]] \
+          && echo "shared-connection-not-wide" )
     # A wide zone counted as open only because of a rule outside what the
     # helper reads: the finding names that rule.
     ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||ssh|1025-65535/tcp|' \
@@ -5792,7 +5829,8 @@ for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused sec
  kdialog-not-retried nokey-listed ssh-log-by-program pkexec-explained \
  pkexec-explain-continue pkexec-no-desktop-ok verify-still verify-gone score-now-counts-verified \
  verify-reboot-kept undo-sync-ok undo-sync-once undo-body-without-header \
- dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed firewall-cancel-cancels pending-fix-not-open \
+ dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed ssh-row-keeps-the-port-in-use ssh-ports-found \
+ shared-connection-not-wide firewall-cancel-cancels pending-fix-not-open \
  blocked-socket-hides-no-reachable-one \
  dependent-recheck-gone gone-labelled undo-brings-back-gone \
  checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \

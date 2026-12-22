@@ -223,6 +223,9 @@ you tick is added, now and in the saved settings, with no reload.
   past it leaves the zone to manual steps, with the reason.
 - The zone's `ssh` service is listed like its other services when no SSH
   server is set up here, so unticking it removes it.
+- The SSH row stands for the ports the SSH server listens on, and names them.
+  One other than 22 is opened as a port, as firewalld's `ssh` service only
+  opens 22.
 - A ticked SSH, Samba or Syncthing row gets its well-known ports when
   firewalld has no service of that name. An mDNS or DHCPv6 row does not: a
   plain port entry would drop the service's multicast or link-local limit, so

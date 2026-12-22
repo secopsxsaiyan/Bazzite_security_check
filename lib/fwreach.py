@@ -103,7 +103,9 @@ most; zone and policy names other than ^[A-Za-z0-9_-]+$ are "?"-masked):
 
   Z    the default zone and every active zone. flags: default, active,
        unread, partly (some of its rules or services could not be read; what
-       it is known to open is listed), oddname, toolong (a list field past 512 entries or 32 KiB;
+       it is known to open is listed), restclosed (its target is ACCEPT,
+       but a rule of its own rejects every port its entries do not
+       name), oddname, toolong (a list field past 512 entries or 32 KiB;
        the zone is then unread too, and its list fields are never cut
        otherwise). single: bound only to sources that are each one
        device (a /24 or /64 is the whole network). wide-entries: port
@@ -3344,12 +3346,13 @@ def service_ports(st, name):
     return out
 
 
-def zone_open(st, s):
+def zone_open(st, s, target=True):
     """Every port entry the zone opens, the way 1.6's _fw_zone_open spelled
     them: its own ports (as saved), each service's ports (services sorted, as
     --list-all prints them, with those they include), then "1-65535/P" for
-    each whole protocol (sorted). "ALL" for target ACCEPT."""
-    if s.get("target") == "ACCEPT":
+    each whole protocol (sorted). "ALL" for target ACCEPT, unless target
+    is False (then only what its own entries open)."""
+    if target and s.get("target") == "ACCEPT":
         return "ALL"
     out = [port_text(p) for p in pairs(s.get("ports"))]
     for name in sorted(strs(s.get("services"))):
@@ -3502,6 +3505,27 @@ def confirm_entry(ev, ex, z, entry, ifs, why=None):
     return False
 
 
+def confirm_target(ev, ex, z, ifs):
+    """True when zone z, whose target is ACCEPT, lets in ports that no entry
+    of it names, or that cannot be told (fail safe). A rule of its own may
+    reject what its services do not take before the target is reached:
+    NetworkManager's nm-shared (a shared connection, a hotspot) ends in
+    'rule priority="32767" reject'. Only classes of 1000 ports or more are
+    tried: a narrow one is a port some rule names."""
+    if ev.rs.unsure:
+        return True
+    tries = port_classes(ruleset_numbers(ev.rs), 1, 65535)
+    if tries is None:
+        return True
+    wide = [lo for lo, nxt in zip(tries, tries[1:] + [65536]) if nxt - lo >= 1000]
+    for proto in ("tcp", "udp"):
+        for port in wide:
+            res = evaluate_listener(ev, synth_listener(proto, port), ifs)
+            if res["unknowns"] or res["local"] == "unknown" or any(ex.zone_decides(b, z) for b in res["ways"]):
+                return True
+    return not wide
+
+
 def zone_records(st, ev, ex, lan, notes):
     """[dict] for the default zone and every active zone (the Z records)."""
     out = []
@@ -3539,6 +3563,13 @@ def zone_records(st, ev, ex, lan, notes):
                    ports=[port_text(p) for p in pairs(s.get("ports"))],
                    protocols=sorted(strs(s.get("protocols"))))
         opened = zone_open(st, s)
+        if opened == "ALL" and ev is not None:
+            try:
+                if not confirm_target(ev, ex, z, zone_eval_ifaces(st, z, lan)):
+                    flags.append("restclosed")
+                    opened = zone_open(st, s, target=False)
+            except (Budget, RecursionError):
+                notes.append("zone %s: its target was not confirmed (time or size bound)" % zname(z))
         wide = [] if opened == "ALL" else wide_ranges(opened)
         wrich = rich_wide(st, s)
         if ev is not None and (wide or wrich):

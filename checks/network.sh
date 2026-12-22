@@ -276,7 +276,14 @@ sudo firewall-cmd --reload"
 # not wide: a wide zone stays one whatever its other rules say.
 _fwr_zone_unread() {
     [[ -z "${_FWR_ZFLAGS[$1]+x}" || ",${_FWR_ZFLAGS[$1]}," == *,unread,* ]] && return 0
-    _fwr_zone_partly "$1" && [[ "${_FWR_ZTARGET[$1]:-}" != ACCEPT && -z "${_FWR_ZWIDE[$1]:-}${_FWR_ZWRICH[$1]:-}" ]]
+    _fwr_zone_partly "$1" && ! _fwr_zone_takes_all "$1" && [[ -z "${_FWR_ZWIDE[$1]:-}${_FWR_ZWRICH[$1]:-}" ]]
+}
+
+# _fwr_zone_takes_all ZONE — its target accepts every connection. Not when
+# a rule of its own rejects the rest first ("restclosed"): NetworkManager's
+# nm-shared (a shared connection, a hotspot) is such a zone.
+_fwr_zone_takes_all() {
+    [[ "${_FWR_ZTARGET[$1]:-}" == ACCEPT && ",${_FWR_ZFLAGS[$1]:-}," != *,restclosed,* ]]
 }
 
 # _fwr_zone_partly ZONE — some of the rules of ZONE could not be read.
@@ -303,7 +310,7 @@ _fwr_zone_of() {
 _fwr_zone_problem() {
     local w r
     _fwr_zone_unread "$1" && return 2
-    if [[ "${_FWR_ZTARGET[$1]:-}" == ACCEPT ]]; then
+    if _fwr_zone_takes_all "$1"; then
         echo "accepts all incoming connections"
         return 0
     fi
@@ -385,8 +392,10 @@ _fwr_zone_left() {
 _fwr_zone_manual() {
     if [[ ! "$1" =~ ^[A-Za-z0-9_-]+$ ]]; then
         echo "the name has characters the fix cannot use"
-    elif [[ "${_FWR_ZTARGET[$1]:-}" == ACCEPT ]]; then
+    elif _fwr_zone_takes_all "$1"; then
         echo "it accepts every connection (target ACCEPT): give it another target, or move its connections and addresses to another zone"
+    elif [[ "${_FWR_ZTARGET[$1]:-}" == ACCEPT ]]; then
+        echo "its target is ACCEPT, which the fix does not touch: take its wide entries out by hand"
     elif _fwr_zone_partly "$1"; then
         echo "some of its rules could not be read"
     elif [[ -z "$(_fwr_zone_wide_entries "$1")" ]]; then
@@ -591,6 +600,10 @@ _fz_item_entries() {
         jellyfin|plex|emby|navidrome|minidlna|stopped:*|other:*) for p in ${2:-}; do raw+=("port:${p}"); done ;;
         port:*) raw=("$t") ;;
         svc:*) raw=("service:${t#svc:}") ;;
+        ssh)
+            for p in ${2:-22/tcp}; do
+                if [[ "$p" == 22/tcp ]] && _fw_has_service ssh; then raw+=(service:ssh); else raw+=("port:${p}"); fi
+            done ;;
         *) if _fw_has_service "$t"; then raw=("service:${t}")
            else for p in $(_fw_svc_ports "$t"); do raw+=("port:${p}"); done; fi ;;
     esac
@@ -855,7 +868,7 @@ fix_firewall_zone() {
     local -A short=([dhcpv6-client]="DHCPv6" [mdns]="mDNS" [kdeconnect]="KDE Connect" [steam]="Steam Remote Play"
                     [sunshine]="Sunshine streaming" [ssh]="SSH" [samba]="Samba" [syncthing]="Syncthing" [localsend]="LocalSend"
                     [jellyfin]="Jellyfin" [plex]="Plex" [emby]="Emby" [navidrome]="Navidrome" [minidlna]="MiniDLNA")
-    local kdc=0 steam=0 sun=0 sshd_on=0 smb=0 sync=0 lsend=0
+    local kdc=0 steam=0 sun=0 sshd_on=0 smb=0 sync=0 lsend=0 sshp=""
 
     { _have kdeconnectd || [[ -x /usr/libexec/kdeconnectd ]] || pgrep -x kdeconnectd >/dev/null 2>&1; } && kdc=1
     _steam_installed && steam=1
@@ -870,7 +883,11 @@ fix_firewall_zone() {
     [[ $kdc -eq 1 ]] && items+=(kdeconnect "KDE Connect (phone integration, ports 1714-1764)" on)
     [[ $steam -eq 1 ]] && items+=(steam "Steam Remote Play host and LAN game transfers (27031-27040)" "$(_onoff "$((USE_STREAMING || USE_GAMING))")")
     [[ $sun -eq 1 ]] && items+=(sunshine "Sunshine game streaming to Moonlight (47984-48010, admin page stays local)" "$(_onoff "$USE_STREAMING")")
-    [[ $sshd_on -eq 1 ]] && items+=(ssh "SSH logins to this PC (port 22)" "$(_onoff "$USE_SSH")")
+    if [[ $sshd_on -eq 1 ]]; then
+        sshp=$(_ssh_ports)
+        items+=(ssh "SSH logins to this PC (port ${sshp// /, })" "$(_onoff "$USE_SSH")")
+        items[-2]="${items[-2]//\/tcp/}"
+    fi
     [[ $smb -eq 1 ]] && items+=(samba "Windows file sharing from this PC (Samba)" "$(_onoff "$USE_SHARING")")
     [[ $sync -eq 1 ]] && items+=(syncthing "Syncthing file sync (22000, 21027)" "$(_onoff "$USE_SHARING")")
     [[ $lsend -eq 1 ]] && items+=(localsend "LocalSend file transfers (53317)" on)
@@ -890,6 +907,9 @@ fix_firewall_zone() {
     local mkey mwhy mhow mports mst mlo mlab mp musual mother mwide okey olab
     local -a mhowa=() mwide_only=()
     local -A mitem_ports=() mnoports=()
+    # An SSH server on another port than 22: firewalld's ssh service does
+    # not open that one, so the row stands for the port itself.
+    [[ -z "$sshp" || "$sshp" == 22/tcp ]] || mitem_ports[ssh]="$sshp"
     while IFS=$'\t' read -r mkey mwhy mhow; do
         [[ -n "$mkey" ]] || continue
         mst=0
@@ -1111,7 +1131,8 @@ ticked before. What you tick is remembered as Expected." "${quads[@]}" || { _fwr
         for (( i = 0; i < ${#items[@]}; i += 3 )); do
             t="${items[$i]}"
             [[ -n "${unpicked[$t]:-}" ]] || continue
-            for e in ${ents_of[$t]:-} $(for p in ${own_ports[$t]:-}; do _fw_port_entry "$p" && printf 'port:%s ' "$p"; done); do
+            # The zone's ssh service goes with the SSH row, whatever its port.
+            for e in ${ents_of[$t]:-} $([[ "$t" != ssh ]] || echo service:ssh) $(for p in ${own_ports[$t]:-}; do _fw_port_entry "$p" && printf 'port:%s ' "$p"; done); do
                 [[ -z "${addset[$e]:-}" && " ${zrm} " != *" ${e} "* ]] || continue
                 case "$e" in
                     service:*) [[ " ${_FWR_ZSVC[$z]:-} " == *" ${e#service:} "* ]] || continue ;;
@@ -3419,6 +3440,24 @@ Then set 'PasswordAuthentication no' in ${_SSH_DROPIN} and run this check again.
         fi
     fi
     return 0
+}
+
+# _ssh_ports — the ports other devices log in to over SSH ("22/tcp
+# 10117/tcp"): those sshd listens on now, or its socket unit; else those it
+# is configured for (sshd -T; 22 when it cannot tell). Needs _fwr_load.
+# A port sshd-session listens on is a forward of one login, not the server.
+_ssh_ports() {
+    local lid proto port proc lo p out=""
+    for lid in "${!_FWR_LST[@]}"; do
+        IFS=$'\x1f' read -r proto _ port proc _ lo <<< "$(_fwr_sock "$lid")"
+        [[ "$proto" == tcp && "$proc" == sshd && -z "$lo" && "$port" =~ ^[0-9]+$ ]] && out+="${port}"$'\n'
+    done
+    if [[ -z "$out" ]] && _unit_active sshd.socket; then
+        out=$(systemctl show -P Listen sshd.socket 2>/dev/null | sed -nE 's/^(.*:)?([0-9]+) \(Stream\)$/\2/p' || true)
+    fi
+    [[ -n "$out" ]] || out=$(sshd -T 2>/dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }' || true)
+    out=$(sort -nu <<< "$out" | sed '/^$/d')
+    for p in ${out:-22}; do printf '%s/tcp\n' "$p"; done | paste -sd' ' -
 }
 
 # _ssh_sessions — number of established connections to the SSH server, on
