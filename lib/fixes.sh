@@ -15,6 +15,11 @@ declare -ga SESSION_DONE=()     # findings reviewed in the current fix session
 # firewall services, which packages) sets these before apply_change.
 CHANGE_AFTER=""
 declare -ga CHANGE_WARN=()
+# A fix that changes only some of its problem's items (the others ticked as
+# Expected) sets CHANGE_AFFECT_SET=1 and CHANGE_AFFECT to what those items
+# affect ("KEY|sentence" lines, as finding_affects): the Apply page shows
+# that, not everything the problem touches.
+CHANGE_AFFECT=""; CHANGE_AFFECT_SET=0
 
 # ====================== INTERRUPTIONS ======================
 # A fix runs in its own session (see _no_tty), so Ctrl-C, a closed terminal
@@ -231,6 +236,9 @@ apply_change() {
     mapfile -t warns < <(_fix_warnings "$i" "$undo" "$reboot")
     [[ -n "${warns[0]:-}" ]] || warns=()
     CHANGE_AFTER=""; CHANGE_WARN=()
+    local affect_was="${F_AFFECT[$i]:-}" affect_set="$CHANGE_AFFECT_SET"
+    if (( affect_set )); then F_AFFECT[i]="$CHANGE_AFFECT"; fi
+    CHANGE_AFFECT=""; CHANGE_AFFECT_SET=0
 
     html="<h3>$(_badge "$sev") &nbsp;$(_html "$title")</h3>"
     html+="$(_now_after_html "$now" "$after")"
@@ -258,6 +266,7 @@ apply_change() {
             1) rc=1 ;;   # closing the window skips this fix
         esac
     fi
+    if (( affect_set )); then F_AFFECT[i]="$affect_was"; fi
     if [[ "$rc" == 255 ]]; then
         # Apply changes the PC: never the button a stray Enter presses.
         ui_choice3 "$html" "" "Apply" "Skip" "Stop reviewing" \
@@ -389,11 +398,11 @@ _undo_run() { _run_logged "undo: " "$@"; }
 
 # ====================== CHOOSING AND REVIEWING ======================
 # _fix_candidates — findings with a fix that is not applied yet (open, or
-# skipped/failed earlier in this run), most severe first.
+# skipped/failed earlier in this run; not Expected), most severe first.
 _fix_candidates() {
     local i fn
     for i in "${!F_FIX[@]}"; do
-        [[ -n "${F_FIX[$i]}" && "${F_STATE[$i]}" != "fixed" && "${F_VERIFY[$i]}" != "gone" ]] || continue
+        [[ -n "${F_FIX[$i]}" && "${F_STATE[$i]}" != "fixed" && "${F_STATE[$i]}" != "expected" && "${F_VERIFY[$i]}" != "gone" ]] || continue
         fn="${F_FIX[$i]%% *}"
         declare -F "$fn" >/dev/null || continue
         printf '%s\t%s\n' "$(_sev_rank "${F_SEV[$i]}")" "$i"
@@ -474,7 +483,7 @@ review_fixes() {
     local i rc
     for i in "$@"; do
         [[ "$i" =~ ^[0-9]+$ ]] || continue
-        [[ -n "${F_FIX[$i]:-}" && "${F_STATE[$i]}" != "fixed" ]] || continue
+        [[ -n "${F_FIX[$i]:-}" && "${F_STATE[$i]}" != "fixed" && "${F_STATE[$i]}" != "expected" ]] || continue
         CURRENT_FINDING="$i"
         local -a fx=()
         # F_FIX is only ever written by finding(), which quotes every word
@@ -486,10 +495,14 @@ review_fixes() {
         fi
         SESSION_DONE+=("$i")
         F_VERIFY[i]=""
-        CHANGE_AFTER=""; CHANGE_WARN=()
+        CHANGE_AFTER=""; CHANGE_WARN=(); CHANGE_AFFECT=""; CHANGE_AFFECT_SET=0
+        _expected_pending_drop
         rc=0
         "${fx[@]}" || rc=$?
         _ui_sync
+        # Items ticked as Expected in its list count only for a fix that was
+        # applied.
+        if [[ $rc -eq 0 ]]; then _expected_pending_commit; else _expected_pending_drop; fi
         case "$rc" in
             0) F_STATE[i]="fixed" ;;
             1) F_STATE[i]="skipped" ;;
@@ -529,9 +542,13 @@ run_fix_session() {
         _ui_sync
         [[ ${#order[@]} -gt 0 ]] || return 0
     fi
+    _XP_DIRTY=0
     review_fixes "${order[@]}"
     [[ ${#SESSION_DONE[@]} -gt 0 ]] || return 0
     verify_fixes
+    # Items ticked as Expected in a fix's list take effect now (a problem
+    # whose items are all Expected is Expected).
+    if (( _XP_DIRTY )); then _XP_DIRTY=0; _kept_changed; fi
     update_score_now
     write_reports
     _session_summary
@@ -546,9 +563,10 @@ _recheck() {
     (
         FINDINGS_FILE=""; VERBOSE=0; QUIET=1
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
-        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_KEPT_SEV=(); F_KEPT_FROM=(); F_KEPT_DATE=(); F_KEPT_PORTS=()
+        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
         CHECK_NOTE=(); CHECK_NA=(); CHECK_SKIPPED=(); CHECK_FAILED=(); CHECK_ERRORS=()
-        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=()
+        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
         CURRENT_CHECK="$id"
         _run_isolated "$id" > /dev/null 2>&1
         if [[ -n "${CHECK_SKIPPED[$id]:-}" || "${CHECK_ERRORS[$id]:-0}" -gt 0 ]]; then
@@ -556,9 +574,28 @@ _recheck() {
         else
             printf 'status\tok\n'
         fi
+        # What is Expected is not found again (the items a fix's list
+        # ticked as Expected are what is left of its problem).
+        # An Expected one is said as "x:KEY<TAB>its items", so that the fix
+        # can say what it fixed and what is left as Expected.
+        CHECK_STATUS=(); _KEPT_MIGRATE=0; kept_apply > /dev/null 2>&1
         local i
         for i in "${!F_TITLE[@]}"; do
-            printf '%s\t%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_TITLE[$i]//$'\n'/ }"
+            if [[ "${F_STATE[$i]}" == "expected" ]]; then
+                printf 'x:%s\t%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_KEYX[$i]:-}"
+                continue
+            fi
+            # What is still there, apart from what is Expected (saved
+            # earlier or ticked in this run's list).
+            local exp="" left="" p
+            local -a its=()
+            if [[ -n "${F_KEYX[$i]:-}" ]]; then
+                exp=$(_kept_expected_of "$i")
+                IFS=, read -ra its <<< "${F_KEYX[$i]}"
+                for p in "${its[@]}"; do _csv_has "$exp" "$p" || left+="${left:+, }${p}"; done
+            fi
+            printf '%s\t%s%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_TITLE[$i]//$'\n'/ }" \
+                "$([[ -n $left ]] && printf ' (still: %s%s)' "$left" "$([[ -n $exp ]] && printf '; Expected: %s' "${exp//,/, }")")"
         done
     )
 }
@@ -589,11 +626,13 @@ verify_fixes() {
     [[ ${#checks[@]} -gt 0 ]] || return 0
     ui_busy_start "Checking that the changes worked…"
     for id in "${!checks[@]}"; do
-        local -A found=()
+        local -A found=() xitems=()
         status=""
         while IFS=$'\t' read -r key line; do
             [[ -n "$key" ]] || continue
-            if [[ "$key" == "status" ]]; then status="$line"; else found["$key"]="$line"; fi
+            if [[ "$key" == "status" ]]; then status="$line"
+            elif [[ "$key" == x:* ]]; then xitems["${key#x:}"]="$line"
+            else found["$key"]="$line"; fi
         done < <(_recheck "$id")
         for i in "${SESSION_DONE[@]}"; do
             [[ "${F_CHECK[$i]}" == "$id" && "${F_STATE[$i]}" == "fixed" && "${F_VERIFY[$i]}" != "reboot" ]] || continue
@@ -606,6 +645,9 @@ verify_fixes() {
             else
                 F_VERIFY[i]="verified"
                 F_RECHECK[i]=""
+                # What is left of it is Expected (ticked in its list): say
+                # what was fixed and what is Expected.
+                [[ -n "${xitems[$key]+x}" ]] && F_RECHECK[i]=$(_fixed_and_expected "${F_KEYX[$i]:-}" "${xitems[$key]}")
             fi
             log "Re-check of ${id} after fixing \"${F_TITLE[$i]}\": ${F_VERIFY[$i]}"
         done
@@ -614,7 +656,7 @@ verify_fixes() {
             for i in "${!F_CHECK[@]}"; do
                 [[ "${F_CHECK[$i]}" == "$id" && "${F_STATE[$i]}" != "fixed" ]] || continue
                 key=$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")
-                if [[ -z "${found[$key]:-}" ]]; then
+                if [[ -z "${found[$key]:-}" && -z "${xitems[$key]+x}" ]]; then
                     F_VERIFY[i]="gone"
                 elif [[ "${F_VERIFY[$i]}" == "gone" ]]; then
                     F_VERIFY[i]=""
@@ -626,10 +668,20 @@ verify_fixes() {
     ui_busy_stop
 }
 
+# _fixed_and_expected BEFORE LEFT — "fixed: A, B; Expected: C" from the
+# items a problem had (BEFORE) and those its re-check left, all Expected.
+_fixed_and_expected() {
+    local p
+    local -a before=() fixed=()
+    IFS=, read -ra before <<< "$1"
+    for p in "${before[@]}"; do [[ -n "$p" ]] && ! _csv_has "$2" "$p" && fixed+=("$p"); done
+    printf '%s%s' "$([[ ${#fixed[@]} -gt 0 ]] && printf 'fixed: %s; ' "$(_join ', ' "${fixed[@]}")")" "Expected: ${2//,/, }"
+}
+
 # _verify_label I — what the re-check said about finding I's applied fix.
 _verify_label() {
     case "${F_VERIFY[$1]}" in
-        verified)  echo "checked again: fixed" ;;
+        verified)  echo "checked again: fixed${F_RECHECK[$1]:+ (${F_RECHECK[$1]})}" ;;
         still)     echo "checked again: still found${F_RECHECK[$1]:+ (${F_RECHECK[$1]})}" ;;
         reboot)    echo "takes effect after a reboot" ;;
         *)         echo "applied (not checked again)" ;;

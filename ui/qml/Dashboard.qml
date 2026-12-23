@@ -27,6 +27,9 @@ Item {
     readonly property int openTotal: (open.high || 0) + (open.medium || 0) + (open.low || 0) + (open.info || 0)
     // Fixes are on offer only when the run may change the PC.
     readonly property bool canFix: (d.nfix || 0) > 0 && d.report_only !== true
+    // The button opens the review page: it counts the problems listed there
+    // (with a fix or not), when the root side says how many.
+    readonly property bool reviewCount: d.nreview !== undefined
 
     function primary() { act(canFix ? "fix" : "finish") }
     // Esc does nothing here: this is where Esc on a check comes back to, and
@@ -274,12 +277,12 @@ Item {
                         ActionButton { visible: page.d.undo === true; text: qsTr("Undo changes…"); icon.name: "edit-undo"; onClicked: page.act("undo") }
                         ActionButton {
                             visible: page.d.keep === true
-                            text: (page.d.kept || 0) > 0 ? qsTr("Kept on purpose… (%1)").arg(page.d.kept) : qsTr("Kept on purpose…")
-                            icon.name: "starred-symbolic"
+                            text: (page.d.kept || 0) > 0 ? qsTr("Expected… (%1)").arg(page.d.kept) : qsTr("Expected…")
+                            icon.name: "checkmark"
                             onClicked: page.act("keep")
                             QQC2.ToolTip.visible: hovered
                             QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
-                            QQC2.ToolTip.text: qsTr("Keep problems you accept because you use the feature they are there for (Steam Remote Play, Sunshine, SSH, …).")
+                            QQC2.ToolTip.text: qsTr("Mark problems as Expected (this is how you want this PC): they no longer lower the score, unless they get worse.")
                             Accessible.description: QQC2.ToolTip.text
                         }
                         ActionButton { text: qsTr("Settings"); icon.name: "configure"; onClicked: page.act("settings") }
@@ -487,7 +490,9 @@ Item {
             QQC2.Button { visible: page.canFix; text: qsTr("Finish"); icon.name: "dialog-ok"; onClicked: page.act("finish") }
             PrimaryButton {
                 id: mainButton
-                text: page.canFix ? qsTr("Review and fix problems (%1)").arg(page.d.nfix || 0) : qsTr("Finish")
+                text: !page.canFix ? qsTr("Finish")
+                    : page.reviewCount ? qsTr("Review problems (%1)").arg(page.d.nreview || 0)
+                    : qsTr("Review and fix problems (%1)").arg(page.d.nfix || 0)
                 icon.name: page.canFix ? "tools-wizard" : "dialog-ok"
                 onClicked: page.primary()
             }

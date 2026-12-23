@@ -60,6 +60,7 @@ _check_state() {
     while IFS= read -r i; do
         [[ -n "$i" ]] || continue
         if [[ "${F_VERIFY[$i]}" == "gone" ]]; then fixed=1; continue; fi
+        if [[ "${F_STATE[$i]}" == "expected" ]]; then note=1; continue; fi
         if [[ "${F_STATE[$i]}" == "fixed" && "${F_VERIFY[$i]}" != "still" ]]; then
             if [[ "${F_VERIFY[$i]}" == "reboot" ]]; then reboot=1; else fixed=1; fi
             continue
@@ -100,7 +101,7 @@ _check_row() {
     while IFS= read -r i; do
         [[ -n "$i" ]] || continue
         [[ "${F_VERIFY[$i]}" == "gone" ]] && continue
-        [[ "${F_STATE[$i]}" == "kept" ]] && kept=$((kept + 1))
+        [[ "${F_STATE[$i]}" == "expected" ]] && { kept=$((kept + 1)); continue; }
         if [[ "${F_STATE[$i]}" == "fixed" ]]; then
             [[ "${F_VERIFY[$i]}" == "still" ]] || continue
             still=1
@@ -120,7 +121,7 @@ _check_row() {
         reboot)  sum="fixed - active after a reboot" ;;
         fixed)   sum="fixed in this run" ;;
         note)    sum="${n[info]:-1} note(s)"
-                 [[ $kept -gt 0 ]] && sum="${kept} kept on purpose$([[ ${n[info]:-0} -gt $kept ]] && echo ", $(( ${n[info]} - kept )) note(s)")" ;;
+                 [[ $kept -gt 0 ]] && sum="${kept} Expected$([[ ${n[info]:-0} -gt 0 ]] && echo ", ${n[info]} note(s)")" ;;
         ok)      sum="OK" ;;
         na)      sum="not applicable: $(_clip "${CHECK_NA[$id]:-}" 60)" ;;
         skipped) sum="not checked: $(_clip "${CHECK_SKIPPED[$id]:-}" 60)" ;;
@@ -130,16 +131,16 @@ _check_row() {
 }
 
 # _check_affects CHECK — for the dashboard row: the features in use that the
-# fixes of CHECK's open findings would stop, or ask about (kept findings
-# have no fix).
+# fixes of CHECK's open findings would stop, or ask about (Expected ones
+# are not offered as fixes).
 # Only features known to be in use are named here; ones whose use cannot
 # be told (Remote Play with only Steam installed) are named on the check's
-# page, in the Apply dialog and in the kept list.
+# page and in the Apply dialog.
 _check_affects() {
     local i key name st why mark x stop="" ask="" out=""
     local -A seen=() names=()
     while IFS= read -r i; do
-        [[ -n "$i" && "${F_STATE[$i]}" != "kept" ]] && _still_open "$i" || continue
+        [[ -n "$i" && "${F_STATE[$i]}" != "expected" ]] && _still_open "$i" || continue
         while IFS=$'\t' read -r key name st why mark x; do
             [[ "$st" == in ]] || continue
             case "$mark" in
@@ -274,48 +275,108 @@ _finding_html() {
     printf '%s' "$h"
 }
 
-# _check_fixable I — finding I's fix can be offered from its check's page.
-_check_fixable() {
+# _fix_possible I — finding I has a fix this run can offer (once it is not
+# Expected any more, for an Expected one).
+_fix_possible() {
     [[ "$FIX_MODE" == "confirm" && -n "${F_FIX[$1]}" && "${F_STATE[$1]}" != "fixed" && "${F_VERIFY[$1]}" != "gone" ]] \
         && declare -F "${F_FIX[$1]%% *}" >/dev/null
+}
+
+# _check_fixable I — finding I's fix can be offered now (not Expected).
+_check_fixable() { [[ "${F_STATE[$1]}" != "expected" ]] && _fix_possible "$1"; }
+
+# _pill_default I — the choice a problem's Fix | Expected | Ignore starts
+# with: Expected when it is; Fix for a high or medium problem with a fix,
+# unless the fix would stop a feature this PC uses (as the fix list ticks);
+# otherwise Ignore.
+_pill_default() {
+    if [[ "${F_STATE[$1]}" == "expected" ]]; then echo expected
+    elif _check_fixable "$1" && [[ "${F_SEV[$1]}" =~ ^(high|medium)$ ]] && ! _affects_in_use "$1"; then echo fix
+    else echo ignore; fi
+}
+
+# _finding_json I [CHECK] — finding I for a Kirigami page (with its check's
+# title when CHECK is 1): what its fix changes and affects, and its Fix |
+# Expected | Ignore choice ("pill": it has one; "expected": marked before).
+_finding_json() {
+    local i="$1" pill=false fixable=false out
+    local -a warns=()
+    _expectable "$i" && pill=true
+    _fix_possible "$i" && fixable=true
+    if _still_open "$i" && [[ -n "${F_FIX[$i]}" ]]; then
+        mapfile -t warns < <(_fix_warnings "$i" "x" "")
+        [[ -n "${warns[0]:-}" ]] || warns=()
+    fi
+    out="{\"id\":\"$i\",\"sev\":$(_json_str "${F_SEV[$i]}"),\"title\":$(_json_str "${F_TITLE[$i]}")"
+    [[ "${2:-0}" == 1 ]] && out+=",\"check\":$(_json_str "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}")"
+    # A problem that counts again says what changed on a line of its own.
+    out+=",\"status\":$(_json_str "$([[ -n ${F_EXP_NOTE[$i]:-} && ${F_STATE[$i]} == open ]] && echo "Counts again" || _finding_state_label "$i")"),\"now\":$(_json_str "${F_NOW[$i]}"),\"after\":$(_json_str "${F_AFTER[$i]}")"
+    out+=",\"after_label\":$(_json_str "$([[ -n ${F_FIX[$i]} ]] && echo "After the fix" || echo "Goal")"),\"detail\":$(_json_str "${F_DETAIL[$i]}")"
+    out+=",\"affects\":$(if _still_open "$i"; then affects_json "$i"; else echo '[]'; fi),\"warnings\":$(_warnings_json "${warns[@]}")"
+    out+=",\"manual\":$(_json_str "$(_still_open "$i" && printf '%s' "${F_MANUAL[$i]}")"),\"fixable\":${fixable}"
+    out+=",\"pill\":${pill},\"expected\":$([[ ${F_STATE[$i]} == expected ]] && echo true || echo false)"
+    out+=",\"choice\":$(_json_str "$([[ $pill == true ]] && _pill_default "$i")"),\"changed\":$(_json_str "${F_EXP_NOTE[$i]:-}")}"
+    printf '%s' "$out"
 }
 
 # _check_input CHECK — the Kirigami check page's input (JSON): the check,
 # what it saw and each finding with what its fix changes and affects.
 _check_input() {
-    local id="$1" st i n out="" notes="" fixable on
-    local -a warns=()
+    local id="$1" st i n out="" notes=""
     st=$(_check_state "$id")
     while IFS= read -r n; do
         [[ -n "$n" ]] && notes+="${notes:+,}$(_json_str "$n")"
     done <<< "${CHECK_NOTE[$id]:-}${CHECK_NA[$id]:+$'\n'Not applicable: ${CHECK_NA[$id]}}${CHECK_SKIPPED[$id]:+$'\n'Not checked: ${CHECK_SKIPPED[$id]}}"
     while IFS= read -r i; do
-        [[ -n "$i" ]] || continue
-        fixable=false; on=false; warns=()
-        if _check_fixable "$i"; then
-            fixable=true
-            # As in the fix list: high and medium ticked, unless the fix
-            # would stop a feature this PC uses.
-            [[ "${F_SEV[$i]}" =~ ^(high|medium)$ ]] && ! _affects_in_use "$i" && on=true
-        fi
-        if _still_open "$i" && [[ -n "${F_FIX[$i]}" ]]; then
-            mapfile -t warns < <(_fix_warnings "$i" "x" "")
-            [[ -n "${warns[0]:-}" ]] || warns=()
-        fi
-        out+="${out:+,}{\"id\":\"$i\",\"sev\":$(_json_str "${F_SEV[$i]}"),\"title\":$(_json_str "${F_TITLE[$i]}")"
-        out+=",\"status\":$(_json_str "$(_finding_state_label "$i")"),\"now\":$(_json_str "${F_NOW[$i]}"),\"after\":$(_json_str "${F_AFTER[$i]}")"
-        out+=",\"after_label\":$(_json_str "$([[ -n ${F_FIX[$i]} ]] && echo "After the fix" || echo "Goal")"),\"detail\":$(_json_str "${F_DETAIL[$i]}")"
-        out+=",\"affects\":$(if _still_open "$i"; then affects_json "$i"; else echo '[]'; fi),\"warnings\":$(_warnings_json "${warns[@]}")"
-        out+=",\"manual\":$(_json_str "$(_still_open "$i" && printf '%s' "${F_MANUAL[$i]}")"),\"fixable\":${fixable},\"on\":${on}}"
+        [[ -n "$i" ]] && out+="${out:+,}$(_finding_json "$i")"
     done < <(_check_findings "$id")
     printf '{"id":%s,"title":%s,"area":%s,"state":%s,"summary":%s,"notes":[%s],"findings":[%s]}\n' \
         "$(_json_str "$id")" "$(_json_str "${CHECK_TITLE[$id]}")" "$(_json_str "$(_check_area "$id")")" "$(_json_str "$st")" \
         "$(_json_str "$(_check_row "$id" | sed 's/^.*  —  //')")" "$notes" "$out"
 }
 
-# _check_answer JSON — the check page's answer: prints "back", or "fix"
-# then the chosen finding indexes, one per line (status 1 for anything
-# else). The caller keeps only indexes it offered.
+# _review_findings — the problems the review page lists: those that count
+# now, most severe first, then the Expected ones.
+_review_findings() {
+    local i
+    while IFS= read -r i; do
+        [[ -n "$i" ]] && _expectable "$i" && [[ "${F_STATE[$i]}" != expected ]] && echo "$i"
+    done < <(_sorted_findings)
+    for i in "${!F_STATE[@]}"; do [[ "${F_STATE[$i]}" == expected ]] && echo "$i"; done
+    return 0
+}
+
+# _review_count — how many problems the review page lists that count now
+# (what its "N problem(s) count" says, and the dashboard's button).
+_review_count() {
+    local i n=0
+    while IFS= read -r i; do
+        [[ -n "$i" && "${F_STATE[$i]}" != expected ]] && n=$((n + 1))
+    done < <(_review_findings)
+    echo "$n"
+}
+
+# _review_input — the review page (the check page's layout, every problem
+# of the run): each problem with its check and its Fix | Expected | Ignore.
+_review_input() {
+    local i out="" n=0 x=0 st=ok
+    while IFS= read -r i; do
+        [[ -n "$i" ]] || continue
+        out+="${out:+,}$(_finding_json "$i" 1)"
+        if [[ "${F_STATE[$i]}" == expected ]]; then x=$((x + 1)); else
+            n=$((n + 1))
+            case "${F_SEV[$i]}" in high|medium) st=bad ;; low) [[ $st == bad ]] || st=warn ;; esac
+        fi
+    done < <(_review_findings)
+    printf '{"id":"review","review":true,"title":%s,"area":"","state":%s,"summary":%s,"notes":[],"findings":[%s]}\n' \
+        "$(_json_str "Review problems")" "$(_json_str "$st")" \
+        "$(_json_str "${n} problem(s) count$([[ $x -gt 0 ]] && echo ", ${x} Expected") · choose Fix, Expected or Ignore for each")" "$out"
+}
+
+# _check_answer JSON — the check (or review) page's answer: prints "back",
+# or "apply" then "ID<TAB>CHOICE" per problem (CHOICE fix, expected, ignore
+# or none: an Expected one un-chosen); status 1 for anything else. The
+# caller keeps only ids it offered.
 _check_answer() {
     python3 -I -c '
 import json, re, sys
@@ -324,14 +385,67 @@ try:
 except ValueError:
     sys.exit(1)
 a = d.get("action") if isinstance(d, dict) else None
+c = d.get("choices") if isinstance(d, dict) else None
 if a == "back":
     print("back")
-elif a == "fix" and isinstance(d.get("ids"), list) and all(isinstance(x, str) and re.fullmatch(r"[0-9]{1,6}", x) for x in d["ids"]):
-    print("fix")
-    for x in d["ids"]:
-        print(x)
+elif a == "apply" and isinstance(c, dict) and len(c) <= 5000 \
+        and all(isinstance(k, str) and re.fullmatch(r"[0-9]{1,6}", k) and v in ("fix", "expected", "ignore", "none") for k, v in c.items()):
+    print("apply")
+    for k, v in c.items():
+        print(k + "\t" + v)
 else:
     sys.exit(1)' "$1"
+}
+
+# _apply_choices ID<TAB>CHOICE... — the Apply of a check or review page, for
+# the problems it offered (_AC_OFFERED): Expected marks are saved (and
+# removed for an Expected problem no longer chosen so), then the problems
+# chosen for Fix are offered through the fix review, most severe first.
+declare -gA _AC_OFFERED=()
+_apply_choices() {
+    local line id c
+    local -a add=() drop=() fix=() go=()
+    for line in "$@"; do
+        IFS=$'\t' read -r id c <<< "$line"
+        [[ "$id" =~ ^[0-9]+$ && -n "${_AC_OFFERED[$id]:-}" ]] || continue
+        if [[ "${F_STATE[$id]}" == expected ]]; then
+            [[ "$c" == expected ]] || drop+=("$id")
+        elif [[ "$c" == expected ]]; then
+            add+=("$id")
+        fi
+        [[ "$c" == fix ]] && _fix_possible "$id" && fix+=("$id")
+    done
+    if (( ${#add[@]} + ${#drop[@]} > 0 )); then
+        expected_change drop "${drop[@]}" add "${add[@]}" || return 0
+    fi
+    while IFS=$'\t' read -r _ id; do
+        [[ -n "$id" ]] && _check_fixable "$id" && go+=("$id")
+    done < <(for id in "${fix[@]}"; do printf '%s\t%s\n' "$(_sev_rank "${F_SEV[$id]}")" "$id"; done | sort -n -k1,1 -s)
+    [[ ${#go[@]} -gt 0 ]] && run_fix_session "${go[@]}"
+    return 0
+}
+
+# run_review — the dashboard's "Review problems" button in the Kirigami
+# window: every problem with its Fix | Expected | Ignore, one Apply. Falls
+# back to the fix list where the window cannot run.
+run_review() {
+    local out rc i
+    local -a ans=()
+    _AC_OFFERED=()
+    while IFS= read -r i; do [[ -n "$i" ]] && _AC_OFFERED["$i"]=1; done < <(_review_findings)
+    if [[ ${#_AC_OFFERED[@]} -gt 0 ]] && _qml_ok; then
+        out=$(ui_app check "$(_review_input)")
+        rc=$?
+        if [[ $rc -eq 0 ]] && mapfile -t ans < <(_check_answer "$out") && [[ -n "${ans[0]:-}" ]]; then
+            [[ "${ans[0]}" == apply ]] && _apply_choices "${ans[@]:1}"
+            _ui_sync
+            return 0
+        fi
+        [[ $rc -eq 1 ]] && { _ui_sync; return 0; }
+        [[ $rc -eq 0 ]] && log "review page: front-end answer rejected"
+        _QML_OK=no
+    fi
+    run_fix_session
 }
 
 # show_check CHECK — a check's page: its result, the settings it saw and
@@ -342,17 +456,15 @@ show_check() {
     mapfile -t fidx < <(_check_findings "$id")
     [[ -n "${fidx[0]:-}" ]] || fidx=()
     for i in "${fidx[@]}"; do _check_fixable "$i" && fixable+=("$i"); done
-    # The Kirigami page when it can run.
+    # The Kirigami page when it can run: each problem with its Fix |
+    # Expected | Ignore, one Apply.
     if _qml_ok; then
+        _AC_OFFERED=()
+        for i in "${fidx[@]}"; do _expectable "$i" && _AC_OFFERED["$i"]=1; done
         out=$(ui_app check "$(_check_input "$id")")
         rc=$?
         if [[ $rc -eq 0 ]] && mapfile -t ans < <(_check_answer "$out") && [[ -n "${ans[0]:-}" ]]; then
-            if [[ "${ans[0]}" == fix ]]; then
-                local -A offered=()
-                for i in "${fixable[@]}"; do offered["$i"]=1; done
-                for i in "${ans[@]:1}"; do [[ -n "${offered[$i]:-}" ]] && pick+=("$i"); done
-                [[ ${#pick[@]} -gt 0 ]] && run_fix_session "${pick[@]}"
-            fi
+            [[ "${ans[0]}" == apply ]] && _apply_choices "${ans[@]:1}"
             _ui_sync
             return 0
         fi
@@ -437,6 +549,9 @@ _dashboard_input() {
         [[ "$FIX_MODE" != "confirm" ]] && printf 'report_only\t1\n'
         [[ "$REPORT_FALLBACK" -eq 1 ]] && printf 'report_note\t%s\n' "$(_one_line "The report could not be saved in ${REPORT_DIR} (${DESKTOP_USER} cannot write there); it is in ${STATE_DIR}/reports.")"
         printf 'nfix\t%s\nundo\t%s\n' "$nfix" "$(_undo_available && echo 1 || echo 0)"
+        # The button opens the review page, which lists every problem that
+        # counts (with a fix or not): it says that number.
+        [[ "$nfix" -gt 0 ]] && printf 'nreview\t%s\n' "$(_review_count)"
         printf 'keep\t%s\nkept\t%s\n' "$(kept_offered && echo 1 || echo 0)" "$(kept_count)"
         while IFS=$'\t' read -r s st; do [[ -n "$s" ]] && printf 'area\t%s\t%s\n' "$(_one_line "$s")" "$st"; done < <(_area_states)
         for id in "${CHECK_ORDER[@]}"; do
@@ -447,7 +562,7 @@ _dashboard_input() {
     } | python3 -I -c '
 import json, sys
 d = {"areas": [], "checks": [], "open": {}}
-ints = {"score", "score_was", "fixed", "verified", "fixed_reboot", "gone", "new", "nfix", "kept"}
+ints = {"score", "score_was", "fixed", "verified", "fixed_reboot", "gone", "new", "nfix", "nreview", "kept"}
 for line in sys.stdin.read().split("\n"):
     f = line.split("\t")
     if not f[0]:
@@ -537,7 +652,7 @@ run_dashboard() {
         fi
         [[ "$UI_MODE" == "kde" ]] && items+=(report "≡  Open the full report")
         _undo_available && items+=(undo "↺  Undo changes made by this tool…")
-        kept_offered && items+=(keep "★  Kept on purpose (features you use)…  —  $(kept_count) kept")
+        kept_offered && items+=(keep "✓  Expected problems (not counted)…  —  $(kept_count) Expected")
         items+=(settings "⚙  Settings: theme and updates…")
         for id in "${CHECK_ORDER[@]}"; do
             items+=("check:${id}" "$(_check_row "$id")")
@@ -553,11 +668,11 @@ run_dashboard() {
         case "$choice" in
             # Each action only when it was offered (the kdialog list and the
             # Kirigami answer both pass through here).
-            fix)     _dashboard_offered fix "$nfix" && run_fix_session ;;
+            fix)     _dashboard_offered fix "$nfix" && run_review ;;
             report)  _dashboard_offered report && _open_report ;;
             undo)    _dashboard_offered undo && { run_undo; _sync_undone; write_reports; } ;;
             settings) run_settings ;;
-            keep)    _dashboard_offered keep && manage_kept ;;
+            keep)    _dashboard_offered keep && manage_expected ;;
             check:*) _known_check "${choice#check:}" && show_check "${choice#check:}" ;;
         esac
     done

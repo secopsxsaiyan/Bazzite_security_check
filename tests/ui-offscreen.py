@@ -482,6 +482,26 @@ def button(text):
     return control("the button \"%s\"" % text, lambda i: (i.property("text") or "").startswith(text))
 
 
+def acc_name(item):
+    """What assistive tools are told ITEM is called."""
+    from PySide6.QtGui import QAccessible
+    a = QAccessible.queryAccessibleInterface(item)
+    return (a.text(QAccessible.Text.Name) or "") if a is not None else ""
+
+
+def by_name(name, enabled=True):
+    """The control a screen reader calls NAME (a segment of a Fix |
+    Expected | Ignore pill: "Fix: <title>"); with enabled=False also one
+    that is switched off."""
+    items = [i for i in items_under(page_root()) if i.inherits("QQuickAbstractButton") and i.isVisible()
+             and (i.isEnabled() or not enabled)]
+    for i in items:
+        if acc_name(i) == name:
+            return i
+    check(False, "a control called %r is on the page (there are: %s)" % (name, cut(", ".join(repr(acc_name(i)) for i in items), 300)))
+    return None
+
+
 def main_button():
     return control("the main button", is_main)
 
@@ -650,9 +670,15 @@ def sc_pages():
         ("dashboard: Esc does nothing, the close button cancels", "dashboard", S["dashboard"], [Escape, Escape], "close", None),
         ("dashboard, nothing to fix: Enter finishes", "dashboard", dict(S["dashboard"], nfix=0), [Return], 0,
          lambda a: a == {"action": "finish"}),
-        ("check: Enter fixes what is ticked", "check", S["check"], [Return], 0, lambda a: a == {"action": "fix", "ids": ["13"]}),
+        ("check: Enter applies the choices as they come", "check", S["check"], [Return], 0,
+         lambda a: a == {"action": "apply", "choices": {"12": "ignore", "13": "fix", "14": "expected"}}),
+        ("check, review: Enter applies the choices as they come", "check", S["check-review"], [Return], 0,
+         lambda a: a == {"action": "apply", "choices": {"12": "ignore", "13": "fix", "14": "expected"}}),
         ("check: Esc goes back", "check", S["check"], [Escape], 0, lambda a: a == {"action": "back"}),
         ("choose: Enter answers the ticked tags", "choose", S["choose"], [Return], 0, lambda a: a == {"tags": ["a", "b"]}),
+        # An item list where a tick means Expected: nothing ticked is allowed.
+        ("choose, ports: Enter answers the ports ticked as Expected", "choose", S["choose-ports"], [Return], 0,
+         lambda a: a == {"tags": ["FedoraWorkstation|27036/tcp"]}),
         ("choose: Esc cancels", "choose", S["choose"], [Escape], 1, None),
         # The one page where Enter is not the main button: no button has the
         # keyboard focus, and Enter applies only with the focus on Apply
@@ -1038,18 +1064,32 @@ def sc_controls():
         click(row("id", first_check), "the row of a check")
         yield P(0)
 
-    def check_all(rid):
-        click(button("Select all"), "Select all")
+    t12, t13, t14 = (f["title"] for f in S["check"]["findings"])
+
+    def check_pills_mouse(rid):
+        # Each problem has its pill: Fix | Expected | Ignore, said with its title.
+        segs = [acc_name(i) for i in items_under(page_root()) if i.inherits("QQuickAbstractButton") and i.isVisible()
+                and acc_name(i).split(": ", 1)[0] in ("Fix", "Expected", "Ignore")]
+        check(sorted(segs) == sorted(["Fix: " + t12, "Expected: " + t12, "Ignore: " + t12,
+                                      "Fix: " + t13, "Expected: " + t13, "Ignore: " + t13]),
+              "check: a Fix | Expected | Ignore pill for each problem that counts, named by its title (%s)" % segs)
+        click(by_name("Expected: " + t13), "Expected of the second problem")
         yield P(0.1)
+        click(by_name("Fix: " + t12), "Fix of the first problem")
+        yield P(0.1)
+        seg = by_name("Fix: " + t12)
+        check(seg is not None and seg.property("checked") is True, "check: a clicked segment is the chosen one")
         click(main_button(), "the main button")
 
-    def check_one(rid):
-        boxes = [b for b in controls("QQuickCheckBox") if not b.property("text")]
-        off = [b for b in boxes if not b.property("checked")]
-        if not check(len(boxes) == len(fixable) and off, "check: a tick box for each finding that can be fixed (%d)" % len(boxes)):
-            return
-        space(off[0])
+    def check_pills_keys(rid):
+        # Space on a segment chooses it; Left and Right move and choose; Enter applies.
+        space(by_name("Ignore: " + t13))
         yield P(0.1)
+        key(K().Key_Left)                   # Expected
+        yield P(0.1)
+        f = shell.activeFocusItem()
+        check(f is not None and acc_name(f) == "Expected: " + t13 and f.property("checked") is True,
+              "check: Left moves to the segment before and chooses it (%s)" % (acc_name(f) if f else None))
         key(Return, text="\r")
 
     def choose_keys(rid):
@@ -1127,16 +1167,60 @@ def sc_controls():
         check(not got(rid), "choose, where one must be picked: Enter with nothing ticked does not continue")
         key(K().Key_Escape)
 
-    def check_nothing(rid):
-        on = [b for b in controls("QQuickCheckBox") if not b.property("text") and b.property("checked")]
-        if not check(len(on) == 1, "check: one finding comes ticked"):
-            return
-        space(on[0])                        # no longer; the focus stays on the tick box
+    def settings_remove_expected(rid):
+        e0, e1 = (e["title"] for e in S["settings"]["expected"])
+        click(by_name("Remove: " + e0), "Remove of the first entry")
         yield P(0.1)
-        check(prop("pageItem").property("count") == 0, "check: Space unticks the finding")
-        key(Return, text="\r")
-        yield P(0.3)
-        check(not got(rid), "check: Enter with nothing ticked sends no fix")
+        click(by_name("Keep: " + e0), "Keep of the first entry")      # changed my mind
+        yield P(0.1)
+        click(by_name("Remove: " + e1), "Remove of the second entry")
+        yield P(0.1)
+        check(by_name("Keep: " + e1) is not None, "settings: a removed entry offers Keep until it is saved")
+        click(main_button(), "the main button")
+
+    def choose_keeps(rid):
+        b = main_button()
+        texts_ = [i.property("text") for i in items_under(page_root()) if i.inherits("QQuickText") and i.isVisible()]
+        check(b is not None and (b.property("text") or "").endswith("(3)") and "1 of 4 Expected" in texts_,
+              "choose, where a tick means Expected: the main button counts the 3 items it changes (%r)" % (b.property("text") if b else None))
+        click(row("tag", "home|8000/tcp"), "a row")
+        yield P(0.1)
+        check((main_button().property("text") or "").endswith("(2)"), "choose, where a tick means Expected: one more ticked, one fewer to change")
+        click(main_button(), "the main button")
+
+    def review_count(rid):
+        b = main_button()
+        check(b is not None and b.property("text") == "Review problems (10)",
+              "dashboard: the main button counts the 10 problems the review page lists, not the 9 fixes (%r)" % (b.property("text") if b else None))
+        yield P(0)
+        click(b, "the main button")
+
+    def check_expected_unchosen(rid):
+        click(by_name("Expected, change: " + t14), "the Expected pill")
+        yield P(0.2)
+        click(main_button(), "the main button")
+
+    def check_expected_opens(rid):
+        # Marked Expected earlier: one "✓ Expected", which opens the three
+        # choices with none chosen; its Fix is off (no automatic fix).
+        check(not [i for i in controls() if acc_name(i) in ("Fix: " + t14, "Ignore: " + t14)],
+              "check: a problem marked Expected earlier shows only its Expected pill")
+        one = by_name("Expected, change: " + t14)
+        if one is not None:
+            from PySide6.QtCore import Qt
+            one.forceActiveFocus(Qt.FocusReason.TabFocusReason)
+            yield P(0.3)
+            shot("check-expected-pill")
+        check(one is not None and (one.property("text") or "").endswith("Expected"), "check: its pill reads ✓ Expected")
+        enter_on(one)                       # Enter on it presses it
+        yield P(0.2)
+        shot("check-expected-pill-opened")
+        fix14 = by_name("Fix: " + t14, enabled=False)
+        segs = [by_name(n + ": " + t14, enabled=False) for n in ("Expected", "Ignore")]
+        check(fix14 is not None and not fix14.isEnabled() and all(s is not None and s.isEnabled() and not s.property("checked") for s in segs),
+              "check: pressed, it opens Fix (switched off: no automatic fix), Expected and Ignore, none chosen")
+        f = shell.activeFocusItem()
+        check(f is not None and acc_name(f) == "Expected: " + t14, "check: the keyboard focus goes to its first segment that can be used")
         key(K().Key_Escape)
 
     def wizard_no_folder(rid):
@@ -1175,19 +1259,24 @@ def sc_controls():
          lambda a: a == {"action": "save", "theme": "light", "update_check": False, "extra_sigs": False}),
         ("settings: extra virus signatures turned on", "settings", S["settings"], settings_extra, 0,
          lambda a: a == {"action": "save", "theme": "system", "update_check": True, "extra_sigs": True}),
+        ("settings: Remove an Expected entry, keep another, then Save", "settings", S["settings"], settings_remove_expected, 0,
+         lambda a: a == {"action": "save", "theme": "system", "update_check": True, "extra_sigs": False, "remove_expected": ["x1"]}),
         ("settings: Install update", "settings", S["settings"], settings_update, 0,
          lambda a: a == {"action": "update", "theme": "system", "update_check": True, "extra_sigs": False}),
         ("settings: Cancel", "settings", S["settings"], press_with("Cancel", "space"), 1, None),
         ("dashboard: Open the full report", "dashboard", S["dashboard"], press_with("Open the full report", "mouse"), 0, lambda a: a == {"action": "report"}),
         ("dashboard: Undo changes", "dashboard", S["dashboard"], press_with("Undo changes", "space"), 0, lambda a: a == {"action": "undo"}),
-        ("dashboard: Kept on purpose", "dashboard", S["dashboard"], press_with("Kept on purpose", "mouse"), 0, lambda a: a == {"action": "keep"}),
+        ("dashboard: Expected", "dashboard", S["dashboard"], press_with("Expected", "mouse"), 0, lambda a: a == {"action": "keep"}),
+        ("dashboard: the button counts what the review page lists", "dashboard", dict(S["dashboard"], nfix=9, nreview=10), review_count, 0,
+         lambda a: a == {"action": "fix"}),
         ("dashboard: Settings", "dashboard", S["dashboard"], press_with("Settings", "space"), 0, lambda a: a == {"action": "settings"}),
         ("dashboard: Finish", "dashboard", S["dashboard"], press_with("Finish", "mouse"), 0, lambda a: a == {"action": "finish"}),
         ("dashboard: a check is opened", "dashboard", S["dashboard"], open_check, 0, lambda a: a == {"action": "check", "check": first_check}),
         ("check: Back", "check", S["check"], press_with("Back", "mouse"), 0, lambda a: a == {"action": "back"}),
-        ("check: Select all, then fix", "check", S["check"], check_all, 0, lambda a: a == {"action": "fix", "ids": fixable}),
-        ("check: one more ticked, then fix", "check", S["check"], check_one, 0,
-         lambda a: set(a) == {"action", "ids"} and a["action"] == "fix" and len(a["ids"]) == 2 and "13" in a["ids"] and set(a["ids"]) <= set(fixable)),
+        ("check: Fix and Expected chosen with the mouse, then Apply", "check", S["check"], check_pills_mouse, 0,
+         lambda a: a == {"action": "apply", "choices": {"12": "fix", "13": "expected", "14": "expected"}}),
+        ("check: a segment chosen with the keyboard, Enter applies", "check", S["check"], check_pills_keys, 0,
+         lambda a: a == {"action": "apply", "choices": {"12": "ignore", "13": "expected", "14": "expected"}}),
         ("choose: Space on a row, Enter", "choose", S["choose"], choose_keys, 0, lambda a: a == {"tags": ["a", "b", "c"]}),
         ("choose: a row clicked", "choose", S["choose"], choose_mouse, 0, lambda a: a == {"tags": ["b"]}),
         ("choose: Select all", "choose", S["choose"], choose_button("Select all"), 0, lambda a: a == {"tags": ["a", "b", "c", "d"]}),
@@ -1209,7 +1298,11 @@ def sc_controls():
         ("dialog, list: End and Home, then Enter", "dialog", S["dialog-list"], list_end_home, 0,
          lambda a: a == {"button": 1, "tag": S["dialog-list"]["items"][-1]["tag"]}),
         ("choose, where one must be picked: nothing ticked, Enter, then Esc", "choose", dict(S["choose"], allow_none=False), choose_nothing, 1, None),
-        ("check: nothing ticked, Enter, then Esc", "check", S["check"], check_nothing, 0, lambda a: a == {"action": "back"}),
+        ("choose, ports: the button counts what is blocked", "choose", S["choose-ports"], choose_keeps, 0,
+         lambda a: a == {"tags": ["FedoraWorkstation|27036/tcp", "home|8000/tcp"]}),
+        ("check: the Expected pill opens the three choices, Esc goes back", "check", S["check"], check_expected_opens, 0, lambda a: a == {"action": "back"}),
+        ("check: an Expected pill opened and left un-chosen, then Apply", "check", S["check"], check_expected_unchosen, 0,
+         lambda a: a == {"action": "apply", "choices": {"12": "ignore", "13": "fix", "14": "none"}}),
         ("wizard without a report folder: Enter on Review, then Esc", "wizard",
          dict(S["wizard"], start_step=3, answers=dict(wiz, report_dir="")), wizard_no_folder, 1, None),
         # The root side rejects an answer with a key missing: the page fills them in.
@@ -1441,14 +1534,16 @@ def sc_a11y():
         return check(ok, "%s: a focus ring shows while it has the keyboard focus (%d before, %d now)" % (what, before, len(now)))
 
     if (yield from show("y-c", "check", S["check"], "check, focus")):
-        boxes = controls("QQuickCheckBox")
-        ticks = [b for b in boxes if not b.property("text")]
-        ringed("check: Select all", next((b for b in boxes if b.property("text")), None))
-        if check(len(ticks) > 0, "check: a tick box per finding that can be fixed"):
-            card = ticks[0].parentItem()
-            while card is not None and card.property("canFix") is None:
-                card = card.parentItem()
-            ringed("check: the tick box of a finding (the ring is around its card)", ticks[0], card)
+        t12, t13, t14 = (f["title"] for f in S["check"]["findings"])
+        ringed("check: a segment of a Fix | Expected | Ignore pill, chosen", by_name("Fix: " + t13))
+        ringed("check: a segment of a pill, not chosen", by_name("Expected: " + t13))
+        ringed("check: the \u2713 Expected pill of a problem marked earlier", by_name("Expected, change: " + t14))
+        segs = [(r, n, d) for r, n, d in spoken() if n.split(": ", 1)[0] in ("Fix", "Expected", "Ignore")]
+        check(len(segs) == 6 and all(r == "RadioButton" and d for r, n, d in segs),
+              "check: each segment of a pill is said as a radio button with its own name and what it does (%s)" % [(r, n) for r, n, d in segs])
+        off = by_name("Fix: " + t12)
+        check(off is not None and off.property("checked") is False and by_name("Ignore: " + t12).property("checked") is True,
+              "check: a problem whose fix stops a feature in use starts on Ignore")
         hows = [n for r, n, d in spoken() if n.startswith("How to fix it yourself")]
         check(len(hows) == len(set(hows)) and len(hows) >= 2, "check: each \"How to fix it yourself\" button has a name of its own (%d)" % len(hows))
     if (yield from show("y-t", "settings", S["settings"], "settings, focus")):
@@ -3131,11 +3226,10 @@ def sc_contrast():
             yield from ringed("confirm: the command block (the ring is inside it)", control("the command block", lambda i: True, "QQuickTextEdit"), True)
             shot("contrast-%s-confirm" % (theme or "as-it-comes"))
         if (yield from page("check", S["check"], "check")):
-            boxes = controls("QQuickCheckBox")
-            ticks = [b for b in boxes if not b.property("text")]
-            yield from ringed("check: Select all", next((b for b in boxes if b.property("text")), None))
-            yield from ringed("check: a finding that is not ticked (the ring is around its card)", next((b for b in ticks if not b.property("checked")), None), True)
-            yield from ringed("check: a finding that is ticked", next((b for b in ticks if b.property("checked")), None), True)
+            t12, t13, t14 = (f["title"] for f in S["check"]["findings"])
+            yield from ringed("check: a pill segment that is chosen (on a card)", by_name("Fix: " + t13), True)
+            yield from ringed("check: a pill segment that is not chosen (on a card)", by_name("Ignore: " + t13), True)
+            yield from ringed("check: the \u2713 Expected pill (on a card)", by_name("Expected, change: " + t14), True)
             shot("contrast-%s-check" % (theme or "as-it-comes"))
         if (yield from page("choose", S["choose"], "choose")):
             yield from ringed("choose: a row that is ticked", row("tag", "a"), True)
@@ -3411,9 +3505,10 @@ def sc_layout(large):
 # keys are read from the text of these functions: see root_keys().
 BUILDERS = {
     "wizard": (("lib/wizard.sh", "_wizard_input"),),
-    "settings": (("lib/settings.sh", "run_settings"),),
+    "settings": (("lib/settings.sh", "_settings_input"), ("lib/features.sh", "_expected_rows_json")),
     "dashboard": (("lib/dashboard.sh", "_dashboard_input"),),
-    "check": (("lib/dashboard.sh", "_check_input"), ("lib/features.sh", "affects_json"), ("lib/fixes.sh", "_warnings_json")),
+    "check": (("lib/dashboard.sh", "_check_input"), ("lib/dashboard.sh", "_finding_json"), ("lib/dashboard.sh", "_review_input"),
+              ("lib/features.sh", "affects_json"), ("lib/fixes.sh", "_warnings_json")),
     "choose": (("lib/ui.sh", "_choose_input"),),
     "confirm": (("lib/fixes.sh", "apply_change"), ("lib/features.sh", "affects_json"), ("lib/fixes.sh", "_warnings_json")),
     "dialog": (("lib/ui.sh", "_ui_dialog"),),
@@ -3437,10 +3532,10 @@ def root_keys(mode):
             check(False, "%s: the function %s is in %s" % (mode, name, path))
             return None
         body = m.group(0)
-        if mode == "settings":
-            # _json KEY "$VALUE" ... on the line that calls ui_app
-            line = [x for x in body.split("\n") if "ui_app settings" in x]
-            keys.update(re.findall(r'\b([a-z_]+) "\$[A-Z_]+"', line[0] if line else ""))
+        if mode == "settings" and name == "_settings_input":
+            # KEY "$VALUE" ... handed to Python, and d["KEY"] set there
+            keys.update(re.findall(r'\b([a-z_]+) "\$[A-Z_]+"', body))
+            keys.update(re.findall(r'd\["([a-z_]+)"\]', body))
             continue
         # "key": in a Python dictionary, \"key\": in JSON written by the shell
         keys.update(re.findall(r'\\?"([a-z_]+)\\?"\s*:', body))
