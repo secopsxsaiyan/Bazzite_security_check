@@ -1562,6 +1562,8 @@ _fwr_run() { python3 -I "$ROOT/lib/fwreach.py" report --listeners "$1" --lan "$2
 ROOT=$1
 _media_servers() { printf 'jellyfin\tthe container jellyfin\tctr cid:%s cport:%s:8096/tcp\n' "$CID" "$CID"; }
 _proc_what() { :; }; _proc_exe() { printf '%s' "$2"; }; _stale_port_entries() { :; }
+# The listeners' process IDs are made up: never this machine's own process 1.
+_proc_prog() { return 1; }; _proc_ruid() { :; }; _daemon_is() { return 2; }
 _have() { [[ "$1" == podman || "$1" == ss ]]; }; _unit_active() { return 1; }; _unit_state() { echo missing; }
 _ctr_fixable() { echo "not by the tool" >&2; return 1; }
 print_status() { :; }; ui_msg() { :; }; ui_item() { printf '%s' "$1"; }
