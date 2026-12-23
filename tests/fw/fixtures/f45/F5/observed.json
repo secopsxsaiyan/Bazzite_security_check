@@ -1,0 +1,133 @@
+{
+ "actions": [],
+ "hard": [],
+ "id": "F5",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 5000 -> NOTACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "icmp-3-0",
+       "sport": 22230
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 5000 -> NOTACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "icmp-3-0",
+       "sport": 34450
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 5000 -> REJECT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 22759
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+     "port": 22,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 24002
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 1
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "NOTACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 5000 -> NOTACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "icmp-3-0",
+       "sport": 42190
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 5000 -> ACCEPT",
+     "port": 5000,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 42026
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 2
+  }
+ ]
+}

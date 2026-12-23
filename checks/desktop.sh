@@ -131,9 +131,9 @@ check_secrets() {
                 local key_root=0
                 [[ "$(stat -c %u -- "$f" 2>/dev/null)" == 0 ]] && key_root=1
                 if [[ $key_root -eq 1 ]]; then
-                    _root_cat "$f" | head -c 4096 | grep -qE "$_PRIVKEY_RE" || continue
+                    grep -qE "$_PRIVKEY_RE" < <(_root_cat "$f" | head -c 4096) || continue
                 else
-                    _as_user "$u" timeout 5 head -c 4096 -- "$f" 2>/dev/null < /dev/null | grep -qE "$_PRIVKEY_RE" || continue
+                    grep -qE "$_PRIVKEY_RE" < <(_as_user "$u" timeout 5 head -c 4096 -- "$f" 2>/dev/null < /dev/null) || continue
                 fi
                 if _other_readable "$f"; then
                     perm_items+=("${u}|$(_mode "$f")|${f}")

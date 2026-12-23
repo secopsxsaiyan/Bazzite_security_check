@@ -1,0 +1,75 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "IPv4 rejected on 22, IPv6 accepted: the IPv6 wildcard listener and the dual-stack one are open, the IPv4 one closed",
+ "doc": null,
+ "id": "R19a",
+ "label": [],
+ "lines": [
+  "ID R19a",
+  "DESC IPv4 rejected on 22, IPv6 accepted: the IPv6 wildcard listener and the dual-stack one are open, the IPv4 one closed",
+  "NOTE the listeners are as checks/network.sh writes them: an IPv6 address bracketed (\"[::]\"); \"::\" unbracketed is the same listener",
+  "NOTE \"*\" is what the tool asks about for a program on 0.0.0.0 and [::], for ss's \"*\" (an IPv6 socket that takes IPv4 too) and for a lone [::] unless bindv6only is 1",
+  "V1",
+  "ZONE vh public",
+  "SETUP firewall-cmd --zone=public --add-rich-rule='rule family=\"ipv4\" port port=\"22\" protocol=\"tcp\" reject'",
+  "LISTEN 1:tcp:[::]:22",
+  "LISTEN 2:tcp:0.0.0.0:22",
+  "LISTEN 3:tcp:*:22",
+  "LISTEN 4:tcp::::22",
+  "PROBE 198.18.0.2 tcp 22 -> REJECT",
+  "PROBE 198.18.0.3 tcp 22 -> REJECT",
+  "PROBE fd00:b5c::2 tcp 22 -> ACCEPT",
+  "PROBE fd00:b5c::3 tcp 22 -> ACCEPT",
+  "VERDICT 1 open",
+  "VERDICT 2 closed",
+  "VERDICT 3 open",
+  "VERDICT 4 open"
+ ],
+ "listen": [
+  "1:tcp:[::]:22",
+  "2:tcp:0.0.0.0:22",
+  "3:tcp:*:22",
+  "4:tcp::::22"
+ ],
+ "notes": [
+  "the listeners are as checks/network.sh writes them: an IPv6 address bracketed (\"[::]\"); \"::\" unbracketed is the same listener",
+  "\"*\" is what the tool asks about for a program on 0.0.0.0 and [::], for ss's \"*\" (an IPv6 socket that takes IPv4 too) and for a lone [::] unless bindv6only is 1"
+ ],
+ "steps": 1,
+ "strict": false,
+ "v1": true,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  },
+  {
+   "step": 1,
+   "text": "2 closed"
+  },
+  {
+   "step": 1,
+   "text": "3 open"
+  },
+  {
+   "step": 1,
+   "text": "4 open"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.2-1.fc43.x86_64",
+  "firewalld": "firewalld-2.3.2-1.fc43.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:086bb30fc7dd0f84b266b9c93d14298f06e30d04421dcd6813629ea00542fa8a",
+  "iproute": "iproute-6.14.0-2.fc43.x86_64",
+  "iptables-nft": "iptables-nft-1.8.11-12.fc43.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f43",
+  "mode": "v1",
+  "nftables": "nftables-1.1.3-6.fc43.1.x86_64",
+  "os": "Fedora Linux 43 (Container Image)",
+  "python3": "python3-3.14.10-2.fc43.x86_64",
+  "python3-firewall": "python3-firewall-2.3.2-1.fc43.noarch"
+ }
+}

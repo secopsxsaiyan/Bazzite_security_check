@@ -1,0 +1,22 @@
+ID F4
+DESC an iptables REDIRECT 9090 -> 22 (a rule the evaluator does not read) with 22 itself closed: 22 is reached through 9090, so it is never closed
+NOTE firewalld accepts every ct status dnat packet in filter_INPUT (StrictForwardPorts=no, the default)
+NOTE the direct rule goes through iptables-nft into table ip nat, as an xt target; IPv4 only
+NOTE needs nft_compat and xt_REDIRECT on the runner kernel (the job loads them)
+ZONE vh public
+SETUP firewall-cmd --zone=public --remove-service=ssh
+SETUP firewall-cmd --direct --add-rule ipv4 nat PREROUTING 0 -p tcp --dport 9090 -j REDIRECT --to-ports 22
+ASSERT grep -q '"xt"' < <(nft -j list table ip nat)
+LISTEN 1:tcp:*:22
+LISTEN 2:tcp:0.0.0.0:22
+LISTEN 3:tcp:0.0.0.0:80
+LISTEN 4:tcp:[::]:22
+PROBE 198.18.0.2 tcp 9090 -> ACCEPT
+PROBE 198.18.0.3 tcp 9090 -> ACCEPT
+PROBE 198.18.0.2 tcp 22 -> REJECT
+PROBE 198.18.0.2 tcp 80 -> REJECT
+PROBE fd00:b5c::2 tcp 22 -> REJECT
+VERDICT 1 unknown
+VERDICT 2 unknown
+VERDICT 3 unknown
+VERDICT 4 closed

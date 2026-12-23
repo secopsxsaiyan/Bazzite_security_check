@@ -51,27 +51,45 @@ It is a desktop-friendly counterpart to [ubuntu-sec-audit](https://github.com/se
 ## Use it
 
 Paste one of these into a terminal (Konsole), as yourself, not as root.
+They are pinned to a release: `get.sh` is the one of that release's tag, and
+it fetches that release. For 1.7.0 (put the newest tag from the
+[releases](https://github.com/secopsxsaiyan/Bazzite_security_check/releases)
+in its place, in both spots):
 
 Run a check-up once (nothing is installed):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --version 1.7.0
 ```
 
 Install it as an app, then start it from the application menu:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --version 1.7.0 --install
+```
+
+`get.sh` then verifies the release's signature and checksum before it
+unpacks anything (see below).
+
+Latest (follows `main`: `get.sh` is whatever the `main` branch holds when
+you run it, and it takes the latest release):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash
 curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash -s -- --install
 ```
 
-Both download the latest release into `~/bazzite-sec-audit` and start it
-there; it asks for your administrator password itself. `get.sh` itself comes
-straight from the `main` branch and is not signed: it is the small starter
-you can read below. The release it downloads is checked before it is even
-unpacked: the signature over its `SHA256SUMS` must be good for the project's
-release key (the same key the app's updater trusts, carried inside
-`get.sh`), and the archive must match its SHA-256 checksum there. If either
-is wrong, it stops without unpacking or changing anything. To read it first:
+All of them download the latest release (or the one named with `--version`)
+into `~/bazzite-sec-audit` and start it there; it asks for your
+administrator password itself. `get.sh` itself is fetched over TLS (HTTPS)
+from GitHub and is not signed: it is the small starter you can read below. It then checks the release it
+downloads before it is even unpacked: the SSH signature over the release's
+`SHA256SUMS` must be good for the project's release key (the same key the
+app's updater trusts, carried inside `get.sh`), and the archive must match
+its SHA-256 checksum there. If either is wrong, it stops without unpacking
+or changing anything. It never takes a "latest" release older than the copy
+in `~/bazzite-sec-audit` or the installed app (ask for one by name with
+`--version`). To read it first:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh -o get.sh
@@ -176,7 +194,13 @@ first and runs only when you confirm it, as every fix does:
    than `clamscan` (that loads all the definitions again for every scan). The
    fix turns on clamd's socket in `/etc/clamd.d/scan.conf` (only the first of
    its two `#LocalSocket` lines), adds `NotifyClamd` to `/etc/freshclam.conf`
-   so clamd loads new definitions at once, and starts `clamd@scan.service`.
+   so clamd loads new definitions at once, and turns on and starts
+   `clamd@scan.service`. clamd counts as set up only when the service is
+   turned on (`systemctl is-enabled`), so that it starts again after a
+   restart: one that only runs now is offered the fix to turn it on. Its
+   undo puts the `#` back in front of that one `LocalSocket` line only and
+   takes out only the `NotifyClamd` lines it added, so later changes to
+   those files (by ClamUI or by you) stay.
    It is offered only once the definitions are there: clamd does not start
    without them. clamd keeps the definitions in memory, about 1 GB. On Fedora the
    socket is in a folder only the group `virusgroup` may open; when your
@@ -199,8 +223,18 @@ first and runs only when you confirm it, as every fix does:
    and layers it only if its signature was made by ClamUI's signing key
    (fingerprint `0372 73A5 18BE 90BA 6EA2 7B3C DEF2 A3E4 73DE 1E26`; the key
    comes with Security Check in `lib/keys/`) and the file matches the
-   release's checksum. Anything else stops the fix and nothing is layered.
-   An expired or revoked signature or key is refused too. A helper older
+   release's checksum. The release's `SHA256SUMS` is not signed itself; what
+   is checked against the pinned key is the RPM's own detached signature
+   (its `.asc` file in the release). Anything else stops the fix and nothing
+   is layered. A copy of the checked RPM is kept in Security Check's own
+   folder (`/var/lib/bazzite-sec-audit/clamui-helper`, root's only): when a
+   later update replaces that helper, its undo layers the kept copy again.
+   Without a kept copy (a helper layered before this), the undo only takes
+   the new helper out, and the fix says so.
+   An expired or revoked signature or key is refused too: before anything
+   is downloaded, the fix checks that the key file's fingerprint is the
+   pinned one and that the key has not expired or been revoked, and says
+   so plainly when it has (the check then does not offer the fix). A helper older
    than ClamUI is offered an update only when it was layered from a file,
    as this fix does; any other older helper (from a package repository, for
    example) is only named in the check's notes. A newer one is never
@@ -216,12 +250,27 @@ files) and [InterServer](https://sigs.interserver.net/) (known malware
 files). They are off unless you turn them on, because they are not ClamAV's
 and their terms are informal: Sanesecurity's lists are donation-ware without
 a formal licence, and InterServer publishes no licence. They also give more
-false alarms than ClamAV's own. When the setting is on, the deep check offers
-to add them to `/etc/freshclam.conf` as one marked block (`# Added by
-Security Check (extra signatures)` … `# End of the extra signatures added by
-Security Check`); sources you listed yourself are left as they are. To turn
-them off, untick the setting and run the deep check again: it offers to take
-the block out and delete their files.
+false alarms than ClamAV's own.
+
+They are not signature-verified. ClamAV's own definitions are signed and
+freshclam checks them; these lists are plain files, and freshclam does not
+check where they come from. Sanesecurity's come from its mirror
+`mirror.seichter.de`, InterServer's from `sigs.interserver.net`, and both
+servers are trusted as they are. No ignore list is added (Sanesecurity's
+`sigwhitelist.ign2`, which earlier builds added, can switch detections off:
+whoever controls the mirror could use it to hide a file from ClamAV). A block
+that still lists it is reported, and its fix takes it out and deletes its
+file.
+
+When the setting is on, the deep check offers to add them to
+`/etc/freshclam.conf` as one marked block (`# Added by Security Check (extra
+signatures)` … `# End of the extra signatures added by Security Check`);
+sources you listed yourself are left as they are. When the block is there
+but differs from what this version writes (changed by hand, or by an older
+version), the deep check says so and offers to write only the block again.
+To turn them off, untick the setting and run the deep check again: it offers
+to take the block out and delete their files, and a running clamd reloads
+so that it drops them too.
 
 Lists that need a sign-up and a key of your own are never added, because the
 key is personal. When neither URLhaus nor SecuriteInfo is in
@@ -289,7 +338,7 @@ Problems start on Fix when they are high or medium and have a fix (unless the fi
 Each [release](https://github.com/secopsxsaiyan/Bazzite_security_check/releases) has the source archive, `SHA256SUMS` and an SSH signature of the checksums. To verify one by hand, with [`release-signers`](release-signers) from this repository:
 
 ```bash
-v=1.6.0
+v=1.7.0
 ssh-keygen -Y verify -f release-signers -I release@bazzite-sec-audit \
   -n bazzite-sec-audit-release -s SHA256SUMS.sig < SHA256SUMS
 sha256sum -c SHA256SUMS

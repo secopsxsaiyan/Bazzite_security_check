@@ -1,0 +1,3 @@
+success
+success
++ nft add table inet bscother && nft add chain inet bscother in '{ type filter hook input priority 0; }' && nft add rule inet bscother in tcp dport 2222 accept

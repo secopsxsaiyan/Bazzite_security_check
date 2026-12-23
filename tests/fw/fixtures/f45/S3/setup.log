@@ -1,0 +1,7 @@
++ firewall-cmd --permanent --zone=public --set-ingress-priority=-10 && firewall-cmd --reload
+success
+success
+success
+success
++ firewall-cmd --zone=drop --add-source=198.18.0.2/32
+success

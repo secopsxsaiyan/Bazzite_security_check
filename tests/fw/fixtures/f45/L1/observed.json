@@ -1,0 +1,52 @@
+{
+ "actions": [],
+ "hard": [],
+ "id": "L1",
+ "soft": [],
+ "status": "DOC",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE host>198.18.0.1 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 54418
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "host"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE host>fd00:b5c::1 tcp 2222 -> ACCEPT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 57502
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "host"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

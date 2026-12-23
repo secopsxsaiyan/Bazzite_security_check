@@ -1,0 +1,14 @@
+ID R20
+DESC firewalld's mdns service (ip daddr 224.0.0.251 / ip6 daddr ff02::fb, udp 5353) with a UDP listener on every address: a multicast datagram from any device may reach it, so it is never closed
+NOTE no multicast probe: probe.py sends unicast only, and a multicast one would need the group joined on vh; the unicast probe shows the zone itself does not let 5353 in, and the verdict that the multicast rule is still seen
+NOTE nothing listens on 5353/tcp: the zone's own reject (admin-prohib) is told apart from the kernel's reset an accepted packet would get
+STRICT
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-service=mdns
+LISTEN 1:udp:*:5353
+LISTEN 2:tcp:*:5353
+PROBE 198.18.0.2 udp 5353 -> REJECT:admin-prohib
+PROBE 198.18.0.2 tcp 5353 -> REJECT:admin-prohib
+PROBE fd00:b5c::2 tcp 5353 -> REJECT:admin-prohib
+VERDICT 1 unknown
+VERDICT 2 closed

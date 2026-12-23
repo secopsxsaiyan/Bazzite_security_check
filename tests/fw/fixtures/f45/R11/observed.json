@@ -1,0 +1,88 @@
+{
+ "actions": [],
+ "hard": [],
+ "id": "R11",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 12,
+     "dst": "198.18.0.1",
+     "expect": "MIXED",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 count=12 -> MIXED",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 51674
+      },
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 42860
+      },
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 41975
+      },
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 39711
+      },
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 40801
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 34232
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 58069
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 59483
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 21355
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 45903
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 32071
+      },
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 40457
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

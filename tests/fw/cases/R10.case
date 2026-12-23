@@ -1,0 +1,13 @@
+ID R10
+DESC source ipset reject on 22: empty set, then .2 added at runtime
+ZONE vh public
+SETUP firewall-cmd --permanent --new-ipset=bscx --type=hash:ip && firewall-cmd --reload
+SETUP firewall-cmd --zone=public --add-rich-rule='rule source ipset="bscx" port port="22" protocol="tcp" reject'
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+PROBE 198.18.0.3 tcp 22 -> ACCEPT
+VERDICT 1 open
+SETUP firewall-cmd --ipset=bscx --add-entry=198.18.0.2
+PROBE 198.18.0.2 tcp 22 -> REJECT
+PROBE 198.18.0.3 tcp 22 -> ACCEPT
+VERDICT 1 open

@@ -1,0 +1,5 @@
+success
+success
++ firewall-cmd --zone=public --add-service=mdns
+Warning: ALREADY_ENABLED: 'mdns' already in 'public'
+success

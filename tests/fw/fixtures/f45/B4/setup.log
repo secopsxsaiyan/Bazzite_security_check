@@ -1,0 +1,12 @@
++ firewall-cmd --permanent --zone=public --add-port=2222/tcp && firewall-cmd --zone=public --add-port=2222/tcp
+success
+success
++ firewall-cmd --zone=public --change-interface=vh
+success
++ firewall-cmd --zone=home --add-source=198.18.0.3/32
+success
++ firewall-cmd --permanent --zone=home --add-port=3773/tcp && firewall-cmd --zone=home --add-port=3773/tcp
+success
+success
++ PLAN b4 2222/tcp
+rule	rule port port="2222" protocol="tcp" reject

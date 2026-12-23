@@ -1,0 +1,11 @@
++ firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule='rule priority="-1" family="ipv6" source address="fd00:b5c::3" port port="2222" protocol="tcp" accept'
+success
++ firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule='rule priority="-1" family="ipv4" source address="198.18.0.3" port port="22" protocol="tcp" reject'
+success
++ firewall-cmd --reload
+success
++ PLAN b12 5000/tcp
+rule	rule port port="5000" protocol="tcp" reject
++ PLAN b12b 2222/tcp
+rule	rule priority="-2" family="ipv6" source address="fd00:b5c::3" port port="2222" protocol="tcp" accept
+rule	rule priority="-1" port port="2222" protocol="tcp" reject

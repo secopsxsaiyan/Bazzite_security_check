@@ -78,28 +78,31 @@ extracted by hand or a tool you installed - or they can be a backdoor." \
 }
 
 # fix_strip_suid MODE|PATH... — take the SUID/SGID bit from the files not
-# ticked as Expected. Files marked Expected before start ticked, and so does
-# a system tool or helper that needs the bit, but only a root's file under
-# /usr; a name alone (anyone can call a file "sudo") does not.
+# ticked as Expected. Only files marked Expected before start ticked: the
+# search covers /etc, /var and /opt, outside the system image, where a SUID
+# file is suspicious whoever owns it (root's folders there are 0755, so an
+# attacker's backdoor looks the same as a helper). Expected is the user's
+# own choice, never a guess from the owner or the name.
 fix_strip_suid() {
     local -a list=() pick=()
-    local e m p pre
+    local e m p
     for e in "$@"; do
         IFS='|' read -r m p <<< "$e"
-        # A name says nothing about who put the file there: only a root's
-        # file under /usr (the read-only image) starts ticked.
-        pre=off
-        [[ "$p" == /usr/* && "$(_owner "$p")" == root ]] && pre=on
+        # Neither the name nor the owner says who put the file there: every
+        # file starts unticked (expected_pick ticks the ones marked before).
         if [[ "${p##*/}" =~ ^(passwd|sudo|su|pkexec|mount|umount|newgrp|chsh|chfn|gpasswd|fusermount3?|unix_chkpwd|ping|polkit-agent-helper-1|newuidmap|newgidmap|ssh-keysign)$ ]]; then
-            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" "$pre")
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "A system tool that needs the bit (logins, sudo, mounting): taking it away breaks it for normal accounts.")" off)
         elif [[ "$p" =~ [Ss]team|vpn|VPN|sandbox|chrome|chromium|electron|bwrap ]]; then
-            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" "$pre")
+            list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" high "Looks like a sandbox, game or VPN helper that needs the bit: it will likely stop working.")" off)
         else
             list+=("$e" "$(_suid_item "$p")" "$(ui_item "$p" "mode ${m}" medium "A program that needs the bit stops working until you undo this.")" off)
         fi
     done
     UI_CHOOSE_TITLE="Which files keep the SUID/SGID bit?" UI_CHOOSE_OK="Remove it from the others" \
         expected_pick pick "Which files keep the SUID/SGID bit?
+Only files you marked Expected before start ticked. \"Remove it from the
+others\" removes the bit from every file left unticked: tick each one that
+must keep it.
 $(_expected_pick_text "loses the bit")" "${list[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
     local script="" undo="" u root=0
@@ -239,7 +242,7 @@ check_deep_autostart() {
         for f in "$h"/.config/autostart/*.desktop; do
             [[ -f "$f" ]] || continue
             # Files in a home folder are read as that account (see _user_cat).
-            _user_cat "$u" "$f" | grep -qiE '^Hidden[[:space:]]*=[[:space:]]*true' && continue
+            grep -qiE '^Hidden[[:space:]]*=[[:space:]]*true' < <(_user_cat "$u" "$f") && continue
             exec_line=$(_user_cat "$u" "$f" | sed -n 's/^Exec[[:space:]]*=[[:space:]]*//p' | head -n1)
             entry="${u}: autostart ${f##*/} → ${exec_line}"
             all+=("$entry")
@@ -421,7 +424,6 @@ _CLAMUI_KEY_FPR="037273A518BE90BA6EA27B3CDEF2A3E473DE1E26"
 readonly _CLAMAV_EXTRA_BEGIN="# Added by Security Check (extra signatures): third-party lists, turned on in its Settings"
 readonly _CLAMAV_EXTRA_END="# End of the extra signatures added by Security Check"
 readonly -a _CLAMAV_EXTRA_URLS=(
-    https://mirror.seichter.de/sanesecurity/sigwhitelist.ign2
     https://mirror.seichter.de/sanesecurity/rogue.hdb
     https://mirror.seichter.de/sanesecurity/malwarehash.hsb
     https://mirror.seichter.de/sanesecurity/blurl.ndb
@@ -430,15 +432,51 @@ readonly -a _CLAMAV_EXTRA_URLS=(
     https://mirror.seichter.de/sanesecurity/foxhole_filename.cdb
     https://sigs.interserver.net/interserver256.hdb
 )
+# Lists earlier versions added and this one no longer does: Sanesecurity's
+# ignore list switches detections off, and it comes from a source nothing
+# verifies. A block that still has one differs from what this version
+# writes (the rewrite takes it out and deletes its file); taking the block
+# out deletes its file too.
+readonly -a _CLAMAV_EXTRA_RETIRED=(
+    https://mirror.seichter.de/sanesecurity/sigwhitelist.ign2
+)
 
 # _clamav_db_dir — where freshclam keeps the virus definitions
-# (DatabaseDirectory in /etc/freshclam.conf, else ClamAV's default).
+# (DatabaseDirectory in /etc/freshclam.conf, else ClamAV's default). Fixes
+# delete files there as root, so a directory given there counts only when
+# it is a real directory (not a link) with no ".." in its path, owned by
+# root or clamupdate and not writable by group or others, below folders
+# that root alone owns and can change (a shared folder like /tmp, sticky
+# or not, does not count); otherwise ClamAV's default is used. The fix
+# scripts check it again right before they delete anything (_clam_db_ok).
 _clamav_db_dir() {
     local d
     d=$(sed -n 's/^[[:space:]]*DatabaseDirectory[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' "$(_r /etc/freshclam.conf)" 2>/dev/null | tail -n 1)
     [[ "$d" == \"*\" ]] && d="${d:1:${#d}-2}"
-    [[ "$d" == /* && "$d" != *$'\n'* ]] || d=/var/lib/clamav
-    printf '%s' "${d%/}"
+    d="${d%/}"
+    if [[ "$d" == /?* && "$d" != *$'\n'* && "${d}/" != *"/../"* ]] && _clamav_db_dir_safe "$d"; then
+        printf '%s' "$d"
+    else
+        printf '/var/lib/clamav'
+    fi
+}
+
+# _clamav_db_dir_safe DIR — DIR (below AUDIT_ROOT) is a folder files may be
+# deleted from as root, as _clamav_db_dir says.
+_clamav_db_dir_safe() {
+    local d="$1" p s
+    [[ -d "$(_r "$d")" && ! -L "$(_r "$d")" ]] || return 1
+    s=$(stat -c '%U %a' -- "$(_r "$d")" 2>/dev/null) || return 1
+    [[ "${s%% *}" == root || "${s%% *}" == clamupdate ]] || return 1
+    (( (8#${s##* } & 8#022) == 0 )) || return 1
+    p="$d"
+    while [[ "$p" != / ]]; do
+        p="${p%/*}"; [[ -n "$p" ]] || p=/
+        [[ -d "$(_r "$p")" && ! -L "$(_r "$p")" ]] || return 1
+        s=$(stat -c '%u %a' -- "$(_r "$p")" 2>/dev/null) || return 1
+        [[ "${s%% *}" == 0 ]] && (( (8#${s##* } & 8#022) == 0 )) || return 1
+    done
+    return 0
 }
 
 # _clamav_defs_age DIR — days since the daily definitions in DIR were last
@@ -661,6 +699,7 @@ fix_clamav_custom_off() {
     for u in "$@"; do qurls+=" $(_q "$u")"; done
     script="$(_backup_cmd "$f")
 urls=\$(printf '%s\n'${qurls})
+_root_file_ok $f || exit 1
 tmp=\$(mktemp $f.XXXXXX)
 URLS=\"\$urls\" awk 'BEGIN { n = split(ENVIRON[\"URLS\"], u, \"\\n\"); for (i = 1; i <= n; i++) off[u[i]] = 1; done = 0 }
 { s = \$0; sub(/^[ \\t]+/, \"\", s)
@@ -669,10 +708,9 @@ URLS=\"\$urls\" awk 'BEGIN { n = split(ENVIRON[\"URLS\"], u, \"\\n\"); for (i = 
     if (v in off) { print \"# Turned off by Security Check (it could not be downloaded): \" \$0; done++; next } }
   print }
 END { if (!done) exit 3 }' $f > \"\$tmp\" || { rc=\$?; rm -f -- \"\$tmp\"; exit \"\$rc\"; }
-cat -- \"\$tmp\" > $f
-rm -f -- \"\$tmp\"
+_root_replace \"\$tmp\" $f || exit 1
 systemctl try-restart clamav-freshclam.service || echo \"clamav-freshclam.service did not restart; it reads the file when it next starts.\""
-    apply_change "$script" "$(_restore_cmd "$f")
+    apply_change "$(_with_root_file_fn "$script")" "$(_restore_cmd "$f")
 systemctl try-restart clamav-freshclam.service || echo \"clamav-freshclam.service did not restart; it reads the file when it next starts.\"" \
         "Only these lines change; the other extra sources stay as they are. The commands show the full addresses, as they are in the file."
 }
@@ -824,72 +862,106 @@ readonly _W_CLAMD_MEMORY="uses memory|clamd keeps all the virus definitions in m
 # "off PATH" for the first one with a # in front (Fedora's scan.conf has
 # that line twice: only the first is turned on, or clamd would see the
 # option twice). Nothing when there is neither, or the path is not an
-# absolute one of plain characters (it goes into commands people paste).
+# absolute one of plain characters (it goes into commands people paste;
+# _clamd_sock_ok).
 readonly _CLAMD_SOCK_RE='^/[0-9A-Za-z._@+/-]+$'
+# _clamd_sock_ok PATH — PATH is an absolute path of plain characters, with
+# no "." or ".." part and no "//" (it names the place it seems to).
+_clamd_sock_ok() {
+    [[ "$1" =~ $_CLAMD_SOCK_RE && "$1/" != *"/./"* && "$1/" != *"/../"* && "$1/" != *"//"* ]]
+}
 _clamd_socket() {
     local f p
     f=$(_r "$_CLAMD_CONF")
     p=$(sed -n 's/^[[:space:]]*LocalSocket[[:space:]]\{1,\}\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' "$f" 2>/dev/null | tail -n 1)
     if [[ -n "$p" ]]; then
-        [[ "$p" =~ $_CLAMD_SOCK_RE ]] && printf 'live %s' "$p"
+        _clamd_sock_ok "$p" && printf 'live %s' "$p"
         return 0
     fi
     p=$(sed -n 's/^#[[:space:]]*LocalSocket[[:space:]]\{1,\}\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' "$f" 2>/dev/null | head -n 1)
-    [[ "$p" =~ $_CLAMD_SOCK_RE ]] && printf 'off %s' "$p"
+    _clamd_sock_ok "$p" && printf 'off %s' "$p"
     return 0
 }
 
 # _clamd_defs_guard DB — shell lines that stop a fix, before it changes
 # anything, while DB lacks the main or the daily definitions: clamd does
-# not start without both.
+# not start without both. Only regular files count, never links (as in
+# _clamav_defs_age).
 _clamd_defs_guard() {
-    local d
+    local d n
+    local -A defs_t=()
     d=$(_q "$1")
+    for n in main.cvd main.cld daily.cvd daily.cld; do
+        defs_t["$n"]="{ [ -f ${d}/${n} ] && [ ! -L ${d}/${n} ] && [ -s ${d}/${n} ]; }"
+    done
     printf '%s\n' "# clamd does not start without the virus definitions (main and daily)." \
-        "if ! { [ -s ${d}/main.cvd ] || [ -s ${d}/main.cld ]; } || ! { [ -s ${d}/daily.cvd ] || [ -s ${d}/daily.cld ]; }; then echo \"ClamAV's virus definitions (main and daily) are not there yet, and clamd does not start without them. Download them first (the fix for the definitions), then run the check again. Nothing was changed.\"; exit 1; fi"
+        "if ! { ${defs_t[main.cvd]} || ${defs_t[main.cld]}; } || ! { ${defs_t[daily.cvd]} || ${defs_t[daily.cld]}; }; then echo \"ClamAV's virus definitions (main and daily) are not there yet, and clamd does not start without them. Download them first (the fix for the definitions), then run the check again. Nothing was changed.\"; exit 1; fi"
 }
 
 # _clamd_notify_add / _clamd_notify_del — shell lines that add to
 # freshclam.conf the line that makes freshclam tell clamd about new
 # definitions (NotifyClamd, after a comment that marks it as this tool's),
 # and that take exactly those two lines out again. The file keeps its
-# owner, mode and label.
+# owner, mode and label; it is replaced (never written through a link),
+# and only while root alone can change the folders above it (checked when
+# the lines run: _ROOT_FILE_FN, see _with_root_file_fn).
 readonly _CLAMD_NOTIFY_MARK="# Added by Security Check: tell clamd when new virus definitions arrive"
 _clamd_notify_add() {
     local f=/etc/freshclam.conf
-    printf '%s\n' "if ! grep -qE '^[[:space:]]*NotifyClamd[[:space:]]' ${f}; then" \
-        "    { if [ -n \"\$(tail -c 1 ${f})\" ]; then echo; fi; printf '%s\\n' $(_sq "$_CLAMD_NOTIFY_MARK") 'NotifyClamd ${_CLAMD_CONF}'; } >> ${f}" \
+    printf '%s\n' "_root_file_ok ${f} || exit 1" \
+        "if ! grep -qE '^[[:space:]]*NotifyClamd[[:space:]]' ${f}; then" \
+        "    tmp=\$(mktemp ${f}.XXXXXX)" \
+        "    { cat -- ${f}; if [ -n \"\$(tail -c 1 ${f})\" ]; then echo; fi; printf '%s\\n' $(_sq "$_CLAMD_NOTIFY_MARK") 'NotifyClamd ${_CLAMD_CONF}'; } > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }" \
+        "    _root_replace \"\$tmp\" ${f} || exit 1" \
         "fi"
 }
 _clamd_notify_del() {
     local f=/etc/freshclam.conf
-    printf '%s\n' "tmp=\$(mktemp ${f}.XXXXXX)" \
+    printf '%s\n' "_root_file_ok ${f} || exit 1" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
         "awk -v m=$(_sq "$_CLAMD_NOTIFY_MARK") '\$0 == m { skip = 1; next } skip && /^NotifyClamd[ \\t]/ { skip = 0; next } { skip = 0; print }' ${f} > \"\$tmp\" || { rc=\$?; rm -f -- \"\$tmp\"; exit \"\$rc\"; }" \
-        "cat -- \"\$tmp\" > ${f}" \
-        "rm -f -- \"\$tmp\""
+        "_root_replace \"\$tmp\" ${f} || exit 1"
 }
 
-# fix_clamd_setup EDIT NOTIFY START STATE ACTIVE DB — set clamd up for
-# ClamUI: turn on the first "#LocalSocket" line of scan.conf (EDIT 1), add
-# NotifyClamd to freshclam.conf (NOTIFY 1), and turn on and (re)start
-# clamd@scan (START 1; STATE is its systemctl is-enabled state, ACTIVE 1
-# when it was running). Nothing changes while DB lacks the definitions.
-# Undo puts the service back as it was, then scan.conf, and takes the
-# NotifyClamd line out again.
+# _clamd_socket_off SOCKET — shell lines that put the # back in front of
+# the first line of scan.conf that turns on SOCKET ("LocalSocket SOCKET",
+# as fix_clamd_setup leaves it), and change nothing else: settings ClamUI
+# or the user changed in the file afterwards stay. Nothing to do (no such
+# line) is no failure. The file keeps its owner, mode and label (and is
+# replaced, as in _clamd_notify_del).
+_clamd_socket_off() {
+    local c="$_CLAMD_CONF"
+    printf '%s\n' "_root_file_ok ${c} || exit 1" \
+        "tmp=\$(mktemp ${c}.XXXXXX)" \
+        "awk -v p=$(_sq "$1") '!done && /^LocalSocket[ \\t]/ { s = \$0; sub(/^LocalSocket[ \\t]+/, \"\", s); sub(/[ \\t]+\$/, \"\", s); if (s == p) { print \"#\" \$0; done = 1; next } } { print }' ${c} > \"\$tmp\" || { rc=\$?; rm -f -- \"\$tmp\"; exit \"\$rc\"; }" \
+        "_root_replace \"\$tmp\" ${c} || exit 1"
+}
+
+# fix_clamd_setup EDIT NOTIFY START STATE ACTIVE DB [SOCKET] — set clamd up
+# for ClamUI: turn on the first "#LocalSocket SOCKET" line of scan.conf,
+# the one with that path (another socket commented out before it stays
+# off; EDIT 1; SOCKET is needed then), add NotifyClamd to freshclam.conf
+# (NOTIFY 1), and turn on and (re)start clamd@scan (START 1; STATE is its
+# systemctl is-enabled state, ACTIVE 1 when it was running). Nothing
+# changes while DB lacks the definitions. Undo puts the service back as it
+# was, then puts the # back in front of that one LocalSocket line only
+# (the rest of scan.conf stays as it is then), and takes the NotifyClamd
+# lines this fix added out again.
 fix_clamd_setup() {
-    local edit="$1" notify="$2" start="$3" state="$4" active="$5" db="$6"
+    local edit="$1" notify="$2" start="$3" state="$4" active="$5" db="$6" sock="${7:-}"
     local c="$_CLAMD_CONF" u="$_CLAMD_UNIT" script undo="" plan
+    if [[ "$edit" -eq 1 ]] && ! _clamd_sock_ok "$sock"; then return 3; fi
     plan=$(_freshclam_plan "$state")
     script=$(_clamd_defs_guard "$db")
     if [[ "$edit" -eq 1 ]]; then
         script+=$'\n'"$(_backup_cmd "$c")
+_root_file_ok ${c} || exit 1
 tmp=\$(mktemp ${c}.XXXXXX)
-awk 'NR == FNR { if (\$0 ~ /^[ \\t]*LocalSocket[ \\t]/) live = 1; next }
-!live && !done && /^#[ \\t]*LocalSocket[ \\t]+[^ \\t]+[ \\t]*\$/ { sub(/^#[ \\t]*/, \"\"); done = 1 }
+awk -v p=$(_sq "$sock") 'NR == FNR { if (\$0 ~ /^[ \\t]*LocalSocket[ \\t]/) live = 1; next }
+!live && !done && /^#[ \\t]*LocalSocket[ \\t]+[^ \\t]+[ \\t]*\$/ { s = \$0; sub(/^#[ \\t]*LocalSocket[ \\t]+/, \"\", s); sub(/[ \\t]+\$/, \"\", s); if (s == p) { sub(/^#[ \\t]*/, \"\"); done = 1 } }
 { print }
 END { if (!live && !done) exit 3 }' ${c} ${c} > \"\$tmp\" || { rc=\$?; rm -f -- \"\$tmp\"; exit \"\$rc\"; }
-cat -- \"\$tmp\" > ${c}
-rm -f -- \"\$tmp\""
+_root_replace \"\$tmp\" ${c} || exit 1"
     fi
     [[ "$notify" -eq 1 ]] && script+=$'\n'"$(_clamd_notify_add)"
     if [[ "$start" -eq 1 ]]; then
@@ -905,9 +977,14 @@ rm -f -- \"\$tmp\""
         [[ "$active" -eq 1 ]] || undo+="${undo:+$'\n'}systemctl stop ${u}"
     fi
     [[ "$notify" -eq 1 ]] && script+=$'\n'"systemctl try-restart clamav-freshclam.service || echo \"clamav-freshclam.service did not restart; it reads the file when it next starts.\""
-    [[ "$edit" -eq 1 ]] && undo+="${undo:+$'\n'}$(_restore_cmd "$c")"
-    [[ "$notify" -eq 1 ]] && undo+="${undo:+$'\n'}$(_clamd_notify_del)"$'\n'"systemctl try-restart clamav-freshclam.service || true"
+    # In the undo a refused file (a link put there since) is said and
+    # fails the step, but the other file and the restarts still go ahead.
+    [[ "$edit" -eq 1 ]] && undo+="${undo:+$'\n'}$(_undo_block "$(_clamd_socket_off "$sock")")"
+    [[ "$notify" -eq 1 ]] && undo+="${undo:+$'\n'}$(_undo_block "$(_clamd_notify_del)")"$'\n'"systemctl try-restart clamav-freshclam.service || true"
     [[ "$start" -eq 1 && "$active" -eq 1 ]] && undo+=$'\n'"systemctl try-restart ${u} || true"
+    if [[ "$edit" -eq 1 || "$notify" -eq 1 ]]; then
+        script=$(_with_root_file_fn "$script"); undo=$(_with_root_file_fn "$undo")
+    fi
     apply_change "$script" "$undo" \
         "$([[ $start -eq 1 ]] && echo "Starting clamd can take a minute: it loads all the virus definitions first. ClamUI uses it from its next scan (its scan backend \"auto\" picks clamd when it answers). On-access scanning (clamav-clamonacc.service) is not turned on.")"
 }
@@ -921,27 +998,54 @@ _in_group() {
 # fix_clamd_group USER GROUP IN_ETC — let USER reach clamd's socket: add
 # USER to GROUP, which owns the socket's folder. On Fedora Atomic the
 # group is defined in /usr/lib/group only (IN_ETC 0), and usermod changes
-# /etc/group, so its line is copied there first. Undo takes USER out of
+# /etc/group, so its line is copied there first: written beside it with
+# the line added and put in its place (_root_replace, see
+# _with_root_file_fn), never written through, and not when /etc/group is a
+# link or a folder above it is open to other accounts. Undo takes USER out of
 # GROUP only when this fix adds it: a USER who is a member already when
 # the fix runs is left as it is, with no undo step.
 fix_clamd_group() {
     local u="$1" g="$2" in_etc="$3" script=""
+    # Only a ClamAV group, and a user name as useradd makes one (a saved
+    # fix line or a changed caller cannot pass anything else).
+    case "$g" in virusgroup|clamav|clamscan) ;; *) return 1 ;; esac
+    _clamd_user_ok "$u" && [[ "$in_etc" =~ ^[01]$ ]] || return 1
     if _in_group "$u" "$g"; then
         apply_change "echo $(_q "${u} is in the group ${g} already: nothing to change.")" "" \
             "${u} was in the group ${g} already, so nothing was changed. If ClamUI still cannot reach clamd, log out and in again."
         return
     fi
-    [[ "$in_etc" -eq 1 ]] || script="grep -q $(_sq "^${g}:") /etc/group || getent group $(_q "$g") >> /etc/group"$'\n'
+    if [[ "$in_etc" -ne 1 ]]; then
+        local gpat gq
+        gpat=$(_sq "^${g}:"); gq=$(_q "$g")
+        script=$(printf '%s\n' \
+            "if ! grep -q ${gpat} /etc/group; then" \
+            '_root_file_ok /etc/group || exit 1' \
+            'tmp=$(mktemp /etc/group.XXXXXX) || exit 1' \
+            "{ awk 1 /etc/group && getent group ${gq}; } > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }" \
+            '_root_replace "$tmp" /etc/group || exit 1' \
+            'fi')$'\n'
+    fi
     script+="usermod -aG $(_q "$g") $(_q "$u")"
+    [[ "$in_etc" -eq 1 ]] || script=$(_with_root_file_fn "$script")
     apply_change "$script" "case \" \$(id -nG $(_q "$u") 2>/dev/null) \" in *$(_q " $g ")*) gpasswd -d $(_q "$u") $(_q "$g") || true ;; esac" \
         "${u} has to log out and in again (or restart the PC) before ClamUI can use clamd. Undo takes ${u} out of the group again (if it is still in it).$([[ $in_etc -eq 1 ]] || echo " The group's line copied to /etc/group stays (it is the system's own), and so does one usermod may add to /etc/gshadow.")"
+}
+
+# _clamd_user_ok NAME — NAME is an account name as useradd makes one (with
+# --badname too: capitals, a dot as in "jane.doe"), at most 32 characters,
+# so it can be passed to usermod.
+_clamd_user_ok() {
+    [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9._-]*\$?$ && ${#1} -le 32 ]]
 }
 
 # _clamd_reach_check SOCKET — the desktop user (who runs ClamUI) can open
 # clamd's socket. Fedora keeps it in a folder only clamd's group may
 # enter; the fix adds the user to that group (only a ClamAV group). A user
 # in that group already who still cannot open it has another cause (the
-# socket's or the folder's own permissions): reported, never a usermod.
+# socket's or the folder's own permissions): reported, never a usermod. An
+# account name the fix does not pass to usermod (_clamd_user_ok) gets the
+# manual steps only.
 _clamd_reach_check() {
     local sock="$1" u="${DESKTOP_USER:-}" dir grp in_etc=0
     [[ -n "$u" ]] || return 0
@@ -967,6 +1071,8 @@ ls -ld $(_sq "$dir") $(_sq "$sock")
         return 0
     fi
     grep -q "^${grp}:" "$(_r /etc/group)" 2>/dev/null && in_etc=1
+    local -a gfix=()
+    _clamd_user_ok "$u" && gfix=(fix_clamd_group "$u" "$grp" "$in_etc")
     finding info "ClamUI cannot reach clamd: ${u} is not in the group ${grp}" \
 "clamd runs, but its socket ${sock} is in a folder (${dir}) that only the
 group ${grp} may open. ClamUI runs as ${u}, so it cannot reach clamd and
@@ -974,13 +1080,14 @@ scans with clamscan instead, which loads all the virus definitions again
 for every scan." \
 "$([[ $in_etc -eq 1 ]] || echo "# On Fedora Atomic the group is only in /usr/lib/group: copy it to /etc/group first."$'\n'"grep -q $(_sq "^${grp}:") /etc/group || getent group $(_sq "$grp") | sudo tee -a /etc/group"$'\n')sudo usermod -aG $(_sq "$grp") $(_sq "$u")
 # Then log out and in again." \
-        fix_clamd_group "$u" "$grp" "$in_etc"
+        "${gfix[@]}"
     finding_change "${u} cannot open ${sock}" "${u} in the group ${grp} (from the next login)" \
         "log in again|${u} has to log out and in again (or restart the PC) before it takes effect."
 }
 
 # _clamd_check DB DEFS — ClamUI with clamd installed: is clamd@scan set up
-# and running (its socket on in scan.conf), can the desktop user reach it,
+# (its socket on in scan.conf, the service turned on for good) and
+# running, can the desktop user reach it,
 # and does freshclam tell it about new definitions? clamd is not needed, so this is
 # never more than "info". DEFS 0: DB lacks the definitions, without which
 # clamd does not start, so the finding has no fix yet (its fix would only
@@ -988,7 +1095,7 @@ for every scan." \
 # definitions are there. On-access scanning is only a note: it needs
 # choices (which folders) and can slow the PC.
 _clamd_check() {
-    local db="$1" defs="${2:-1}" conf line sock svc active=0 edit=0 notify=0 what now after manual=""
+    local db="$1" defs="${2:-1}" conf line sock svc active=0 enabled=0 edit=0 notify=0 what now after manual=""
     conf=$(_r "$_CLAMD_CONF")
     if [[ ! -f "$conf" ]]; then
         check_note "clamd is installed, but ${_CLAMD_CONF} is missing, so ${_CLAMD_UNIT} cannot run (ClamUI scans with clamscan)"
@@ -1013,6 +1120,9 @@ _clamd_check() {
         none) check_note "clamd is installed, but ${_CLAMD_UNIT} is not there (${svc})"; return 0 ;;
     esac
     _unit_active "$_CLAMD_UNIT" && active=1
+    # Set up means on for good too (systemctl is-enabled): one that only
+    # runs now (started by hand, or on until the restart) is gone after it.
+    [[ "$(_freshclam_plan "$svc")" == on ]] && enabled=1
     if [[ $edit -eq 0 && $active -eq 1 && -S "$(_r "$sock")" ]]; then
         check_note "clamd runs (${_CLAMD_UNIT}, socket ${sock}): ClamUI scans with it"
         _clamd_reach_check "$sock"
@@ -1022,7 +1132,22 @@ _clamd_check() {
         check_note "ClamUI hands files to clamd already open (clamdscan --fdpass or --stream), so SELinux's antivirus_can_scan_system can stay off. A clamdscan by path cannot scan files in home folders: clamd runs as its own account (clamscan), which may not open them."
         [[ "$(_freshclam_plan "$(_unit_state clamav-clamonacc.service)")" == on ]] \
             || check_note "On-access scanning (clamav-clamonacc.service) is off. It is left to you: it needs OnAccessIncludePath lines in ${_CLAMD_CONF}, and it checks every file as it is opened, which can slow games and builds."
-        if [[ $notify -eq 1 ]]; then
+        if [[ $enabled -eq 0 ]]; then
+            manual=""
+            [[ "$svc" == masked ]] && manual+="sudo systemctl unmask ${_CLAMD_UNIT}"$'\n'
+            [[ "$svc" == masked-runtime ]] && manual+="sudo systemctl unmask --runtime ${_CLAMD_UNIT}"$'\n'
+            manual+="sudo systemctl enable ${_CLAMD_UNIT}"
+            [[ $notify -eq 1 ]] && manual+=$'\n'"# Let freshclam tell clamd about new definitions: add this line to /etc/freshclam.conf"$'\n'"#   NotifyClamd ${_CLAMD_CONF}"$'\n'"sudoedit /etc/freshclam.conf"$'\n'"sudo systemctl try-restart clamav-freshclam.service"
+            finding info "clamd runs for ClamUI, but does not start with the system" \
+"clamd runs now (${_CLAMD_UNIT}, socket ${sock}), so ClamUI scans with it,
+but the service is not turned on (${svc}): after the next restart it does
+not start, and ClamUI scans with clamscan again, which loads all the virus
+definitions for every scan.$([[ $notify -eq 1 ]] && echo "
+/etc/freshclam.conf has no NotifyClamd line either, so clamd keeps the old
+definitions after an update until it checks for new ones by itself." || true)" \
+                "$manual" fix_clamd_setup 0 "$notify" 1 "$svc" 1 "$db"
+            finding_change "${_CLAMD_UNIT}: ${svc}, running" "${_CLAMD_UNIT} on and running$([[ $notify -eq 1 ]] && echo "; freshclam tells clamd about new definitions" || true)"
+        elif [[ $notify -eq 1 ]]; then
             finding info "freshclam does not tell clamd about new virus definitions" \
 "clamd runs for ClamUI, but /etc/freshclam.conf has no NotifyClamd line, so
 clamd goes on with the old definitions after an update until it next checks
@@ -1062,7 +1187,7 @@ downloaded, run the check again and it offers to set clamd up." \
             "# First download the virus definitions (see the finding about them), then:"$'\n'"$manual"
     else
         finding info "ClamUI cannot use clamd: ${_CLAMD_UNIT} is not running" "$detail" \
-            "$manual" fix_clamd_setup "$edit" "$notify" 1 "$svc" "$active" "$db"
+            "$manual" fix_clamd_setup "$edit" "$notify" 1 "$svc" "$active" "$db" "$sock"
     fi
     finding_change "$now" "$after" "$_W_CLAMD_MEMORY"
     return 0
@@ -1130,27 +1255,44 @@ for x in pick:
             sys.exit(0)' "$1" "$2" <<< "$RPMOSTREE_JSON" 2>/dev/null || true
 }
 
-# _clamui_helper_manual VERSION ARCH [OLD] — the manual steps: find the
-# helper's file in ClamUI's release, download it, check the signature
-# against ClamUI's key, install.
+# _clamui_helper_manual VERSION ARCH [OLD] — the manual steps, as strict as
+# the fix: HTTPS only; the one helper file of the release for ARCH (none,
+# or more than one, stops); the key is the one that comes with Security
+# Check (_CLAMUI_KEY, downloaded only when that file is missing), and it
+# is ClamUI's (the pinned fingerprint, and no other key); a good signature by it (gpg's "[GNUPG:]" status
+# lines); its line in the release's SHA256SUMS; the package's name and
+# version; then install - each step only when the one before it was good
+# (they run in a subshell that stops at the first that is not).
 _clamui_helper_manual() {
-    local v="$1" a="$2" old="${3:-}" base inst
+    local v="$1" a="$2" old="${3:-}" base inst fpr="$_CLAMUI_KEY_FPR" pkg="$_CLAMUI_HELPER_PKG"
     base="${_CLAMUI_RELEASES}/v${v}"
     if [[ "$IS_OSTREE" -eq 1 ]]; then
-        inst="sudo rpm-ostree install${old:+ --uninstall=${old}} \"./\$rpm\""$'\n'"systemctl reboot"
+        inst="sudo rpm-ostree install${old:+ --uninstall=$(_q "$old")} \"./\$rpm\" && systemctl reboot"
     else
         inst="sudo dnf install \"./\$rpm\""
     fi
-    printf '%s\n' "# From ClamUI's release on GitHub, checked against ClamUI's signing key:" \
-        "cd \"\$(mktemp -d)\"" \
-        "rpm=\$(curl -fsSL ${_CLAMUI_API}/v${v} | grep -oE '${_CLAMUI_HELPER_PKG}-${v//./\\.}-[0-9]+\\.${a}\\.rpm' | sort -u)" \
-        "curl -fLO \"${base}/\$rpm\"" \
-        "curl -fLO \"${base}/\$rpm.asc\"" \
-        "curl -fsSLo key.asc https://raw.githubusercontent.com/linx-systems/clamui/master/signing-key.asc" \
-        "mkdir -m 700 gnupg && gpg --homedir gnupg --import key.asc" \
-        "# Go on only if this prints a line that ends with ${_CLAMUI_KEY_FPR}:" \
-        "gpg --homedir gnupg --status-fd 1 --verify \"\$rpm.asc\" \"\$rpm\" | grep VALIDSIG" \
-        "$inst"
+    printf '%s\n' "# From ClamUI's release on GitHub, checked against ClamUI's signing key;" \
+        "# each step runs only when the one before it was good." \
+        "cd \"\$(mktemp -d)\" && (" \
+        "stop() { echo \"\$*: stop here.\"; exit 1; }" \
+        "get() { curl -fsSL --proto '=https' --proto-redir '=https' \"\$@\"; }" \
+        "# The one helper file for ${a} in the release's list of files:" \
+        "rpm=\$(get ${_CLAMUI_API}/v${v} | grep -oE '\"name\": *\"${pkg}-${v//./\\.}-[0-9]+\\.${a}\\.rpm\"' | sed 's/.*\"\\(.*\\)\"\$/\\1/' | sort -u)" \
+        "[ \"\$(printf '%s\\n' \"\$rpm\" | grep -c .)\" = 1 ] || stop \"ClamUI's release ${v} has no single helper file for ${a}\"" \
+        "get -o \"\$rpm\" \"${base}/\$rpm\" && get -o \"\$rpm.asc\" \"${base}/\$rpm.asc\" && get -o SHA256SUMS ${base}/SHA256SUMS || stop \"A download failed\"" \
+        "# ClamUI's key as it comes with Security Check; downloaded from ClamUI only when that file is not there:" \
+        "if [ -r $(_q "$_CLAMUI_KEY") ]; then cp -- $(_q "$_CLAMUI_KEY") key.asc; else get -o key.asc https://raw.githubusercontent.com/linx-systems/clamui/master/signing-key.asc; fi || stop \"ClamUI's key could not be copied or downloaded\"" \
+        "mkdir -m 700 gnupg && gpg --batch --homedir gnupg --import key.asc 2> /dev/null || stop \"key.asc could not be read\"" \
+        "# Only ClamUI's key, ${fpr}, and nothing else:" \
+        "[ \"\$(gpg --batch --homedir gnupg --with-colons --fingerprint | awk -F: '\$1 == \"pub\" { p = 1; next } p && \$1 == \"fpr\" { printf \"%s \", \$10; p = 0 }')\" = '${fpr} ' ] || stop \"key.asc is not ClamUI's signing key (${fpr})\"" \
+        "# A good signature by that key (gpg's VALIDSIG line names it), none bad or expired:" \
+        "gpg --batch --homedir gnupg --status-fd 1 --verify \"\$rpm.asc\" \"\$rpm\" 2> /dev/null | awk -v f='${fpr}' '\$1 == \"[GNUPG:]\" && \$2 == \"VALIDSIG\" && \$NF == f { ok = 1 } \$1 == \"[GNUPG:]\" && \$2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)\$/ { bad = 1 } END { exit !(ok && !bad) }' || stop \"The signature of \$rpm is not good\"" \
+        "# Its one line in the release's SHA256SUMS, and the package itself:" \
+        "want=\$(awk -v f=\"\$rpm\" '\$2 == f || \$2 == \"*\" f { print \$1 }' SHA256SUMS)" \
+        "[ \"\$(printf '%s\\n' \"\$want\" | grep -c .)\" = 1 ] && [ \"\$(sha256sum -- \"\$rpm\" | cut -d' ' -f1)\" = \"\$want\" ] || stop \"\$rpm does not match its checksum in SHA256SUMS\"" \
+        "[ \"\$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' \"\$rpm\" 2> /dev/null)\" = '${pkg} ${v}' ] || stop \"\$rpm is not ClamUI's helper ${v}\"" \
+        "$inst" \
+        ")"
 }
 
 # The fix's script (see fix_clamui_helper); @NAME@ are filled in, quoted.
@@ -1160,6 +1302,15 @@ read -r -d '' _CLAMUI_HELPER_SCRIPT << 'EOS' || true
 d=$(mktemp -d)
 trap 'rm -rf -- "$d"' EXIT
 get() { curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 600 --max-filesize 200000000 "$@"; }
+# gpg with a throwaway home: only ClamUI's key, which comes with Security Check.
+# The key is checked first: the pinned one, neither expired nor revoked.
+mkdir -m 700 "$d/gnupg"
+g() { gpg --batch --no-options --homedir "$d/gnupg" "$@"; }
+fpr=$(g --show-keys --with-colons @KEY@ 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }' || true)
+if [ "$fpr" != @FPR@ ]; then echo "The ClamUI signing key that comes with Security Check is not the expected one ("@FPR@"). Nothing was installed."; exit 1; fi
+g --quiet --import @KEY@ 2>/dev/null
+kst=$(g --with-colons --list-keys @FPR@ 2>/dev/null | awk -F: -v now="$(date +%s)" '$1 == "pub" { if ($2 == "r") print "revoked"; else if ($2 == "e" || ($7 ~ /^[0-9]+$/ && $7 + 0 <= now + 0)) print "expired"; exit }' || true)
+if [ -n "$kst" ]; then echo "ClamUI's signing key that comes with Security Check ("@FPR@") has $kst, so a signature by it is not good any more. Nothing was installed. A newer Security Check may come with ClamUI's new key."; exit 1; fi
 get -H 'Accept: application/vnd.github+json' -o "$d/release.json" @API@ \
     || { echo "Could not read the list of files of ClamUI's release "@VER@" from GitHub. Nothing was installed."; exit 1; }
 rpm=$(python3 -I -c '
@@ -1178,13 +1329,11 @@ print(found[0])' "$d/release.json" @PKG@ @VER@ @ARCH@) \
 for f in "$rpm" "$rpm.asc" SHA256SUMS; do
     get -o "$d/$f" @BASE@/"$f" || { echo "Could not download $f of ClamUI "@VER@" from GitHub. Nothing was installed."; exit 1; }
 done
-# gpg with a throwaway home: only ClamUI's key, which comes with Security Check.
-mkdir -m 700 "$d/gnupg"
-g() { gpg --batch --no-options --homedir "$d/gnupg" "$@"; }
-fpr=$(g --show-keys --with-colons @KEY@ 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }' || true)
-if [ "$fpr" != @FPR@ ]; then echo "The ClamUI signing key that comes with Security Check is not the expected one ("@FPR@"). Nothing was installed."; exit 1; fi
-g --quiet --import @KEY@ 2>/dev/null
 g --status-fd 1 --verify "$d/$rpm.asc" "$d/$rpm" > "$d/status" 2>/dev/null || true
+# An expired signing (sub)key: said as such.
+if awk '$1 == "[GNUPG:]" && ($2 == "EXPKEYSIG" || $2 == "KEYEXPIRED") { x = 1 } END { exit !x }' "$d/status"; then
+    echo "The signature of $rpm is not good: ClamUI's signing key ("@FPR@") that made it has expired. Nothing was installed. A newer Security Check may come with ClamUI's new key."; exit 1
+fi
 # Good only with a VALIDSIG line for the pinned key (its last field: the
 # primary key, also for a signing subkey) and no bad, expired or revoked
 # signature or key.
@@ -1197,13 +1346,33 @@ want=$(awk -v f="$rpm" '$2 == f || $2 == "*" f { print $1 }' "$d/SHA256SUMS")
 got=$(sha256sum -- "$d/$rpm" | cut -d' ' -f1)
 if [ "$(printf '%s\n' "$want" | grep -c .)" != 1 ] || [ "$got" != "$want" ]; then echo "$rpm does not match its checksum in the release's SHA256SUMS. Nothing was installed."; exit 1; fi
 if [ "$(rpm -qp --nosignature --qf '%{NAME} %{VERSION}' "$d/$rpm" 2>/dev/null)" != @PKG@" "@VER@ ]; then echo "$rpm is not ClamUI's helper "@VER@". Nothing was installed."; exit 1; fi
-@INSTALL@ "$d/$rpm"
+# A copy of the checked file stays in Security Check's own folder (root's
+# only), with its checksum beside it: undoing a later update puts this
+# version back from it, once the copy still has that checksum. Without
+# that copy nothing is layered.
+if install -d -m 700 @KEEP@ && install -m 600 "$d/$rpm" @KEEP@/"$rpm" \
+   && [ "$(sha256sum -- @KEEP@/"$rpm" | cut -d' ' -f1)" = "$got" ] \
+   && (umask 077 && printf '%s\n' "$got" > @KEEP@/"$rpm.sha256"); then :; else echo "Could not keep a copy of $rpm, so undoing a later update could not put this version back. Nothing was installed."; exit 1; fi
+@INSTALL@ "$d/$rpm" || exit 1
+# The copies still needed stay: this one, the one this fix's undo puts
+# back (@KEPTNAME@), and any an undo step not run yet names (an earlier
+# update's undo); the others go.
+for f in @KEEP@/*.rpm; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    b=${f##*/}
+    if [ "$b" = "$rpm" ] || [ "$b" = @KEPTNAME@ ]; then continue; fi
+    # (named exactly as an undo step writes it: its whole "kept=" line)
+    if grep -qsxF -- "kept=$(printf '%q' "$f")" @UNDOS@/*/[0-9][0-9]-undo.sh; then continue; fi
+    rm -f -- "$f" "$f.sha256"
+done
 EOS
 
 # The undo: take out the helper VERSION for ARCH layered from a file (in
 # the running image or the one waiting for the restart, as _layered_local
 # picks them; never the rollback image, whose packages a later update no
-# longer requests); nothing when the fix layered nothing.
+# longer requests); nothing when the fix layered nothing. When the fix
+# replaced OLD and a copy of OLD's file was kept (KEPT), OLD is layered
+# again from it in the same step, if the copy is still that package.
 read -r -d '' _CLAMUI_HELPER_UNDO << 'EOS' || true
 pk=$(rpm-ostree status --json 2>/dev/null | python3 -I -c '
 import json, re, sys
@@ -1224,7 +1393,23 @@ for i, x in enumerate(deps):
     req = x.get("requested-local-packages")
     found.update(p for p in (req if isinstance(req, list) else []) if isinstance(p, str) and pat.fullmatch(p))
 print(" ".join(sorted(found)))' @PKG@ @VER@ @ARCH@ || true)
-if [ -n "$pk" ]; then rpm-ostree uninstall $pk; fi
+kept=@KEPT@
+if [ -n "$pk" ]; then
+    # The copy is checked again: still the file it was when it was kept
+    # (the checksum beside it), and still that package.
+    if [ -n "$kept" ] && [ -f "$kept" ] && [ ! -L "$kept" ] && [ -f "$kept.sha256" ] && [ ! -L "$kept.sha256" ] \
+       && [ "$(sha256sum -- "$kept" | cut -d' ' -f1)" = "$(head -n 1 -- "$kept.sha256")" ] \
+       && [ "$(rpm -qp --nosignature --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$kept" 2>/dev/null)" = @OLD@ ]; then
+        set --
+        for p in $pk; do set -- "$@" "--uninstall=$p"; done
+        rpm-ostree install "$@" "$kept"
+    else
+        [ -z "$kept" ] || echo "The copy of the older helper ($kept) is gone, changed since it was kept, or not that package any more: it is not put back."
+        set --
+        for p in $pk; do set -- "$@" "$p"; done
+        rpm-ostree uninstall "$@"
+    fi
+fi
 EOS
 
 # fix_clamui_helper VERSION ARCH [OLD] — download ClamUI's helper VERSION
@@ -1237,34 +1422,70 @@ EOS
 # release's SHA256SUMS and is the helper of that version. The key comes
 # with this tool; gpg works in a throwaway folder, deleted with the
 # downloads at the end. Any failure stops the fix before rpm-ostree runs,
-# so nothing is layered.
+# so nothing is layered - also when the copy below cannot be kept. A copy of the file it layers is kept in
+# STATE_DIR/clamui-helper (with its SHA-256 beside it, NAME.rpm.sha256);
+# when OLD's copy is there, the undo puts OLD back if the copy still has
+# that checksum. Other copies are deleted, unless an undo step not run yet
+# names one.
 fix_clamui_helper() {
-    local v="$1" a="$2" old="${3:-}" script undo inst="rpm-ostree install"
+    local v="$1" a="$2" old="${3:-}" script undo inst="rpm-ostree install" keep="${STATE_DIR}/clamui-helper" kept="" back
     [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,3}$ && "$a" =~ ^(x86_64|aarch64)$ ]] || return 3
+    [[ -z "$old" || "$old" =~ ^${_CLAMUI_HELPER_PKG}-[0-9A-Za-z.+~_-]+$ ]] || return 3
     [[ -n "$old" ]] && inst+=" --uninstall=$(_q "$old")"
+    [[ -n "$old" && -f "${keep}/${old}.rpm" && ! -L "${keep}/${old}.rpm" && -f "${keep}/${old}.rpm.sha256" ]] && kept="${keep}/${old}.rpm"
     script="$_CLAMUI_HELPER_SCRIPT"
     script="${script//@API@/"$(_q "${_CLAMUI_API}/v${v}")"}"
     script="${script//@BASE@/"$(_q "${_CLAMUI_RELEASES}/v${v}")"}"
     script="${script//@KEY@/"$(_q "$_CLAMUI_KEY")"}"
     script="${script//@FPR@/"$(_q "$_CLAMUI_KEY_FPR")"}"
     script="${script//@INSTALL@/"$inst"}"
+    script="${script//@KEEP@/"$(_q "$keep")"}"
+    script="${script//@KEPTNAME@/"$(_q "${kept##*/}")"}"
+    script="${script//@UNDOS@/"$(_q "${STATE_DIR}/undo")"}"
     undo="# Only when this fix layered it."$'\n'"$_CLAMUI_HELPER_UNDO"
+    undo="${undo//@KEPT@/"$(_q "$kept")"}"
+    undo="${undo//@OLD@/"$(_q "$old")"}"
     local x
     for x in script undo; do
         printf -v "$x" '%s' "${!x//@PKG@/"$(_q "$_CLAMUI_HELPER_PKG")"}"
         printf -v "$x" '%s' "${!x//@VER@/"$(_q "$v")"}"
         printf -v "$x" '%s' "${!x//@ARCH@/"$(_q "$a")"}"
     done
+    back=""
+    if [[ -n "$kept" ]]; then back=" Undo takes the new helper out and puts ${old} back, from the copy of its file kept when it was installed."
+    elif [[ -n "$old" ]]; then back=" Undo takes the new helper out; the older one is not put back (no copy of its file was kept)."
+    fi
     apply_change "$script" "$undo" \
-        "The helper changes only ClamAV's settings, and asks for your password each time (polkit). It is updated by running this check again after ClamUI's next version.$([[ -n $old ]] && echo " Undo takes the new helper out; the older one is not put back.")" \
+        "The helper changes only ClamAV's settings, and asks for your password each time (polkit). It is updated by running this check again after ClamUI's next version.${back}" \
         "layer ClamUI's helper on the system image"
+}
+
+# _clamui_key_problem — why ClamUI's signing key that comes with this tool
+# cannot check the helper (its fingerprint is not the pinned one, or it
+# has expired or was revoked); nothing when it can, or when gpg or the
+# file is not there to tell (the fix checks the key again, and refuses).
+_clamui_key_problem() {
+    local h out
+    command -v gpg > /dev/null 2>&1 && [[ -r "$_CLAMUI_KEY" ]] || return 0
+    h=$(mktemp -d) || return 0
+    out=$(gpg --batch --no-options --homedir "$h" --show-keys --with-colons -- "$_CLAMUI_KEY" 2>/dev/null < /dev/null || true)
+    rm -rf -- "$h"
+    awk -F: -v f="$_CLAMUI_KEY_FPR" -v now="$(date +%s)" '
+$1 == "pub" { n++; v = $2; x = $7; p = 1; next }
+p && $1 == "fpr" { fp = fp $10 " "; p = 0 }
+END {
+    if (n != 1 || fp != f " ") { print "the ClamUI signing key that comes with Security Check is not the expected one (" f ")"; exit }
+    if (v == "r") { print "ClamUI'"'"'s signing key that comes with Security Check (" f ") was revoked"; exit }
+    if (v == "e" || (x ~ /^[0-9]+$/ && x + 0 <= now + 0)) print "ClamUI'"'"'s signing key that comes with Security Check (" f ") has expired"
+}' <<< "$out"
+    return 0
 }
 
 # _clamui_helper_check — ClamUI (with the system's ClamAV): its helper for
 # Preferences → Database, Scanner and On-Access is installed, and of
 # ClamUI's version. The fix takes it from ClamUI's signed release.
 _clamui_helper_check() {
-    local v a hv="" nevra="" old pend title detail
+    local v a hv="" nevra="" old pend title detail kp
     v=$(_clamui_version)
     a=$(_clamui_arch)
     pend=$(_layered_local "$_CLAMUI_HELPER_PKG" pending)
@@ -1278,6 +1499,8 @@ _clamui_helper_check() {
         # Only a helper layered from a file (as this fix does) is replaced.
         old=$(_layered_local "$_CLAMUI_HELPER_PKG" booted)
         [[ "$IS_OSTREE" -eq 1 && -n "$old" && -n "$a" ]] || return 0
+        kp=$(_clamui_key_problem)
+        [[ -z "$kp" ]] || { check_note "ClamUI's helper ${v} is not offered: ${kp}, so its signature cannot be checked (a newer Security Check may come with ClamUI's new key)"; return 0; }
         finding info "ClamUI's helper (${hv}) does not match ClamUI (${v})" \
 "ClamUI's helper for changing ClamAV's settings (${_CLAMUI_HELPER}) is
 version ${hv}, ClamUI is ${v}. ClamUI expects the helper of its own
@@ -1297,7 +1520,12 @@ On-Access) through a small helper that runs as administrator after asking
 for your password: ${_CLAMUI_HELPER} (package ${_CLAMUI_HELPER_PKG}). It
 is not installed, so those pages cannot save. Scanning and the updates of
 the virus definitions work without it."
-    if [[ "$IS_OSTREE" -eq 1 ]]; then
+    kp=$(_clamui_key_problem)
+    if [[ -n "$kp" ]]; then
+        finding info "$title" "${detail}
+It is not installed for you: ${kp}, so the helper's signature cannot be
+checked. A newer Security Check may come with ClamUI's new key." "$(_clamui_helper_manual "$v" "$a")"
+    elif [[ "$IS_OSTREE" -eq 1 ]]; then
         finding info "$title" "$detail" "$(_clamui_helper_manual "$v" "$a")" fix_clamui_helper "$v" "$a"
         finding_change "not installed" "${_CLAMUI_HELPER_PKG} ${v} from ClamUI's GitHub release, its signature checked, layered on the system image (after a restart)" "$W_DOWNLOAD" "$W_REBOOT"
     else
@@ -1326,56 +1554,170 @@ END { if (inb) print "damaged" }' "$(_r /etc/freshclam.conf)" 2>/dev/null || tru
 # the block with these sources to freshclam.conf (failing when it is there
 # already), and that take the block out again, from its first line to its
 # end line and nothing else (failing when it is not there, or has no end).
-# The file keeps its owner, mode and label.
+# The file keeps its owner, mode and label; it is replaced (never written
+# through a link), and only while root alone can change the folders above
+# it (checked when the lines run, see _with_root_file_fn).
 _clamav_extra_add() {
     local f=/etc/freshclam.conf u lines
     lines=$(_sq "$_CLAMAV_EXTRA_BEGIN")
     for u in "$@"; do lines+=" $(_sq "DatabaseCustomURL ${u}")"; done
     lines+=" $(_sq "$_CLAMAV_EXTRA_END")"
-    printf '%s\n' "if grep -qxF $(_sq "$_CLAMAV_EXTRA_BEGIN") ${f}; then echo \"${f} has the extra signatures already.\"; exit 3; fi" \
-        "{ if [ -n \"\$(tail -c 1 ${f})\" ]; then echo; fi; printf '%s\\n' ${lines}; } >> ${f}"
+    printf '%s\n' "_root_file_ok ${f} || exit 1" \
+        "if grep -qxF $(_sq "$_CLAMAV_EXTRA_BEGIN") ${f}; then echo \"${f} has the extra signatures already.\"; exit 3; fi" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
+        "{ cat -- ${f}; if [ -n \"\$(tail -c 1 ${f})\" ]; then echo; fi; printf '%s\\n' ${lines}; } > \"\$tmp\" || { rm -f -- \"\$tmp\"; exit 1; }" \
+        "_root_replace \"\$tmp\" ${f} || exit 1"
 }
 _clamav_extra_del() {
     local f=/etc/freshclam.conf
-    printf '%s\n' "tmp=\$(mktemp ${f}.XXXXXX)" \
+    printf '%s\n' "_root_file_ok ${f} || exit 1" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
         "awk -v b=$(_sq "$_CLAMAV_EXTRA_BEGIN") -v e=$(_sq "$_CLAMAV_EXTRA_END") '\$0 == b { skip = 1; found = 1; next } skip && \$0 == e { skip = 0; next } !skip { print } END { if (!found || skip) exit 3 }' ${f} > \"\$tmp\" || { rc=\$?; rm -f -- \"\$tmp\"; exit \"\$rc\"; }" \
-        "cat -- \"\$tmp\" > ${f}" \
-        "rm -f -- \"\$tmp\""
+        "_root_replace \"\$tmp\" ${f} || exit 1"
+}
+
+# _clamav_extra_block — the block as it is in freshclam.conf: its lines
+# from the first line to its end line (nothing when it is not there).
+_clamav_extra_block() {
+    awk -v b="$_CLAMAV_EXTRA_BEGIN" -v e="$_CLAMAV_EXTRA_END" '
+!done && $0 == b { inb = 1 }
+inb { print }
+inb && $0 == e { inb = 0; done = 1 }' "$(_r /etc/freshclam.conf)" 2>/dev/null || true
+}
+
+# _clamav_extra_lines URL... — the block as this tool writes it.
+_clamav_extra_lines() {
+    local u
+    printf '%s\n' "$_CLAMAV_EXTRA_BEGIN"
+    for u in "$@"; do printf 'DatabaseCustomURL %s\n' "$u"; done
+    printf '%s\n' "$_CLAMAV_EXTRA_END"
+}
+
+# _clamav_extra_replace LINE... — shell lines that put these lines in the
+# place of the block (its first line to its end line), and change nothing
+# else in freshclam.conf (failing when the block is not there, or has no
+# end). The file keeps its owner, mode and label (and is replaced, as in
+# _clamav_extra_add).
+_clamav_extra_replace() {
+    local f=/etc/freshclam.conf l lines=""
+    for l in "$@"; do lines+=" $(_sq "$l")"; done
+    printf '%s\n' "_root_file_ok ${f} || exit 1" \
+        "blk=\$(mktemp ${f}.XXXXXX)" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
+        "printf '%s\\n'${lines} > \"\$blk\"" \
+        "awk -v b=$(_sq "$_CLAMAV_EXTRA_BEGIN") -v e=$(_sq "$_CLAMAV_EXTRA_END") 'NR == FNR { nb = nb \$0 \"\\n\"; next } !done && \$0 == b { printf \"%s\", nb; skip = 1; found = 1; next } skip && \$0 == e { skip = 0; done = 1; next } !skip { print } END { if (!found || skip) exit 3 }' \"\$blk\" ${f} > \"\$tmp\" || { rc=\$?; rm -f -- \"\$tmp\" \"\$blk\"; exit \"\$rc\"; }" \
+        "rm -f -- \"\$blk\"" \
+        "_root_replace \"\$tmp\" ${f} || exit 1"
 }
 
 readonly _CLAMAV_EXTRA_RESTART="systemctl try-restart clamav-freshclam.service || echo \"clamav-freshclam.service did not restart; it reads the file when it next starts.\""
+# clamd keeps the signatures it loaded until it reloads them: after the
+# lists' files are deleted, a running clamd is told to load the rest again.
+readonly _CLAMAV_EXTRA_RELOAD="if systemctl is-active --quiet ${_CLAMD_UNIT}; then systemctl reload-or-restart ${_CLAMD_UNIT} || echo \"clamd did not reload; it drops the removed lists when it next starts or checks for new definitions.\"; fi"
+
+# What the extra lists are not: signed. Said wherever they are offered.
+readonly _CLAMAV_EXTRA_TRUST="Unlike ClamAV's own definitions, these lists are not signature-verified: freshclam does not check where they come from, so the Sanesecurity mirror mirror.seichter.de and sigs.interserver.net are trusted as they are. No ignore list (such as Sanesecurity's sigwhitelist.ign2) is added: one from such a source could switch detections off."
 
 # fix_clamav_extra_on URL... — add the extra sources to freshclam.conf.
 # Undo takes exactly that block out again.
 fix_clamav_extra_on() {
-    apply_change "$(_clamav_extra_add "$@")"$'\n'"${_CLAMAV_EXTRA_RESTART}" \
-        "$(_clamav_extra_del)"$'\n'"${_CLAMAV_EXTRA_RESTART}" \
-        "freshclam downloads them with ClamAV's own definitions, from its next update on. They are free, but not ClamAV's: Sanesecurity's lists are donation-ware without a formal licence, and InterServer publishes no licence. They catch more phishing, scams and known malware files, and can give more false alarms. To take them out again: turn them off in Settings and run the deep check."
+    apply_change "$(_with_root_file_fn "$(_clamav_extra_add "$@")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
+        "$(_with_root_file_fn "$(_undo_block "$(_clamav_extra_del)")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
+        "freshclam downloads them with ClamAV's own definitions, from its next update on. They are free, but not ClamAV's: Sanesecurity's lists are donation-ware without a formal licence, and InterServer publishes no licence. ${_CLAMAV_EXTRA_TRUST} They catch more phishing, scams and known malware files, and can give more false alarms. To take them out again: turn them off in Settings and run the deep check."
+}
+
+# _clamav_extra_retired URL — URL is a list an earlier version added and
+# this one no longer does (_CLAMAV_EXTRA_RETIRED).
+_clamav_extra_retired() {
+    local u
+    for u in "${_CLAMAV_EXTRA_RETIRED[@]}"; do [[ "$u" == "$1" ]] && return 0; done
+    return 1
+}
+
+# _clamav_db_rms DB LINES — LINES (rm lines for files in DB, each on a line
+# of its own after a line break) run only when DB passes _clam_db_ok right
+# before them; otherwise they are skipped, with a message ("not deleted"),
+# and _CLAMAV_DB_KEPT at the script's end says so again, as the fix's
+# after-note (_fix_note, see _run_change: shown when the fix is done and
+# kept in the report with the finding): the fix never reports files
+# deleted that are still there. The rest of the change is made and stays
+# (the fix ends with status 0): a failed fix would offer to roll it back,
+# which turns the lists on again.
+_clamav_db_rms() {
+    printf '\nif _clam_db_ok %s; then%s\nelse _clam_kept=%s\nfi' "$(_q "$1")" "$2" "$(_q "$1")"
+}
+readonly _CLAMAV_DB_KEPT='if [ -n "${_clam_kept:-}" ]; then _clam_msg="The rest of the change was made, but the files of the lists in ${_clam_kept} were not deleted (another account can change that folder): delete them by hand."; echo "$_clam_msg" >&2; if [ -n "${_fix_note:-}" ]; then printf "%s\n" "$_clam_msg" > "$_fix_note"; fi; fi'
+
+
+# fix_clamav_extra_rewrite DB URL... — write the block again with these
+# sources, in its place, when it differs from what this tool writes
+# (changed by hand, or by an older version). Nothing outside the block
+# changes, except that the files (in DB) of retired lists the block had
+# are deleted, and a running clamd reloads (freshclam keeps the file of a
+# source it no longer lists, and ClamAV would go on loading it). Undo puts
+# the block back as it was before the fix, not those files: freshclam
+# downloads them again at its next update (until then the detections an
+# ignore list switched off stay on), as the confirmation says.
+fix_clamav_extra_rewrite() {
+    local db="$1" u w rms="" reload="" f
+    local -a gone=()
+    shift
+    local -a was=()
+    mapfile -t was < <(_clamav_extra_block)
+    [[ ${#was[@]} -ge 2 && "${was[0]}" == "$_CLAMAV_EXTRA_BEGIN" && "${was[-1]}" == "$_CLAMAV_EXTRA_END" ]] || return 3
+    local -a now=()
+    mapfile -t now < <(_clamav_extra_lines "$@")
+    local -A keepu=() outu=()
+    for u in "$@"; do keepu["$u"]=1; done
+    while IFS=$'\t' read -r w u; do [[ "$w" == out ]] && outu["$u"]=1; done < <(_clamav_extra_split)
+    while IFS=$'\t' read -r w u; do
+        [[ "$w" == in ]] && _clamav_extra_retired "$u" && [[ -z "${keepu[$u]:-}" && -z "${outu[$u]:-}" ]] || continue
+        f=$(_clamav_custom_file "$u")
+        rms+=$'\n'"    rm -f -- $(_q "${db}/${f}")"; gone+=("$f")
+    done < <(_clamav_extra_split)
+    if [[ -n "$rms" ]]; then
+        rms=$(_clamav_db_rms "$db" "$rms")
+        reload=$'\n'"${_CLAMAV_EXTRA_RELOAD}"
+        CHANGE_WARN+=("undo leaves files out|Undo lists $(_join ', ' "${gone[@]}") in freshclam.conf again but does not bring back the deleted file: the detections it switched off stay on until freshclam's next update downloads it again.")
+    fi
+    [[ -z "$rms" ]] || reload+=$'\n'"${_CLAMAV_DB_KEPT}"
+    apply_change "$(_with_root_file_fn "$(_clamav_extra_replace "${now[@]}")${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}${reload}")" \
+        "$(_with_root_file_fn "$(_undo_block "$(_clamav_extra_replace "${was[@]}")")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
+        "Only the block of extra signatures was written again; the rest of /etc/freshclam.conf is as it was.$([[ -n $rms ]] && echo " The files of lists it no longer has are deleted from ${db} (checked right before: if another account can change that folder they are not, and the fix says so when it ends); undo lists them again, and freshclam downloads them at its next update (until then their detections stay on)." || true) ${_CLAMAV_EXTRA_TRUST}"
 }
 
 # fix_clamav_extra_off DB URL... — take the block out of freshclam.conf and
 # delete the files of its sources (URL: those in the block) from DB, only
 # for sources of this tool's list that freshclam.conf does not also name
-# elsewhere. Undo puts the block back; freshclam downloads the files again.
+# elsewhere; then a running clamd reloads, so it drops them too. Undo puts
+# the block back; freshclam downloads the files again.
 fix_clamav_extra_off() {
     local db="$1" u w rms=""
     shift
     local -A known=() out=()
-    for u in "${_CLAMAV_EXTRA_URLS[@]}"; do known["$u"]=1; done
+    for u in "${_CLAMAV_EXTRA_URLS[@]}" "${_CLAMAV_EXTRA_RETIRED[@]}"; do known["$u"]=1; done
     while IFS=$'\t' read -r w u; do [[ "$w" == out ]] && out["$u"]=1; done < <(_clamav_extra_split)
     for u in "$@"; do
         [[ -n "${known[$u]:-}" && -z "${out[$u]:-}" ]] || continue
-        rms+=$'\n'"rm -f -- $(_q "${db}/$(_clamav_custom_file "$u")")"
+        rms+=$'\n'"    rm -f -- $(_q "${db}/$(_clamav_custom_file "$u")")"
     done
-    apply_change "$(_clamav_extra_del)${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}" \
-        "$(_clamav_extra_add "$@")"$'\n'"${_CLAMAV_EXTRA_RESTART}" \
-        "ClamAV's own definitions stay. Undo lists the extra sources again; freshclam downloads them at its next update."
+    local kept_check="" rm_note=""
+    if [[ -n "$rms" ]]; then
+        rms=$(_clamav_db_rms "$db" "$rms")
+        kept_check=$'\n'"${_CLAMAV_DB_KEPT}"
+        rm_note=" The lists' files in ${db} are deleted only if root alone can change that folder (checked right before); otherwise they are not, and the fix says so when it ends."
+    fi
+    apply_change "$(_with_root_file_fn "$(_clamav_extra_del)${rms}"$'\n'"${_CLAMAV_EXTRA_RESTART}"$'\n'"${_CLAMAV_EXTRA_RELOAD}${kept_check}")" \
+        "$(_with_root_file_fn "$(_undo_block "$(_clamav_extra_add "$@")")"$'\n'"${_CLAMAV_EXTRA_RESTART}")" \
+        "ClamAV's own definitions stay.${rm_note} A running clamd (ClamUI's) reloads its definitions, so it drops the lists at once. Undo lists the extra sources again; freshclam downloads them at its next update."
 }
 
 # _clamav_extra_check DB — the Settings choice "Extra virus signatures"
 # (CLAMAV_EXTRA_SIGS) against freshclam.conf: on and not set up, a fix
-# adds this tool's block (only the sources not listed already); off and
-# set up, a fix takes it out. Sources the user listed are never touched.
+# adds this tool's block (only the sources not listed already); on and the
+# block differs from what this version writes, a fix writes the block
+# again (only it); off and set up, a fix takes it out. Sources the user
+# listed outside the block are never touched.
 _clamav_extra_check() {
     local db="$1" conf w u has=0 damaged=0 manual
     local -a add=() inb=()
@@ -1398,11 +1740,46 @@ _clamav_extra_check() {
         return 0
     fi
     if [[ "${CLAMAV_EXTRA_SIGS:-0}" -eq 1 ]]; then
+        for u in "${_CLAMAV_EXTRA_URLS[@]}"; do [[ -n "${listed[$u]:-}" ]] || add+=("$u"); done
         if [[ $has -eq 1 ]]; then
-            check_note "Extra virus signatures (third-party, turned on in Settings): ${#inb[@]} list(s) from Sanesecurity and InterServer"
+            # The block as this tool writes it (its sources not listed
+            # elsewhere), or changed: by hand, or by an older version.
+            if [[ "$(_clamav_extra_block)" == "$(_clamav_extra_lines "${add[@]}")" ]]; then
+                check_note "Extra virus signatures (third-party, turned on in Settings): ${#inb[@]} list(s) from Sanesecurity (mirror.seichter.de) and InterServer, not signature-verified"
+                return 0
+            fi
+            local -A want=() got=()
+            local lost="" extra=""
+            for u in "${add[@]}"; do want["$u"]=1; done
+            local retired=""
+            for u in "${inb[@]}"; do
+                got["$u"]=1; [[ -n "${want[$u]:-}" ]] || extra+=$'\n'"  ${u}"
+                [[ -z "${want[$u]:-}" ]] && _clamav_extra_retired "$u" && retired+="${retired:+, }$(_clamav_custom_file "$u")"
+            done
+            for u in "${add[@]}"; do [[ -n "${got[$u]:-}" ]] || lost+=$'\n'"  ${u}"; done
+            manual="sudoedit /etc/freshclam.conf"$'\n'"# Between \"${_CLAMAV_EXTRA_BEGIN}\""$'\n'"# and \"${_CLAMAV_EXTRA_END}\", keep only these lines:"
+            for u in "${add[@]}"; do manual+=$'\n'"#   DatabaseCustomURL ${u}"; done
+            for u in "${inb[@]}"; do
+                [[ -z "${want[$u]:-}" ]] && _clamav_extra_retired "$u" && manual+=$'\n'"sudo rm -f -- $(_q "${db}/$(_clamav_custom_file "$u")")"
+            done
+            manual+=$'\n'"sudo systemctl try-restart clamav-freshclam.service"
+            finding info "The extra virus signatures in /etc/freshclam.conf differ from Security Check's list" \
+"The block of extra signatures that Security Check added to
+/etc/freshclam.conf is not what this version writes there: it was changed
+by hand, or written by an older version.$([[ -n $lost ]] && echo "
+Missing from it:${lost}" || true)$([[ -n $extra ]] && echo "
+In it, but not in Security Check's list:${extra}" || true)$([[ -z $lost && -z $extra ]] && echo "
+Its sources are the same; other lines in it differ." || true)$([[ -n $retired ]] && echo "
+This version no longer adds ${retired}: an ignore list switches detections
+off, and nothing verifies where it comes from. The fix takes it out and
+deletes its file from ${db}." || true)
+The fix writes only that block again, with this version's lists; the rest
+of the file stays as it is. Lines of your own belong outside the block." \
+                "$manual" fix_clamav_extra_rewrite "$db" "${add[@]}"
+            finding_change "freshclam.conf: the extra signatures' block changed (${#inb[@]} source(s))" \
+                "freshclam.conf: the block as Security Check writes it (${#add[@]} source(s): Sanesecurity, InterServer)"
             return 0
         fi
-        for u in "${_CLAMAV_EXTRA_URLS[@]}"; do [[ -n "${listed[$u]:-}" ]] || add+=("$u"); done
         if [[ ${#add[@]} -eq 0 ]]; then
             check_note "Extra virus signatures are on in Settings; freshclam.conf lists them all already"
             return 0
@@ -1415,11 +1792,16 @@ _clamav_extra_check() {
 parties, added to ClamAV's own. Sanesecurity's (phishing, scams, known
 malware files) are donation-ware without a formal licence; InterServer's
 (known malware files) have no published licence. freshclam downloads them,
-and ClamUI and the deep check scan with them. They can give more false
-alarms than ClamAV's own." \
+from the Sanesecurity mirror mirror.seichter.de and from
+sigs.interserver.net, and ClamUI and the deep check scan with them. They
+can give more false alarms than ClamAV's own.
+They are not signature-verified: unlike ClamAV's own definitions, freshclam
+does not check where they come from, so those two servers are trusted as
+they are. No ignore list (such as Sanesecurity's sigwhitelist.ign2) is
+added: one from such a source could switch detections off." \
             "$manual" fix_clamav_extra_on "${add[@]}"
         finding_change "freshclam.conf: ClamAV's own definitions$([[ ${#listed[@]} -gt 0 ]] && echo " and ${#listed[@]} extra source(s) of yours" || true)" \
-            "freshclam.conf: ${#add[@]} free third-party lists added (Sanesecurity, InterServer)"
+            "freshclam.conf: ${#add[@]} free third-party lists added (Sanesecurity via mirror.seichter.de, InterServer; not signature-verified)"
     elif [[ $has -eq 1 ]]; then
         finding info "Extra virus signatures are turned off in Settings, but still set up" \
 "Extra virus signatures are turned off in Settings, but the third-party lists
@@ -1719,14 +2101,17 @@ alarm), then change passwords used on this PC if one of them was run."
         # found". (Exit 1 without a summary is a scanner that did not start,
         # such as "flatpak run" failing: see below.)
         finding high "ClamAV found $([[ $ninfected -gt 0 ]] && echo "${ninfected} " || true)infected file(s)" \
-"clamscan reported infected files (exit ${rc}$([[ $ninfected -gt 0 ]] && echo ", ${ninfected} in its summary" || true)), but its list of them could not be read." \
+"clamscan reported infected files (exit ${rc}$([[ $ninfected -gt 0 ]] && echo ", ${ninfected} in its summary" || true)), but its list of them could not be read.
+Without that list it cannot be marked Expected: nothing tells these files from
+others found later." \
 "Run the check again, or scan these folders with ClamUI or ClamTk, to see which
 files: $(_join ', ' "${targets[@]}"). Then delete them (or check them on
 virustotal.com if you think it is a false alarm), and change passwords used on
 this PC if one of them was run."
-        # No list of files: what the summary says is the item, so more
-        # infected files count again.
-        finding_keep_key "${ninfected} in the summary of $(_join ' ' "${targets[@]}")"
+        # No list of files: nothing to key it on (a count, or the report's
+        # hash, cannot tell these files from others found later), so it
+        # cannot be marked Expected.
+        finding_no_expected
     elif (( rc == 124 )); then
         mark_skip "the scan was stopped after $(( _CLAMAV_SCAN_LIMIT / 60 )) minutes, before it finished (it scans $(_join ', ' "${targets[@]}"); many files there make it slow)"
     elif [[ $rc -ne 0 && $rc -ne 1 && $nfiles -eq 0 ]] \

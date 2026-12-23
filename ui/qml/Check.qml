@@ -165,8 +165,9 @@ Item {
                             border.width: 1
                             border.color: on ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.highlightColor, 0.55)
                                              : Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.2)
-                            Accessible.role: Accessible.Grouping
-                            Accessible.name: Util.fill(qsTr("%1: %2"), [Util.sevName(f.sev), f.title || ""])
+                            // The card is not named itself: its title is its
+                            // one heading (below), said once and found with
+                            // heading navigation.
 
                             Rectangle {
                                 id: strip
@@ -195,7 +196,10 @@ Item {
                                         QQC2.Label {
                                             Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
                                             font.weight: Font.DemiBold; text: card.f.title || ""
+                                            // The card's one heading: the title as it is shown
+                                            // (plain text, so spoken as it is, "<" and "&" too).
                                             Accessible.role: Accessible.Heading
+                                            Accessible.name: text
                                         }
                                         QQC2.Label {
                                             Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText

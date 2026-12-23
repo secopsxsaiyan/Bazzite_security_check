@@ -1,0 +1,90 @@
+{
+ "actions": [],
+ "hard": [],
+ "id": "R1",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT:port-unreach",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> REJECT:port-unreach",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 26211
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT:port-unreach",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 2222 -> REJECT:port-unreach",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 48015
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT:port-unreach",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT:port-unreach",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 29968
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT:port-unreach",
+     "hard": [],
+     "line": "PROBE fd00:b5c::3 tcp 2222 -> REJECT:port-unreach",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 33815
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::3"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

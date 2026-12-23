@@ -1,0 +1,11 @@
+ID R7b
+DESC no ssh; family=ipv6 source fd00:b5c::3 accept on 22
+ZONE vh public
+SETUP firewall-cmd --zone=public --remove-service=ssh && firewall-cmd --zone=public --add-rich-rule='rule family="ipv6" source address="fd00:b5c::3" port port="22" protocol="tcp" accept'
+LISTEN 1:tcp:*:22
+PROBE fd00:b5c::3 tcp 22 -> ACCEPT
+PROBE fd00:b5c::2 tcp 22 -> REJECT
+PROBE 198.18.0.2 tcp 22 -> REJECT
+PROBE 198.18.0.3 tcp 22 -> REJECT
+VERDICT 1 limited
+LABEL 1 fd00:b5c::3/128 zone public rich rule

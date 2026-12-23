@@ -1,0 +1,71 @@
+{
+ "actions": [],
+ "hard": [],
+ "id": "R14a",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT:rst",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> REJECT:rst",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "rst",
+       "sport": 25900
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT:rst",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 2222 -> REJECT:rst",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "rst",
+       "sport": 43384
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "REJECT:admin-prohib",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> REJECT:admin-prohib",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "admin-prohib",
+       "sport": 44319
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 1
+  }
+ ]
+}

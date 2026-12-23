@@ -1,0 +1,9 @@
++ firewall-cmd --permanent --new-zone=hotspot && firewall-cmd --permanent --zone=hotspot --set-target=ACCEPT && firewall-cmd --permanent --zone=hotspot --add-service=dhcp --add-service=dns --add-service=ssh && firewall-cmd --permanent --zone=hotspot --add-protocol=icmp --add-protocol=ipv6-icmp && firewall-cmd --permanent --zone=hotspot --add-rich-rule='rule priority="32767" reject' && firewall-cmd --reload
+success
+success
+success
+success
+success
+success
+success
+success

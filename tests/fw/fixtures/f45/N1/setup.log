@@ -1,0 +1,4 @@
+success
+success
++ nft add table inet bscnat && nft add chain inet bscnat pre '{ type nat hook prerouting priority -90; }' && nft add rule inet bscnat pre tcp dport 8080 redirect to :2222
++ nft add chain inet bscnat fpre '{ type filter hook prerouting priority -95; }' && nft add rule inet bscnat fpre tcp dport 2222 drop

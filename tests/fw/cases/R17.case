@@ -1,0 +1,10 @@
+ID R17
+DESC dhcpv6-client in public: 546/udp only to fe80::/64
+ZONE vh public
+LISTEN 1:udp:fe80::1%vh:546
+LISTEN 2:udp:fd00:b5c::1:546
+PROBE fe80::2%vp>fe80::1%vp udp 546 -> ACCEPT
+PROBE fd00:b5c::2 udp 546 -> REJECT
+VERDICT 1 open
+VERDICT 2 closed
+LABEL 1 zone public service dhcpv6-client

@@ -1,0 +1,16 @@
+ID F2
+DESC StrictForwardPorts=yes: firewalld's own forward-port works, another table's redirect is rejected
+NOTE resolved from firewalld 2.5.2 source: with StrictForwardPorts, ct status dnat jumps to filter_INPUT_dnat, which accepts only ct original proto-dst of firewalld's forward ports and ends in reject with icmpx admin-prohibited (firewall/core/nftables.py _build_default_rules_dnat)
+NOTE a forward-port without toaddr is IPv4 only: firewall/core/nftables.py sets meta nfproto ipv4 unless toaddr is IPv6, so 8080 over IPv6 is rejected by the zone
+CONF StrictForwardPorts=yes
+ZONE vh public
+SETUP firewall-cmd --zone=public --remove-service=ssh && firewall-cmd --zone=public --add-forward-port=port=8080:proto=tcp:toport=22
+SETUP nft add table inet bscother && nft add chain inet bscother pre '{ type nat hook prerouting priority dstnat; }' && nft add rule inet bscother pre tcp dport 9090 redirect to :22
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 8080 -> ACCEPT
+PROBE 198.18.0.3 tcp 8080 -> ACCEPT
+PROBE 198.18.0.2 tcp 9090 -> REJECT:admin-prohib
+PROBE 198.18.0.3 tcp 9090 -> REJECT:admin-prohib
+PROBE 198.18.0.2 tcp 22 -> REJECT
+PROBE 198.18.0.3 tcp 22 -> REJECT
+VERDICT 1 open

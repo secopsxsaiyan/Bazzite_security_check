@@ -1,0 +1,50 @@
+{
+ "actions": [],
+ "hard": [],
+ "id": "C1",
+ "soft": [],
+ "status": "DOC",
+ "steps": [
+  {
+   "probes": [
+    {
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "HELD -> ACCEPT",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok on the held flow"
+      }
+     ],
+     "soft": []
+    }
+   ],
+   "step": 1
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "REJECT",
+     "hard": [],
+     "line": "PROBE 198.18.0.3 tcp 2222 -> REJECT",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "REJECT",
+       "detail": "port-unreach",
+       "sport": 36935
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.3"
+    }
+   ],
+   "step": 2
+  }
+ ]
+}

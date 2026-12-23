@@ -1,0 +1,50 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "a SYN to 127.0.0.1:22 arriving on vh with route_localnet=0",
+ "doc": null,
+ "id": "L2a",
+ "label": [],
+ "lines": [
+  "ID L2a",
+  "DESC a SYN to 127.0.0.1:22 arriving on vh with route_localnet=0",
+  "NOTE the 198.18.0.1 probes are controls for the raw-SYN method itself",
+  "ZONE vh public",
+  "SETUP sysctl -qw net.ipv4.conf.vh.route_localnet=0",
+  "LISTEN 1:tcp:127.0.0.1:22",
+  "PROBE 198.18.0.2>127.0.0.1 syn 22 -> DROP",
+  "PROBE 198.18.0.3 syn 22 -> ACCEPT",
+  "PROBE 198.18.0.3 syn 2222 -> REJECT",
+  "VERDICT 1 closed"
+ ],
+ "listen": [
+  "1:tcp:127.0.0.1:22"
+ ],
+ "notes": [
+  "the 198.18.0.1 probes are controls for the raw-SYN method itself"
+ ],
+ "steps": 1,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 closed"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

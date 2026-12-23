@@ -6,9 +6,11 @@ REPORT_MD=""
 REPORT_HTML=""
 REPORT_FALLBACK=0     # 1: the report folder could not be written; only the root copy exists
 
-# _finding_state_label I — where finding I stands after this run's fixes.
+# _finding_state_label I — where finding I stands after this run's fixes;
+# for a fixed, failed or skipped one, with what the fix left to do by hand
+# (F_FIXNOTE).
 _finding_state_label() {
-    local i="$1"
+    local i="$1" s
     if [[ "${F_STATE[$i]}" != "fixed" && "${F_VERIFY[$i]}" == "gone" ]]; then
         echo "Gone - no longer found after this run's fixes (checked again)"
         return 0
@@ -16,14 +18,15 @@ _finding_state_label() {
     case "${F_STATE[$i]}" in
         fixed)
             case "${F_VERIFY[$i]}" in
-                verified) echo "Fixed during this run - checked again: gone${F_RECHECK[$i]:+ (${F_RECHECK[$i]})}" ;;
-                still)    echo "Fix applied during this run, but the check still finds it${F_RECHECK[$i]:+: ${F_RECHECK[$i]}}" ;;
-                reboot)   echo "Fixed during this run - takes effect after a reboot" ;;
-                *)        echo "Fixed during this run (not checked again)" ;;
-            esac ;;
+                verified) s="Fixed during this run - checked again: gone${F_RECHECK[$i]:+ (${F_RECHECK[$i]})}" ;;
+                still)    s="Fix applied during this run, but the check still finds it${F_RECHECK[$i]:+: ${F_RECHECK[$i]}}" ;;
+                reboot)   s="Fixed during this run - takes effect after a reboot" ;;
+                *)        s="Fixed during this run (not checked again)" ;;
+            esac
+            echo "${s}${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
         expected) echo "Expected$([[ -n ${F_EXP_DATE[$i]:-} ]] && printf ' since %s' "${F_EXP_DATE[$i]}")$([[ -n ${F_EXP_FEATS[$i]:-} ]] && printf ' (for %s)' "${F_EXP_FEATS[$i]}") - not counted" ;;
-        skipped) echo "Fix offered, skipped" ;;
-        failed)  echo "Fix attempted, failed" ;;
+        skipped) echo "Fix offered, skipped${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
+        failed)  echo "Fix attempted, failed${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
         *)
             if [[ -n "${F_EXP_NOTE[$i]:-}" ]]; then echo "Counts again. ${F_EXP_NOTE[$i]}"
             elif [[ "${F_VERIFY[$i]}" == "undone" ]]; then echo "Open (fixed during this run, then undone)"
@@ -183,7 +186,7 @@ _write_markdown() {
         [[ -n "$i" && "${F_STATE[$i]}" != "expected" ]] || continue
         sev=$(_sev_label "${F_SEV[$i]}")
         printf '### [%s] %s\n\n' "$sev" "$(_md "${F_TITLE[$i]}")"
-        printf '*%s* · %s\n\n' "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}" "$(_finding_state_label "$i")"
+        printf '*%s* · %s\n\n' "$(_md "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}")" "$(_md "$(_finding_state_label "$i")")"
         [[ -n "${F_NOW[$i]}" ]] && printf -- '- **Now:** %s\n' "$(_md "${F_NOW[$i]}")"
         [[ -n "${F_AFTER[$i]}" ]] && printf -- '- **%s:** %s\n' "$([[ -n ${F_FIX[$i]} ]] && echo "After the fix" || echo "Goal")" "$(_md "${F_AFTER[$i]}")"
         [[ -n "${F_NOW[$i]}${F_AFTER[$i]}" ]] && printf '\n'
@@ -215,7 +218,7 @@ _write_markdown() {
             [[ -n "$i" && "${F_STATE[$i]}" == "expected" ]] || continue
             printf -- '- [%s] %s (%s; %s%s)\n' "$(_sev_label "${F_SEV[$i]}")" "$(_md "${F_TITLE[$i]//$'\n'/ }")" \
                 "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}" "$(_md "$(_finding_state_label "$i")")" \
-                "$([[ -n ${F_EXP_ITEMS[$i]:-} ]] && printf '; Expected: %s' "$(_md "${F_EXP_ITEMS[$i]//,/, }")")"
+                "$([[ -n ${F_EXP_ITEMS[$i]:-} ]] && printf '; Expected: %s' "$(_md "$(_items_text "${F_EXP_ITEMS[$i]}")")")"
         done < <(_sorted_findings)
         printf '\n'
     fi

@@ -1,0 +1,121 @@
+{
+ "actions": [
+  {
+   "exit": "0",
+   "line": "ASSERT nft add table inet bscin && nft add chain inet bscin in '{ type nat hook input priority 0; }' && ! nft add rule inet bscin in tcp dport 9090 redirect to :2222",
+   "problems": [],
+   "reloads": "-"
+  }
+ ],
+ "hard": [],
+ "id": "N1",
+ "soft": [],
+ "status": "PASS",
+ "steps": [
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "ACCEPT",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 8080 -> ACCEPT",
+     "port": 8080,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "ACCEPT",
+       "detail": "ok",
+       "sport": 40877
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    }
+   ],
+   "step": 1
+  },
+  {
+   "probes": [
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "DROP",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 8080 -> DROP",
+     "port": 8080,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "DROP",
+       "detail": "timeout",
+       "sport": 44677
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "198.18.0.1",
+     "expect": "DROP",
+     "hard": [],
+     "line": "PROBE 198.18.0.2 tcp 2222 -> DROP",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "DROP",
+       "detail": "timeout",
+       "sport": 32408
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "198.18.0.2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "DROP",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 8080 -> DROP",
+     "port": 8080,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "DROP",
+       "detail": "timeout",
+       "sport": 23366
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    },
+    {
+     "count": 1,
+     "dst": "fd00:b5c::1",
+     "expect": "DROP",
+     "hard": [],
+     "line": "PROBE fd00:b5c::2 tcp 2222 -> DROP",
+     "port": 2222,
+     "proto": "tcp",
+     "results": [
+      {
+       "class": "DROP",
+       "detail": "timeout",
+       "sport": 42169
+      }
+     ],
+     "soft": [],
+     "sport": null,
+     "src": "fd00:b5c::2"
+    }
+   ],
+   "step": 2
+  }
+ ]
+}

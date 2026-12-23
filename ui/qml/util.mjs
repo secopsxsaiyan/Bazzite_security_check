@@ -38,12 +38,31 @@ export function mnemonic(marked) {
 
 // Rich text as the plain text a screen reader should get: tags removed
 // (a line break or the end of a block is a space), entities as characters.
+// Tags are removed until none is left, so "<<b>b>" cannot leave a "<b>"
+// behind, and entities - named, decimal (&#60;) and hex (&#x3c;) - are
+// decoded in one pass, so "&amp;lt;" becomes "&lt;" and "&amp;#60;" becomes
+// "&#60;", not "<". A stray "<" or ">" left after the tags is dropped
+// before that (text from the PC reaches this already escaped by esc()); a
+// "<" or ">" an entity stands for is text and stays. A number that is no
+// character (0, a surrogate, past U+10FFFF) is left as it is written. Each
+// pass removes at least one tag, so the loop ends. The result is plain
+// text (Accessible.name): it is never shown as rich text.
+var _ENTITIES = { "nbsp": " ", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "amp": "&" }
 export function plain(html) {
-    return String(html === undefined || html === null ? "" : html)
+    var s = String(html === undefined || html === null ? "" : html)
         .replace(/<(br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, " ")
-        .replace(/<[^>]*>/g, "")
-        .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
-        .replace(/&quot;/g, "\"").replace(/&#0*39;|&apos;/g, "'").replace(/&amp;/g, "&")
+    var prev
+    do {
+        prev = s
+        s = s.replace(/<[^<>]*>/g, "")
+    } while (s !== prev)
+    return s.replace(/[<>]/g, "")
+        .replace(/&(nbsp|lt|gt|quot|apos|amp|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});/g, function (m, name) {
+            if (name.charAt(0) !== "#") return _ENTITIES[name]
+            var c = name.charAt(1) === "x" || name.charAt(1) === "X" ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10)
+            if (!(c > 0 && c <= 0x10FFFF) || (c >= 0xD800 && c <= 0xDFFF)) return m
+            return String.fromCodePoint(c)
+        })
         .replace(/\s+/g, " ").trim()
 }
 

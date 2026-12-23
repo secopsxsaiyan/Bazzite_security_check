@@ -57,6 +57,18 @@ Item {
             }
     }
 
+    // A disabled control gets no hover, so the greyed-out Fix cannot show
+    // its own tooltip: the pill watches the pointer and shows it instead.
+    HoverHandler { id: pillHover }
+    QQC2.ToolTip {
+        readonly property Item fixSeg: segments.count > 0 && !pill.canFix && !pill.collapsed ? pill.segment("fix") : null
+        parent: fixSeg ? fixSeg : pill
+        visible: fixSeg !== null && pillHover.hovered
+                 && fixSeg.contains(fixSeg.mapFromItem(pill, pillHover.point.position.x, pillHover.point.position.y))
+        delay: Kirigami.Units.toolTipDelay
+        text: qsTr("There is no automatic fix; see how to fix it yourself.")
+    }
+
     // The frame of the three segments together.
     Rectangle {
         anchors.fill: row
@@ -119,8 +131,12 @@ Item {
                 // A radio button: Space chooses it, and choosing it again keeps it.
                 checkable: true
                 checked: on
+                // One choice event per change, only when the segment turns
+                // on: choosing the segment that is already the choice (which
+                // turns it off for a moment) sends none.
                 onToggled: {
-                    pill.chosen(modelData)
+                    if (seg.checked && !seg.on)
+                        pill.chosen(modelData)
                     checked = Qt.binding(function () { return seg.on })
                 }
                 focusPolicy: modelData === pill.tabKey ? Qt.StrongFocus : Qt.ClickFocus
@@ -137,7 +153,8 @@ Item {
                                       : modelData === "expected" ? qsTr("It no longer counts, now and in later check-ups, unless it gets worse.")
                                       : qsTr("Nothing now; it counts and comes back at the next check-up.")
                 Accessible.onPressAction: if (enabled) pill.chosen(modelData)
-                QQC2.ToolTip.visible: hovered
+                // (The greyed-out Fix: the pill shows its tooltip, above.)
+                QQC2.ToolTip.visible: hovered && enabled
                 QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                 QQC2.ToolTip.text: Accessible.description
                 contentItem: QQC2.Label {

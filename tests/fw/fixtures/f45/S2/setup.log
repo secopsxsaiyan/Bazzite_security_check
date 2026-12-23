@@ -1,0 +1,7 @@
+success
+success
++ firewall-cmd --permanent --new-zone=srcz && firewall-cmd --reload
+success
+success
++ firewall-cmd --zone=srcz --add-source=198.18.0.2/32
+success

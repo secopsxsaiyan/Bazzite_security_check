@@ -312,11 +312,86 @@ _ctr_fixable() {
     return 1
 }
 
+# _has_docker — Docker is installed (its command, or its service).
+_has_docker() { _have docker || [[ "$(_unit_state docker.service)" != "missing" ]]; }
+
+# _ctr_check_runs — the containers check has something to say on this PC:
+# Docker is here, or it is used for development (and the check is not left
+# out with --check or --skip).
+_ctr_check_runs() {
+    _selected check_containers || return 1
+    [[ "${USE_DEV:-0}" -eq 1 ]] || _has_docker
+}
+
+# _ctr_ps_load — what the running containers publish, as each engine lists it
+# ("NAME<TAB>PORTS"), in _CTR_OUT: docker, podman (root's) and rootless (the
+# desktop user's Podman); an engine that is not here has no entry. Asked
+# anew by each check that uses it. Call it directly, not in $(...).
+declare -gA _CTR_OUT=()
+_ctr_ps_load() {
+    _CTR_OUT=()
+    if _have docker && _unit_active docker.service; then
+        _CTR_OUT[docker]=$(timeout 20 docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    fi
+    _have podman || return 0
+    _CTR_OUT[podman]=$(timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    if [[ -n "${DESKTOP_USER:-}" ]]; then
+        _CTR_OUT[rootless]=$(_as_desktop_user timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    fi
+}
+
+# _ctr_of_port PORT PROTO [any] — the container that publishes PORT/PROTO of
+# this PC to other devices, as "ENGINE<TAB>NAME" (ENGINE as in _CTR_OUT, which
+# must be loaded): on every address, or with "any" also on one address only.
+# Status 1 when none is known (another account's rootless container, say).
+_ctr_of_port() {
+    local eng name
+    for eng in docker podman rootless; do
+        [[ -n "${_CTR_OUT[$eng]:-}" ]] || continue
+        name=$(awk -F'\t' -v port="$1" -v proto="$2" -v any="${3:-}" '
+            {
+                n = split($2, p, /, */)
+                for (i = 1; i <= n; i++) {
+                    if (p[i] !~ /->/) continue
+                    pr = p[i]; sub(/^.*\//, "", pr); if (pr !~ /^[a-z]+$/) pr = "tcp"
+                    h = p[i]; sub(/->.*/, "", h)
+                    r = h; sub(/^.*:/, "", r)
+                    a = substr(h, 1, length(h) - length(r)); sub(/:$/, "", a); gsub(/[][]/, "", a)
+                    all = (a == "" || a == "0.0.0.0" || a == "::")
+                    if (pr != proto || a ~ /^127\./ || a == "::1" || !(all || any != "")) continue
+                    m = split(r, e, "-")
+                    if (port + 0 >= e[1] + 0 && port + 0 <= e[m] + 0) { print $1; exit }
+                }
+            }' <<< "${_CTR_OUT[$eng]}" 2>/dev/null || true)
+        [[ -n "$name" ]] && { printf '%s\t%s' "$eng" "${name//[^A-Za-z0-9_.-]/}"; return 0; }
+    done
+    return 1
+}
+
+# _ctr_listed PORT PROTO ADDRESS — the containers check lists the container
+# whose port this is (_CTR_OUT loaded): it runs, and Docker's or root's Podman
+# publishes the port on every address (ADDRESS, as ss has it, is one of
+# those). A rootless container's port is one of the listening services.
+_ctr_listed() {
+    [[ "$3" == 0.0.0.0 || "$3" == :: || "$3" == "*" ]] && _ctr_check_runs || return 1
+    [[ "$(_ctr_of_port "$1" "$2")" =~ ^(docker|podman)$'\t' ]]
+}
+
+# _ctr_for PORT PROTO — " for container NAME" (" for USER's container NAME" of
+# a rootless one: that account named it; "for a container" when it is not
+# known) after the program that forwards a container's port (_CTR_OUT loaded).
+_ctr_for() {
+    local eng="" name=""
+    IFS=$'\t' read -r eng name < <(_ctr_of_port "$1" "$2" any) || true
+    if [[ -z "$name" ]]; then printf ' for a container'
+    elif [[ "$eng" == rootless ]]; then printf " for %s's container %s" "$DESKTOP_USER" "$name"
+    else printf ' for container %s' "$name"; fi
+}
+
 check_containers() {
-    local has_docker=0 members u out
-    { _have docker || [[ "$(_unit_state docker.service)" != "missing" ]]; } && has_docker=1
-    if [[ $has_docker -eq 0 && "$USE_DEV" -ne 1 ]]; then
-        mark_na "Docker is not installed (Podman/Distrobox run rootless and are covered by the network checks)"
+    local members u out
+    if ! _ctr_check_runs; then
+        mark_na "Docker is not installed (Podman and Distrobox containers are covered by the network checks)"
         return 0
     fi
 
@@ -363,12 +438,14 @@ for remote access instead."
     fi
 
     # Containers that publish ports on every interface: Docker and rootful
-    # Podman (their own firewall rules), and rootless Podman (through the
-    # firewall, like any program).
+    # Podman, with their own firewall rules. A rootless container's port goes
+    # through the firewall like any program's: a listening service, only
+    # named here.
     local -a pub=() rootless=() ctr_fix=()
-    local name hosts ports pp why ndocker=0
-    if _have docker && _unit_active docker.service; then
-        out=$(timeout 20 docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    local name hosts ports why ndocker=0
+    _ctr_ps_load
+    if [[ -n "${_CTR_OUT[docker]+x}" ]]; then
+        out="${_CTR_OUT[docker]}"
         while IFS=$'\t' read -r name hosts ports; do
             [[ -n "$name" ]] || continue
             ndocker=$((ndocker + 1))
@@ -379,8 +456,8 @@ for remote access instead."
             fi
         done < <(_published_all_ifaces "$out")
     fi
-    if _have podman; then
-        out=$(timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    if [[ -n "${_CTR_OUT[podman]+x}" ]]; then
+        out="${_CTR_OUT[podman]}"
         while IFS=$'\t' read -r name hosts ports; do
             [[ -n "$name" ]] || continue
             if why=$({ _ctr_fixable podman "$name" > /dev/null; } 2>&1); then
@@ -389,37 +466,24 @@ for remote access instead."
                 pub+=("podman (root) ${name}: ${hosts} (manual: ${why:-cannot be recreated by the tool})")
             fi
         done < <(_published_all_ifaces "$out")
-        if [[ -n "$DESKTOP_USER" ]]; then
-            out=$(_as_desktop_user timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+        if [[ -n "${_CTR_OUT[rootless]+x}" ]]; then
+            out="${_CTR_OUT[rootless]}"
             while IFS=$'\t' read -r name hosts ports; do
-                [[ -n "$name" ]] || continue
-                # Each binding is judged by the firewall rule of its protocol.
-                for pp in $ports; do
-                    if _reachable "${pp#*/}" "0.0.0.0" "${pp%/*}"; then
-                        rootless+=("podman (${DESKTOP_USER}) ${name}: ${hosts}")
-                        break
-                    fi
-                done
+                [[ -n "$name" ]] && rootless+=("${name}: ${hosts}")
             done < <(_published_all_ifaces "$out")
         fi
     fi
     if [[ ${#rootless[@]} -gt 0 ]]; then
-        finding "$(_ctx high medium)" "${#rootless[@]} rootless container(s) are reachable from your network" \
-"$(printf -- '- %s\n' "${rootless[@]}")
-These rootless Podman containers publish ports on every interface, and the
-firewall lets other devices reach them. Development databases and admin panels
-often run with default passwords." \
-"Publish on localhost only: podman run -p 127.0.0.1:8080:80 ... (or \"127.0.0.1:8080:80\" in compose files),
-or close the port in the firewall (see the firewall finding)."
-        finding_change "${#rootless[@]} rootless container(s) reachable through the firewall" \
-            "published on 127.0.0.1 only, or blocked by the firewall (manual)"
-        finding_affects \
-            "containers!|Other devices can no longer reach these containers. A game server or media server in one stops working for other players and devices." \
-            "game_server!|A game server running in one of these containers can no longer be joined from other PCs."
-        local r
-        local -a rkeys=()
-        for r in "${rootless[@]}"; do rkeys+=("$(_ctr_item_key "${r%%: *}" "${r#*: }")"); done
-        finding_keep_key "${rkeys[@]}"
+        why="that check did not run this time"
+        _selected check_listening_services && _have ss && why="each port other devices can reach is listed there, with its fix"
+        check_note "Rootless containers of ${DESKTOP_USER} that publish ports: $(_join '; ' "${rootless[@]}"). Whether other devices reach them is said under \"Services reachable from the network\" (${why})."
+        # A mark of an earlier version was for these containers as a whole,
+        # and named none: it does not cover the ports now listed one by one.
+        for name in "${!KEPT[@]}"; do
+            [[ "$name" == check_containers$'\t'*"rootless container(s) are reachable from your network"* ]] || continue
+            check_note "You marked the reachable rootless containers as Expected in an earlier version. That mark does not cover their ports in that list: mark the ones you expect there."
+            break
+        done
     fi
     if [[ ${#pub[@]} -gt 0 ]]; then
         local daemon_ip="" want_ip=0
@@ -473,12 +537,17 @@ fix_leave_group() {
 }
 
 # _docker_ip_script / _docker_ip_undo — set Docker's default publish
-# address to 127.0.0.1 in daemon.json (and put it back).
+# address to 127.0.0.1 in daemon.json (and put it back). The new file is
+# written beside it and put in its place (_root_replace, see
+# _with_root_file_fn): never written through a link.
 _docker_ip_script() {
     local f=/etc/docker/daemon.json
-    printf '%s\n' "mkdir -p /etc/docker" "$(_backup_cmd "$f")" \
-        "python3 -I -c 'import json, os; p = \"$f\"; d = json.load(open(p)) if os.path.exists(p) and os.path.getsize(p) else {}; d[\"ip\"] = \"127.0.0.1\"; open(p, \"w\").write(json.dumps(d, indent=2) + \"\\n\")'" \
-        "systemctl try-restart docker.service"
+    _with_root_file_fn "$(printf '%s\n' "mkdir -p /etc/docker" "$(_backup_cmd "$f")" \
+        "_root_file_ok ${f} || exit 1" \
+        "tmp=\$(mktemp ${f}.XXXXXX)" \
+        "{ chmod 644 -- \"\$tmp\" && python3 -I -c 'import json, os, sys; p, t = sys.argv[1], sys.argv[2]; d = json.load(open(p)) if os.path.exists(p) and os.path.getsize(p) else {}; d[\"ip\"] = \"127.0.0.1\"; open(t, \"w\").write(json.dumps(d, indent=2) + \"\\n\")' ${f} \"\$tmp\"; } || { rm -f -- \"\$tmp\"; exit 1; }" \
+        "_root_replace \"\$tmp\" ${f} || exit 1")"
+    printf '\n%s\n' "systemctl try-restart docker.service"
 }
 # The undo only acts (and restarts Docker) when the fix got as far as
 # backing up daemon.json.
@@ -604,7 +673,7 @@ $(_expected_pick_text "is published on this PC only")" "${quads[@]}" || return 1
             # not already as good as root through the docker group): root
             # starts whatever they say now. Say so before it is applied.
             if [[ "$f1" != root ]] \
-               && ! { [[ "$engine" == docker ]] && id -nG "$f1" 2>/dev/null | tr ' ' '\n' | grep -qx docker; }; then
+               && ! { [[ "$engine" == docker ]] && grep -qx docker < <(id -nG "$f1" 2>/dev/null | tr ' ' '\n'); }; then
                 otherfiles+=("${f8} (files of ${f1} in ${f2})")
             fi
         else
@@ -729,7 +798,7 @@ VPN such as Tailscale (ujust enable-tailscale) is the safer way to do that." \
         finding_affects \
             "sunshine!|Streaming from outside your home stops unless you use a VPN such as Tailscale. Streaming at home is not affected."
     fi
-    if ! _user_cat "$u" "$state" | grep -q '"username"'; then
+    if ! grep -q '"username"' < <(_user_cat "$u" "$state"); then
         finding medium "Sunshine has no admin login yet" \
 "Sunshine is running, but no admin user is set. Whoever opens its admin page
 first creates the login and can then pair devices and run commands." \

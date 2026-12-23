@@ -1,0 +1,12 @@
+ID R6
+DESC family=ipv4 source NOT 10.0.0.0/8 reject on 22 is IPv4-only
+V1
+ZONE vh public
+SETUP firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" source NOT address="10.0.0.0/8" port port="22" protocol="tcp" reject'
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 22 -> REJECT:port-unreach
+PROBE 198.18.0.3 tcp 22 -> REJECT:port-unreach
+PROBE fd00:b5c::2 tcp 22 -> ACCEPT
+PROBE fd00:b5c::3 tcp 22 -> ACCEPT
+VERDICT 1 open
+LABEL 1 ipv6 zone public service ssh

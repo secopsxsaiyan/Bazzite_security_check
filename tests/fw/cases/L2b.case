@@ -1,0 +1,10 @@
+ID L2b
+DESC a SYN to 127.0.0.1:22 arriving on vh with route_localnet=1
+NOTE the 198.18.0.1 probes are controls for the raw-SYN method itself
+ZONE vh public
+SETUP sysctl -qw net.ipv4.conf.vh.route_localnet=1
+LISTEN 1:tcp:127.0.0.1:22
+PROBE 198.18.0.2>127.0.0.1 syn 22 -> ACCEPT
+PROBE 198.18.0.3 syn 22 -> ACCEPT
+PROBE 198.18.0.3 syn 2222 -> REJECT
+VERDICT 1 open

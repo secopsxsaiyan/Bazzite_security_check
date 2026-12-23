@@ -77,6 +77,9 @@ _root_only_above() {
     done
 }
 _root_chmod() {
+    # The folder rule (_root_only_above) is what keeps a normal account
+    # from swapping the file for a link between the -L test and chmod:
+    # only root can change a folder above it.
     _root_only_above "$2" || return 1
     [ ! -L "$2" ] || { echo "not changed: $2 (it is a link now)" >&2; return 1; }
     chmod "$1" -- "$2"
@@ -117,12 +120,87 @@ _chmod_by_hand() {
 # keep their own "before" copy and undo in the right order).
 _bk_path() { printf '%s/backups/%s/f%s%s' "$STATE_DIR" "$RUN_ID" "${CURRENT_FINDING:-0}" "$1"; }
 
+# _root_dir_check DIR — a shell test (for the lines below) that DIR and
+# every folder above it, up to /, is a real folder only root can change:
+# owned by root, not writable by group or others (a shared folder like /tmp,
+# sticky or not, does not count), and not a link. Otherwise another account
+# could swap the file in it, or the folder itself, between the check and
+# the copy.
+_root_dir_check() {
+    printf '%s' '{ _d='"$(_q "$1")"'; while :; do case "$_d" in /*) ;; *) break ;; esac; _p=$(stat -c '"'%u %a %F'"' -- "$_d" 2>/dev/null) && [ "${_p%% *}" = 0 ] && [ "${_p##* }" = directory ] && _p=${_p#* } && [ $(( 0${_p%% *} & 022 )) -eq 0 ] || break; if [ "$_d" = / ]; then _d=; break; fi; _d=$(dirname -- "$_d"); done; [ -z "$_d" ]; }'
+}
+
+# _ROOT_FILE_FN — shell functions for fix and undo scripts that rewrite a
+# configuration file as root (with _ROOT_CHMOD_FN's _root_only_above):
+# _root_file_ok FILE — FILE is not a link, and root alone can change every
+#   folder above it (otherwise the file could be swapped for a link to
+#   another file between a check and the write);
+# _root_replace TMP FILE — put TMP (written in FILE's folder) in FILE's
+#   place, with FILE's owner, mode and label; the file is replaced, never
+#   written through. Checked again right before: refused, TMP is deleted
+#   and FILE stays as it is;
+# _clam_db_ok DIR — files in DIR may be deleted as root: DIR is a real
+#   folder of root or clamupdate that group and others cannot write, and
+#   root alone can change every folder above it.
+readonly _ROOT_FILE_FN="${_ROOT_CHMOD_FN}"'
+_root_file_ok() {
+    [ ! -L "$1" ] || { echo "not changed: $1 (it is a link)" >&2; return 1; }
+    _root_only_above "$1"
+}
+_root_replace() {
+    _root_file_ok "$2" || { rm -f -- "$1"; return 1; }
+    if [ -e "$2" ]; then
+        { chown --reference="$2" -- "$1" && chmod --reference="$2" -- "$1"; } || { rm -f -- "$1"; return 1; }
+        chcon --reference="$2" -- "$1" 2>/dev/null || :
+    fi
+    mv -fT -- "$1" "$2"
+}
+_clam_db_ok() {
+    local s
+    s=$(stat -c "%U %a %F" -- "$1" 2>/dev/null) || s=""
+    case "$s" in
+        "root "*" directory"|"clamupdate "*" directory")
+            s="${s#* }"; s="0${s%% *}"
+            [ $(( s & 022 )) -eq 0 ] || s="" ;;
+        *) s="" ;;
+    esac
+    if [ -n "$s" ] && [ ! -L "$1" ] && _root_only_above "$1" 2>/dev/null; then return 0; fi
+    echo "not deleted: the lists'"'"' files in $1 (another account can change that folder; delete them by hand)" >&2
+    return 1
+}'
+
+# _with_root_file_fn SCRIPT — SCRIPT with _ROOT_FILE_FN's functions: the
+# lines first (the confirmation shows the start of a script), the
+# functions after them.
+_with_root_file_fn() {
+    printf 'changes() {\n%s\n}\n%s\nchanges' "$1" "$_ROOT_FILE_FN"
+}
+
+# _undo_block LINES — LINES (a file edit of _ROOT_FILE_FN lines, whose
+# refusals "exit") as one part of an undo step: run in a subshell, so a
+# refused or failed edit sets _undo_fail and the rest of the undo (another
+# file, a restart) still runs; the step fails at its end (_UNDO_TRAP). Fix
+# scripts use the lines as they are: there a refusal stops the fix.
+_undo_block() {
+    printf '(\n%s\n) || _undo_fail=1\n' "$1"
+}
+
+# _UNDO_TRAP — the first line of every undo step: a file restore refused
+# on the way (_restore_cmd sets _undo_fail and goes on, so the rest of the
+# step - a reload, addresses bound again - still runs) fails the step at
+# its end.
+readonly _UNDO_TRAP='trap '"'"'_rc=$?; [ -z "${_undo_fail:-}" ] || exit 1; exit "$_rc"'"'"' EXIT'
+
 # _backup_cmd FILE [OWNER] — shell lines that back FILE up (or remember it
 # did not exist), for use inside a fix script. With OWNER (for files in a
 # user's home) FILE is read as that user, so a symlink planted in its place
 # cannot make root copy a file the user may not read. The copy only takes
 # its final name once complete: a failed read stops the fix and leaves no
-# (empty or partial) backup that a rollback would write back.
+# (empty or partial) backup that a rollback would write back. Without
+# OWNER, a symbolic link in FILE's place stops the fix (root would copy, and
+# later write back, what it points to), and the copy never follows one; nor
+# does a folder above it that another account can change (see
+# _root_dir_check): the fix stops.
 _backup_cmd() {
     local f="$1" owner="${2:-}" b
     b=$(_bk_path "$f")
@@ -131,24 +209,43 @@ _backup_cmd() {
         printf 'if runuser -u %s -- test -e %s; then runuser -u %s -- cat -- %s > %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
             "$(_q "$owner")" "$(_q "$f")" "$(_q "$owner")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")"
     else
-        printf 'if [ -e %s ]; then cp -a -- %s %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
+        printf 'if [ -L %s ]; then echo %s >&2; exit 1; elif ! %s; then echo %s >&2; exit 1; elif [ -e %s ]; then cp -a --no-dereference -- %s %s.tmp || exit 1; mv -f -- %s.tmp %s; else : > %s.absent; fi\n' \
+            "$(_q "$f")" "$(_q "${f} is a symbolic link: not changed")" "$(_root_dir_check "$(dirname -- "$f")")" \
+            "$(_q "$(dirname -- "$f") can be changed by another account (or is a link): ${f} not changed")" \
             "$(_q "$f")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")" "$(_q "$b")"
     fi
 }
 
 # _restore_cmd FILE [OWNER] — shell lines that put FILE back as it was
 # before. With OWNER the file is written as that user (root never writes
-# into a folder the user controls).
+# into a folder the user controls); a write or delete that fails sets
+# _undo_fail too. Without OWNER, neither the backup nor
+# FILE is read or written through a symbolic link, nor written in a folder
+# another account can change (see _root_dir_check); the file is replaced,
+# never written through (cp --remove-destination). A refused restore says
+# so, sets _undo_fail and lets the rest of the undo run: the step fails at
+# its end (_UNDO_TRAP).
 _restore_cmd() {
     local f="$1" owner="${2:-}" b
     b=$(_bk_path "$f")
     if [[ -n "$owner" ]]; then
-        printf 'if [ -e %s ]; then runuser -u %s -- tee -- %s < %s > /dev/null; elif [ -e %s.absent ]; then runuser -u %s -- rm -f -- %s; fi\n' \
+        printf 'if [ -e %s ]; then runuser -u %s -- tee -- %s < %s > /dev/null || _undo_fail=1; elif [ -e %s.absent ]; then runuser -u %s -- rm -f -- %s || _undo_fail=1; fi\n' \
             "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")" "$(_q "$b")" "$(_q "$b")" "$(_q "$owner")" "$(_q "$f")"
     else
-        printf 'if [ -e %s ]; then cp -a -- %s %s; elif [ -e %s.absent ]; then rm -f -- %s; fi\n' \
+        printf 'if [ -L %s ] || [ -L %s ]; then echo %s >&2; _undo_fail=1; elif ! %s; then echo %s >&2; _undo_fail=1; elif [ -e %s ]; then cp -aT --no-dereference --remove-destination -- %s %s || _undo_fail=1; elif [ -e %s.absent ]; then rm -f -- %s || _undo_fail=1; fi\n' \
+            "$(_q "$b")" "$(_q "$f")" "$(_q "${f} or its backup is a symbolic link: not restored")" \
+            "$(_root_dir_check "$(dirname -- "$f")")" "$(_q "$(dirname -- "$f") can be changed by another account (or is a link): ${f} not restored")" \
             "$(_q "$b")" "$(_q "$b")" "$(_q "$f")" "$(_q "$b")" "$(_q "$f")"
     fi
+}
+
+# _rollback_said WHAT — the shell line, after a rollback inside a fix
+# script (_restore_cmd lines), that says WHAT went wrong and whether the
+# file was put back: "restored" only when no restore was refused on the
+# way (_undo_fail empty), "NOT restored" otherwise.
+_rollback_said() {
+    printf 'if [ -z "${_undo_fail:-}" ]; then echo %s >&2; else echo %s >&2; fi;' \
+        "$(_q "${1}; restored")" "$(_q "${1}; NOT restored (see above): check the file by hand")"
 }
 
 # ====================== APPLY ======================
@@ -282,8 +379,12 @@ apply_change() {
 }
 
 # _run_change TITLE SCRIPT UNDO [REBOOT_REASON]
+# SCRIPT may write a line for the person to read after it worked (what it
+# left for them to do by hand) to the file named in $_fix_note: it is shown
+# once the fix is done, and logged, and kept with the finding being fixed
+# (F_FIXNOTE), so the report says it too.
 _run_change() {
-    local title="$1" script="$2" undo="$3" reboot="${4:-}" out rc=0 tmpfile
+    local title="$1" script="$2" undo="$3" reboot="${4:-}" out rc=0 tmpfile notef="" note=""
     log "Applying fix: ${title}"
     log "--- script ---"$'\n'"${script}"
     ui_busy_start "Applying: ${title}…"
@@ -293,7 +394,10 @@ _run_change() {
     # else's file), so the fix is not run at all.
     if [[ -z "${RUN_TMP:-}" || ! -d "$RUN_TMP" ]] \
        || ! tmpfile=$(mktemp "${RUN_TMP}/bazzite-fix.XXXXXX") \
-       || ! printf '%s\n' 'set -euo pipefail' 'umask 022' "$script" > "$tmpfile"; then
+       || ! notef=$(mktemp "${RUN_TMP}/bazzite-note.XXXXXX") \
+       || ! printf '%s\n' 'set -euo pipefail' 'umask 022' "_fix_note=$(_q "$notef")" "$script" > "$tmpfile"; then
+        [[ -z "$notef" ]] || rm -f -- "$notef"
+        [[ -z "${tmpfile:-}" ]] || rm -f -- "$tmpfile"
         ui_busy_stop
         print_status "ERR" "Fix not run: ${title}"
         ui_error "Could not create a private temporary file for \"${title}\", so nothing was changed."
@@ -310,6 +414,8 @@ _run_change() {
     _run_logged "fix: " bash "$tmpfile" || rc=$?
     out=$_RUN_OUT
     rm -f -- "$tmpfile"
+    note=$(head -c 2000 -- "$notef" 2>/dev/null | tr -d '\000') || note=""
+    rm -f -- "$notef"
     log "--- end of the output (exit ${rc}) ---"
     local kept=""
     if [[ $rc -eq 0 ]]; then
@@ -324,6 +430,12 @@ _run_change() {
     fi
     ui_busy_stop
     _signals_release
+    # What the fix left to do by hand stays with its finding, whether it
+    # worked or not: the report says it with the finding's state.
+    if [[ -n "$note" && -n "$CURRENT_FINDING" ]]; then
+        local fnote="${note//$'\n'/ }"
+        F_FIXNOTE[CURRENT_FINDING]="${F_FIXNOTE[$CURRENT_FINDING]:-}${F_FIXNOTE[$CURRENT_FINDING]:+ }${fnote% }"
+    fi
     if [[ $rc -eq 0 ]]; then
         if [[ -n "$reboot" ]]; then
             NEEDS_REBOOT=1
@@ -334,9 +446,14 @@ _run_change() {
             fi
         fi
         print_status "OK" "Applied: ${title}"
+        if [[ -n "$note" ]]; then
+            print_status "WARN" "${title}: ${note}"
+            [[ "$UI_MODE" == kde ]] && ui_msg "\"${title}\" was applied. ${note}"
+        fi
         return 0
     fi
     print_status "ERR" "Fix failed: ${title}"
+    [[ -n "$note" ]] && print_status "WARN" "${title}: ${note}"
     ui_error "The change \"${title}\" did not complete (exit ${rc}).
 
 Output:
@@ -348,7 +465,7 @@ $(tail -n 15 <<< "$out")"
         # The mark is ".rolledback", not ".done": a "done" step tells
         # _sync_undone that a working fix was undone.
         _signals_hold
-        _undo_run bash -c "$undo" || undo_rc=$?
+        _undo_run bash -c "${_UNDO_TRAP}"$'\n'"$undo" || undo_rc=$?
         [[ $undo_rc -eq 0 && -n "$kept" && -f "$kept" ]] && mv -f -- "$kept" "${kept%.sh}.rolledback"
         _signals_release
         if [[ $undo_rc -eq 0 ]]; then
@@ -563,10 +680,11 @@ _recheck() {
     (
         FINDINGS_FILE=""; VERBOSE=0; QUIET=1
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
-        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_NOEXP=(); F_FIXNOTE=()
         F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=()
         CHECK_NOTE=(); CHECK_NA=(); CHECK_SKIPPED=(); CHECK_FAILED=(); CHECK_ERRORS=()
-        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
+        # What lib/fwreach.py said before the fix: asked again.
+        ! declare -F _fwr_reset > /dev/null || _fwr_reset
         CURRENT_CHECK="$id"
         _run_isolated "$id" > /dev/null 2>&1
         if [[ -n "${CHECK_SKIPPED[$id]:-}" || "${CHECK_ERRORS[$id]:-0}" -gt 0 ]]; then
@@ -592,10 +710,10 @@ _recheck() {
             if [[ -n "${F_KEYX[$i]:-}" ]]; then
                 exp=$(_kept_expected_of "$i")
                 IFS=, read -ra its <<< "${F_KEYX[$i]}"
-                for p in "${its[@]}"; do _csv_has "$exp" "$p" || left+="${left:+, }${p}"; done
+                for p in "${its[@]}"; do _csv_has "$exp" "$p" || left+="${left:+, }$(_item_text "$p")"; done
             fi
             printf '%s\t%s%s\n' "$(_delta_key "$id" "${F_TITLE[$i]//$'\t'/ }")" "${F_TITLE[$i]//$'\n'/ }" \
-                "$([[ -n $left ]] && printf ' (still: %s%s)' "$left" "$([[ -n $exp ]] && printf '; Expected: %s' "${exp//,/, }")")"
+                "$([[ -n $left ]] && printf ' (still: %s%s)' "$left" "$([[ -n $exp ]] && printf '; Expected: %s' "$(_items_text "$exp")")")"
         done
     )
 }
@@ -728,8 +846,8 @@ _undo_record() {
     n=$(find "$dir" -maxdepth 1 -name '[0-9][0-9]-undo.*' 2>/dev/null | wc -l)
     f=$(printf '%s/%02d-undo.sh' "$dir" $((n + 1)))
     {
-        printf '#!/usr/bin/env bash\n# TITLE: %s\n# Applied: %s\n# FINDING: %s\nset -uo pipefail\n' \
-            "${1//$'\n'/ }" "$(date '+%Y-%m-%d %H:%M')" "${CURRENT_FINDING:-}"
+        printf '#!/usr/bin/env bash\n# TITLE: %s\n# Applied: %s\n# FINDING: %s\n%s\nset -uo pipefail\n' \
+            "${1//$'\n'/ }" "$(date '+%Y-%m-%d %H:%M')" "${CURRENT_FINDING:-}" "$_UNDO_TRAP"
         printf '%s\n' "$2"
     } > "$f"
     chmod 700 "$f"

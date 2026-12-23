@@ -1,0 +1,65 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "\"ct status\" with an explicit == or != compares the whole value: after a redirect it holds DST_NAT_DONE too, so \"== dnat\" never matches and \"!= dnat\" always does; \"ct status dnat\" (nft lists it with \"in\") is the flag",
+ "doc": null,
+ "id": "N3",
+ "label": [],
+ "lines": [
+  "ID N3",
+  "DESC \"ct status\" with an explicit == or != compares the whole value: after a redirect it holds DST_NAT_DONE too, so \"== dnat\" never matches and \"!= dnat\" always does; \"ct status dnat\" (nft lists it with \"in\") is the flag",
+  "ZONE vh public",
+  "SETUP nft add table inet bscst && nft add chain inet bscst pre '{ type nat hook prerouting priority -100; }' && nft add rule inet bscst pre tcp dport 8080 redirect to :2222",
+  "SETUP nft add chain inet bscst in '{ type filter hook input priority -5; }' && nft add rule inet bscst in tcp dport 2222 ct status dnat drop",
+  "LISTEN 1:tcp:*:2222",
+  "PROBE 198.18.0.2 tcp 8080 -> DROP",
+  "PROBE fd00:b5c::2 tcp 8080 -> DROP",
+  "PROBE 198.18.0.2 tcp 2222 -> REJECT",
+  "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+  "VERDICT 1 closed",
+  "SETUP nft flush chain inet bscst in && nft add rule inet bscst in tcp dport 2222 ct status == dnat drop",
+  "PROBE 198.18.0.2 tcp 8080 -> ACCEPT",
+  "PROBE fd00:b5c::2 tcp 8080 -> ACCEPT",
+  "VERDICT 1 unknown",
+  "SETUP nft flush chain inet bscst in && nft add rule inet bscst in tcp dport 2222 ct status != dnat drop",
+  "PROBE 198.18.0.2 tcp 8080 -> DROP",
+  "PROBE fd00:b5c::2 tcp 8080 -> DROP",
+  "VERDICT 1 unknown"
+ ],
+ "listen": [
+  "1:tcp:*:2222"
+ ],
+ "notes": [],
+ "steps": 3,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 closed"
+  },
+  {
+   "step": 2,
+   "text": "1 unknown"
+  },
+  {
+   "step": 3,
+   "text": "1 unknown"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

@@ -1,0 +1,8 @@
+success
+success
++ firewall-cmd --zone=public --add-port=5000/tcp && firewall-cmd --permanent --zone=public --add-port=5000/tcp
+success
+success
++ PLAN b11 stale public 5000/tcp
+remove	port:5000/tcp
+add	

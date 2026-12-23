@@ -1,0 +1,3 @@
++ PLAN b10 narrow FedoraWorkstation service:ssh,port:5000/tcp
+remove	port:1025-65535/udp,port:1025-65535/tcp,service:dhcpv6-client,service:samba-client
+add	port:5000/tcp

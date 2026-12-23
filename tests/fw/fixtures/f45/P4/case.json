@@ -1,0 +1,55 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "policy with ingress public only drops 22; .2/32 bound to home keeps ssh",
+ "doc": null,
+ "id": "P4",
+ "label": [
+  {
+   "step": 1,
+   "text": "1 198.18.0.2/32 zone home service ssh"
+  }
+ ],
+ "lines": [
+  "ID P4",
+  "DESC policy with ingress public only drops 22; .2/32 bound to home keeps ssh",
+  "ZONE vh public",
+  "SETUP firewall-cmd --permanent --new-policy=bscp && firewall-cmd --permanent --policy=bscp --add-ingress-zone=public && firewall-cmd --permanent --policy=bscp --add-egress-zone=HOST && firewall-cmd --permanent --policy=bscp --set-priority=-100 && firewall-cmd --permanent --policy=bscp --add-rich-rule='rule port port=\"22\" protocol=\"tcp\" drop' && firewall-cmd --reload",
+  "SETUP firewall-cmd --zone=home --add-source=198.18.0.2/32",
+  "LISTEN 1:tcp:*:22",
+  "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+  "PROBE 198.18.0.3 tcp 22 -> DROP",
+  "PROBE fd00:b5c::2 tcp 22 -> DROP",
+  "PROBE fd00:b5c::3 tcp 22 -> DROP",
+  "VERDICT 1 limited",
+  "LABEL 1 198.18.0.2/32 zone home service ssh"
+ ],
+ "listen": [
+  "1:tcp:*:22"
+ ],
+ "notes": [],
+ "steps": 1,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 limited"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

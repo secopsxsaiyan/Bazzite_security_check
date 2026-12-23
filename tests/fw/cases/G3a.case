@@ -1,0 +1,10 @@
+ID G3a
+DESC a second table (input priority 0) drops 2222 that the default zone opens
+SETUP nft add table inet bscother && nft add chain inet bscother in '{ type filter hook input priority 0; }' && nft add rule inet bscother in tcp dport 2222 drop
+LISTEN 1:tcp:*:2222
+PROBE 198.18.0.2 tcp 2222 -> DROP
+PROBE 198.18.0.3 tcp 2222 -> DROP
+PROBE fd00:b5c::2 tcp 2222 -> DROP
+PROBE fd00:b5c::3 tcp 2222 -> DROP
+VERDICT 1 closed
+LABEL 1 table inet bscother

@@ -1,0 +1,15 @@
+ID F2b
+DESC StrictForwardPorts=no (the default): another table's redirect 9090 -> 22 is accepted too
+NOTE without StrictForwardPorts firewalld accepts every ct status dnat packet in filter_INPUT
+NOTE a forward-port without toaddr is IPv4 only: firewall/core/nftables.py sets meta nfproto ipv4 unless toaddr is IPv6, so 8080 over IPv6 is rejected by the zone
+ZONE vh public
+SETUP firewall-cmd --zone=public --remove-service=ssh && firewall-cmd --zone=public --add-forward-port=port=8080:proto=tcp:toport=22
+SETUP nft add table inet bscother && nft add chain inet bscother pre '{ type nat hook prerouting priority dstnat; }' && nft add rule inet bscother pre tcp dport 9090 redirect to :22
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 8080 -> ACCEPT
+PROBE 198.18.0.3 tcp 8080 -> ACCEPT
+PROBE 198.18.0.2 tcp 9090 -> ACCEPT
+PROBE 198.18.0.3 tcp 9090 -> ACCEPT
+PROBE fd00:b5c::2 tcp 9090 -> ?
+PROBE fd00:b5c::3 tcp 9090 -> ?
+VERDICT 1 open

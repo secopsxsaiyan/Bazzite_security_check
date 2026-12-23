@@ -26,7 +26,9 @@ Item {
     readonly property var open: d.open || ({})
     readonly property int openTotal: (open.high || 0) + (open.medium || 0) + (open.low || 0) + (open.info || 0)
     // Fixes are on offer only when the run may change the PC.
-    readonly property bool canFix: (d.nfix || 0) > 0 && d.report_only !== true
+    // The review page: problems with a fix, and those that only have
+    // Expected and Ignore.
+    readonly property bool canFix: ((d.nfix || 0) > 0 || (d.nreview || 0) > 0) && d.report_only !== true
     // The button opens the review page: it counts the problems listed there
     // (with a fix or not), when the root side says how many.
     readonly property bool reviewCount: d.nreview !== undefined
@@ -418,8 +420,8 @@ Item {
                                     }
                                     Accessible.role: Accessible.Button
                                     Accessible.name: (modelData.affects || "") !== ""
-                                        ? Util.fill(qsTr("%1, %2: %3. %4"), [modelData.title, Util.stateName(state_), modelData.summary || "", modelData.affects])
-                                        : Util.fill(qsTr("%1, %2: %3"), [modelData.title, Util.stateName(state_), modelData.summary || ""])
+                                        ? Util.fill(qsTr("%1, %2: %3. %4"), [modelData.title || "", Util.stateName(state_), modelData.summary || "", modelData.affects])
+                                        : Util.fill(qsTr("%1, %2: %3"), [modelData.title || "", Util.stateName(state_), modelData.summary || ""])
                                     Accessible.description: qsTr("Opens this check")
                                     // Inside the row: the rows touch each other.
                                     FocusRing { target: row; outset: 0; z: 1 }

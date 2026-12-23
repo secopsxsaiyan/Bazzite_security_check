@@ -1,0 +1,61 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "every nat prerouting chain runs at the nat hook (-100), whatever its own priority: a filter prerouting chain at -95 sees a packet nat at -90 redirected",
+ "doc": null,
+ "id": "N1",
+ "label": [],
+ "lines": [
+  "ID N1",
+  "DESC every nat prerouting chain runs at the nat hook (-100), whatever its own priority: a filter prerouting chain at -95 sees a packet nat at -90 redirected",
+  "NOTE nf_nat_core registers one hook at NF_IP_PRI_NAT_DST (-100) and runs the nat chains from it, ordered by their own priority",
+  "NOTE the kernel refuses dnat and redirect on the input hook (nft_nat_validate, nft_redir_validate)",
+  "ZONE vh public",
+  "SETUP nft add table inet bscnat && nft add chain inet bscnat pre '{ type nat hook prerouting priority -90; }' && nft add rule inet bscnat pre tcp dport 8080 redirect to :2222",
+  "LISTEN 1:tcp:*:2222",
+  "PROBE 198.18.0.2 tcp 8080 -> ACCEPT",
+  "VERDICT 1 open",
+  "SETUP nft add chain inet bscnat fpre '{ type filter hook prerouting priority -95; }' && nft add rule inet bscnat fpre tcp dport 2222 drop",
+  "PROBE 198.18.0.2 tcp 8080 -> DROP",
+  "PROBE 198.18.0.2 tcp 2222 -> DROP",
+  "PROBE fd00:b5c::2 tcp 8080 -> DROP",
+  "PROBE fd00:b5c::2 tcp 2222 -> DROP",
+  "VERDICT 1 closed",
+  "ASSERT nft add table inet bscin && nft add chain inet bscin in '{ type nat hook input priority 0; }' && ! nft add rule inet bscin in tcp dport 9090 redirect to :2222"
+ ],
+ "listen": [
+  "1:tcp:*:2222"
+ ],
+ "notes": [
+  "nf_nat_core registers one hook at NF_IP_PRI_NAT_DST (-100) and runs the nat chains from it, ordered by their own priority",
+  "the kernel refuses dnat and redirect on the input hook (nft_nat_validate, nft_redir_validate)"
+ ],
+ "steps": 2,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  },
+  {
+   "step": 2,
+   "text": "1 closed"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

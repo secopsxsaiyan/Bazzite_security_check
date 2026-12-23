@@ -1,0 +1,11 @@
+ID S4
+DESC 198.18.0.0/24 bound to drop: IPv4 dropped, IPv6 still goes to the interface zone
+ZONE vh public
+SETUP firewall-cmd --zone=drop --add-source=198.18.0.0/24
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 22 -> DROP
+PROBE 198.18.0.3 tcp 22 -> DROP
+PROBE fd00:b5c::2 tcp 22 -> ACCEPT
+PROBE fd00:b5c::3 tcp 22 -> ACCEPT
+VERDICT 1 open
+LABEL 1 ipv6 zone public service ssh

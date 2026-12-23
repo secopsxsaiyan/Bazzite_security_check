@@ -1,0 +1,31 @@
+ID F5
+DESC a container publishes 5000 (dnat of the listener's own port to another address, as podman's netavark writes it): IPv4 never gets to the socket here, yet the port is not closed; IPv6 is not forwarded and is decided by the zone
+NOTE the rules as netavark of Podman 6.2 writes them (read on a PC): its dnat rule also sets the connection's mark
+NOTE conmon holds the published port on 0.0.0.0 (srv.py stands for it); the dnat runs before any zone rule
+NOTE nobody is at 10.88.0.2 here, so the forwarded probes get no answer whatever the forward path does
+ZONE vh public
+SETUP nft add table inet netavark && nft add chain inet netavark PREROUTING '{ type nat hook prerouting priority dstnat; policy accept; }' && nft add chain inet netavark NETAVARK-HOSTPORT-DNAT && nft add chain inet netavark nv_dnat
+SETUP nft add rule inet netavark nv_dnat ip saddr 10.88.0.0/16 tcp dport 5000 meta mark set meta mark or 0x2000 && nft add rule inet netavark nv_dnat tcp dport 5000 ct mark set meta mark or 0x1000 dnat ip to 10.88.0.2:5000
+SETUP nft add rule inet netavark NETAVARK-HOSTPORT-DNAT tcp dport 5000 jump nv_dnat && nft add rule inet netavark PREROUTING fib daddr type local jump NETAVARK-HOSTPORT-DNAT
+SETUP nft add chain inet netavark INPUT '{ type filter hook input priority filter; policy accept; }' && nft add rule inet netavark INPUT ip saddr 10.88.0.0/16 meta l4proto '{ tcp, udp }' th dport 53 accept
+LISTEN 1:tcp:0.0.0.0:5000
+LISTEN 2:tcp:[::]:5000
+LISTEN 3:tcp:*:5000
+LISTEN 4:tcp:0.0.0.0:22
+PROBE 198.18.0.2 tcp 5000 -> NOTACCEPT
+PROBE 198.18.0.3 tcp 5000 -> NOTACCEPT
+PROBE fd00:b5c::2 tcp 5000 -> REJECT
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+VERDICT 1 unknown
+VERDICT 2 closed
+VERDICT 3 unknown
+VERDICT 4 open
+LABEL 1 forwarded to 10.88.0.2 port 5000/tcp
+SETUP firewall-cmd --zone=public --add-port=5000/tcp
+PROBE 198.18.0.2 tcp 5000 -> NOTACCEPT
+PROBE fd00:b5c::2 tcp 5000 -> ACCEPT
+VERDICT 1 unknown
+VERDICT 2 open
+VERDICT 3 open
+LABEL 3 ipv4 forwarded to 10.88.0.2 port 5000/tcp
+LABEL 3 zone public port 5000/tcp

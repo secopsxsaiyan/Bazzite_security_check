@@ -23,9 +23,15 @@ This project is focused on Bazzite desktop and related Fedora Atomic images. Con
    - `make test-ui` if you changed the GUI (see below).
 4. If you add or change reporting output, check that it remains readable and safe to share.
 
+## Linting
+
+CI runs ShellCheck 0.12.0 (pinned in `.github/workflows/ci.yml`); use that version locally so its findings match. The tool runs with `set -o pipefail`, so do not pipe a command into `grep -q`: `grep -q` stops at the first match, the command can then be ended by SIGPIPE, and the pipeline fails at random. Write `grep -q PATTERN < <(cmd)` instead (or `grep -q PATTERN <<< "$var"` when the text is already in a variable). The smoke test fails on a `| grep -q` in `lib/`, `checks/` or `bazzite-sec-audit.sh`.
+
 ## Tests
 
 New functionality comes with tests. A change that adds a check, a fix, an option or a window, or that changes what one of them does, adds or updates tests in `tests/smoke.sh` (and, for the GUI, `tests/ui-offscreen.py`) in the same pull request. A bug fix adds a test that fails without the fix. Pull requests without them are not merged, unless the change cannot be tested there (documentation, CI configuration), and then the pull request says so.
+
+The firewall evaluator (`lib/fwreach.py`) and the firewall fixes have their own tests in `tests/fw/`. `make test-fw-unit` needs no root and no network: it replays the recorded fixtures in `tests/fw/fixtures/<leg>/<case>/` and synthetic rulesets, and runs the fix and undo scripts against stand-ins. The harness (`make test-fw-harness`) runs a private firewalld in a privileged container and sends real packets; it runs only in CI, or in a throwaway VM with `CI=true`, never on a real PC. To add a case, add `tests/fw/cases/<ID>.case` (an existing case shows its `LISTEN`, `PROBE`, `VERDICT`, `PLAN` and `ASSERT` lines). To refresh the fixtures, download the `fw-fixtures-<leg>` artifact of the `fw-harness` job and put it in `tests/fw/fixtures/<leg>/`.
 
 ## Working on the GUI
 

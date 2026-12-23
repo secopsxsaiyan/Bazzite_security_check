@@ -1,0 +1,6 @@
+success
+success
++ firewall-cmd --zone=public --remove-service=ssh && firewall-cmd --zone=public --add-forward-port=port=8080:proto=tcp:toport=22
+success
+success
++ nft add table inet bscother && nft add chain inet bscother pre '{ type nat hook prerouting priority dstnat; }' && nft add rule inet bscother pre tcp dport 9090 redirect to :22

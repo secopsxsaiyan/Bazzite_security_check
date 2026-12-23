@@ -1,0 +1,5 @@
+success
+success
++ firewall-cmd --zone=public --remove-service=ssh && firewall-cmd --zone=public --add-forward-port=port=8080:proto=tcp:toport=22
+success
+success

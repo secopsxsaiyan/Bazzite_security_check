@@ -1,0 +1,2 @@
++ firewall-cmd --zone=public --add-interface=v+
+success

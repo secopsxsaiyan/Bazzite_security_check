@@ -550,8 +550,9 @@ _dashboard_input() {
         [[ "$REPORT_FALLBACK" -eq 1 ]] && printf 'report_note\t%s\n' "$(_one_line "The report could not be saved in ${REPORT_DIR} (${DESKTOP_USER} cannot write there); it is in ${STATE_DIR}/reports.")"
         printf 'nfix\t%s\nundo\t%s\n' "$nfix" "$(_undo_available && echo 1 || echo 0)"
         # The button opens the review page, which lists every problem that
-        # counts (with a fix or not): it says that number.
-        [[ "$nfix" -gt 0 ]] && printf 'nreview\t%s\n' "$(_review_count)"
+        # counts (with a fix or not: Expected and Ignore are offered for
+        # every one): it says that number.
+        [[ "$FIX_MODE" == "confirm" ]] && printf 'nreview\t%s\n' "$(_review_count)"
         printf 'keep\t%s\nkept\t%s\n' "$(kept_offered && echo 1 || echo 0)" "$(kept_count)"
         while IFS=$'\t' read -r s st; do [[ -n "$s" ]] && printf 'area\t%s\t%s\n' "$(_one_line "$s")" "$st"; done < <(_area_states)
         for id in "${CHECK_ORDER[@]}"; do
@@ -610,7 +611,9 @@ else:
 # are undo steps. (The kdialog list only returns what it offered.)
 _dashboard_offered() {
     case "$1" in
-        fix)  [[ "$FIX_MODE" == "confirm" && "${2:-0}" -gt 0 ]] ;;
+        # The review page also has problems without a fix (Expected,
+        # Ignore); the kdialog list offers fixes only (run_dashboard).
+        fix)  [[ "$FIX_MODE" == "confirm" ]] && { [[ "${2:-0}" -gt 0 ]] || [[ "$(_review_count)" -gt 0 ]]; } ;;
         undo) _undo_available ;;
         keep) kept_offered ;;
         report) [[ "$UI_MODE" == "kde" ]] ;;

@@ -1,0 +1,4 @@
+success
+success
++ firewall-cmd --zone=public --add-rich-rule='rule source-port port="53" protocol="udp" accept'
+success

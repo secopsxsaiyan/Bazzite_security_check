@@ -1,0 +1,64 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "unused port entry 5000/tcp in public (nothing in the listener list uses it): the report finds it unused, the fix removes it now and saved with no reload and checks the port is closed; undo adds it back",
+ "doc": null,
+ "id": "B11",
+ "label": [],
+ "lines": [
+  "ID B11",
+  "DESC unused port entry 5000/tcp in public (nothing in the listener list uses it): the report finds it unused, the fix removes it now and saved with no reload and checks the port is closed; undo adds it back",
+  "NOTE tests/fw/srv.py does listen on 5000, so the probes see the port open or closed; the evaluator is told nothing listens there (no LISTEN line for 5000)",
+  "ZONE vh public",
+  "SETUP firewall-cmd --zone=public --add-port=5000/tcp && firewall-cmd --permanent --zone=public --add-port=5000/tcp",
+  "LISTEN 1:tcp:*:22",
+  "PROBE 198.18.0.2 tcp 5000 -> ACCEPT",
+  "VERDICT 1 open",
+  "PLAN b11 stale public 5000/tcp",
+  "APPLY b11 -> 0 0",
+  "ASSERT rc=1 firewall-cmd --zone=public --query-port=5000/tcp",
+  "ASSERT rc=1 firewall-cmd --permanent --zone=public --query-port=5000/tcp",
+  "PROBE 198.18.0.2 tcp 5000 -> REJECT",
+  "PROBE fd00:b5c::2 tcp 5000 -> REJECT",
+  "PROBE 198.18.0.2 tcp 22 -> ACCEPT",
+  "VERDICT 1 open",
+  "UNDO b11 -> 0 0",
+  "ASSERT firewall-cmd --zone=public --query-port=5000/tcp",
+  "ASSERT firewall-cmd --permanent --zone=public --query-port=5000/tcp",
+  "PROBE 198.18.0.2 tcp 5000 -> ACCEPT"
+ ],
+ "listen": [
+  "1:tcp:*:22"
+ ],
+ "notes": [
+  "tests/fw/srv.py does listen on 5000, so the probes see the port open or closed; the evaluator is told nothing listens there (no LISTEN line for 5000)"
+ ],
+ "steps": 3,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 open"
+  },
+  {
+   "step": 2,
+   "text": "1 open"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

@@ -1,0 +1,37 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "the host probing its own address goes through lo and is always accepted",
+ "doc": "self-probes are not evidence of LAN reachability",
+ "id": "L1",
+ "label": [],
+ "lines": [
+  "ID L1",
+  "DESC the host probing its own address goes through lo and is always accepted",
+  "DOC self-probes are not evidence of LAN reachability",
+  "ZONE vh drop",
+  "PROBE host>198.18.0.1 tcp 2222 -> ACCEPT",
+  "PROBE host>fd00:b5c::1 tcp 2222 -> ACCEPT"
+ ],
+ "listen": [],
+ "notes": [],
+ "steps": 1,
+ "strict": false,
+ "v1": false,
+ "verdict": [],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

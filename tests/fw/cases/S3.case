@@ -1,0 +1,10 @@
+ID S3
+DESC interface zone public at ingress priority -10 wins over .2 bound to drop at 0
+SETUP firewall-cmd --permanent --zone=public --set-ingress-priority=-10 && firewall-cmd --reload
+ZONE vh public
+SETUP firewall-cmd --zone=drop --add-source=198.18.0.2/32
+LISTEN 1:tcp:*:22
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+PROBE 198.18.0.3 tcp 22 -> ACCEPT
+VERDICT 1 open
+LABEL 1 zone public service ssh

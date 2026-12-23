@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Get Bazzite Security Check without git, and start it.
 #
+# Pinned to a release (get.sh of that release's tag, and that release):
+#
+#   curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --version 1.7.0
+#   curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/v1.7.0/get.sh | bash -s -- --version 1.7.0 --install
+#
+# Latest (get.sh as the main branch holds it, and the latest release):
+#
 #   curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/secopsxsaiyan/Bazzite_security_check/main/get.sh | bash -s -- --install
 #
@@ -15,7 +22,9 @@
 #   (no options)      a check-up (the tool asks for administrator rights)
 #   --install         install it as an app (menu entry, command)
 #   --download-only   only put it in ~/bazzite-sec-audit
-#   --version X.Y.Z   that release instead of the latest
+#   --version X.Y.Z   that release instead of the latest (the latest is
+#                     never taken when it is older than the copy in place
+#                     or the installed app)
 #   other options     are passed to the tool (see its --help)
 #
 # Needs only what Bazzite has: bash, curl, ssh-keygen, sha256sum, python3.
@@ -40,6 +49,17 @@ KEYS
 
     say() { printf '%s\n' "$*"; }
     die() { printf 'get.sh: %s\n' "$*" >&2; exit 1; }
+    # _older A B — version A is lower than version B (numbers, by part).
+    _older() {
+        local -a va=() vb=()
+        local i
+        IFS=. read -ra va <<< "$1"; IFS=. read -ra vb <<< "$2"
+        for i in 0 1 2 3; do
+            (( 10#${va[i]:-0} < 10#${vb[i]:-0} )) && return 0
+            (( 10#${va[i]:-0} > 10#${vb[i]:-0} )) && return 1
+        done
+        return 1
+    }
 
     while (($#)); do
         case "$1" in
@@ -48,7 +68,9 @@ KEYS
             --version=*) version="${1#--version=}"; shift ;;
             --download-only) download_only=1; shift ;;
             -h|--help)
-                sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}" 2>/dev/null \
+                # Piped into bash there is no file: BASH_SOURCE is empty
+                # (and set -u would stop at it), so the short form is said.
+                sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]:-}" 2>/dev/null \
                     || say "get.sh [--install | --download-only | --version X.Y.Z | tool options]"
                 exit 0 ;;
             *) tool_args+=("$1"); shift ;;
@@ -82,6 +104,21 @@ print(t[1:] if t.startswith("v") else t)' 2>/dev/null) || version=""
             version="${version##*/}"; version="${version#v}"
         fi
         [[ "$version" =~ $v_re ]] || die "could not find the latest release on GitHub. Check the network and try again."
+        # "Latest" is what GitHub says, unsigned: never take it to go back
+        # from a copy already on this PC - the one in $dest, or the app
+        # installed with --install (in /usr/local/libexec) - whichever is
+        # newer (asked for by name, it is fine).
+        local have="" where="" h c
+        for c in "$dest" /usr/local/libexec/bazzite-sec-audit; do
+            [[ -f "$c/bazzite-sec-audit.sh" && ! -L "$c/bazzite-sec-audit.sh" && ! -L "$c" ]] || continue
+            h=$(sed -nE 's/^(readonly[[:space:]]+)?SCRIPT_VERSION="?([0-9]+(\.[0-9]+){1,3})"?[[:space:]]*$/\2/p' \
+                    "$c/bazzite-sec-audit.sh" 2>/dev/null | head -n1) || h=""
+            [[ "$h" =~ $v_re ]] || continue
+            if [[ -z "$have" ]] || _older "$have" "$h"; then have="$h"; where="$c"; fi
+        done
+        if [[ -n "$have" ]] && _older "$version" "$have"; then
+            die "GitHub names ${version} as the latest release, older than the ${have} in ${where}. Nothing was changed. To install ${version} anyway: --version ${version}"
+        fi
     fi
     [[ "$version" =~ $v_re ]] || die "not a version: $version (for example 1.6.0)"
 

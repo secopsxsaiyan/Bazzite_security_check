@@ -668,8 +668,10 @@ def sc_pages():
         ("dashboard: Enter goes on to the fixes", "dashboard", S["dashboard"], [Return], 0, lambda a: a == {"action": "fix"}),
         # Esc on a check comes back here: a second Esc must not end the run.
         ("dashboard: Esc does nothing, the close button cancels", "dashboard", S["dashboard"], [Escape, Escape], "close", None),
-        ("dashboard, nothing to fix: Enter finishes", "dashboard", dict(S["dashboard"], nfix=0), [Return], 0,
+        ("dashboard, nothing to fix: Enter finishes", "dashboard", dict(S["dashboard"], nfix=0, nreview=0), [Return], 0,
          lambda a: a == {"action": "finish"}),
+        ("dashboard, problems without a fix: Enter opens the review", "dashboard", dict(S["dashboard"], nfix=0, nreview=2), [Return], 0,
+         lambda a: a == {"action": "fix"}),
         ("check: Enter applies the choices as they come", "check", S["check"], [Return], 0,
          lambda a: a == {"action": "apply", "choices": {"12": "ignore", "13": "fix", "14": "expected"}}),
         ("check, review: Enter applies the choices as they come", "check", S["check-review"], [Return], 0,
@@ -1079,6 +1081,21 @@ def sc_controls():
         yield P(0.1)
         seg = by_name("Fix: " + t12)
         check(seg is not None and seg.property("checked") is True, "check: a clicked segment is the chosen one")
+        # Clicking the chosen segment again keeps the choice and sends no
+        # new choice event (the pill's chosen signal, counted from here).
+        from PySide6.QtQml import QQmlExpression, qmlContext
+
+        def in_pill(src):
+            got_ = QQmlExpression(qmlContext(seg), seg, src).evaluate()
+            return got_[0] if isinstance(got_, tuple) else got_
+        in_pill('(pill.objectName = "", pill.chosen.connect(function (c) { pill.objectName += c + ";" }), true)')
+        click(seg, "Fix of the first problem, chosen already")
+        yield P(0.1)
+        seg = by_name("Fix: " + t12)
+        check(seg is not None and seg.property("checked") is True and in_pill("pill.choice") == "fix"
+              and in_pill("pill.objectName") == "",
+              "check: clicking the chosen segment keeps it chosen and sends no new choice (%r)"
+              % (in_pill("pill.objectName") if seg is not None else None))
         click(main_button(), "the main button")
 
     def check_pills_keys(rid):
@@ -1455,7 +1472,9 @@ def sc_a11y():
               "choose with nothing ticked: the row that starts with the focus shows its ring (%d shown)" % len(rings()))
         key(K().Key_Escape)
     yield from answered("f1", "choose with nothing ticked")
-    markup = re.compile(r"<[A-Za-z!/]|&(amp|lt|gt|nbsp|quot);")
+    # Tags and entities, named or numeric (&#60; &#x3c;): a screen reader
+    # would read them out as characters.
+    markup = re.compile(r"<[A-Za-z!/]|&(amp|lt|gt|nbsp|quot|apos);|&#[0-9]+;|&#[xX][0-9A-Fa-f]+;")
     undone = dict(S["confirm"], undo=False)
     notes = dict(S["dashboard"], reboot_reasons="A service was switched off", report_note="The folder could not be written",
                  prev=True, gone=1, new_titles="A new finding")
@@ -1496,6 +1515,13 @@ def sc_a11y():
         check((area is not None and area.inherits("QQuickFlickable")) == scrolls, "%s: scrollArea is the page's scrolling area" % what)
         twice = said_twice()
         check(not twice, "%s: no control or text is said a second time by a label inside it%s" % (what, "" if not twice else ": " + cut(twice[:3], 240)))
+        if mode == "check":
+            # Each card has one heading, its title, said once (and not as a
+            # name of anything else).
+            titles = [f.get("title") for f in data.get("findings", []) if f.get("title")]
+            named = [(role, name) for role, name, desc in said if name in titles]
+            check(titles and sorted(name for role, name in named) == sorted(titles) and all(role == "Heading" for role, name in named),
+                  "%s: a problem's title is said once, as its card's heading: %s" % (what, cut(named[:4], 200)))
         no_warnings(what)
 
     if (yield from show("y-d", "dashboard", tagged, "dashboard, texts from the PC")):
@@ -1504,6 +1530,18 @@ def sc_a11y():
         check(any(n.endswith("A <b>bold</b> & plain reason") for n in names) and len(shown) == 1
               and shown[0].endswith("A &lt;b&gt;bold&lt;/b&gt; &amp; plain reason"),
               "dashboard: a reason from the PC with tags in it is spoken as it is and shown as text, not as markup: %r" % shown)
+
+    # A title is plain text: spoken exactly as shown, "<" and "&amp;" too,
+    # in its heading and in the names that carry it.
+    odd = "bind <addr> for R&amp;D"
+    oddcheck = dict(S["check"], findings=[dict(S["check"]["findings"][0], title=odd)] + S["check"]["findings"][1:])
+    if (yield from show("y-h", "check", oddcheck, "check, a title with \"<\" and \"&amp;\"")):
+        said = spoken()
+        shown = [i.property("text") for i in items_under(page_root()) if i.inherits("QQuickText") and i.isVisible() and odd in (i.property("text") or "")]
+        heads = [name for role, name, desc in said if role == "Heading" and name == odd]
+        carried = [name for role, name, desc in said if name.endswith(": " + odd)]
+        check(shown == [odd] and len(heads) == 1 and carried and all(n.endswith(": " + odd) for n in carried),
+              "check: a plain-text title with \"<\" and \"&amp;\" is spoken as shown (%r, heading %r, %d names)" % (shown, heads, len(carried)))
 
     # ---- the report folder's description (wizard, Options)
     for rid, data, chosen in (("y-f0", no_folder, False), ("y-f1", dict(S["wizard"], start_step=2), True)):
@@ -1646,6 +1684,14 @@ def sc_a11y():
                 ("mnemonic", "&Fix <b>it</b> && more", [], "<u>F</u>ix &lt;b&gt;it&lt;/b&gt; &amp; more"),
                 ("mnemonic", "Fix &<b>it</b> &more", [], "Fix <u>&lt;</u>b&gt;it&lt;/b&gt; more"),
                 ("plain", "<p>One<br>two &amp; <b>three</b></p>", [], "One two & three"),
+                ("plain", "<<b>b>x</b>", [], "x"),
+                ("plain", "a &amp;lt; b", [], "a &lt; b"),
+                ("plain", "&#039;q&apos; &quot;r&quot;&nbsp;s", [], "'q' \"r\" s"),
+                ("plain", "a<br/>b</li>c", [], "a b c"),
+                ("plain", "&#60;b&#62;", [], "<b>"),
+                ("plain", "&#x3c;", [], "<"),
+                ("plain", "a &amp;#60; b", [], "a &#60; b"),
+                ("plain", "1 < 2 &lt; 3", [], "1 2 < 3"),
                 ("fill", "%1 and %2", ["%2", "b"], "%2 and b"),
                 ("reflow", "a\nb\n\n- c\nd", [], "a b\n\n- c\nd")):
             util.setProperty("a", text)

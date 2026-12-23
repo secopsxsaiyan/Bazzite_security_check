@@ -1,0 +1,4 @@
+success
+success
++ firewall-cmd --zone=public --add-rich-rule='rule family="ipv4" port port="2222" protocol="tcp" reject type="tcp-reset"'
+success

@@ -1,0 +1,11 @@
++ firewall-cmd --permanent --new-service=bscb && firewall-cmd --permanent --service=bscb --add-port=5000/tcp && firewall-cmd --permanent --new-service=bsca && firewall-cmd --permanent --service=bsca --add-include=bscb && firewall-cmd --reload
+success
+success
+success
+success
+success
+success
+success
++ firewall-cmd --zone=public --add-service=bsca && firewall-cmd --zone=public --add-protocol=udp
+success
+success

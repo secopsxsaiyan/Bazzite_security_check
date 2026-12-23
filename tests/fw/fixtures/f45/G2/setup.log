@@ -1,0 +1,6 @@
+success
+success
++ firewall-cmd --zone=public --add-port=2222/tcp
+success
++ firewall-cmd --reload
+success

@@ -1,0 +1,48 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "a log-only rich rule whose prefix says accept changes nothing",
+ "doc": null,
+ "id": "R13",
+ "label": [],
+ "lines": [
+  "ID R13",
+  "DESC a log-only rich rule whose prefix says accept changes nothing",
+  "ZONE vh public",
+  "SETUP firewall-cmd --zone=public --add-rich-rule='rule port port=\"2222\" protocol=\"tcp\" log prefix=\"accept port 2222 tcp\"'",
+  "LISTEN 1:tcp:*:2222",
+  "PROBE 198.18.0.2 tcp 2222 -> REJECT",
+  "PROBE 198.18.0.3 tcp 2222 -> REJECT",
+  "PROBE fd00:b5c::2 tcp 2222 -> REJECT",
+  "PROBE fd00:b5c::3 tcp 2222 -> REJECT",
+  "VERDICT 1 closed"
+ ],
+ "listen": [
+  "1:tcp:*:2222"
+ ],
+ "notes": [],
+ "steps": 1,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "1 closed"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

@@ -1,0 +1,18 @@
+ID B9
+DESC verification fails, so the fix rolls back: between plan and apply a table forwards 2222 to another local address (ct status dnat); verify exits 3
+NOTE plan 3.2 says a redirect 2222 -> 2222; a NAT that leaves the packet as it was does not set ct status dnat (nf_nat_setup_info marks only a changed tuple), so the forward here goes to 198.18.1.1, the host's other address
+LISTEN 1:tcp:*:2222
+LISTEN 2:tcp:*:22
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+VERDICT 1 open
+PLAN b9 2222/tcp
+SETUP nft add table ip bscnat && nft add chain ip bscnat pre '{ type nat hook prerouting priority -100; }' && nft add rule ip bscnat pre ip daddr 198.18.0.1 tcp dport 2222 dnat to 198.18.1.1
+APPLY b9 -> 1 1 still reachable && failed 3 && Nothing was blocked
+ASSERT rc=140 firewall-cmd --permanent --info-policy=bsc-block
+ASSERT r=$(firewall-cmd --policy=bsc-block --list-rich-rules); [ -z "$r" ]
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.2 tcp 22 -> ACCEPT
+VERDICT 1 open
+VERDICT 2 open

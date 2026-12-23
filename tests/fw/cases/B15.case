@@ -1,0 +1,21 @@
+ID B15
+DESC a device allowed by its MAC, without a family, keeps access by its MAC: one copy for IPv4 and IPv6, as the rule is
+NOTE both client addresses have the same MAC, so every probe is that device
+SETUP firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule='rule source mac="02:b5:c0:00:00:02" port port="2222" protocol="tcp" accept'
+SETUP firewall-cmd --reload
+LISTEN 1:tcp:*:2222
+LISTEN 2:tcp:*:5000
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+VERDICT 1 open
+PLAN b15 2222/tcp,5000/tcp
+APPLY b15 -> 0 1
+ASSERT [ "$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules | wc -l)" = 3 ]
+ASSERT firewall-cmd --policy=bsc-block --query-rich-rule='rule priority="-2" source mac="02:b5:c0:00:00:02" port port="2222" protocol="tcp" accept'
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.2 tcp 5000 -> REJECT
+PROBE fd00:b5c::2 tcp 5000 -> REJECT
+VERDICT 1 limited
+VERDICT 2 closed

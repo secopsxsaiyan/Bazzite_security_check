@@ -1,0 +1,26 @@
+ID B13
+DESC a rich accept of priority 0 comes after the zone's 1025-65535 range and still means its device: 198.18.0.2 keeps 2222, 198.18.0.3 (bound to the LAN's own zone) loses it with the rest
+SETUP firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule='rule family="ipv4" source address="198.18.0.2" port port="2222" protocol="tcp" accept'
+SETUP firewall-cmd --permanent --zone=FedoraWorkstation --add-source=198.18.0.3/32
+SETUP firewall-cmd --reload
+LISTEN 1:tcp:*:2222
+LISTEN 2:tcp:*:5000
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> ACCEPT
+PROBE fd00:b5c::2 tcp 2222 -> ACCEPT
+VERDICT 1 open
+PLAN b13 2222/tcp
+APPLY b13 -> 0 1
+ASSERT [ "$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules | wc -l)" = 2 ]
+ASSERT firewall-cmd --policy=bsc-block --query-rich-rule='rule priority="-2" family="ipv4" source address="198.18.0.2" port port="2222" protocol="tcp" accept'
+PROBE 198.18.0.2 tcp 2222 -> ACCEPT
+PROBE 198.18.0.3 tcp 2222 -> REJECT
+PROBE fd00:b5c::2 tcp 2222 -> REJECT
+PROBE fd00:b5c::3 tcp 2222 -> REJECT
+PROBE 198.18.0.3 tcp 5000 -> ACCEPT
+VERDICT 1 limited
+VERDICT 2 open
+LABEL 1 198.18.0.2/32 policy bsc-block
+UNDO b13 -> 0 0
+PROBE 198.18.0.3 tcp 2222 -> ACCEPT
+VERDICT 1 open

@@ -1,0 +1,6 @@
+success
+success
++ firewall-cmd --zone=public --add-masquerade
+success
++ firewall-cmd --zone=public --remove-masquerade
+success

@@ -1,0 +1,77 @@
+{
+ "conf": [],
+ "defaultzone": "FedoraWorkstation",
+ "desc": "bsc-block exists (B1): 40000/udp is added now and to the saved settings, no reload",
+ "doc": null,
+ "id": "B2",
+ "label": [],
+ "lines": [
+  "ID B2",
+  "DESC bsc-block exists (B1): 40000/udp is added now and to the saved settings, no reload",
+  "SETUP firewall-cmd --permanent --zone=trusted --add-source=198.18.0.0/25 && firewall-cmd --zone=trusted --add-source=198.18.0.0/25",
+  "LISTEN 1:tcp:*:22",
+  "LISTEN 2:tcp:*:2222",
+  "LISTEN 3:udp:*:40000",
+  "PLAN b1 2222/tcp",
+  "APPLY b1 -> 0 1",
+  "PROBE 198.18.0.2 udp 40000 -> ACCEPT",
+  "PROBE fd00:b5c::2 udp 40000 -> ACCEPT",
+  "VERDICT 3 open",
+  "PLAN b2 40000/udp",
+  "APPLY b2 -> 0 0",
+  "ASSERT [ \"$(firewall-cmd --permanent --policy=bsc-block --list-rich-rules | wc -l)\" = 2 ]",
+  "ASSERT [ \"$(firewall-cmd --policy=bsc-block --list-rich-rules | wc -l)\" = 2 ]",
+  "ASSERT firewall-cmd --permanent --policy=bsc-block --query-rich-rule='rule port port=\"40000\" protocol=\"udp\" reject'",
+  "PROBE 198.18.0.2 udp 40000 -> REJECT",
+  "PROBE 198.18.0.3 udp 40000 -> REJECT",
+  "PROBE fd00:b5c::2 udp 40000 -> REJECT",
+  "PROBE 198.18.0.2 tcp 2222 -> REJECT",
+  "PROBE fd00:b5c::3 tcp 2222 -> REJECT",
+  "PROBE 198.18.0.3 tcp 22 -> ACCEPT",
+  "VERDICT 1 open",
+  "VERDICT 2 closed",
+  "VERDICT 3 closed"
+ ],
+ "listen": [
+  "1:tcp:*:22",
+  "2:tcp:*:2222",
+  "3:udp:*:40000"
+ ],
+ "notes": [],
+ "steps": 2,
+ "strict": false,
+ "v1": false,
+ "verdict": [
+  {
+   "step": 1,
+   "text": "3 open"
+  },
+  {
+   "step": 2,
+   "text": "1 open"
+  },
+  {
+   "step": 2,
+   "text": "2 closed"
+  },
+  {
+   "step": 2,
+   "text": "3 closed"
+  }
+ ],
+ "versions": {
+  "dbus-daemon": "dbus-daemon-1.16.6-1.fc45.x86_64",
+  "firewalld": "firewalld-2.5.2-1.fc45.noarch",
+  "firewalld-version": "?",
+  "image": "registry.fedoraproject.org/fedora@sha256:16145613663a5e031a1c63d18496399a5a3479833d306c039d8f8c337cae66e3",
+  "iproute": "iproute-7.0.0-2.fc45.x86_64",
+  "iptables-nft": "iptables-nft-1.8.13-3.fc45.x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "leg": "f45",
+  "mode": "all",
+  "nftables": "nftables-1.1.6-4.fc45.x86_64",
+  "os": "Fedora Linux 45 (Container Image)",
+  "python3": "python3-3.15.3-1.fc45.x86_64",
+  "python3-firewall": "python3-firewall-2.5.2-1.fc45.noarch"
+ }
+}

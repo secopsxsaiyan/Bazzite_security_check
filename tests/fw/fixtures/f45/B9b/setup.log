@@ -1,0 +1,4 @@
+success
+success
++ nft add table ip bscnat && nft add chain ip bscnat pre '{ type nat hook prerouting priority -100; }' && nft add rule ip bscnat pre ip daddr 198.18.0.1 tcp dport 8080 dnat to 198.18.1.1:2222
++ nft add rule ip bscnat pre ip daddr 198.18.0.1 tcp dport 2222 dnat to 198.18.1.1

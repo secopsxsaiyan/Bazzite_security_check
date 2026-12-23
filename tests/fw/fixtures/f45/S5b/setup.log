@@ -1,0 +1,8 @@
+success
+success
++ firewall-cmd --permanent --new-ipset=bscset --type=hash:net && firewall-cmd --permanent --ipset=bscset --add-entry=198.18.0.0/24 && firewall-cmd --reload
+success
+success
+success
++ firewall-cmd --zone=trusted --add-source=ipset:bscset
+success

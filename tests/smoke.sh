@@ -18,6 +18,10 @@ for t in script runuser useradd python3 gpg; do
 done
 
 W=$(mktemp -d /tmp/bda-smoke.XXXXXX)
+# A folder that root alone can change, every folder above it too (/tmp,
+# and $W in it, is shared): fix scripts write and delete files as root
+# only in such a place, so they are tested here.
+RW=$(mktemp -d /var/lib/bda-smoke-rw.XXXXXX); chmod 755 "$RW"
 FX="$W/root"; STUB="$W/bin"; STATE="$W/state"
 mkdir -p "$FX" "$STUB" "$STATE"
 chmod 755 "$W" "$STUB"
@@ -119,7 +123,8 @@ mk /sys/kernel/security/lockdown <<< '[none] integrity confidentiality'
 mk /proc/sys/kernel/kexec_load_disabled <<< '0'
 for kv in kernel/randomize_va_space=2 fs/protected_hardlinks=1 fs/protected_symlinks=0 fs/protected_regular=2 \
           fs/protected_fifos=1 kernel/unprivileged_bpf_disabled=2 net/ipv4/tcp_syncookies=1 \
-          net/ipv4/conf/all/accept_source_route=0; do
+          net/ipv4/conf/all/accept_source_route=0 net/ipv4/conf/all/route_localnet=0 \
+          net/ipv4/conf/enp5s0/route_localnet=0; do
     mk "/proc/sys/${kv%=*}" <<< "${kv#*=}"
 done
 mkdir -p "$FX/sys/firmware/efi" "$FX/sys/devices/system/cpu/vulnerabilities"
@@ -165,32 +170,46 @@ case "\$a" in
 esac
 exit 0
 EOF
+# The zones lib/fwreach.py reads (D-Bus, nft) and the zone fixes change
+# come from a stand-in firewalld, tests/fw/busctl-stub.py: firewalld's
+# recorded state (harness case Z2) with the zones of $W/fw-state.json on
+# top (FedoraWorkstation as below). firewall-cmd's zone entry changes
+# ([--permanent] --zone=Z --query-|--add-|--remove-port|service|protocol=)
+# change that file; the nft stub writes the zone's rules from it again. It
+# has no policy, so asking about bsc-block fails as firewalld does
+# (INVALID_POLICY, 140); so does any command this stub does not know (2, as
+# firewall-cmd for an option it does not have).
+FWFX="$HERE/fw/fixtures/f45/Z2"
+cat > "$W/fw-state0.json" << 'EOF'
+{"default_zone": "FedoraWorkstation",
+ "active_zones": {"FedoraWorkstation": {"interfaces": ["enp5s0"], "sources": []}},
+ "zones": {"FedoraWorkstation": {"target": "default", "interfaces": ["enp5s0"],
+   "services": ["dhcpv6-client", "samba-client", "ssh"],
+   "ports": [["1025-65535", "udp"], ["1025-65535", "tcp"], ["25565", "tcp"], ["47990", "tcp"], ["47984", "tcp"]]}},
+ "services": {"kdeconnect": {"ports": [["1714-1764", "tcp"], ["1714-1764", "udp"]]},
+   "steam-streaming": {"ports": [["27036-27037", "tcp"], ["27031-27036", "udp"]]},
+   "samba": {"ports": [["139", "tcp"], ["445", "tcp"]], "includes": ["netbios-ns"]},
+   "syncthing": {"ports": [["22000", "tcp"], ["22000", "udp"], ["21027", "udp"]]}}}
+EOF
+cp "$W/fw-state0.json" "$W/fw-state.json"; chmod 666 "$W/fw-state.json"
 stub firewall-cmd << EOF
 #!/bin/bash
 echo "firewall-cmd \$*" >> "$W/calls.log"
 case "\$*" in
-  --state) echo running ;;
-  --get-default-zone) echo FedoraWorkstation ;;
-  --get-zone-of-interface=*) cat "$W/iface-zone" 2>/dev/null || echo FedoraWorkstation ;;
-  "--zone=home --list-all") printf 'home (active)\n  target: default\n  services: dhcpv6-client mdns\n  ports: \n' ;;
-  "--zone=devzone --list-all") printf 'devzone (active)\n  target: default\n  services: dhcpv6-client ssh\n  ports: 3000/tcp 8000/tcp 9000/tcp 47984/tcp 1720/udp\n  rich rules: \n\trule family="ipv4" source address="192.168.1.0/24" port port="9000" protocol="tcp" accept\n' ;;
+  # devzone: the stand-in zone of the port-fix blocks, not in the fixture
   "--permanent --zone=devzone --query-port=8000/tcp") exit 1 ;;
-  "--zone=FedoraWorkstation --list-all") cat << 'Z'
-FedoraWorkstation (default, active)
-  target: default
-  interfaces: enp5s0
-  services: dhcpv6-client samba-client ssh
-  ports: 1025-65535/udp 1025-65535/tcp 25565/tcp 47990/tcp 47984/tcp
-  forward-ports:
-  source-ports:
-  rich rules:
-Z
-  ;;
-  --info-service=ssh) printf 'ssh\n  ports: 22/tcp\n' ;;
-  --info-service=dhcpv6-client) printf 'dhcpv6-client\n  ports: 546/udp\n' ;;
-  --info-service=samba-client) printf 'samba-client\n  ports: 137/udp 138/udp\n' ;;
+  *--zone=devzone" "*) exit 0 ;;
+  # Any other zone: changed on the state; one it does not have fails as
+  # firewalld does (INVALID_ZONE, 112).
+  *--zone=*" --query-"*|*--zone=*" --add-"*|*--zone=*" --remove-"*)
+    python3 -I "$HERE/fw/busctl-stub.py" --fwcmd "$FWFX/fwstate.json.gz" "$W/fw-state.json" "\$@"; rc=\$?
+    [[ \$rc -eq 2 ]] || exit \$rc ;;
+esac
+case "\$*" in
+  --state) echo running ;;
   --get-services) echo "dhcpv6-client mdns kdeconnect steam-streaming ssh samba syncthing" ;;
-  "--permanent --get-zones") echo "FedoraWorkstation public trusted" ;;
+  --info-policy=*|"--permanent --info-policy="*) echo "Error: INVALID_POLICY: \${*##*=}" >&2; exit 140 ;;
+  *) echo "firewall-cmd stub: no answer for \$*" >&2; exit 2 ;;
 esac
 exit 0
 EOF
@@ -212,13 +231,44 @@ tcp   LISTEN 0 4096 127.0.0.1:2375 0.0.0.0:* users:(("dockerd",pid=5100,fd=6))
 tcp   LISTEN 0 4096 0.0.0.0:2376 0.0.0.0:* users:(("dockerd",pid=5100,fd=7))
 S
 EOF
+# "ip -j addr show" is what lib/fwreach.py reads. Its answer leaves out lo.
+# enp5s0's route_localnet (0) is in the fixture tree's /proc, which the
+# helper reads under AUDIT_ROOT (the runner has no enp5s0: read from the
+# real /proc it would be unknown, and 127.0.0.1 "may be reachable").
 stub ip << 'EOF'
 #!/bin/bash
+if [[ "$1" == -j ]]; then
+  printf '%s\n' '[{"ifindex":2,"ifname":"enp5s0","addr_info":[{"family":"inet","local":"192.168.1.50","prefixlen":24,"scope":"global"},{"family":"inet6","local":"fd00:50::50","prefixlen":64,"scope":"global"}]},' \
+    '{"ifindex":3,"ifname":"docker0","addr_info":[{"family":"inet","local":"172.17.0.1","prefixlen":16,"scope":"global"}]}]'
+  exit 0
+fi
 cat << 'I'
 1: lo    inet 127.0.0.1/8 scope host lo
 2: enp5s0    inet 192.168.1.50/24 brd 192.168.1.255 scope global dynamic enp5s0
 3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
 I
+EOF
+# The firewall's live ruleset, as lib/fwreach.py reads it: a real firewalld
+# 2.5 one recorded by the firewall harness (case Z2: the default zone
+# FedoraWorkstation, ssh and 1025-65535 tcp and udp open, as here) with the
+# zones' rules written from $W/fw-state.json, or the one named in
+# $W/fw-ruleset as it is. The runner's own ruleset is never read.
+stub nft << EOF
+#!/bin/bash
+echo "nft \$*" >> "$W/calls.log"
+[[ "\$*" == "-j list ruleset" ]] || exit 1
+[[ -s "$W/fw-ruleset" ]] && exec gzip -dc -- "\$(cat "$W/fw-ruleset")"
+exec python3 -I "$HERE/fw/busctl-stub.py" --nft "$FWFX/fwstate.json.gz" "$W/fw-state.json" "$FWFX/ruleset.json.gz"
+EOF
+# busctl: firewalld's D-Bus answers from the stand-in (--system); any other
+# use only logs, as before. While $W/fw-bus-dead is there, firewalld does not
+# answer.
+stub busctl << EOF
+#!/bin/bash
+if [[ "\${1:-}" != --system ]]; then echo "busctl \$*" >> "$W/calls.log"; exit 0; fi
+echo "busctl \$*" >> "$W/busctl.log"
+[[ ! -e "$W/fw-bus-dead" ]] || { echo "Call failed: Connection timed out" >&2; exit 1; }
+exec python3 -I "$HERE/fw/busctl-stub.py" "$FWFX/fwstate.json.gz" "$W/fw-state.json" "\$@"
 EOF
 stub flatpak << EOF
 #!/bin/bash
@@ -276,7 +326,7 @@ stub kwriteconfig6 << EOF
 #!/bin/bash
 echo "kwriteconfig6 \$*" >> "$W/calls.log"
 EOF
-for c in passwd gpasswd usermod sysctl busctl visudo; do
+for c in passwd gpasswd usermod sysctl visudo; do
     stub "$c" << EOF
 #!/bin/bash
 echo "$c \$*" >> "$W/calls.log"
@@ -369,7 +419,10 @@ expect "$MD" "SELinux is not protecting the system (permissive)" "selinux"
 expect "$MD" "fs.protected_symlinks = 0" "sysctl"
 expect "$MD" "The firewall lets in far more than this PC needs" "firewall zone"
 expect "$MD" "3000/tcp  node" "exposed dev server"
-reject "$MD" "1000/tcp  python3  (pid" "blocked listener not reported as exposed"
+# An exposed line is "PORT  PROCESS (pid ...)"; a blocked one has no pid.
+expect "$MD" "3000/tcp  node (pid" "an exposed listener is listed with its process ID"
+reject "$MD" "1000/tcp  python3 (pid" "blocked listener not reported as exposed"
+expect "$MD" "Listening but blocked by the firewall: 1000/tcp  python3" "blocked listener named in the check's note"
 reject "$MD" "port(s) that nothing uses" "an unused port a wide range still opens is not offered"
 expect "$MD" "LLMNR" "llmnr"
 expect "$MD" "The SSH server is on, but you don't log in remotely" "ssh unused"
@@ -389,7 +442,8 @@ expect "$MD" "The Docker API listens on the network (port 2376)" "Docker API on 
 reject "$MD" "2375" "loopback-only Docker API not reported"
 expect "$MD" "postgres: 0.0.0.0:5432" "published container"
 reject "$MD" "redis" "localhost-only container not reported"
-expect "$MD" "podman (${U}) web: 0.0.0.0:8080" "rootless Podman container the firewall lets through"
+expect "$MD" "publish ports: web: 0.0.0.0:8080" "rootless Podman container named by the containers check"
+reject "$MD" "rootless container(s) are reachable" "a rootless container's port is no problem of the containers check"
 reject "$MD" "localonly" "localhost-only rootless container not reported"
 expect "$W/calls.log" "journalctl -b --no-pager -q _TRANSPORT=audit" "SELinux denials are also read from audit records"
 expect "$MD" "2 access(es) were logged as 'would be denied'" "SELinux denials counted"
@@ -485,7 +539,7 @@ expect "$W/kdialog.txt" "Choose what other devices on your network may reach" "f
 expect "$W/kdialog.txt" "Keep 3000/tcp open for node" "firewall list offers the running dev server"
 expect "$W/kdialog.txt" "MEDIUM</b></font> &nbsp;The firewall lets in far more than this PC needs</h3>" "fix dialog is rich text"
 expect "$W/kdialog.txt" "<td><b>Now</b></td><td>zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp" "fix dialog shows the current zone"
-expect "$W/kdialog.txt" "(new default) allows: DHCPv6, mDNS" "fix dialog shows the zone as ticked"
+expect "$W/kdialog.txt" "zone 'FedoraWorkstation' allows: services dhcpv6-client, samba-client, ssh, mdns" "fix dialog shows the zone as ticked"
 expect "$W/kdialog.txt" "No longer reachable from other devices:" "fix dialog names what the new zone blocks"
 expect "$W/kdialog.txt" "3000/tcp (node)" "... including the running dev server"
 expect "$W/kdialog.txt" "--warningyesnocancel" "a fix with side effects uses the warning dialog"
@@ -494,31 +548,32 @@ expect "$W/run4.out" "After the fixes that were checked again:" "score after ver
 MD4=$(ls -t "$UH"/Documents/bazzite-security-check/*.md | head -n1)
 expect "$MD4" "Fixed during this run - checked again: gone" "verified fix marked in the report"
 expect "$MD4" "/undo-all.sh" "a run that applied fixes names its undo script"
-expect "$W/kdialog.txt" "checked again: still found" "fix that did not take is reported as still found"
-expect "$W/kdialog.txt" "Firewall  —  1 medium · fix applied, still found" "dashboard row says the fix did not take"
+expect "$W/kdialog.txt" "Firewall  —  fixed in this run" "dashboard row says the zone fix took"
 expect "$MD4" "Open (fixed during this run, then undone)" "a fix undone from the dashboard is open again"
-expect "$W/calls.log" "firewall-cmd --set-default-zone=FedoraWorkstation" "dashboard undo ran"
+expect "$W/calls.log" "firewall-cmd --zone=FedoraWorkstation --add-port=1025-65535/tcp" "dashboard undo ran"
 reject "$W/kdialog.txt" "quot;quot" "no double-escaped HTML"
-reject "$W/kdialog.txt" "not carried over" "no 'not copied' warning when the old zone has only services and ports"
-expect "$W/calls.log" "firewall-cmd --permanent --new-zone=bazzite-desktop" "zone created"
-expect "$W/calls.log" "--add-service=dhcpv6-client --add-service=mdns --add-port=47984/tcp" "zone gets the chosen services"
-expect "$W/calls.log" "--add-service=ssh" "ssh kept (SSH server is in use)"
-expect "$W/calls.log" "--add-service=samba-client" "services the old zone allowed on purpose are kept"
-reject "$W/calls.log" "--add-port=1025-65535" "the wide port range is dropped"
-expect "$W/calls.log" "--add-port=25565/tcp" "narrow ports the old zone allowed are kept"
+reject "$W/calls.log" "--new-zone" "no zone created: the zone is narrowed in place"
+expect "$W/calls.log" "firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp" "the wide range goes now"
+expect "$W/calls.log" "firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/udp" "and from the saved settings"
+expect "$W/calls.log" "firewall-cmd --permanent --zone=FedoraWorkstation --add-service=mdns" "the zone gets the chosen services"
+reject "$W/calls.log" "--add-service=dhcpv6-client" "a service the zone has is not added again"
+reject "$W/calls.log" "--remove-service=ssh" "ssh kept (SSH server is in use)"
+reject "$W/calls.log" "--remove-service=samba-client" "services the zone allowed on purpose are kept"
+reject "$W/calls.log" "--remove-port=25565/tcp" "narrow ports the zone allowed are kept"
 expect "$W/kdialog.txt" "port:47990/tcp Keep 47990/tcp open (Sunshine's admin page" "Sunshine admin port offered, but unticked"
-[[ "$(grep -o -- '--add-port=47984/tcp' "$W/calls.log" | wc -l)" -eq 1 ]] && ok "a port an item already opens is not added twice" \
-    || bad "--add-port=47984/tcp added $(grep -o -- '--add-port=47984/tcp' "$W/calls.log" | wc -l) times"
+reject "$W/calls.log" "--add-port=47984/tcp" "a port the zone opens already is not added again"
 reject "$W/calls.log" "--add-port=3000/tcp" "dev server port not opened"
-reject "$W/calls.log" "47990" "Sunshine admin port stays closed"
-expect "$W/calls.log" "firewall-cmd --set-default-zone=bazzite-desktop" "default zone switched"
+expect "$W/calls.log" "firewall-cmd --zone=FedoraWorkstation --remove-port=47990/tcp" "Sunshine admin port closed"
+reject "$W/calls.log" "firewall-cmd --reload" "the zone fix does not reload"
+reject "$W/calls.log" "--set-default-zone" "the default zone stays"
 [[ "$(stat -c %a "$UH/.ssh/id_ed25519")" == 600 ]] && ok "SSH key now 600" || bad "SSH key mode $(stat -c %a "$UH/.ssh/id_ed25519")"
 [[ "$(stat -c %a "$UH/projects/app/.env")" == 600 ]] && ok ".env now 600" || bad ".env mode"
 reject "$W/calls.log" "kwriteconfig6 --file kscreenlockerrc" "skipped screen-lock fix did not run"
 expect "$W/calls.log" "xdg-open" "report opened at the end"
 reject "$W/run4.out" "New since last check" "findings of run 1 are not 'new' after a partial run 2"
 UNDO4=$(ls -d "$STATE"/undo/* | tail -n1)
-expect "$UNDO4/01-undo.done" "firewall-cmd --set-default-zone=FedoraWorkstation" "firewall undo restores the old zone (and is marked done)"
+expect "$UNDO4/01-undo.done" "_fc --zone=FedoraWorkstation --add-port=1025-65535/tcp || true" "firewall undo puts the range back (and is marked done)"
+cp "$W/fw-state0.json" "$W/fw-state.json"
 expect "$UNDO4/02-undo.sh" "chmod 644" "permission undo restores the old mode"
 expect "$UNDO4/02-undo.sh" "# FINDING: " "undo steps name their finding"
 
@@ -557,8 +612,32 @@ echo "== 5. every fix builds valid shell commands"
     run fix_sysctl fs.protected_symlinks kernel.randomize_va_space
     run fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
     run fix_llmnr
-    run fix_close_ports "devzone|3000/tcp|node" "devzone|8000/tcp|nothing listening now" "dev zone|1-65535/tcp|ignored"
+    # The port fix with firewalld unread first: the real helper reads the
+    # stand-in's ruleset, but its D-Bus calls get no answer, so the fix must
+    # write nothing and say that firewalld could not be read (an "OK
+    # refused-..." line, from apply_change, fails the section).
+    eval "$(declare -f _fwr_run | sed '1s/^_fwr_run /_fwr_run_real /')"
+    F_FIXNOTE=()
+    : > "$W/fw-bus-dead"
+    CUR=refused-real; fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" || true
+    rm -f "$W/fw-bus-dead"
+    [[ "${F_FIXNOTE[0]:-}" == *"(firewalld could not be read, and the block needs it)"* ]] \
+        && echo "REFUSED real state: ${F_FIXNOTE[0]}"
+    # Then firewalld is said to run (the ruleset is still the stand-in's,
+    # read by the real helper), so the script is written: once with the
+    # gate refusing (nothing written, its reason given), then allowing it.
+    _fwr_run() { _fwr_run_real "$@" | sed 's/^S\tfirewalld\t[a-z]*\t.*/S\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation/'; }
+    _fwr_gate() { printf 'refused\tthe stand-in gate says no\n'; }
+    F_FIXNOTE=()
+    CUR=refused-gate; fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" || true
+    [[ "${F_FIXNOTE[0]:-}" == *"the stand-in gate says no"* ]] && echo "REFUSED gate"
+    _fwr_gate() { printf 'ok\t%s\n' "$1"; }
+    run fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|6" "8080/tcp|node (pid 4242, unit dev.service)|8080/tcp node|"
+    run fix_close_ports "devzone|3000/tcp|node" "dev zone|1-65535/tcp|ignored"
     run fix_close_ports "FedoraWorkstation|8080/tcp|node (pid 4242, unit dev.service)|reject"
+    ( _fwr_run() { _fwr_run_real "$@" | sed 's/^S\tfirewalld\t[a-z]*\t.*/S\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation/'; printf 'E\tdevzone\t8000/tcp\tstale\t\n'; }
+      _fwr_gate_narrow() { printf 'ok\tnarrow\n'; }
+      run fix_close_ports "devzone|8000/tcp|nothing listening now|port" )
     run fix_disable_units sshd.service sshd.socket
     run fix_ssh_dropin "PasswordAuthentication no" "KbdInteractiveAuthentication no"
     run fix_lock_account root
@@ -587,8 +666,8 @@ echo "== 5. every fix builds valid shell commands"
     run fix_clamav_defs enabled-runtime
     run fix_clamav_custom_off "https://a.example/x.ndb" "http://b.example/p/key123/y.hdb"
     run fix_clamav_install clamav clamav-freshclam clamd
-    run fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav
-    run fix_clamd_setup 1 0 1 masked-runtime 1 /var/lib/clamav
+    run fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav /run/clamd.scan/clamd.sock
+    run fix_clamd_setup 1 0 1 masked-runtime 1 /var/lib/clamav /run/clamd.scan/clamd.sock
     run fix_clamd_setup 0 1 0 enabled 1 /var/lib/clamav
     run fix_clamd_group "$U" virusgroup 0
     run fix_clamui_helper 0.6.2 x86_64
@@ -600,6 +679,14 @@ n_ok=$(grep -c '^OK ' "$W/fix5.out" || true)
 if grep -q '^BAD ' "$W/fix5.out"; then bad "invalid fix commands:"; grep -A8 '^BAD ' "$W/fix5.out"
 else ok "all ${n_ok} fix scripts and their undo steps parse"; fi
 [[ "$n_ok" -ge 32 ]] && ok "every fix function was exercised" || { bad "only ${n_ok} fixes ran"; cat "$W/fix5.out" | head -20; }
+if grep -q '^OK refused-' "$W/fix5.out"; then bad "the port fix wrote a script it had to refuse"; grep '^OK refused-' "$W/fix5.out"
+elif grep -q '^REFUSED real state: ' "$W/fix5.out"; then ok "the port fix refuses with firewalld unread, and says why"
+else bad "the port fix did not say firewalld could not be read"; fi
+# The gate's refusal is only reached when the stand-in's port is one the
+# fix would block (the allowed run below it wrote a script).
+if grep -q '^OK fix_close_ports' "$W/fix5.out" && ! grep -q '^REFUSED gate$' "$W/fix5.out"; then
+    bad "the port fix did not give the gate's reason when it refused"
+fi
 
 # ---------------------------------------------------------------- 5b. the malware scan
 echo "== 5b. the malware scan and ClamAV's setup"
@@ -627,13 +714,20 @@ echo "== 5b. the malware scan and ClamAV's setup"
     _as_desktop_user() { _as_user "$DESKTOP_USER" "$@"; }
     defs() { rm -f "$CR"/var/lib/clamav/*; [[ $# -gt 0 ]] || return 0; echo x > "$CR/var/lib/clamav/main.cvd"; echo x > "$CR/var/lib/clamav/daily.cld"; touch -d "$1 days ago" "$CR/var/lib/clamav/daily.cld"; }
     case_() {
-        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); F_NOEXP=()
         CHECK_SKIPPED=(); CHECK_NOTE=(); CHECK_FAILED=(); : > "$W/clam-scans"
         check_deep_malware > /dev/null 2>&1
     }
     scans() { grep -c . "$W/clam-scans" || true; }
     # clam_sum FILES [ERRORS] [INFECTED] — clamscan's summary as clamscan 1.4.6 prints it.
-    clam_sum() { printf '\n----------- SCAN SUMMARY -----------\nKnown viruses: 8708930\nEngine version: 1.4.6\nScanned directories: 9\nScanned files: %s\nInfected files: %s\n%bData scanned: 1.00 MB\nData read: 1.00 MB (ratio 1.00:1)\nTime: 2.000 sec (0 m 2 s)\n' "$1" "${3:-0}" "${2:+Total errors: $2\n}"; }
+    # Each call has another time, start and end date (and data, definitions
+    # count), as real scans do.
+    clam_sum() {
+        local n; n=$(( $(cat "$W/clam-n" 2> /dev/null || echo 0) + 1 )); echo "$n" > "$W/clam-n"
+        printf '\n----------- SCAN SUMMARY -----------\nKnown viruses: %s\nEngine version: 1.4.6\nScanned directories: 9\nScanned files: %s\nInfected files: %s\n%bData scanned: %s.00 MB\nData read: %s.00 MB (ratio 1.00:1)\nTime: %s.000 sec (0 m %s s)\nStart Date: 2026:12:%02d 10:%02d:00\nEnd Date:   2026:12:%02d 10:%02d:%02d\n' \
+            "$(( 8708930 + n ))" "$1" "${3:-0}" "${2:+Total errors: $2\n}" "$n" "$n" "$(( n % 60 ))" "$(( n % 60 ))" \
+            "$(( n % 28 + 1 ))" "$(( n % 60 ))" "$(( n % 28 + 1 ))" "$(( n % 60 ))" "$(( n % 60 ))"
+    }
 
     # ClamUI without the system's ClamAV: ClamUI cannot scan; the fix layers the packages (clamd too) in one go.
     HAVE=""; FLATPAKS="io.github.linx_systems.ClamUI"; defs; case_
@@ -790,6 +884,26 @@ echo "== 5b. the malware scan and ClamAV's setup"
     # A hit in the summary (or exit 1 from a finished scan) without a line that names it: a finding, never "nothing found".
     SCAN_OUT="$(clam_sum 9 0 2)"; SCAN_RC=1; case_
     [[ "${F_SEV[0]:-}" == high && "${F_TITLE[0]}" == "ClamAV found 2 infected file(s)" && "${F_MANUAL[0]}" == "Run the check again, or scan these folders with ClamUI or ClamTk"*"$UH, "* ]] && echo "unlisted-hit-is-a-finding"
+    # Without the list nothing tells these files from others found later
+    # (a count or the report's hash would hide a new hit): it has no item
+    # and cannot be marked Expected - not offered, and marking it does
+    # nothing.
+    d3="${F_DETAIL[0]:-}"; n3="${F_NOEXP[0]:-}"; k3="${F_KEYX[0]:-}"
+    (
+        KS="$W/clam-exp"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""; CHECKS_RAN=0
+        ui_msg() { :; }; ui_error() { :; }; log() { :; }; write_reports() { :; }
+        exp_case() {
+            F_EXP_PREV=(); F_EXP_FROM=(); F_EXP_DATE=(); F_EXP_ITEMS=(); F_EXP_FEATS=(); F_EXP_NOTE=(); CHECK_STATUS=()
+            case_; CHECK_STATUS["check_deep_malware"]=fail; kept_load; kept_apply
+        }
+        SCAN_OUT="$(clam_sum 9 0 2)"; SCAN_RC=1; exp_case
+        c0=$(_keep_candidates); _expectable 0 && e0=1
+        expected_change add 0 || true
+        exp_case
+        [[ "$n3" == 1 && -z "$k3" && "$d3" == *"it cannot be marked Expected"* && -z "$c0" && -z "${e0:-}" \
+           && "${F_STATE[0]:-}" == open && "${F_NOEXP[0]:-}" == 1 ]] && ! grep -q check_deep_malware "$KS/expected" 2>/dev/null \
+            && echo "unlisted-hit-not-expectable"
+    )
     # An engine error at exit 0 is shown with the note.
     SCAN_OUT=$'LibClamAV Error: cli_html_normalise: odd\n'"$(clam_sum 3)"; SCAN_RC=0; case_
     [[ "${CHECK_NOTE[check_deep_malware]:-}" == *"ClamAV scanned 3 file(s) in: "*" - nothing found (ClamAV said: LibClamAV Error: cli_html_normalise: odd)" ]] && echo "engine-error-shown-at-exit-0"
@@ -852,8 +966,26 @@ echo "== 5b. the malware scan and ClamAV's setup"
     fixrun not-found; rc=$?
     [[ $rc -eq 0 && "$(tr '\n' '|' < "$W/clam-fix.log")" == "freshclam|" ]] && echo "no-service-only-downloads"
     # DatabaseDirectory from freshclam.conf is where the definitions are looked for.
-    printf 'DatabaseDirectory "/srv/quoted"\n' > "$CR/etc/freshclam.conf"
+    mkdir -p "$CR/srv/quoted"; printf 'DatabaseDirectory "/srv/quoted"\n' > "$CR/etc/freshclam.conf"
     [[ "$(_clamav_db_dir)" == /srv/quoted ]] && echo "quoted-database-directory"
+    # Files there are deleted as root: a link, ".." in the path, a missing
+    # folder or one another account owns is not taken (ClamAV's default is).
+    mkdir -p "$CR/srv/userdefs" "$CR/srv/real"; chown "$U" "$CR/srv/userdefs"; ln -sfn real "$CR/srv/linked"
+    dd=""
+    for x in /srv/linked /srv/quoted/../real /srv/userdefs /srv/missing; do
+        printf 'DatabaseDirectory %s\n' "$x" > "$CR/etc/freshclam.conf"; dd+="$(_clamav_db_dir) "
+    done
+    printf 'DatabaseDirectory /srv/real/\n' > "$CR/etc/freshclam.conf"
+    [[ "$dd" == "/var/lib/clamav /var/lib/clamav /var/lib/clamav /var/lib/clamav " && "$(_clamav_db_dir)" == /srv/real ]] && echo "database-directory-checked"
+    # ... nor a folder of root's that others may write (sticky, as /tmp),
+    # nor one of root's (0755) below a folder others may write.
+    mkdir -p "$CR/srv/sticky" "$CR/srv/openup/defs"; chmod 1777 "$CR/srv/sticky"; chmod 777 "$CR/srv/openup"; chmod 755 "$CR/srv/openup/defs"
+    dd=""
+    for x in /srv/sticky /srv/openup/defs; do
+        printf 'DatabaseDirectory %s\n' "$x" > "$CR/etc/freshclam.conf"; dd+="$(_clamav_db_dir) "
+    done
+    chmod 755 "$CR/srv/openup"; printf 'DatabaseDirectory /srv/openup/defs\n' > "$CR/etc/freshclam.conf"
+    [[ "$dd" == "/var/lib/clamav /var/lib/clamav " && "$(_clamav_db_dir)" == /srv/openup/defs ]] && echo "database-directory-every-folder-above"
     mkdir -p "$CR/srv/defs"; printf 'DatabaseDirectory /srv/defs\n' > "$CR/etc/freshclam.conf"; SCAN_OUT="$(clam_sum 10)"; SCAN_RC=0; defs 0; case_
     [[ "$(_clamav_db_dir)" == /srv/defs && "${F_TITLE[0]:-}" == "ClamAV has no virus definitions" && "${F_DETAIL[0]}" == *"/srv/defs"* ]] && echo "database-directory-from-freshclam-conf"
     # ... and clamscan, which does not read freshclam.conf, is told to use them.
@@ -963,7 +1095,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
        && "$(_clamav_custom_urls | tail -n 1)" == "https://z.example/z.ndb" ]] && echo "labels-without-credentials-and-quotes"
     # The fix, run on a copy of a freshclam.conf: only the failing line gets a #, the rest stays; undo puts it back.
     STATE_DIR="$W/clam-state"; RUN_ID=t5b; CURRENT_FINDING=0
-    CF="$W/clam-fc.conf"; printf '# a comment\nDatabaseCustomURL %s\n  DatabaseCustomURL %s\nDatabaseCustomURL %sX\nDatabaseCustomURL %s\nDatabaseCustomURL "%s"\r\n\n\n' "$DEAD" "$DEAD" "$DEAD" "$OK2" "$DEAD" > "$CF"; cp "$CF" "$CF.orig"
+    CF="$RW/clam-fc.conf"; printf '# a comment\nDatabaseCustomURL %s\n  DatabaseCustomURL %s\nDatabaseCustomURL %sX\nDatabaseCustomURL %s\nDatabaseCustomURL "%s"\r\n\n\n' "$DEAD" "$DEAD" "$DEAD" "$OK2" "$DEAD" > "$CF"; cp "$CF" "$CF.orig"
     apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
     printf '#!/bin/bash\necho "systemctl $*" >> "%s"\n' "$W/clam-fix.log" > "$W/clam-bin/systemctl"
     fix_clamav_custom_off "$DEAD"; : > "$W/clam-fix.log"
@@ -981,7 +1113,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # Nothing left to turn off: the fix fails and the file stays as it was.
     printf 'DatabaseCustomURL %s\n' "$OK2" > "$CF"; cp "$CF" "$CF.orig"
     PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$W/clam-fix.sh"; rc=$?
-    [[ $rc -ne 0 ]] && cmp -s "$CF" "$CF.orig" && [[ -z "$(ls "$W"/clam-fc.conf.?????? 2>/dev/null)" ]] && echo "extra-source-fix-fails-when-nothing-matches"
+    [[ $rc -ne 0 ]] && cmp -s "$CF" "$CF.orig" && ! compgen -G "$RW/clam-fc.conf.??????" > /dev/null && echo "extra-source-fix-fails-when-nothing-matches"
     # A service that does not restart: the file is changed all the same, and the fix succeeds.
     printf 'DatabaseCustomURL %s\n' "$DEAD" > "$CF"
     printf '#!/bin/bash\necho "systemctl $*" >> "%s"; exit 1\n' "$W/clam-fix.log" > "$W/clam-bin/systemctl"
@@ -1031,6 +1163,14 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
     [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamui_helper 0.6.2 x86_64" && "${F_SEV[i]}" == info && "${F_WARN[i]}" == *"needs a reboot|"* \
        && "${F_MANUAL[i]}" == *"VALIDSIG"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "missing-helper-is-offered"
+    # The manual steps check the key itself (its fingerprint, and no other
+    # key) before the signature, and stop otherwise.
+    [[ "${F_MANUAL[i]}" == *"gpg --batch --homedir gnupg --with-colons --fingerprint"*"= '${_CLAMUI_KEY_FPR} ' ] || stop"*"--verify"* ]] && echo "helper-manual-checks-the-key"
+    # A key that cannot check the helper: the finding stays, without a fix.
+    kf=$(declare -f _clamui_key_problem); _clamui_key_problem() { echo "ClamUI's signing key that comes with Security Check (X) has expired"; }; case_
+    i=$(fi_ "ClamUI's helper for changing ClamAV settings is not installed")
+    [[ $i -ne 99 && -z "${F_FIX[i]}" && "${F_DETAIL[i]}" == *"has expired, so the helper's signature cannot be"* ]] && echo "helper-not-offered-with-a-bad-key"
+    eval "$kf"
     # ... not while it waits for the restart, and not without ClamUI's version.
     RPMOSTREE_JSON='{"deployments":[{"staged":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-1.x86_64"]},{"booted":true}]}'; case_
     [[ "$(fi_ "ClamUI's helper")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"waiting for the restart: clamui-privileged-helper-0.6.2-1.x86_64"* ]] && echo "pending-helper-not-offered"
@@ -1056,7 +1196,7 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     printf '##\n#Example\n# Path to a local socket file the daemon will listen on.\n#LocalSocket /run/clamd.scan/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$CR/etc/clamd.d/scan.conf"
     case_
     i=$(fi_ "ClamUI cannot use clamd")
-    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav" && "${F_SEV[i]}" == info \
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 1 1 1 disabled 0 /var/lib/clamav /run/clamd.scan/clamd.sock" && "${F_SEV[i]}" == info \
        && "${F_AFTER[i]}" == "LocalSocket /run/clamd.scan/clamd.sock; clamd@scan.service on and running; freshclam tells clamd about new definitions" \
        && "${F_WARN[i]}" == "uses memory|"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" && "$(scans)" -eq 1 ]] && echo "clamd-not-set-up-found"
     # ... while the definitions are missing: the finding, with manual steps only (no fix that would fail).
@@ -1075,6 +1215,15 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
        && "${CHECK_NOTE[check_deep_malware]:-}" == *"On-access scanning (clamav-clamonacc.service) is off"* ]] && echo "clamd-running-notify-offered"
     printf 'NotifyClamd /etc/clamd.d/scan.conf\n' >> "$CR/etc/freshclam.conf"; case_
     [[ "$(fi_ "freshclam does not tell clamd")" -eq 99 && "$(fi_ "ClamUI cannot")" -eq 99 && "$(fi_ "SELinux")" -eq 99 ]] && echo "clamd-all-set"
+    # Running, but not turned on (is-enabled): offered the fix that turns it on; scan.conf untouched.
+    CLAMD_SVC=disabled; case_
+    i=$(fi_ "clamd runs for ClamUI, but does not start with the system")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamd_setup 0 0 1 disabled 1 /var/lib/clamav" && "$(fi_ "ClamUI cannot use clamd")" -eq 99 \
+       && "${F_MANUAL[i]}" == *"sudo systemctl enable clamd@scan.service"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "clamd-running-not-enabled-offered"
+    # ... also when it is on only until the restart.
+    CLAMD_SVC=enabled-runtime; case_
+    [[ "${F_FIX[$(fi_ "clamd runs for ClamUI, but does not start")]:-}" == "fix_clamd_setup 0 0 1 enabled-runtime 1 /var/lib/clamav" ]] && echo "clamd-runtime-only-not-set-up"
+    CLAMD_SVC=enabled
     [[ "${CHECK_NOTE[check_deep_malware]:-}" == *"antivirus_can_scan_system can stay off"* ]] && echo "antivirus-boolean-only-a-note"
     # The desktop user cannot open the socket: its folder belongs to clamd's group.
     # (The folder's group is given by a stub: no group is created on the test machine.)
@@ -1101,34 +1250,91 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     # The fix, run for an account that is in the group already: no usermod, and no undo that would take it out.
     fix_clamd_group "$U" virusgroup 0
     [[ "$(cat "$W/clam-fix.sh")" != *usermod* && -z "$(tr -d '\n' < "$W/clam-fix.undo")" ]] && echo "group-undo-never-removes-a-membership-it-did-not-add"
+    # Only a ClamAV group and a plain account name: anything else builds no
+    # script at all.
+    rm -f "$W/clam-fix.sh"
+    ! fix_clamd_group "$U" wheel 0 && ! fix_clamd_group 'x;id' virusgroup 0 && ! fix_clamd_group 'Bad User' clamav 0 \
+        && ! fix_clamd_group "$U" virusgroup 'x' && [[ ! -e "$W/clam-fix.sh" ]] && echo "clamd-group-args-checked"
     eval "$ig"; REACH=1; FAKEGRP=""
+    # An account name useradd makes with a dot (jane.doe) or capitals is
+    # passed to usermod; a name the fix does not pass gets the manual steps
+    # only, no fix.
+    ( _in_group() { return 1; }; rm -f "$W/clam-fix.sh"
+      fix_clamd_group jane.doe clamav 0 && grep -qx 'usermod -aG clamav jane.doe' "$W/clam-fix.sh" \
+          && _clamd_user_ok Jane.Doe && _clamd_user_ok 'jdoe$' && ! _clamd_user_ok .jane && ! _clamd_user_ok "$(printf 'a%.0s' {1..33})" \
+          && DESKTOP_USER='Jane Doe' FAKEGRP=virusgroup REACH="" case_ && i=$(fi_ "ClamUI cannot reach clamd: Jane Doe is not in the group virusgroup") \
+          && [[ $i -ne 99 && -z "${F_FIX[i]}" && "${F_MANUAL[i]}" == *"usermod -aG"* ]] ) && echo "clamd-group-dotted-name-and-odd-name-manual"
+    # The group's line is copied to /etc/group as other root files are
+    # written: never through a link or in a folder others can change, a
+    # copy beside it put in its place; a group in /etc/group already needs
+    # no copy.
+    ( _in_group() { return 1; }; rm -f "$W/clam-fix.sh"
+      fix_clamd_group jane.doe clamav 0 \
+          && grep -qx '_root_file_ok /etc/group || exit 1' "$W/clam-fix.sh" \
+          && grep -qx 'tmp=$(mktemp /etc/group.XXXXXX) || exit 1' "$W/clam-fix.sh" \
+          && grep -qx '_root_replace "$tmp" /etc/group || exit 1' "$W/clam-fix.sh" \
+          && grep -qx '_root_file_ok() {' "$W/clam-fix.sh" \
+          && ! grep -qF '>> /etc/group' "$W/clam-fix.sh" && [[ -z "$(bash -n "$W/clam-fix.sh" 2>&1)" ]] \
+          && fix_clamd_group jane.doe clamav 1 && ! grep -qF '/etc/group' "$W/clam-fix.sh" \
+          && grep -qx 'usermod -aG clamav jane.doe' "$W/clam-fix.sh" ) && echo "clamd-group-etc-group-written-safely"
+    # The copy itself, run against a group file in the root-only test
+    # folder (getent and usermod stubbed): the line is added, the file
+    # keeps its mode, and a link in its place is refused, untouched.
+    ( _in_group() { return 1; }; rm -f "$W/clam-fix.sh"
+      GB="$W/grp-bin"; GF="$RW/group"; mkdir -p "$GB"
+      printf '#!/bin/bash\n[[ "$*" == "group clamav" ]] && echo "clamav:x:983:"\n' > "$GB/getent"
+      printf '#!/bin/bash\necho "usermod $*" >> "%s"\n' "$W/grp-usermod.log" > "$GB/usermod"
+      chmod 755 "$GB/getent" "$GB/usermod"; : > "$W/grp-usermod.log"
+      printf 'root:x:0:\nwheel:x:10:bdatest\n' > "$GF"; chmod 640 "$GF"
+      fix_clamd_group jane.doe clamav 0 && sed "s#/etc/group#${GF}#g" "$W/clam-fix.sh" > "$W/grp-fix.sh" \
+          && ! grep -qF '/etc/group' "$W/grp-fix.sh" \
+          && PATH="$GB:$PATH" bash "$W/grp-fix.sh" > "$W/grp-fix.out" 2>&1 \
+          && [[ "$(cat "$GF")" == $'root:x:0:\nwheel:x:10:bdatest\nclamav:x:983:' && "$(stat -c %a "$GF")" == 640 && ! -L "$GF" ]] \
+          && grep -qx 'usermod -aG clamav jane.doe' "$W/grp-usermod.log" && ok1=1
+      # Run again: the group is there now, so nothing is copied twice.
+      PATH="$GB:$PATH" bash "$W/grp-fix.sh" > "$W/grp-fix.out" 2>&1 && [[ "$(grep -c '^clamav:' "$GF")" == 1 ]] && ok2=1
+      printf 'root:x:0:\n' > "$W/grp.target"; rm -f "$GF"; ln -s "$W/grp.target" "$GF"
+      rc=1
+      if ! PATH="$GB:$PATH" bash "$W/grp-fix.sh" > "$W/grp-fix.out" 2>&1 \
+          && [[ -L "$GF" && "$(cat "$W/grp.target")" == root:x:0: ]] && grep -q 'it is a link' "$W/grp-fix.out" \
+          && ! compgen -G "$RW/group.??????" > /dev/null && [[ "${ok1:-}${ok2:-}" == 11 ]]; then rc=0; fi
+      rm -f "$GF" "$W/grp.target"; exit "$rc" ) && echo "clamd-group-etc-group-copy-run"
     # Only an absolute socket path of plain characters is taken from scan.conf (it goes into pasted commands).
     cp "$CR/etc/clamd.d/scan.conf" "$W/scan.keep"
     printf 'LocalSocket /run/x$(id)\n' > "$CR/etc/clamd.d/scan.conf"; s1=$(_clamd_socket)
     printf '#LocalSocket /run/a`b`\n' > "$CR/etc/clamd.d/scan.conf"; s2=$(_clamd_socket)
     printf 'LocalSocket /run/clamd.scan/clamd@1.sock\n' > "$CR/etc/clamd.d/scan.conf"; s3=$(_clamd_socket)
+    printf 'LocalSocket /run/clamd.scan/../x.sock\n' > "$CR/etc/clamd.d/scan.conf"; s4=$(_clamd_socket)
+    printf '#LocalSocket /run/./clamd.sock\n' > "$CR/etc/clamd.d/scan.conf"; s5=$(_clamd_socket)
+    printf 'LocalSocket /run//clamd.sock\n' > "$CR/etc/clamd.d/scan.conf"; s6=$(_clamd_socket)
+    printf 'LocalSocket /run/clamd.scan/..\n' > "$CR/etc/clamd.d/scan.conf"; s7=$(_clamd_socket)
     cp "$W/scan.keep" "$CR/etc/clamd.d/scan.conf"
-    [[ -z "$s1" && -z "$s2" && "$s3" == "live /run/clamd.scan/clamd@1.sock" ]] && echo "clamd-socket-plain-paths-only"
+    [[ -z "$s1" && -z "$s2" && "$s3" == "live /run/clamd.scan/clamd@1.sock" && -z "$s4$s5$s6$s7" ]] \
+        && _clamd_sock_ok /run/clamd.scan/.clamd..sock && ! fix_clamd_setup 1 0 0 enabled 0 /var/lib/clamav /run/../clamd.sock \
+        && echo "clamd-socket-plain-paths-only"
     # Stopped with its socket on: offered again, without touching scan.conf.
     CLAMD_ACTIVE=0; case_
-    [[ "${F_FIX[$(fi_ "ClamUI cannot use clamd")]:-}" == "fix_clamd_setup 0 0 1 enabled 0 /var/lib/clamav" ]] && echo "clamd-stopped-only-started"
+    [[ "${F_FIX[$(fi_ "ClamUI cannot use clamd")]:-}" == "fix_clamd_setup 0 0 1 enabled 0 /var/lib/clamav /run/clamd.scan/clamd.sock" ]] && echo "clamd-stopped-only-started"
     CLAMD_ACTIVE=1; rm -f "$CR/run/clamd.scan/clamd.sock"
 
     # The clamd fix, run on copies: only the first "#LocalSocket" line is turned on, NotifyClamd is added once, undo puts all back.
     apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
     printf '#!/bin/bash\necho "systemctl $*" >> "%s"\n' "$W/clam-fix.log" > "$W/clam-bin/systemctl"
     STATE_DIR="$W/clam-state"; RUN_ID=t5c; CURRENT_FINDING=0
-    SC="$W/clamd-scan.conf"; FC2="$W/clamd-fc.conf"; DB2="$W/clamd-db"; mkdir -p "$DB2"; rm -f "${DB2:?}"/*
+    SC="$RW/clamd-scan.conf"; FC2="$RW/clamd-fc.conf"; DB2="$W/clamd-db"; mkdir -p "$DB2"; rm -f "${DB2:?}"/*
     printf '#Example\n# Path to a local socket file\n#LocalSocket /run/clamd.scan/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$SC"
     printf 'DatabaseMirror database.clamav.net\n#NotifyClamd /path/to/clamd.conf\n' > "$FC2"
     cp "$SC" "$SC.orig"; cp "$FC2" "$FC2.orig"
     mkdir -p "$STATE_DIR/backups/$RUN_ID/f0$(dirname "$SC")"
     cfix() { : > "$W/clam-fix.log"; PATH="$W/clam-bin:$PATH" bash -c 'set -euo pipefail; source "$1"' _ "$1" > "$W/clam-fix.out" 2>&1; }
-    fix_clamd_setup 1 1 1 disabled 0 "$DB2"
-    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    fix_clamd_setup 1 1 1 disabled 0 "$DB2" /run/clamd.scan/clamd.sock
+    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g; s|/etc/clamd.d|$RW|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 1 && -z "$(cat "$W/clam-fix.log")" ]] && cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" && grep -q "Nothing was changed" "$W/clam-fix.out" && echo "clamd-fix-waits-for-definitions"
     echo x > "$DB2/main.cvd"; echo x > "$DB2/daily.cld"
+    # Only regular files count as definitions, never links to them.
+    DB3="$W/clamd-db-links"; rm -rf "$DB3"; mkdir -p "$DB3"; ln -s "$DB2/main.cvd" "$DB3/main.cvd"; ln -s "$DB2/daily.cld" "$DB3/daily.cld"
+    ! bash -c "$(_clamd_defs_guard "$DB3")" > /dev/null && bash -c "$(_clamd_defs_guard "$DB2")" && echo "clamd-definitions-links-not-counted"
     cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 0 && "$(sed -n 3p "$SC")" == "LocalSocket /run/clamd.scan/clamd.sock" && "$(sed -n 4p "$SC")" == "#LocalSocket /run/clamd.scan/clamd.sock" \
        && "$(sed -n 1p "$SC")" == "#Example" && "$(wc -l < "$SC")" -eq 5 \
@@ -1138,12 +1344,48 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     cfix "$W/clam-fix.undo"
     cmp -s "$SC" "$SC.orig" && cmp -s "$FC2" "$FC2.orig" \
         && [[ "$(tr '\n' '|' < "$W/clam-fix.log")" == "systemctl disable clamd@scan.service|systemctl stop clamd@scan.service|systemctl try-restart clamav-freshclam.service|" ]] && echo "clamd-fix-undo"
+    # Undo is line by line: what ClamUI or the user changed after the fix stays.
+    cfix "$W/clam-fix.sh"
+    printf 'MaxThreads 4\n' >> "$SC"; sed -i 's/^User clamscan$/User clamscan2/' "$SC"; printf 'DatabaseMirror x.example\n' >> "$FC2"
+    cfix "$W/clam-fix.undo"
+    [[ "$(grep -c '^LocalSocket' "$SC")" -eq 0 && "$(grep -c '^#LocalSocket /run/clamd.scan/clamd.sock$' "$SC")" -eq 2 && "$(tail -n 1 "$SC")" == "MaxThreads 4" \
+       && "$(grep -c '^User clamscan2$' "$SC")" -eq 1 && "$(grep -c '^NotifyClamd' "$FC2")" -eq 0 && "$(tail -n 1 "$FC2")" == "DatabaseMirror x.example" ]] && echo "clamd-undo-line-level"
+    cp "$SC.orig" "$SC"; cp "$FC2.orig" "$FC2"
+    # The undo edits scan.conf when it runs, maybe days later: a link put
+    # in its place by then is refused, and nothing is written through it.
+    # The fix refuses one too (here freshclam.conf).
+    cfix "$W/clam-fix.sh"; mv "$SC" "$SC.real"
+    printf 'LocalSocket /run/clamd.scan/clamd.sock\n' > "$W/scan.target"; cp "$W/scan.target" "$W/scan.target.orig"; ln -s "$W/scan.target" "$SC"
+    # Run as an undo step is (_UNDO_TRAP): the refused scan.conf fails the
+    # step at its end, but NotifyClamd still comes out of freshclam.conf
+    # and freshclam is still restarted.
+    cundo() { : > "$W/clam-fix.log"; PATH="$W/clam-bin:$PATH" bash -c "${_UNDO_TRAP}"$'\n''source "$1"' _ "$1" > "$W/clam-fix.out" 2>&1; }
+    cundo "$W/clam-fix.undo"; rc=$?
+    [[ $rc -ne 0 && -L "$SC" ]] && cmp -s "$W/scan.target" "$W/scan.target.orig" && grep -q "it is a link" "$W/clam-fix.out" && oku=1
+    [[ $rc -ne 0 && "$(grep -c '^NotifyClamd' "$FC2")" -eq 0 && "$(grep -c '^# Added by Security Check' "$FC2")" -eq 0 ]] \
+        && grep -qx 'systemctl try-restart clamav-freshclam.service' "$W/clam-fix.log" && grep -qx 'systemctl disable clamd@scan.service' "$W/clam-fix.log" \
+        && echo "clamd-undo-goes-on-after-a-refused-file"
+    rm -f "$SC"; mv "$SC.real" "$SC"; cfix "$W/clam-fix.undo"
+    cp "$SC.orig" "$SC"; mv "$FC2" "$FC2.real"; cp "$FC2.real" "$W/fc.target"; ln -s "$W/fc.target" "$FC2"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -ne 0 && -L "$FC2" && "${oku:-}" == 1 ]] && cmp -s "$W/fc.target" "$FC2.real" && grep -q "it is a link" "$W/clam-fix.out" \
+        && ! compgen -G "$RW/clamd-fc.conf.??????" > /dev/null && echo "clamd-undo-refuses-a-link"
+    rm -f "$FC2"; mv "$FC2.real" "$FC2"; cp "$SC.orig" "$SC"; cp "$FC2.orig" "$FC2"
+    # Turning the socket on needs the socket's path (for the undo).
+    fix_clamd_setup 1 1 1 disabled 0 "$DB2"; [[ $? -eq 3 ]] && echo "clamd-fix-needs-the-socket"
+    fix_clamd_setup 1 1 1 disabled 0 "$DB2" /run/clamd.scan/clamd.sock
+    sed -i "s|/etc/freshclam.conf|$FC2|g; s|/etc/clamd.d/scan.conf|$SC|g; s|/etc/clamd.d|$RW|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     # Run twice: nothing is added the second time.
     cfix "$W/clam-fix.sh"; cp "$SC" "$SC.after"; cp "$FC2" "$FC2.after"; cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 0 && "$(grep -c '^LocalSocket' "$SC")" -eq 1 && "$(grep -c '^NotifyClamd' "$FC2")" -eq 1 ]] && cmp -s "$SC" "$SC.after" && cmp -s "$FC2" "$FC2.after" && echo "clamd-fix-twice-changes-nothing"
     # A freshclam.conf without a line break at its end gets one before the new lines.
     printf 'DatabaseMirror database.clamav.net' > "$FC2"; cfix "$W/clam-fix.sh"
     [[ "$(sed -n 1p "$FC2")" == "DatabaseMirror database.clamav.net" && "$(sed -n 3p "$FC2")" == "NotifyClamd $SC" ]] && echo "notify-after-a-last-line-without-break"
+    # Another socket commented out first stays off: only the line with the socket's path is turned on.
+    printf '#LocalSocket /run/other/clamd.sock\n#LocalSocket /run/clamd.scan/clamd.sock\nUser clamscan\n' > "$SC"; cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(sed -n 1p "$SC")" == "#LocalSocket /run/other/clamd.sock" && "$(sed -n 2p "$SC")" == "LocalSocket /run/clamd.scan/clamd.sock" \
+       && "$(grep -c '^LocalSocket' "$SC")" -eq 1 ]] && echo "clamd-fix-turns-on-its-own-socket-line"
+    cp "$SC.orig" "$SC"; cp "$FC2.orig" "$FC2"
 
     # The helper fix, run with the real gpg against a test key; curl, rpm and rpm-ostree are stubs.
     GH="$W/gpg-test"; rm -rf "$GH"; mkdir -m 700 "$GH"; REL="$W/rel"; mkdir -p "$REL" "$W/fixtmp" "$W/helper-bin"
@@ -1176,14 +1418,69 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     r1=$(cat "$W/helper.log")
     RO_STATUS='{"deployments":[{"staged":true,"requested-local-packages":["clamui-privileged-helper-0.6.1-1.x86_64"]},{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
     [[ -z "$r1" && "$(cat "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-3.x86_64" ]] && echo "helper-undo-only-when-layered"
+    grep -qF 'rpm-ostree uninstall "$@"' "$W/clam-fix.undo" && ! grep -q 'uninstall \$pk' "$W/clam-fix.undo" && echo "helper-undo-uninstall-quoted"
     # ... and never one only the rollback image still requests (a later update replaced it); nor from a status that is not an object.
     : > "$W/helper.log"
     RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.3-1.x86_64"]},{"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"; r2=$?
     RO_STATUS='[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"; r3=$?
     [[ $r2 -eq 0 && $r3 -eq 0 && -z "$(grep '^rpm-ostree' "$W/helper.log")" ]] && echo "helper-undo-skips-the-rollback-image"
+    # The fix keeps a copy of what it layers (root's only); replacing a
+    # helper whose copy is kept, the undo puts that one back in the same
+    # step, and says so; without the copy it says the old one stays out.
+    apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; printf '%s\n' "$3" > "$W/clam-fix.say"; return 0; }
+    rm -rf "$STATE_DIR/clamui-helper"; hsign; hrun
+    [[ -f "$STATE_DIR/clamui-helper/$HR" && "$(stat -c %a "$STATE_DIR/clamui-helper")" == 700 && "$(stat -c %a "$STATE_DIR/clamui-helper/$HR")" == 600 ]] \
+        && cmp -s "$STATE_DIR/clamui-helper/$HR" "$REL/$HR" && [[ "$(stat -c %a "$STATE_DIR/clamui-helper/$HR.sha256")" == 600 \
+        && "$(cat "$STATE_DIR/clamui-helper/$HR.sha256")" == "$(sha256sum < "$REL/$HR" | cut -d' ' -f1)" ]] && echo "helper-copy-kept"
+    OLDH=clamui-privileged-helper-0.6.1-1.x86_64; printf 'old rpm\n' > "$STATE_DIR/clamui-helper/$OLDH.rpm"
+    sha256sum < "$STATE_DIR/clamui-helper/$OLDH.rpm" | cut -d' ' -f1 > "$STATE_DIR/clamui-helper/$OLDH.rpm.sha256"
+    # An older copy still there: only the new one, OLD's (the undo's) and
+    # one an earlier update's undo not run yet names stay; one named only
+    # by an undo already run goes.
+    OLDER=clamui-privileged-helper-0.5.0-1.x86_64.rpm; printf 'older\n' > "$STATE_DIR/clamui-helper/$OLDER"; printf 'x\n' > "$STATE_DIR/clamui-helper/$OLDER.sha256"
+    PEND=clamui-privileged-helper-0.4.0-1.x86_64.rpm; printf 'pending\n' > "$STATE_DIR/clamui-helper/$PEND"; printf 'x\n' > "$STATE_DIR/clamui-helper/$PEND.sha256"
+    mkdir -p "$STATE_DIR/undo/r1"
+    printf 'kept=%s\n' "$STATE_DIR/clamui-helper/$PEND" > "$STATE_DIR/undo/r1/01-undo.sh"
+    printf 'kept=%s\n' "$STATE_DIR/clamui-helper/$OLDER" > "$STATE_DIR/undo/r1/02-undo.done"
+    # A name that only appears inside another one in an undo step not run
+    # yet does not keep a copy: only the exact "kept=" line does.
+    SIM=clamui-privileged-helper-0.5.1-1.x86_64.rpm; printf 'sim\n' > "$STATE_DIR/clamui-helper/$SIM"
+    printf '# kept=%s\nkept=%s.old\n' "$STATE_DIR/clamui-helper/$SIM" "$STATE_DIR/clamui-helper/$SIM" > "$STATE_DIR/undo/r1/03-undo.sh"
+    hrun "$OLDH"
+    [[ ! -e "$STATE_DIR/clamui-helper/$SIM" && -f "$STATE_DIR/clamui-helper/$PEND" ]] && echo "helper-copy-name-matched-exactly"
+    [[ ! -e "$STATE_DIR/clamui-helper/$OLDER" && ! -e "$STATE_DIR/clamui-helper/$OLDER.sha256" && -f "$STATE_DIR/clamui-helper/$HR" \
+       && -f "$STATE_DIR/clamui-helper/$HR.sha256" && -f "$STATE_DIR/clamui-helper/$OLDH.rpm" && -f "$STATE_DIR/clamui-helper/$OLDH.rpm.sha256" \
+       && -f "$STATE_DIR/clamui-helper/$PEND" && -f "$STATE_DIR/clamui-helper/$PEND.sha256" ]] \
+        && echo "helper-older-copies-deleted"
+    rm -rf "$STATE_DIR/undo/r1" "$STATE_DIR/clamui-helper/$PEND" "$STATE_DIR/clamui-helper/$PEND.sha256"
+    : > "$W/helper.log"
+    RPM_SAYS="$OLDH" RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo"
+    [[ "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree install --uninstall=clamui-privileged-helper-0.6.2-3.x86_64 $STATE_DIR/clamui-helper/$OLDH.rpm" \
+       && "$(cat "$W/clam-fix.say")" == *"puts $OLDH back, from the copy of its file kept"* ]] && echo "helper-undo-puts-the-old-back"
+    # A copy that is not that package any more: only taken out, and said.
+    : > "$W/helper.log"
+    o=$(RPM_SAYS="something-else" RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo")
+    [[ "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-3.x86_64" && "$o" == *"it is not put back"* ]] && echo "helper-undo-changed-copy-not-used"
+    # A copy changed since it was kept (another checksum), even one that
+    # still says it is that package: not layered again, only taken out.
+    printf 'old rpm, changed\n' > "$STATE_DIR/clamui-helper/$OLDH.rpm"; : > "$W/helper.log"
+    o=$(RPM_SAYS="$OLDH" RO_STATUS='{"deployments":[{"booted":true,"requested-local-packages":["clamui-privileged-helper-0.6.2-3.x86_64"]}]}' PATH="$W/helper-bin:$PATH" bash "$W/clam-fix.undo")
+    [[ "$(grep '^rpm-ostree' "$W/helper.log")" == "rpm-ostree uninstall clamui-privileged-helper-0.6.2-3.x86_64" && "$o" == *"changed since it was kept"*"it is not put back"* ]] \
+        && echo "helper-undo-checks-the-copy-checksum"
+    rm -f "$STATE_DIR/clamui-helper/$OLDH.rpm"; hrun "$OLDH"
+    grep -qx "kept=''" "$W/clam-fix.undo" && grep -q "the older one is not put back (no copy of its file was kept)" "$W/clam-fix.say" && echo "helper-undo-without-copy-said"
+    # A copy that cannot be kept (its folder's place is taken by a file):
+    # the fix stops before rpm-ostree, so nothing is layered.
+    rm -rf "$STATE_DIR/clamui-helper"; : > "$STATE_DIR/clamui-helper"; hrun; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && [[ -z "$(ls -A "$W/fixtmp")" ]] \
+        && grep -q "Could not keep a copy of $HR, so undoing a later update could not put this version back. Nothing was installed." "$W/helper.out" \
+        && grep -q 'Nothing was installed."; exit 1; fi$' "$W/clam-fix.sh" && echo "helper-no-copy-nothing-layered"
+    rm -f "$STATE_DIR/clamui-helper"
+    apply_change() { printf '%s\n' "$1" > "$W/clam-fix.sh"; printf '%s\n' "$2" > "$W/clam-fix.undo"; return 0; }
     # Refused, nothing layered: a key that is not the pinned one ...
     _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not the expected one" "$W/helper.out" && [[ -z "$(ls -A "$W/fixtmp")" ]] && echo "helper-wrong-key-refused"
+    [[ -z "$(grep '^curl' "$W/helper.log")" ]] && grep -q "is not the expected one" "$W/helper.out" && echo "helper-wrong-key-refused-before-download"
     # ... ClamUI's real key (shipped, with the pinned fingerprint) against a signature by another key ...
     _CLAMUI_KEY="$HERE/../lib/keys/clamui-signing-key.asc"; hrun; rc=$?
     [[ $rc -ne 0 ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "signature of $HR is not good" "$W/helper.out" && echo "helper-other-signer-refused"
@@ -1203,6 +1500,47 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     r1=$rc; o1=$(cat "$W/helper.out"); relj "clamui-privileged-helper-0.6.2-1.x86_64.rpm.bak" "x$HR" SHA256SUMS; hrun; rc=$?
     [[ $r1 -ne 0 && $rc -ne 0 && "$o1" == *"no single helper file"* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && echo "helper-asset-name-strict"
     relj "$HR" "$HR.asc" SHA256SUMS
+    # The manual steps, run as printed (with the real gpg and the test key;
+    # curl and rpm are stubs, the install line only says what it would
+    # install): as strict as the fix. HTTPS only; installed only with a good
+    # signature by the pinned key, its checksum and the right package; a
+    # wrong key, a bad signature, a checksum that does not match, another
+    # package, or not exactly one helper file in the release: stopped. The
+    # key is the one that comes with Security Check (here the test key);
+    # only when that file is not there is it downloaded, and checked the
+    # same way.
+    (
+        IS_OSTREE=0; mkdir -p "$W/manual-bin" "$W/manual-tmp"
+        printf '#!/bin/bash\necho "curl $*" >> "%s"\nout=""; u=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; *) u=$1 ;; esac; shift; done\nif [ -n "$out" ]; then cp -- "%s/${u##*/}" "$out"; else cat -- "%s/${u##*/}"; fi\n' \
+            "$W/manual.log" "$REL" "$REL" > "$W/manual-bin/curl"
+        chmod 755 "$W/manual-bin/curl"
+        M=$(_clamui_helper_manual 0.6.2 x86_64); M="${M//sudo dnf install/echo installed}"
+        cp "$HERE/../lib/keys/clamui-signing-key.asc" "$W/real-key.asc"
+        M2=$(_CLAMUI_KEY="$W/real-key.asc" _clamui_helper_manual 0.6.2 x86_64); M2="${M2//sudo dnf install/echo installed}"
+        M3=$(_CLAMUI_KEY="$W/no-such-key.asc" _clamui_helper_manual 0.6.2 x86_64); M3="${M3//sudo dnf install/echo installed}"
+        mrun() { : > "$W/manual.log"; (cd "$W/manual-tmp" && TMPDIR="$W/manual-tmp" PATH="$W/manual-bin:$W/helper-bin:$PATH" bash -c "${1:-$M}" 2>&1); }
+        relj "$HR" "$HR.asc" clamui-privileged-helper-0.6.2-3.aarch64.rpm SHA256SUMS "x$HR.bak"
+        hsign; cp "$HERE/../lib/keys/clamui-signing-key.asc" "$REL/signing-key.asc"; o1=$(mrun)
+        n_http=$(grep -c . "$W/manual.log"); n_https=$(grep -c -- "--proto =https --proto-redir =https" "$W/manual.log")
+        o2=$(mrun "$M2")
+        cp "$W/test-key.asc" "$REL/signing-key.asc"; o8=$(mrun "$M3")
+        n_dl=$(grep -c -- "--proto =https --proto-redir =https -o key.asc " "$W/manual.log")
+        cp "$HERE/../lib/keys/clamui-signing-key.asc" "$REL/signing-key.asc"; o9=$(mrun "$M3")
+        cp "$W/test-key.asc" "$REL/signing-key.asc"; printf 'x' >> "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS); o3=$(mrun)
+        hsign; sed -i "1s/^[0-9a-f]*/$(printf '0%.0s' {1..64})/" "$REL/SHA256SUMS"; o4=$(mrun)
+        hsign; o5=$(RPM_SAYS="something-else 0.6.2" mrun)
+        relj "$HR" clamui-privileged-helper-0.6.2-4.x86_64.rpm SHA256SUMS; o6=$(mrun)
+        relj "x$HR" SHA256SUMS; o7=$(mrun)
+        relj "$HR" "$HR.asc" SHA256SUMS
+        [[ "$M" != *sudo* && "$o1" == "installed ./$HR" && $n_http -eq 4 && $n_https -eq 4 \
+           && "$o2" == "key.asc is not ClamUI's signing key ($TFPR): stop here." \
+           && "$o8" == "installed ./$HR" && $n_dl -eq 1 && "$o9" == "$o2" \
+           && "$o3" == "The signature of $HR is not good: stop here." \
+           && "$o4" == "$HR does not match its checksum in SHA256SUMS: stop here." \
+           && "$o5" == "$HR is not ClamUI's helper 0.6.2: stop here." \
+           && "$o6" == "ClamUI's release 0.6.2 has no single helper file for x86_64: stop here." && "$o7" == "$o6" ]] \
+            && echo "helper-manual-as-strict-as-the-fix" || printf 'manual steps gave:\n%s\n' "$o1" "$o2" "$o3" "$o4" "$o5" "$o6" "$o7" "$o8" "$o9"
+    )
     # ... a signature or key that has expired, and (accepted) a signing subkey of the pinned key.
     GH2="$W/gpg-old"; rm -rf "$GH2"; mkdir -m 700 "$GH2"
     og() { gpg --batch --homedir "$GH2" --pinentry-mode loopback --passphrase '' "$@" > /dev/null 2>&1; }
@@ -1213,6 +1551,11 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     rm -f "$REL/$HR.asc"; og --faked-system-time 20200201T000000! --armor --detach-sign -o "$REL/$HR.asc" "$REL/$HR"; (cd "$REL" && sha256sum "$HR" "$HR.asc" > SHA256SUMS)
     hrun; rc=$?; st=$(gpg --batch --homedir "$GH2" --status-fd 1 --verify "$REL/$HR.asc" "$REL/$HR" 2>/dev/null)
     [[ -n "$OFPR" && $rc -ne 0 && "$st" == *" VALIDSIG "* && "$st" == *" EXPKEYSIG "* ]] && ! grep -q '^rpm-ostree' "$W/helper.log" && grep -q "is not good" "$W/helper.out" && echo "helper-expired-key-refused"
+    grep -q "has expired" "$W/helper.out" && [[ -z "$(grep '^curl' "$W/helper.log")" ]] && echo "helper-expired-key-said-before-download"
+    kp1=$(_clamui_key_problem); _CLAMUI_KEY_FPR=037273A518BE90BA6EA27B3CDEF2A3E473DE1E26; kp2=$(_clamui_key_problem)
+    _CLAMUI_KEY="$HERE/../lib/keys/clamui-signing-key.asc"; kp3=$(_clamui_key_problem)
+    _CLAMUI_KEY="$W/old-key.asc"; _CLAMUI_KEY_FPR="$OFPR"
+    [[ "$kp1" == *"has expired"* && "$kp2" == *"is not the expected one"* && -z "$kp3" ]] && echo "helper-key-problem-told-at-check-time"
     rm -rf "$GH2"; mkdir -m 700 "$GH2"
     og --faked-system-time 20200101T000000! --quick-gen-key 'Old Signer <o@example.invalid>' ed25519 sign never
     OFPR=$(gpg --batch --homedir "$GH2" --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
@@ -1245,19 +1588,54 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     CLAMAV_EXTRA_SIGS=1; case_
     add=(); for u in "${_CLAMAV_EXTRA_URLS[@]}"; do [[ "$u" == "$OWN" ]] || add+=("$u"); done
     i=$(fi_ "Extra virus signatures are turned on")
-    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_on ${add[*]}" && ${#add[@]} -eq 7 && "${F_SEV[i]}" == info && "${F_DETAIL[i]}" == *"without a formal licence"* ]] && echo "extra-sigs-on-offered"
-    XF="$W/extra-fc.conf"; cp "$W/extra.orig" "$XF"
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_on ${add[*]}" && ${#add[@]} -eq 6 && "${F_SEV[i]}" == info && "${F_DETAIL[i]}" == *"without a formal licence"* ]] && echo "extra-sigs-on-offered"
+    XF="$RW/extra-fc.conf"; cp "$W/extra.orig" "$XF"
     fix_clamav_extra_on "${add[@]}"
     sed -i "s|/etc/freshclam.conf|$XF|g" "$W/clam-fix.sh" "$W/clam-fix.undo"; cp "$W/clam-fix.sh" "$W/extra-on.sh"; cp "$W/clam-fix.undo" "$W/extra-on.undo"
     cfix "$W/extra-on.sh"; rc=$?
-    [[ $rc -eq 0 && "$(sed -n 3p "$XF")" == "$_CLAMAV_EXTRA_BEGIN" && "$(sed -n 4p "$XF")" == "DatabaseCustomURL https://mirror.seichter.de/sanesecurity/sigwhitelist.ign2" \
+    [[ $rc -eq 0 && "$(sed -n 3p "$XF")" == "$_CLAMAV_EXTRA_BEGIN" && "$(sed -n 4p "$XF")" == "DatabaseCustomURL https://mirror.seichter.de/sanesecurity/rogue.hdb" \
        && "$(tail -n 2 "$XF" | head -n 1)" == "DatabaseCustomURL https://sigs.interserver.net/interserver256.hdb" && "$(tail -n 1 "$XF")" == "$_CLAMAV_EXTRA_END" \
-       && "$(grep -c "^DatabaseCustomURL $OWN$" "$XF")" -eq 1 && "$(wc -l < "$XF")" -eq 11 && "$(cat "$W/clam-fix.log")" == "systemctl try-restart clamav-freshclam.service" ]] && echo "extra-sigs-block-added"
+       && "$(grep -c "^DatabaseCustomURL $OWN$" "$XF")" -eq 1 && "$(wc -l < "$XF")" -eq 10 && "$(grep -c sigwhitelist "$XF")" -eq 0 && "$(cat "$W/clam-fix.log")" == "systemctl try-restart clamav-freshclam.service" ]] && echo "extra-sigs-block-added"
     cp "$XF" "$W/extra.on"; cfix "$W/extra-on.sh"; rc=$?
     [[ $rc -eq 3 ]] && cmp -s "$XF" "$W/extra.on" && echo "extra-sigs-added-once"
     # Set up and on: a note; freshclam's check of extra sources still works with the block.
     cp "$XF" "$CR/etc/freshclam.conf"; case_
-    [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures (third-party, turned on in Settings): 7 list(s)"* ]] && echo "extra-sigs-on-and-set-up"
+    [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"Extra virus signatures (third-party, turned on in Settings): 6 list(s)"* ]] && echo "extra-sigs-on-and-set-up"
+    # The block changed (by hand, or an older version): said; the fix writes only the block again.
+    { cat "$W/extra.orig"; printf '%s\n' "$_CLAMAV_EXTRA_BEGIN" "DatabaseCustomURL https://old.example/sanesecurity/x.ndb"
+      for u in "${add[@]:1}"; do printf 'DatabaseCustomURL %s\n' "$u"; done
+      printf '%s\nDatabaseMirror after.example\n' "$_CLAMAV_EXTRA_END"; } > "$CR/etc/freshclam.conf"; cp "$CR/etc/freshclam.conf" "$W/extra.drift"; case_
+    i=$(fi_ "The extra virus signatures in /etc/freshclam.conf differ")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_rewrite /var/lib/clamav ${add[*]}" && "${F_DETAIL[i]}" == *"Missing from it:"*"${add[0]}"* \
+       && "${F_DETAIL[i]}" == *"https://old.example/sanesecurity/x.ndb"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "extra-sigs-drift-found"
+    XR="$RW/extra-rw.conf"; cp "$W/extra.drift" "$XR"
+    CHANGE_WARN=(); fix_clamav_extra_rewrite /var/lib/clamav "${add[@]}"; w0="${CHANGE_WARN[*]}"
+    sed -i "s|/etc/freshclam.conf|$XR|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    cfix "$W/clam-fix.sh"; rc=$?
+    { cat "$W/extra.orig"; _clamav_extra_lines "${add[@]}"; echo "DatabaseMirror after.example"; } > "$W/extra.want"
+    [[ $rc -eq 0 ]] && cmp -s "$XR" "$W/extra.want" && ! compgen -G "$RW/extra-rw.conf.*" > /dev/null && echo "extra-sigs-drift-block-rewritten"
+    cfix "$W/clam-fix.undo"; cmp -s "$XR" "$W/extra.drift" && echo "extra-sigs-drift-undo"
+    # A block an earlier version wrote, with Sanesecurity's ignore list
+    # (it can switch detections off): it differs; the fix takes the list out
+    # of the block and deletes its file (clamd reloads); undo puts it back.
+    IGN="https://mirror.seichter.de/sanesecurity/sigwhitelist.ign2"
+    { cat "$W/extra.orig"; _clamav_extra_lines "$IGN" "${add[@]}"; } > "$CR/etc/freshclam.conf"; cp "$CR/etc/freshclam.conf" "$W/extra.ign"; case_
+    i=$(fi_ "The extra virus signatures in /etc/freshclam.conf differ")
+    [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_rewrite /var/lib/clamav ${add[*]}" && "${F_DETAIL[i]}" == *"no longer adds sigwhitelist.ign2"* \
+       && "${F_MANUAL[i]}" == *"sudo rm -f -- /var/lib/clamav/sigwhitelist.ign2"* && -z "$(bash -n <<< "${F_MANUAL[i]}" 2>&1)" ]] && echo "extra-sigs-ignore-list-is-drift"
+    XI="$RW/extra-ign.conf"; cp "$W/extra.ign" "$XI"; XIDB="$RW/extra-ign-db"; mkdir -p "$XIDB"
+    for u in "$IGN" "${add[@]}"; do echo x > "$XIDB/$(_clamav_custom_file "$u")"; done
+    # The undo lists it again but cannot bring its file back: said.
+    CHANGE_WARN=(); fix_clamav_extra_rewrite "$XIDB" "${add[@]}"
+    [[ -z "${w0:-}" && "${CHANGE_WARN[*]}" == *"undo leaves files out|Undo lists sigwhitelist.ign2 in freshclam.conf again but does not bring back the deleted file"*"until freshclam's next update"* ]] \
+        && echo "extra-sigs-ignore-list-undo-said"
+    sed -i "s|/etc/freshclam.conf|$XI|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+    cfix "$W/clam-fix.sh"; rc=$?
+    { cat "$W/extra.orig"; _clamav_extra_lines "${add[@]}"; } > "$W/extra.ign-want"
+    [[ $rc -eq 0 && ! -e "$XIDB/sigwhitelist.ign2" && -e "$XIDB/rogue.hdb" && "$(find "$XIDB" -type f | wc -l)" -eq 6 ]] && cmp -s "$XI" "$W/extra.ign-want" \
+        && grep -q 'reload-or-restart clamd@scan.service' "$W/clam-fix.log" && cfix "$W/clam-fix.undo" && cmp -s "$XI" "$W/extra.ign" \
+        && echo "extra-sigs-ignore-list-taken-out"
+    cp "$XF" "$CR/etc/freshclam.conf"
     FCLOG="WARNING: downloadFile: Unexpected response (410) from https://sigs.interserver.net/interserver256.hdb"; case_
     [[ "${F_FIX[0]:-}" == "fix_clamav_custom_off https://sigs.interserver.net/interserver256.hdb" ]] && echo "custom-check-reads-the-block"
     FCLOG=""
@@ -1265,17 +1643,49 @@ WARNING: downloadFile: Unexpected response (410) from https://b.example/b.ndb"; 
     CLAMAV_EXTRA_SIGS=0; case_
     i=$(fi_ "Extra virus signatures are turned off")
     [[ $i -ne 99 && "${F_FIX[i]}" == "fix_clamav_extra_off /var/lib/clamav ${add[*]}" ]] && echo "extra-sigs-off-offered"
-    XDB="$W/extra-db"; mkdir -p "$XDB"; for u in "${_CLAMAV_EXTRA_URLS[@]}"; do echo x > "$XDB/$(_clamav_custom_file "$u")"; done; echo x > "$XDB/main.cvd"
+    XDB="$RW/extra-db"; mkdir -p "$XDB"; for u in "${_CLAMAV_EXTRA_URLS[@]}"; do echo x > "$XDB/$(_clamav_custom_file "$u")"; done; echo x > "$XDB/main.cvd"
     fix_clamav_extra_off "$XDB" "${add[@]}"
     sed -i "s|/etc/freshclam.conf|$XF|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
     cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 0 && "$(ls "$XDB" | tr '\n' ' ')" == "main.cvd phish.ndb " ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-block-taken-out"
+    [[ "$(tr '\n' '|' < "$W/clam-fix.log")" == "systemctl try-restart clamav-freshclam.service|systemctl is-active --quiet clamd@scan.service|systemctl reload-or-restart clamd@scan.service|" ]] && echo "extra-sigs-off-reloads-clamd"
+    # clamd not running: no reload.
+    cp "$W/extra.on" "$XF"; cp "$W/clam-bin/systemctl" "$W/systemctl.keep"
+    printf '#!/bin/bash\necho "systemctl $*" >> "%s"\n[ "$1" != is-active ]\n' "$W/clam-fix.log" > "$W/clam-bin/systemctl"
+    cfix "$W/clam-fix.sh"; rc=$?
+    [[ $rc -eq 0 && "$(grep -c reload "$W/clam-fix.log")" -eq 0 ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-off-no-reload-when-clamd-stopped"
+    cp "$W/systemctl.keep" "$W/clam-bin/systemctl"
     cfix "$W/clam-fix.sh"; rc=$?
     [[ $rc -eq 3 ]] && cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-taken-out-once"
     cfix "$W/clam-fix.undo"
     cmp -s "$XF" "$W/extra.on" && echo "extra-sigs-off-undo"
     cfix "$W/extra-on.undo"
     cmp -s "$XF" "$W/extra.orig" && echo "extra-sigs-on-undo"
+    # Files are deleted only where root alone can change the folder and
+    # every folder above it, checked again when the fix runs: in a folder
+    # of root's that others may write (sticky, as /tmp), or one below a
+    # folder others may write, nothing is deleted, and that is said.
+    SDB="$RW/sticky-db"; ODB="$RW/open-up/db"; rm -rf "$SDB" "$RW/open-up"; mkdir -p "$SDB" "$ODB"; chmod 1777 "$SDB"; chmod 777 "$RW/open-up"
+    # The rest of the change is made and kept: the fix ends well (a failed
+    # one would offer to roll back, turning the lists on again), and says
+    # the files were not deleted, as its after-note too: it never reports
+    # them deleted.
+    okr=""; okf=""
+    for d in "$SDB" "$ODB"; do
+        for u in "${_CLAMAV_EXTRA_URLS[@]}"; do echo x > "$d/$(_clamav_custom_file "$u")"; done
+        n0=$(find "$d" -type f | wc -l)
+        cp "$W/extra.on" "$XF"; fix_clamav_extra_off "$d" "${add[@]}"
+        sed -i "s|/etc/freshclam.conf|$XF|g" "$W/clam-fix.sh" "$W/clam-fix.undo"
+        rm -f "$W/clam-fix.note"; _fix_note="$W/clam-fix.note" cfix "$W/clam-fix.sh"; rc=$?
+        [[ $n0 -gt 1 && "$(find "$d" -type f | wc -l)" -eq $n0 ]] && cmp -s "$XF" "$W/extra.orig" \
+            && grep -qF "not deleted: the lists' files in $d" "$W/clam-fix.out" && okr+="1"
+        [[ $rc -eq 0 ]] && grep -qF "the files of the lists in $d were not deleted (another account can change that folder): delete them by hand" "$W/clam-fix.out" \
+            && grep -qxF "The rest of the change was made, but the files of the lists in $d were not deleted (another account can change that folder): delete them by hand." "$W/clam-fix.note" \
+            && grep -q 'systemctl try-restart clamav-freshclam.service' "$W/clam-fix.log" && okf+="1"
+    done
+    [[ "$okr" == 11 ]] && echo "extra-sigs-off-no-rm-in-open-folder"
+    [[ "$okf" == 11 ]] && echo "extra-sigs-kept-files-said-fix-kept"
+    cp "$W/extra.orig" "$XF"
     # A block without its end line is left alone.
     { cat "$W/extra.orig"; printf '%s\nDatabaseCustomURL https://x.example/a.ndb\n' "$_CLAMAV_EXTRA_BEGIN"; } > "$CR/etc/freshclam.conf"; case_
     [[ "$(fi_ "Extra virus signatures are")" -eq 99 && "${CHECK_NOTE[check_deep_malware]:-}" == *"have lost their end line"* ]] && echo "extra-sigs-damaged-block-left-alone"
@@ -1323,7 +1733,7 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          runtime-enable-made-permanent corrupted-cvd-is-a-database-error runtime-mask-fix-and-undo start-failure-keeps-the-download-status \
          start-failure-fails-the-fix runtime-enable-undo-restores-it unreadable-cvd-is-a-database-error broken-definitions-without-freshclam \
          old-definitions-without-freshclam scan-uses-the-database-directory layering-records-the-restart manual-steps-can-be-pasted \
-         no-definitions-without-freshclam no-error-trap quoted-database-directory failing-extra-source-found \
+         no-definitions-without-freshclam no-error-trap quoted-database-directory database-directory-checked failing-extra-source-found \
          later-success-clears-and-missing-is-a-note extra-sources-all-there definitions-fix-only-official-sets \
          extra-source-fix-comments-only-that-line extra-source-fix-undo passing-failure-is-a-note connection-failure-twice-is-a-finding \
          worked-before-is-a-note prefix-address-not-blamed only-later-sources-are-blocked labels-without-credentials-and-quotes \
@@ -1333,22 +1743,28 @@ for t in clamui-without-clamav-offers-the-setup clamav-waiting-for-restart-is-no
          undo-restart-failure-keeps-the-restore rate-limit-stops-nothing unreadable-files-are-counted clean-scan-counts-files \
          counts-of-every-account-add-up clamscan-error-is-not-nothing-found one-file-error-is-counted-not-a-stop hit-and-a-stop \
          scan-counts-from-the-real-summary no-error-trap-on-scan-results no-summary-is-not-nothing-found empty-output-is-not-nothing-found \
-         no-file-scanned-is-a-skip unlisted-hit-is-a-finding engine-error-shown-at-exit-0 hit-without-summary-noted \
+         no-file-scanned-is-a-skip unlisted-hit-is-a-finding unlisted-hit-not-expectable engine-error-shown-at-exit-0 hit-without-summary-noted \
          stop-at-exit-0-is-not-nothing-found error-after-summary-is-not-a-stop stop-of-one-account-named \
          file-engine-error-is-not-broken-definitions message-of-second-account-quoted \
          clamui-offers-clamd missing-helper-is-offered pending-helper-not-offered helper-needs-clamui-version \
          helper-mismatch-offers-update matching-helper-is-fine clamd-not-set-up-found clamd-no-fix-without-definitions \
          clamd-running-notify-offered clamd-all-set clamd-group-offered clamd-other-group-only-a-note clamd-stopped-only-started \
          clamd-fix-waits-for-definitions clamd-fix-one-socket-line-and-notify clamd-fix-undo clamd-fix-twice-changes-nothing \
-         notify-after-a-last-line-without-break helper-good-signature-layered helper-never-applied-live \
-         helper-update-replaces-the-old helper-undo-only-when-layered helper-undo-skips-the-rollback-image helper-wrong-key-refused helper-other-signer-refused \
+         notify-after-a-last-line-without-break clamd-fix-turns-on-its-own-socket-line helper-good-signature-layered helper-never-applied-live \
+         helper-update-replaces-the-old helper-undo-only-when-layered helper-undo-skips-the-rollback-image helper-copy-kept helper-older-copies-deleted helper-undo-puts-the-old-back helper-undo-changed-copy-not-used helper-undo-checks-the-copy-checksum helper-undo-without-copy-said helper-no-copy-nothing-layered helper-wrong-key-refused helper-other-signer-refused \
          shipped-key-is-the-pinned-one helper-changed-file-refused helper-checksum-refused helper-other-package-refused \
          helper-failed-download-refused extra-sigs-off-by-default extra-sigs-on-offered extra-sigs-block-added \
          extra-sigs-added-once extra-sigs-on-and-set-up custom-check-reads-the-block extra-sigs-off-offered \
          extra-sigs-block-taken-out extra-sigs-taken-out-once extra-sigs-off-undo extra-sigs-on-undo \
          extra-sigs-damaged-block-left-alone keyed-lists-setting-off-is-a-note keyed-lists-none-is-a-finding keyed-lists-one-is-a-note keyed-lists-both-is-a-note keyed-lists-malwarepatrol-is-only-named keyed-lists-told-by-host helper-offered-without-clamav \
-         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-socket-plain-paths-only \
-         helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual; do
+         clamui-version-from-the-system-only helper-never-goes-backwards antivirus-boolean-only-a-note group-undo-only-when-a-member clamd-group-member-other-cause group-undo-never-removes-a-membership-it-did-not-add clamd-group-args-checked clamd-group-dotted-name-and-odd-name-manual clamd-group-etc-group-written-safely clamd-group-etc-group-copy-run clamd-socket-plain-paths-only \
+         helper-asset-name-strict helper-expired-key-refused helper-expired-signature-refused helper-subkey-signature-accepted dnf-clamd-alone-manual \
+         clamd-running-not-enabled-offered clamd-runtime-only-not-set-up clamd-fix-needs-the-socket clamd-undo-line-level \
+         helper-not-offered-with-a-bad-key helper-wrong-key-refused-before-download helper-expired-key-said-before-download helper-key-problem-told-at-check-time \
+         extra-sigs-drift-found extra-sigs-drift-block-rewritten extra-sigs-drift-undo extra-sigs-ignore-list-is-drift extra-sigs-ignore-list-taken-out extra-sigs-ignore-list-undo-said extra-sigs-off-reloads-clamd extra-sigs-off-no-reload-when-clamd-stopped \
+         database-directory-every-folder-above clamd-definitions-links-not-counted clamd-undo-refuses-a-link clamd-undo-goes-on-after-a-refused-file helper-manual-checks-the-key \
+         helper-undo-uninstall-quoted helper-copy-name-matched-exactly extra-sigs-off-no-rm-in-open-folder \
+         extra-sigs-kept-files-said-fix-kept helper-manual-as-strict-as-the-fix; do
     expect "$W/clam.out" "$t" "$t"
 done
 
@@ -1362,6 +1778,48 @@ printf 'secret\n' > "$W/rootsecret"; chmod 600 "$W/rootsecret"
     _load_check_table
     detect_desktop_user
     RUN_ID="t6"; RUN_LOG="$W/t6.log"; STATE_DIR="$STATE"; CURRENT_FINDING=0
+    # fwr_fake VERDICT [WAY] — a stand-in for lib/fwreach.py (in the
+    # subshell that calls it): every socket gets VERDICT and, unless it is
+    # closed, the way in WAY (the fields of a W record after its ID: kind,
+    # name, interface, family, sources, what; by default the default zone's
+    # range 1025-65535/tcp, from any address). FWR_FAKE_K, when set, is a K
+    # record (rule) for every socket. The zone is the smoke firewall's
+    # (as $W/fw-state0.json has it).
+    fwr_fake() {
+        FWR_FAKE_V="$1"; FWR_FAKE_W="${2:-$'zone\tFedoraWorkstation\teth0\tipv4\tany\tport range 1025-65535/tcp'}"
+        _fwr_run() {
+            local it
+            printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation\n'
+            printf 'Z\tFedoraWorkstation\tdefault,active\tdefault\tenp5s0\t\t0\t1025-65535/udp 1025-65535/tcp\t\tdhcpv6-client samba-client ssh\t1025-65535/udp 1025-65535/tcp 25565/tcp 47990/tcp 47984/tcp\t\n'
+            for it in ${1//,/ }; do
+                printf 'L\t%s\t%s\t0\n' "${it%%:*}" "$FWR_FAKE_V"
+                [[ "$FWR_FAKE_V" == closed ]] || printf 'W\t%s\t%s\n' "${it%%:*}" "$FWR_FAKE_W"
+                [[ -z "${FWR_FAKE_K:-}" ]] || printf 'K\t%s\t%s\n' "${it%%:*}" "${FWR_FAKE_K//PORT/${it##*:}}"
+            done
+            printf '%s' "${FWR_FAKE_EXTRA:-}"
+        }
+        _fwr_gate() { printf 'ok\t%s\n' "$1"; }
+        _fwr_reset
+    }
+    # fwr_zones RECORD... — a stand-in for lib/fwreach.py (in the subshell
+    # that calls it) that reports these zones: each RECORD is a Z record's
+    # fields joined by "|" (zone|flags|target|interfaces|sources|single|
+    # wide|wide-rich|services|ports|protocols), "E|zone|entry|state|why" or
+    # "U|zone:NAME|kind|table|chain|handle|rule";
+    # FWR_FAKE_DEF is the default zone. gate narrow says ok.
+    fwr_zones() {
+        FWR_FAKE_Z=("$@")
+        _fwr_run() {
+            local z
+            printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\t%s\n' "${FWR_FAKE_DEF:-FedoraWorkstation}"
+            for z in "${FWR_FAKE_Z[@]}"; do
+                if [[ "$z" == [EU]\|* ]]; then printf '%s\n' "${z//|/$'\t'}"; else printf 'Z\t%s\n' "${z//|/$'\t'}"; fi
+            done
+        }
+        _fwr_gate_narrow() { printf 'ok\tnarrow\n'; }
+        _fwr_reset
+    }
+    cp "$W/fw-state0.json" "$W/fw-state.json"
 
     # Files in a home folder are backed up and restored as their owner.
     f="$UH/t6.conf"
@@ -1384,6 +1842,90 @@ printf 'secret\n' > "$W/rootsecret"; chmod 600 "$W/rootsecret"
     bash -c "$(_restore_cmd "$f" "$U")" 2>/dev/null
     [[ "$(stat -c %s "$f")" == 4 ]] && echo "failed-backup-no-truncate"
     rm -f "$f"
+    # Root's own files: a symbolic link in the file's place stops the
+    # backup (nothing copied) and the undo (nothing written through it);
+    # a plain file is backed up and put back.
+    (
+        CURRENT_FINDING=6; RD="$RW/t6-root"; mkdir -p "$RD"
+        printf 'secret\n' > "$W/t6-target"; ln -sfn "$W/t6-target" "$RD/zone.xml"
+        ! bash -e -c "$(_backup_cmd "$RD/zone.xml")" 2> "$W/t6-bk.err" && grep -q 'is a symbolic link: not changed' "$W/t6-bk.err" \
+            && ! grep -rqs secret "$STATE/backups/t6/f6" && ok1=1
+        rm -f "$RD/zone.xml"; printf 'orig\n' > "$RD/zone.xml"; chmod 640 "$RD/zone.xml"
+        bash -e -c "$(_backup_cmd "$RD/zone.xml")" && printf 'new\n' > "$RD/zone.xml"
+        mv "$RD/zone.xml" "$RD/zone.new"; ln -sfn "$W/t6-target" "$RD/zone.xml"
+        ! bash -c "${_UNDO_TRAP}"$'\n'"$(_restore_cmd "$RD/zone.xml")" 2> "$W/t6-rs.err" && grep -q 'symbolic link: not restored' "$W/t6-rs.err" \
+            && [[ "$(cat "$W/t6-target")" == secret ]] && ok2=1
+        rm -f "$RD/zone.xml"; mv "$RD/zone.new" "$RD/zone.xml"
+        bash -e -c "$(_restore_cmd "$RD/zone.xml")" && [[ "$(cat "$RD/zone.xml")" == orig && "$(stat -c %a "$RD/zone.xml")" == 640 && ! -L "$RD/zone.xml" ]] \
+            && [[ "${ok1:-}" == 1 && "${ok2:-}" == 1 ]] && echo "root-backup-restore-refuse-symlink"
+        # A folder another account can change (group or others may write
+        # it, or it is a link): no backup there, and the undo does not
+        # write there either; a refused restore lets the rest of the undo
+        # run (a reload after it) and the step fails at its end.
+        GD="$RW/t6-open"; rm -rf "$GD"; mkdir -p "$GD"; printf 'orig\n' > "$GD/a.conf"
+        bash -e -c "$(_backup_cmd "$GD/a.conf")" && printf 'new\n' > "$GD/a.conf" && chmod 775 "$GD"
+        ! bash -e -c "$(_backup_cmd "$GD/a.conf")" 2> "$W/t6-gw.err" && grep -q 'can be changed by another account' "$W/t6-gw.err" && ok3=1
+        rm -f "$W/t6-after"
+        ! bash -c "${_UNDO_TRAP}"$'\n'"$(_restore_cmd "$GD/a.conf")"$'\n'": > $(printf %q "$W/t6-after")" 2> "$W/t6-gw.err" \
+            && grep -q 'not restored' "$W/t6-gw.err" && [[ -e "$W/t6-after" && "$(cat "$GD/a.conf")" == new ]] && ok4=1
+        chmod 755 "$GD"; ln -sfn "$GD" "$RW/t6-link"
+        ! bash -e -c "$(_backup_cmd "$RW/t6-link/a.conf")" 2> /dev/null && ok5=1
+        # The step's own status still counts without a refusal; with
+        # everything in order the file is put back.
+        ! bash -c "${_UNDO_TRAP}"$'\n'"false" && bash -c "${_UNDO_TRAP}"$'\n'"$(_restore_cmd "$GD/a.conf")" \
+            && [[ "$(cat "$GD/a.conf")" == orig && "${ok3:-}${ok4:-}${ok5:-}" == 111 ]] && echo "root-backup-restore-refuse-open-folder"
+        # Every folder up to / counts, not only the file's own: a folder of
+        # root's (0755) below one others may write (0777, or a sticky 1777
+        # like /tmp) is refused too, for the backup and for the undo.
+        for pm in 777 1777; do
+            OP="$RW/t6-up$pm"; rm -rf "$OP"; mkdir -p "$OP/conf"; chmod 755 "$OP/conf"; printf 'orig\n' > "$OP/conf/a.conf"
+            bash -e -c "$(_backup_cmd "$OP/conf/a.conf")" && printf 'new\n' > "$OP/conf/a.conf" && chmod "$pm" "$OP" || continue
+            ! bash -e -c "$(_backup_cmd "$OP/conf/a.conf")" 2> "$W/t6-up.err" && grep -q 'can be changed by another account' "$W/t6-up.err" \
+                && ! bash -c "${_UNDO_TRAP}"$'\n'"$(_restore_cmd "$OP/conf/a.conf")" 2> /dev/null && [[ "$(cat "$OP/conf/a.conf")" == new ]] \
+                && ! bash -c "$(_root_dir_check "$OP/conf")" && bash -c "$(_root_dir_check "$RW")" && ok6+="1"
+        done
+        [[ "${ok6:-}" == 11 ]] && echo "root-backup-every-folder-above"
+        # The undo of a file of an account's own (OWNER) fails when the
+        # write or the delete as that account fails.
+        OF="$RW/t6-own"; rm -rf "$OF"; mkdir -p "$OF"; printf 'orig\n' > "$OF/u.conf"; chown "$U" "$OF/u.conf"
+        CURRENT_FINDING=7; bash -e -c "$(_backup_cmd "$OF/u.conf" "$U")"
+        chmod 555 "$OF"; chown root "$OF/u.conf"; chmod 644 "$OF/u.conf"
+        ! bash -c "${_UNDO_TRAP}"$'\n'"$(_restore_cmd "$OF/u.conf" "$U")" 2> /dev/null && ok7=1
+        rm -f "$(_bk_path "$OF/u.conf")"; : > "$(_bk_path "$OF/u.conf").absent"
+        ! bash -c "${_UNDO_TRAP}"$'\n'"$(_restore_cmd "$OF/u.conf" "$U")" 2> /dev/null && [[ -e "$OF/u.conf" && "${ok7:-}" == 1 ]] \
+            && echo "owner-restore-failure-fails-the-undo"
+        chmod 755 "$OF"
+        # The undo of a root file the fix created deletes it again; a delete
+        # that fails (here a folder in its place) fails the undo too.
+        AD="$RW/t6-absent"; rm -rf "$AD"; mkdir -p "$AD"; chmod 755 "$AD"
+        CURRENT_FINDING=8; bash -e -c "$(_backup_cmd "$AD/new.conf")" && printf 'x\n' > "$AD/new.conf"
+        bash -c "${_UNDO_TRAP}"$'\n'"$(_restore_cmd "$AD/new.conf")" && [[ ! -e "$AD/new.conf" ]] && ok8=1
+        mkdir "$AD/new.conf"
+        ! bash -c "${_UNDO_TRAP}"$'\n'"$(_restore_cmd "$AD/new.conf")" 2> /dev/null && [[ -d "$AD/new.conf" && "${ok8:-}" == 1 ]] \
+            && echo "root-undo-delete-failure-fails-the-undo"
+        # Root's own files are edited in a copy beside them and swapped in
+        # (_root_replace): their mode is kept, a new file is readable by
+        # all, no copy is left behind, and nothing is written in place.
+        IP="$RW/t6-inplace"; rm -rf "$IP"; mkdir -p "$IP/sddm.d"; chmod 755 "$IP" "$IP/sddm.d"
+        printf '[Autologin]\nUser=kid\nSession=plasma\n' > "$IP/kde.conf"; chmod 640 "$IP/kde.conf"
+        printf '[main]\nenabled=1\n[copr:x]\ngpgcheck=0\n' > "$IP/c.repo"; chmod 600 "$IP/c.repo"
+        apply_change() { printf '%s\n' "$1" > "$W/t6-ip.sh"; return 0; }
+        CURRENT_FINDING=9; fix_autologin_off "$IP/kde.conf"; bash "$W/t6-ip.sh" > /dev/null 2>&1; r1=$?
+        ! grep -q 'sed -i' "$W/t6-ip.sh" && ip0=1
+        CURRENT_FINDING=10; fix_repo_setting "$IP/c.repo" "copr:x" gpgcheck 1; bash "$W/t6-ip.sh" > /dev/null 2>&1; r2=$?
+        ! grep -q 'sed -i' "$W/t6-ip.sh" && ip0+="1"
+        CURRENT_FINDING=11; fix_autologin_override; sed -i "s|/etc/sddm.conf.d|$IP/sddm.d|g" "$W/t6-ip.sh"; bash "$W/t6-ip.sh" > /dev/null 2>&1; r3=$?
+        [[ $r1 -eq 0 && $r2 -eq 0 && $r3 -eq 0 && "${ip0:-}" == 11 && "$(sed -n 2p "$IP/kde.conf")" == "# disabled by bazzite-sec-audit: User=kid" \
+           && "$(stat -c %a "$IP/kde.conf")" == 640 && "$(sed -n 4p "$IP/c.repo")" == "gpgcheck=1" && "$(stat -c %a "$IP/c.repo")" == 600 \
+           && "$(cat "$IP/sddm.d/zz-bazzite-sec-audit.conf")" == $'[Autologin]\nUser=' && "$(stat -c %a "$IP/sddm.d/zz-bazzite-sec-audit.conf")" == 644 ]] \
+            && ! compgen -G "$IP/*.??????" > /dev/null && ! compgen -G "$IP/sddm.d/*.??????" > /dev/null && ip1=1
+        # A link put in the file's place is refused: nothing written through it.
+        printf 'User=x\n' > "$W/t6-ip-target"; rm -f "$IP/kde.conf"; ln -s "$W/t6-ip-target" "$IP/kde.conf"
+        CURRENT_FINDING=12; fix_autologin_off "$IP/kde.conf"
+        ! bash "$W/t6-ip.sh" > /dev/null 2>&1 && [[ "$(cat "$W/t6-ip-target")" == "User=x" && -L "$IP/kde.conf" && "${ip1:-}" == 1 ]] \
+            && echo "root-files-edited-beside-and-swapped"
+        unset -f apply_change
+    )
 
     # Findings are matched across runs without their counts, but with names.
     [[ "$(_delta_key c "The system image is 40 days old")" == "$(_delta_key c "The system image is 41 days old")" ]] \
@@ -1399,22 +1941,63 @@ printf 'secret\n' > "$W/rootsecret"; chmod 600 "$W/rootsecret"
     ! installed_copy_outdated "$W/inst" && echo x >> "$W/inst/lib/ui.sh" && installed_copy_outdated "$W/inst" && echo "timer-copy-compared"
 
     # The sudo fix keeps the rule and only brings the password back.
-    printf 'root ALL=(ALL) ALL\nbdatest ALL=(ALL) NOPASSWD: ALL\n' > "$W/sudoers-t6"
+    printf 'root ALL=(ALL) ALL\nbdatest ALL=(ALL) NOPASSWD: ALL\n' > "$RW/sudoers-t6"
     apply_change() { bash -c "set -euo pipefail
 $1"; }
     CURRENT_FINDING=2
-    fix_sudo_line "$W/sudoers-t6" 2 "bdatest ALL=(ALL) NOPASSWD: ALL"
-    grep -qx 'bdatest ALL=(ALL) PASSWD: ALL' "$W/sudoers-t6" && echo "sudo-rule-kept"
+    fix_sudo_line "$RW/sudoers-t6" 2 "bdatest ALL=(ALL) NOPASSWD: ALL"
+    grep -qx 'bdatest ALL=(ALL) PASSWD: ALL' "$RW/sudoers-t6" && echo "sudo-rule-kept"
+    # The edited rules are written beside the file and put in its place:
+    # never through a link swapped in after the backup (the file it points
+    # to stays as it is: the mv stub swaps it once the backup is made), nor
+    # in a folder another account can change.
+    mkdir -p "$W/swap-bin"
+    printf '#!/bin/bash\n/usr/bin/mv "$@" || exit\nif [ -n "${SWAP:-}" ] && [ ! -e "$SWAP_FLAG" ]; then : > "$SWAP_FLAG"; /usr/bin/mv -- "$SWAP" "$SWAP.moved"; ln -s -- "$SWAP_TO" "$SWAP"; fi\n' > "$W/swap-bin/mv"
+    chmod 755 "$W/swap-bin/mv"
+    (
+        printf 'root ALL=(ALL) ALL\nbdatest ALL=(ALL) NOPASSWD: ALL\n' > "$RW/sudoers-sw"; cp "$RW/sudoers-sw" "$RW/sudoers-target"; cp "$RW/sudoers-sw" "$W/sudoers-sw.orig"
+        mkdir -p "$W/vs-ok"; printf '#!/bin/bash\nexit 0\n' > "$W/vs-ok/visudo"; chmod 755 "$W/vs-ok/visudo"
+        apply_change() { PATH="$W/swap-bin:$W/vs-ok:$PATH" bash -c "set -euo pipefail
+$1"; }
+        CURRENT_FINDING=9; rm -f "$W/swap.flag"
+        export SWAP="$RW/sudoers-sw" SWAP_TO="$RW/sudoers-target" SWAP_FLAG="$W/swap.flag"
+        fix_sudo_line "$RW/sudoers-sw" 2 "bdatest ALL=(ALL) NOPASSWD: ALL" 2> "$W/sl.err"; r1=$?
+        unset SWAP SWAP_TO SWAP_FLAG
+        cp "$W/sudoers-sw.orig" "$W/sudoers-open"; chmod 644 "$W/sudoers-open"
+        fix_sudo_line "$W/sudoers-open" 2 "bdatest ALL=(ALL) NOPASSWD: ALL" 2> "$W/so.err"; r2=$?
+        [[ $r1 -ne 0 && $r2 -ne 0 && -e "$W/swap.flag" && -L "$RW/sudoers-sw" ]] && cmp -s "$RW/sudoers-target" "$W/sudoers-sw.orig" \
+            && cmp -s "$RW/sudoers-sw.moved" "$W/sudoers-sw.orig" && cmp -s "$W/sudoers-open" "$W/sudoers-sw.orig" \
+            && grep -q "not changed: $RW/sudoers-sw (it is a link)" "$W/sl.err" && grep -q "can be changed by another account" "$W/so.err" \
+            && [[ -z "$(find "$RW" "$W" -maxdepth 1 -name 'sudoers-*.??????')" ]] && echo "sudo-fix-refuses-link-and-open-folder"
+        rm -f "$RW/sudoers-sw" "$RW/sudoers-sw.moved" "$RW/sudoers-target"
+    )
+    # A rollback inside a fix says "restored" only when the file was put
+    # back: here visudo fails, once plainly, once after the file was
+    # swapped for a link (the restore refuses it).
+    (
+        mkdir -p "$W/vs-bin"; printf 'root ALL=(ALL) ALL\nbdatest ALL=(ALL) NOPASSWD: ALL\n' > "$RW/sudoers-rb"; cp "$RW/sudoers-rb" "$W/sudoers-rb.orig"
+        printf '#!/bin/bash\nif [ -n "${SWAP:-}" ]; then mv -- "$SWAP" "$SWAP.moved"; ln -s /dev/null "$SWAP"; fi\nexit 1\n' > "$W/vs-bin/visudo"; chmod 755 "$W/vs-bin/visudo"
+        apply_change() { PATH="$W/vs-bin:$PATH" bash -c "set -euo pipefail
+$1"; }
+        CURRENT_FINDING=8
+        fix_sudo_line "$RW/sudoers-rb" 2 "bdatest ALL=(ALL) NOPASSWD: ALL" 2> "$W/rb1.err"; r1=$?
+        cmp -s "$RW/sudoers-rb" "$W/sudoers-rb.orig" && [[ $r1 -ne 0 ]] && grep -qx 'visudo rejected the change; restored' "$W/rb1.err" && ok1=1
+        export SWAP="$RW/sudoers-rb"; fix_sudo_line "$RW/sudoers-rb" 2 "bdatest ALL=(ALL) NOPASSWD: ALL" 2> "$W/rb2.err"; r2=$?; unset SWAP
+        [[ $r2 -ne 0 && -L "$RW/sudoers-rb" && "${ok1:-}" == 1 ]] && grep -q 'visudo rejected the change; NOT restored' "$W/rb2.err" \
+            && ! grep -q '; restored' "$W/rb2.err" && echo "rollback-says-not-restored"
+        rm -f "$RW/sudoers-rb" "$RW/sudoers-rb.moved"
+    )
 
     # The SSH fix fails (and restores) when another file wins over its drop-in.
     apply_change() { printf '%s\n' "$1" > "$W/ssh-fix.sh"; }
     CURRENT_FINDING=3
     fix_ssh_dropin "PasswordAuthentication no"
-    # Point the drop-in (not its backup copy) at a scratch file.
-    sed -i -E "s#(^|[ '])${_SSH_DROPIN}#\\1$W/sshd-dropin.conf#g" "$W/ssh-fix.sh"
+    # Point the drop-in (not its backup copy) at a scratch file (where only
+    # root can change the folders: the fix writes nowhere else).
+    sed -i -E "s#(^|[ '])${_SSH_DROPIN}#\\1$RW/sshd-dropin.conf#g" "$W/ssh-fix.sh"
     bash -c "set -euo pipefail
 $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-fix.err" || echo "ssh-not-effective-refused"
-    grep -q 'sets PasswordAuthentication first' "$W/ssh-fix.err" && [[ ! -e "$W/sshd-dropin.conf" ]] && echo "ssh-restored"
+    grep -q 'sets PasswordAuthentication first' "$W/ssh-fix.err" && [[ ! -e "$RW/sshd-dropin.conf" ]] && echo "ssh-restored"
     # ... and says so plainly when sshd -T itself fails.
     mkdir -p "$W/bin-nosshd"
     printf '#!/bin/bash\n[[ "$1" == "-T" ]] && exit 1\nexit 0\n' > "$W/bin-nosshd/sshd"; chmod 755 "$W/bin-nosshd/sshd"
@@ -1424,9 +2007,21 @@ $(cat "$W/ssh-fix.sh")" 2> "$W/ssh-fix.err" || true
     CURRENT_FINDING=4
     fix_ssh_dropin "PermitEmptyPasswords no"
     # Point the drop-in (not its backup copy) at a scratch file.
-    sed -i -E "s#(^|[ '])${_SSH_DROPIN}#\\1$W/sshd-dropin.conf#g" "$W/ssh-fix.sh"
+    cp "$W/ssh-fix.sh" "$W/ssh-fix.orig"
+    sed -i -E "s#(^|[ '])${_SSH_DROPIN}#\\1$RW/sshd-dropin.conf#g" "$W/ssh-fix.sh"
     bash -c "set -euo pipefail
-$(cat "$W/ssh-fix.sh")" 2>/dev/null && grep -qx 'PermitEmptyPasswords no' "$W/sshd-dropin.conf" && echo "ssh-effective-applied"
+$(cat "$W/ssh-fix.sh")" 2>/dev/null && grep -qx 'PermitEmptyPasswords no' "$RW/sshd-dropin.conf" && echo "ssh-effective-applied"
+    # The drop-in swapped for a link after its backup (the mv stub above):
+    # refused, the file it points to stays as it is (and no copy is left
+    # beside it).
+    printf 'keep me\n' > "$RW/sshd-target"; rm -f "$W/swap.flag"
+    sed -E "s#(^|[ '])${_SSH_DROPIN}#\\1$RW/sshd-dropin.conf#g" "$W/ssh-fix.orig" > "$W/ssh-fix.sh"
+    SWAP="$RW/sshd-dropin.conf" SWAP_TO="$RW/sshd-target" SWAP_FLAG="$W/swap.flag" PATH="$W/swap-bin:$PATH" bash -c "set -euo pipefail
+$(cat "$W/ssh-fix.sh")" 2> "$W/ssh-link.err"; rc=$?
+    [[ $rc -ne 0 && -e "$W/swap.flag" && -L "$RW/sshd-dropin.conf" && "$(cat "$RW/sshd-target")" == "keep me" \
+       && -z "$(find "$RW" -maxdepth 1 -name 'sshd-dropin.conf.??????')" ]] \
+        && grep -q "not changed: $RW/sshd-dropin.conf (it is a link)" "$W/ssh-link.err" && echo "ssh-dropin-link-refused"
+    rm -f "$RW/sshd-dropin.conf" "$RW/sshd-dropin.conf.moved" "$RW/sshd-target"
 
     # A crashed kdialog inside $(...) still moves the UI off KDE.
     _as_desktop_user() { return 3; }
@@ -1502,28 +2097,147 @@ $(cat "$W/ssh-fix.sh")" 2>/dev/null && grep -qx 'PermitEmptyPasswords no' "$W/ss
     ui_checklist() { echo "dhcpv6-client"; echo "port:22/tcp; touch $W/pwned4"; }
     apply_change() { printf '%s\n' "$1" > "$W/fw-script.sh"; printf '%s\n' "$CHANGE_AFTER" > "$W/fw-after.txt"; return 1; }
     fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
-    ! grep -q 'pwned4' "$W/fw-script.sh" && grep -q -- '--add-service=dhcpv6-client' "$W/fw-script.sh" && echo "firewall-tags-checked"
+    ! grep -q 'pwned4' "$W/fw-script.sh" && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/fw-script.sh" \
+        && ! grep -qF -- '--remove-service=dhcpv6-client' "$W/fw-script.sh" && echo "firewall-tags-checked"
+    # Unticking an app removes the zone's own port entries for its ports
+    # too (KDE Connect's 1714-1764 added by hand next to its service): they
+    # get no row of their own. Ticked, they stay.
+    ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||kdeconnect ssh|1025-65535/tcp 1714-1764/tcp 1714-1764/udp|'
+      _have() { [[ "$1" == kdeconnectd ]] || command -v "$1" > /dev/null 2>&1; }
+      apply_change() { printf '%s\n' "$1" > "$W/kdc-fw.sh"; printf '%s\n' "${CHANGE_WARN[@]}" > "$W/kdc-warn.txt"; return 1; }
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s\n' "$1" >> "$W/kdc-rows"; [[ "$1" == kdeconnect ]] || echo "$1"; shift 3; done; }
+      rm -f "$W/kdc-rows"; CHANGE_WARN=(); fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      n1=0; grep -qx kdeconnect "$W/kdc-rows" && ! grep -q '^port:1714' "$W/kdc-rows" \
+          && grep -qF -- '--remove-port=1714-1764/tcp; }' "$W/kdc-fw.sh" && grep -qF -- '--remove-port=1714-1764/udp; }' "$W/kdc-fw.sh" \
+          && grep -qF -- '--remove-service=kdeconnect; }' "$W/kdc-fw.sh" && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/kdc-fw.sh" \
+          && grep -qF 'No longer reachable from other devices: KDE Connect' "$W/kdc-warn.txt" && n1=1
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
+      CHANGE_WARN=(); fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      [[ $n1 -eq 1 ]] && ! grep -qF -- '--remove-port=1714-1764/' "$W/kdc-fw.sh" && ! grep -qF -- '--remove-service=kdeconnect' "$W/kdc-fw.sh" \
+          && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/kdc-fw.sh" && echo "unticked-app-own-port-entries-removed" )
+    # An SSH server on another port than 22: its row names that port and
+    # opens it (firewalld's ssh service does not), so narrowing the zone
+    # does not end remote logins. A port forwarded by one login (listened on
+    # by sshd-session) is not the server's. Unticked, the zone's ssh
+    # service goes too.
+    ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||ssh|1025-65535/tcp|'
+      _listeners() { printf 'tcp\t*\t10117\tsshd\t7615\t\ntcp\t*\t5555\tsshd-session\t7700\t\ntcp\t127.0.0.1\t2022\tsshd\t7615\tlo\n'; }
+      apply_change() { printf '%s\n' "$1" > "$W/sshp-fw.sh"; return 1; }
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 0)" >> "$W/sshp-rows"; echo "$1"; shift 3; done; }
+      rm -f "$W/sshp-rows"; fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      n1=0; grep -qxF 'ssh|SSH logins to this PC (port 10117)' "$W/sshp-rows" && grep -qF -- '--add-port=10117/tcp' "$W/sshp-fw.sh" \
+          && ! grep -qF -- '--add-port=5555/tcp' "$W/sshp-fw.sh" && ! grep -qF -- '--add-port=2022/tcp' "$W/sshp-fw.sh" \
+          && ! grep -qF -- '--remove-service=ssh' "$W/sshp-fw.sh" && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/sshp-fw.sh" && n1=1
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == ssh ]] || echo "$1"; shift 3; done; }
+      fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      [[ $n1 -eq 1 ]] && ! grep -qF -- '--add-port=10117/tcp' "$W/sshp-fw.sh" && grep -qF -- '--remove-service=ssh; }' "$W/sshp-fw.sh" \
+          && echo "ssh-row-keeps-the-port-in-use"
+      # On port 22 too, the zone's own 22/tcp entry goes with the row.
+      fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||ssh|1025-65535/tcp 22/tcp|'
+      _listeners() { printf 'tcp\t*\t22\tsshd\t600\t\n'; }
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1" >> "$W/sshp-rows"; [[ "$1" == ssh ]] || echo "$1"; shift 3; done; }
+      rm -f "$W/sshp-rows"; fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      ! grep -qx 'port:22/tcp' "$W/sshp-rows" && grep -qF -- '--remove-port=22/tcp; }' "$W/sshp-fw.sh" \
+          && grep -qF -- '--remove-service=ssh; }' "$W/sshp-fw.sh" && echo "ssh-row-own-port-entry-removed"
+      _listeners() { printf 'tcp\t*\t22\tsshd\t600\t\ntcp\t*\t10117\tsshd\t600\t\n'; }
+      _fwr_reset; a=$(_fwr_load; _ssh_ports)
+      _listeners() { :; }
+      _fwr_reset; b=$(_fwr_load; _ssh_ports)
+      [[ "$a" == "22/tcp 10117/tcp" && "$b" == "22/tcp" ]] && echo "ssh-ports-found" )
+    # Let in only from single devices and this PC's own containers: limited.
+    # From the home network, from anywhere, or by a way not sure: still open.
+    ( ip() { [[ "$*" == "-o route show proto kernel" ]] || return 0
+          printf '10.88.0.0/16 dev podman0 scope link src 10.88.0.1 \n192.168.1.0/24 dev enp5s0 scope link src 192.168.1.50 \n'; }
+      out=""
+      while IFS='|' read -r src what; do
+          _FWR_W=([1]=$'target\ttrusted\t\tipv4\t'"${src}"$'\t'"${what}"$'\n')
+          if _fwr_own_only 1; then out+="own "; else out+="no "; fi
+      done <<< $'10.88.0.0/16|target ACCEPT\n10.88.0.0/16,192.168.1.5/32|x\n192.168.1.5/32|x\n10.88.0.0/16,192.168.1.0/24|x\nany|x\nany except 10.88.0.0/16|x\n10.88.0.0/16|x (maybe)'
+      _FWR_W=(); _fwr_own_only 1 || out+="none"
+      fwr_zones 'public|default|default|enp5s0||0|||ssh||'
+      eval "$(declare -f _fwr_run | sed '1s/_fwr_run/_fwr_run_zones/')"
+      _fwr_run() { _fwr_run_zones; printf 'L\t1\topen\t0\nW\t1\ttarget\ttrusted\t\tipv4\t10.88.0.0/16\ttarget ACCEPT\nL\t2\topen\t0\nW\t2\tzone\tpublic\tenp5s0\tboth\tany\tport 81/tcp\n'; }
+      _listeners() { printf 'tcp\t*\t80\thttpd\t1\t\ntcp\t*\t81\thttpd\t2\t\n'; }
+      _fwr_load
+      [[ "$out" == "own own no no no no no none" && "$(_fwr_verdict 1) $(_fwr_verdict 2)" == "limited open" ]] && echo "own-containers-only-is-not-reachable" )
+    # A known program on a port no row stands for (Spotify) gets a row; one
+    # whose port a row has (Steam, KDE Connect in a range, mDNS) does not.
+    ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp 1025-65535/udp|||1025-65535/tcp 1025-65535/udp|'
+      eval "$(declare -f _fwr_run | sed '1s/_fwr_run/_fwr_run_zones/')"
+      _fwr_run() { local i; _fwr_run_zones; for i in 1 2 3 4 5 6 7 8; do printf 'L\t%s\topen\t0\nW\t%s\tzone\tFedoraWorkstation\tenp5s0\tboth\tany\tport 1025-65535\n' "$i" "$i"; done; }
+      _have() { [[ "$1" == kdeconnectd ]] || command -v "$1" > /dev/null 2>&1; }
+      _steam_installed() { return 0; }
+      _listeners() { printf '%s\t*\t%s\t%s\t900\t\n' tcp 57621 spotify udp 27036 steam tcp 27036 steam tcp 1716 kdeconnectd udp 5353 spotify udp 40404 avahi-daemon udp 3702 wsdd tcp 47990 sunshine; }
+      USE_SHARING=1
+      apply_change() { return 1; }
+      ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/known-rows"; shift 3; done; }
+      rm -f "$W/known-rows"; fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+      [[ "$(grep '^port:' "$W/known-rows" | sort | paste -sd' ')" == "port:3702/udp=off port:47990/tcp=off port:57621/tcp=off" ]] && echo "known-program-own-port-listed" )
+    # ss fails: the ports were not checked, which is not "nothing open", and
+    # no firewall fix goes ahead.
+    ( ss() { return 1; }
+      CURRENT_CHECK=check_listening_services; CHECK_SKIPPED=(); F_TITLE=()
+      _fwr_reset; check_listening_services
+      [[ "${CHECK_SKIPPED[check_listening_services]:-}" == *"could not list the open ports"* && ${#F_TITLE[@]} -eq 0 ]] \
+          && [[ "$(_FWR_LAN=enp5s0; _fwr_unverifiable)" == *"could not be listed"* ]] && echo "ss-failure-is-not-nothing-open" )
+    # Podman binds its containers' network to trusted: no other device has
+    # those addresses, so it is no problem. The home network there is.
+    ( _have() { return 0; }
+      _fw_running() { return 0; }
+      _lan_ifaces() { echo enp5s0; }
+      ip() { [[ "$*" == "-o route show proto kernel" ]] || return 0
+          printf '10.88.0.0/16 dev podman0 scope link src 10.88.0.1 \n192.168.1.0/24 dev enp5s0 scope link src 192.168.1.50 metric 100 \n10.89.0.0/16 dev podman1 scope link src 10.89.0.1 \n10.89.4.0/24 dev wlp3s0 scope link src 10.89.4.7 \n10.8.0.0/24 dev tap0 scope link src 10.8.0.2 \n'; }
+      CURRENT_CHECK=check_firewall; FWR_FAKE_DEF=public; out=""
+      for src in 10.88.0.0/16 192.168.1.0/24 '10.88.0.0/16 192.168.1.0/24' 10.0.0.0/8 10.89.0.0/16 10.8.0.0/24 '192.168.1.5 10.88.0.0/16'; do
+          F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=()
+          fwr_zones "trusted|active|ACCEPT||${src}|0|||||" 'public|default,active|default|enp5s0||0|||ssh||'
+          check_firewall
+          out+="${#F_TITLE[@]}${F_SEV[0]:-} "
+      done
+      [[ "$out" == "0 1high 1high 1high 1high 1high 1low " ]] && echo "own-container-network-not-wide" )
+    # A shared connection (NetworkManager's nm-shared: target ACCEPT, but a
+    # last rule rejects the rest) does not accept everything; the same zone
+    # without that rule does.
+    ( _have() { return 0; }
+      _fw_running() { return 0; }
+      _lan_ifaces() { echo enp5s0; }
+      F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=(); CURRENT_CHECK=check_firewall
+      FWR_FAKE_DEF=public
+      fwr_zones 'nm-shared|active,restclosed|ACCEPT|enp5s0||0|||dhcp dns ssh||icmp ipv6-icmp' 'public|default|default|||0|||ssh||'
+      check_firewall
+      n1=${#F_TITLE[@]}
+      fwr_zones 'nm-shared|active|ACCEPT|enp5s0||0|||dhcp dns ssh||icmp ipv6-icmp' 'public|default|default|||0|||ssh||'
+      check_firewall
+      [[ $n1 -eq 0 && ${#F_TITLE[@]} -eq 1 && "${F_DETAIL[0]}" == *"zone 'nm-shared' accepts all incoming connections"* ]] \
+          && echo "shared-connection-not-wide" )
+    # A wide zone counted as open only because of a rule outside what the
+    # helper reads: the finding names that rule.
+    ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||ssh|1025-65535/tcp|' \
+          'U|zone:FedoraWorkstation|outside|ip filter|INPUT|5|tcp dport 2222 xt match time counter drop'
+      _have() { return 0; }
+      _fw_running() { return 0; }
+      _lan_ifaces() { echo enp5s0; }
+      F_SEV=(); F_TITLE=(); F_DETAIL=(); CHECK_NOTE=(); CURRENT_CHECK=check_firewall
+      check_firewall
+      [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" \
+         && "${F_DETAIL[0]}" == *"This tool does not understand some of your firewall rules, so it counts these port ranges as open: zone 'FedoraWorkstation': rule 5 in table ip filter, chain INPUT (tcp dport 2222 xt match time counter drop) is outside what this tool reads."* ]] \
+          && echo "zone-outside-rule-named" )
     : > "$W/fw-script.sh"
     ui_checklist() { return 1; }
     fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0; rc=$?
     [[ $rc -eq 1 && ! -s "$W/fw-script.sh" ]] && echo "firewall-cancel-cancels"
-    # What the new zone does not copy from the old one is named.
-    _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (default, active)\n  target: default\n  services: ssh\n  ports: 1025-65535/tcp\n  protocols: gre\n  masquerade: yes\n  forward-ports: \n\tport=2222:proto=tcp:toport=22:toaddr=\n  source-ports: \n  icmp-blocks: \n  rich rules: \n\trule family="ipv4" source address="192.168.1.9" accept\n\trule family="ipv4" source address="192.168.1.10" accept'
-    ui_checklist() { echo "dhcpv6-client"; }
-    apply_change() { printf '%s\n' "${CHANGE_WARN[@]}" > "$W/fw-warn.txt"; return 1; }
-    CHANGE_WARN=()
-    fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
-    grep -q '^not carried over|' "$W/fw-warn.txt" \
-        && grep -qF "2 rich rule(s) (zone 'FedoraWorkstation')" "$W/fw-warn.txt" \
-        && grep -qF "1 port forwarding rule(s)" "$W/fw-warn.txt" \
-        && grep -qF "masquerading (NAT)" "$W/fw-warn.txt" && grep -qF "allowed protocols gre" "$W/fw-warn.txt" \
-        && echo "firewall-extras-named"
+    # A port entry is in 1-65535, a range low to high, without leading zeros.
+    ! _fw_port_entry 99999/tcp && ! _fw_port_entry 0/tcp && ! _fw_port_entry 9000-8990/tcp && ! _fw_port_entry 65000-65536/udp \
+        && ! _fw_port_entry 080/tcp && ! _fw_port_entry 80-090/tcp && ! _fw_port_entry 00080/tcp \
+        && _fw_port_entry 65535/tcp && _fw_port_entry 8990-9000/tcp && _fw_port_entry 80/tcp && echo "port-entry-out-of-span-refused"
+    # A ticked range is open already only when the kept entries hold every
+    # port of it; a kept entry inside it is replaced by it, one reaching
+    # past it is not.
+    _fz_covered "47990-47999/udp 48000-48010/udp" 47998 48000 udp && ! _fz_covered "47998/udp 48000/udp" 47998 48000 udp \
+        && ! _fz_covered "47998-48000/tcp" 47998 48000 udp && _fz_inside 47998/udp 47998 48000 udp \
+        && ! _fz_inside 47990-47999/udp 47998 48000 udp && ! _fz_inside 47999/tcp 47998 48000 udp \
+        && echo "zone-ticked-range-cover-and-inside"
     unset -f ui_checklist apply_change
-    # A zone that allows a whole protocol opens every port of it.
-    _FW_ZONE_ALL["ptest"]=$'ptest\n  target: default\n  services: \n  ports: \n  protocols: tcp'
-    [[ "$(_fw_zone_problem ptest)" == "opens 1-65535/tcp" ]] && echo "protocol-counts-as-open"
-    _FW_ZONE_ALL["etest"]=$'etest\n  target: default\n  services: \n  ports: \n  forward-ports: \n\t\n  rich rules: \n\t'
-    [[ -z "$(_fw_zone_extras etest)" ]] && echo "firewall-extras-blank-lines"
 
     # sysctl files count in systemd-sysctl's order: by file name across the
     # folders, a name in /etc hiding the same name in /usr.
@@ -1584,9 +2298,9 @@ EOF
         _reachable() { [[ "$1/$3" == udp/27015 ]]; }
         check_containers
         for i in "${!F_TITLE[@]}"; do printf '%s|%s|%s\n' "${F_TITLE[$i]}" "${F_FIX[$i]}" "${F_DETAIL[$i]//$'\n'/ }"; done > "$W/rootless.txt"
-        grep -qF "1 rootless container(s) are reachable from your network||- podman (${U}) game: 0.0.0.0:27015" "$W/rootless.txt" \
-            && ! grep -qF "web: 0.0.0.0:8080" "$W/rootless.txt" && ! grep -qF "fix_docker_default_ip" "$W/rootless.txt" \
-            && echo "rootless-by-protocol-no-docker-fix"
+        ! grep -qF "fix_docker_default_ip" "$W/rootless.txt" && ! grep -qF "0.0.0.0" "$W/rootless.txt" \
+            && [[ "${CHECK_NOTE["check_containers"]}" == *"Rootless containers of ${U} that publish ports: game: 0.0.0.0:27015; web: 0.0.0.0:8080. "* ]] \
+            && echo "rootless-only-named-no-docker-fix"
     )
 
     # undo-all.sh runs every step, newest first, in a folder with a space.
@@ -2248,6 +2962,21 @@ PY
         UI_THEME=dark; UPDATE_CHECK=1; CLAMAV_EXTRA_SIGS=1; save_settings; UI_THEME=system; UPDATE_CHECK=0; CLAMAV_EXTRA_SIGS=0; load_settings
         printf 'THEME=$(id)\nUPDATE_CHECK=7\nCLAMAV_EXTRA_SIGS=$(id)\n' >> "$(_settings_file)"; load_settings
         [[ "$UI_THEME" == dark && "$UPDATE_CHECK" == 1 && "$CLAMAV_EXTRA_SIGS" == 1 ]] && echo "settings-saved-and-loaded"
+        # Saved through a new file of its own: a link at the old fixed
+        # temporary name, or at the file's own name, is never written
+        # through; a folder in the file's place is not written into.
+        (
+            STATE_DIR="$W/settings-state"; rm -rf "$STATE_DIR"; mkdir -p "$STATE_DIR"
+            printf 'keep\n' > "$W/settings-victim"
+            ln -s "$W/settings-victim" "$STATE_DIR/settings.conf.tmp"; ln -s "$W/settings-victim" "$STATE_DIR/settings.conf"
+            UI_THEME=light; save_settings; r1=$?
+            ok1=0; [[ $r1 -eq 0 && ! -L "$STATE_DIR/settings.conf" && "$(head -n 1 "$STATE_DIR/settings.conf")" == THEME=light \
+                     && "$(cat "$W/settings-victim")" == keep ]] && ok1=1
+            rm -f "$STATE_DIR/settings.conf"; mkdir "$STATE_DIR/settings.conf"
+            save_settings; r2=$?
+            [[ $ok1 -eq 1 && $r2 -ne 0 && -z "$(ls -A "$STATE_DIR/settings.conf")" \
+               && "$(find "$STATE_DIR" -maxdepth 1 -name 'settings.conf.??????' | wc -l)" -eq 0 ]] && echo "settings-saved-through-own-temp-file"
+        )
         a=$(_wizard_answer '{"use":["dev","gaming"],"fix":false,"deep":true,"action":"start","report_dir":"/home/x/r"}')
         [[ "$a" == $'use dev,gaming\nfix 0\ndeep 1\naction start\ndir /home/x/r' ]] \
             && ! _wizard_answer '{"use":[],"fix":false,"deep":true,"action":"start","report_dir":"/x\u0000y"}' \
@@ -2291,6 +3020,10 @@ PY
         _CF_READY=0; _CSTATE=(); FIX_MODE=confirm
         python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["nfix"]==2 and d["nreview"]==3, d' "$(_dashboard_input 2)" \
             && [[ "$(_review_count)" == 3 ]] && echo "dashboard-button-counts-review"
+        # Problems without an automatic fix still open the review page
+        # (Expected and Ignore are offered for them).
+        python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["nfix"]==0 and d["nreview"]==3, d' "$(_dashboard_input 0)" \
+            && _dashboard_offered fix 0 && echo "dashboard-review-without-fixes"
     )
 
     # What a fix affects: each finding names the Bazzite features it
@@ -2380,9 +3113,9 @@ assert d["review"] is True and [x["id"] for x in f]==["0","1"] and f[0]["check"]
         r1=$(cat "$W/fixrun")
         APP_RC=3; : > "$W/fixrun"; run_review; APP_RC=0
         [[ "$r1" == 0 && -s "$W/fixrun" && -z "$(tr -d '\n' < "$W/fixrun")" ]] && echo "review-fixes-chosen-or-list"
-        # Closing a port of a feature in use is high risk and starts unticked.
+        # Closing a port of a feature in use is high risk (its row starts ticked, to stay open).
         feature_status() { [[ "$1" == remote_play ]] && printf 'in\tSteam is installed' || printf 'out'; }
-        [[ "$(_port_close_risk 27036/tcp)" == "high|"*"in use here: Steam is installed"*"|off" && "$(_port_close_risk 8000/tcp)" == low\|*\|on ]] \
+        [[ "$(_port_close_risk 27036/tcp)" == "high|"*"in use here: Steam is installed)." && "$(_port_close_risk 8000/tcp)" == low\|* ]] \
             && echo "port-close-risk"
         # Where a tick keeps something (the firewall list) there is no "Low
         # risk only"; the fix list rates a fix that may stop an undetectable
@@ -2567,14 +3300,19 @@ for line in open(sys.argv[1]):
         _unit_active() { [[ "$1" == "${T_UNIT:-}" ]]; }
         _user_unit_active() { [[ "$2" == "${T_UUNIT:-}" ]]; }
         _flatpak_installed() { [[ "$1" == "${T_FP:-}" ]]; }
-        _ctr_images() { [[ -n "${T_IMG:-}" ]] && printf '%s\n' "$T_IMG"; return 0; }
+        # Each running container with its ID; T_NOID one the engine gave no ID for.
+        _ctr_images() {
+            [[ -n "${T_IMG:-}" ]] && printf '%s\t0123456789ab\n' "$T_IMG"
+            [[ -n "${T_NOID:-}" ]] && printf '%s\t\n' "$T_NOID"
+            return 0
+        }
         got=""
         for t in T_UNIT=jellyfin.service T_UNIT=plexmediaserver.service T_UNIT=emby-server.service T_UNIT=navidrome.service \
                  T_UNIT=minidlna.service T_UUNIT=jellyfin.service T_FP=org.jellyfin.JellyfinServer T_FP=media.emby.EmbyServer \
                  T_IMG=docker.io/jellyfin/jellyfin:latest T_IMG=docker.io/plexinc/pms-docker:latest T_IMG=lscr.io/linuxserver/plex:latest \
                  T_IMG=docker.io/emby/embyserver:latest T_IMG=docker.io/plexinc/plexamp:1 T_IMG=ghcr.io/x/jellyfin-web:1 \
-                 T_IMG=localhost:5000/jellyfin T_NONE=x; do
-            T_UNIT=""; T_UUNIT=""; T_FP=""; T_IMG=""; printf -v "${t%%=*}" '%s' "${t#*=}"
+                 T_IMG=localhost:5000/jellyfin T_NOID=docker.io/jellyfin/jellyfin:latest T_NONE=x; do
+            T_UNIT=""; T_UUNIT=""; T_FP=""; T_IMG=""; T_NOID=""; printf -v "${t%%=*}" '%s' "${t#*=}"
             _MEDIA_LOOKED=0; USE_MEDIA=0; detect_usecases
             got+="${DETECTED["media"]:--}|${USE_MEDIA};"
         done
@@ -2584,7 +3322,7 @@ for line in open(sys.argv[1]):
         want+="Jellyfin is installed (Flatpak)|1;Emby is installed (Flatpak)|1;"
         want+="Jellyfin runs in a container (docker.io/jellyfin/jellyfin:latest)|1;Plex runs in a container (docker.io/plexinc/pms-docker:latest)|1;"
         want+="Plex runs in a container (lscr.io/linuxserver/plex:latest)|1;Emby runs in a container (docker.io/emby/embyserver:latest)|1;-|0;-|0;"
-        want+="Jellyfin runs in a container (localhost:5000/jellyfin)|1;-|0;"
+        want+="Jellyfin runs in a container (localhost:5000/jellyfin)|1;-|0;-|0;"
         [[ "$got" == "$want" ]] && echo "media-detected-with-reason" || echo "media detection gave: $got"
         # Only the image's own name counts: not jellyfin-web, jellyfin-vue or plexamp.
         _img_named lscr.io/linuxserver/jellyfin:10.10 jellyfin && _img_named jellyfin jellyfin \
@@ -2596,6 +3334,12 @@ for line in open(sys.argv[1]):
         T_UNIT=""; T_FP=""
         [[ "$(_media_servers | cut -f1 | tr '\n' ' ')" == "plex jellyfin " && "$(feature_status media)" == in$'\t'"Plex is set up as a service (plexmediaserver.service)" ]] \
             && echo "media-found-once-all-listed"
+        # A system service and a user service are told apart.
+        T_UNIT=""; T_UUNIT=jellyfin.service; _MEDIA_LOOKED=0; h1=$(_media_servers | cut -f3)
+        T_UNIT=jellyfin.service; _MEDIA_LOOKED=0; h2=$(_media_servers | cut -f3)
+        T_UUNIT=""; _MEDIA_LOOKED=0; h3=$(_media_servers | cut -f3); T_UNIT=""
+        [[ "$h1" == "uunit:jellyfin.service" && "$h2" == "unit:jellyfin.service uunit:jellyfin.service" && "$h3" == "unit:jellyfin.service" ]] \
+            && echo "media-system-and-user-units-apart"
     )
     (
         # The container images come from root's Docker and Podman and from
@@ -2608,8 +3352,10 @@ for line in open(sys.argv[1]):
         cp "$STUB/podman" "$W/podman.bak"
         stub podman << PODMAN
 #!/bin/bash
-if [[ "\$*" == "ps -a --format {{.Image}}" && \$(id -u) -ne 0 ]]; then
-    echo called >> "$W/podman-user.log"; echo "ghcr.io/hotio/jellyfin:release"
+if [[ "\$*" == "ps --format {{.State}} {{.Image}} {{.ID}} @@{{.Ports}}" && \$(id -u) -ne 0 ]]; then
+    echo called >> "$W/podman-user.log"; echo "running ghcr.io/hotio/jellyfin:release 0123456789ab"; echo "paused docker.io/plexinc/pms-docker:latest abcabcabcabc"
+elif [[ "\$*" == "ps -a --format {{.State}} {{.Image}} {{.ID}} @@{{.Ports}}" ]]; then
+    echo "running ghcr.io/hotio/jellyfin:release 0123456789ab"; echo "exited docker.io/plexinc/pms-docker:latest fedcba987654"
 fi
 exit 0
 PODMAN
@@ -2619,10 +3365,13 @@ PODMAN
             && echo "media-user-podman-not-asked-unused" || echo "unused podman gave: $out"
         mkdir -p "$DESKTOP_HOME/.local/share/containers/storage"
         _MEDIA_LOOKED=0
-        out=$(_media_servers)
+        out=$(_media_servers); imgs=$(_ctr_images)
         cp "$W/podman.bak" "$STUB/podman"
-        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)' && -s "$W/podman-user.log" ]] \
+        [[ "$out" == $'jellyfin\tJellyfin runs in a container (ghcr.io/hotio/jellyfin:release)\tctr cid:0123456789ab' && -s "$W/podman-user.log" ]] \
             && echo "media-user-container-found" || echo "media containers gave: $out"
+        # Only running containers are asked for: a stopped Plex (listed by
+        # "ps -a" only) is not a server here.
+        [[ -n "$imgs" && "$out" != *plex* && "$imgs" != *pms-docker* ]] && echo "media-stopped-container-not-found"
     )
     (
         # --use media, the saved answers, the summary, the wizard's answer.
@@ -2636,6 +3385,18 @@ PODMAN
             && [[ "$(_usecase_summary)" == "gaming, media server" ]] && echo "media-profile-round-trip"
         printf 'USE_MEDIA=$(id)\n' >> "$MS/profile.conf"; load_profile
         [[ "$USE_MEDIA" == 1 ]] && echo "media-profile-checked"
+        # The profile is written to a new file of its own (a link under the
+        # old fixed temp name is not written through), and a folder in its
+        # place is not written into: the save fails and leaves no temp file.
+        # The link at the old fixed name only guards against going back to
+        # the old code: the new code never uses that name.
+        echo keep > "$W/profile-target"; ln -sfn "$W/profile-target" "$MS/profile.conf.tmp"
+        p1=1; save_profile || p1=0
+        rm -f "$MS/profile.conf.tmp"; mv "$MS/profile.conf" "$W/profile.saved"; mkdir "$MS/profile.conf"
+        p2=0; save_profile || p2=1
+        rmdir "$MS/profile.conf"; mv "$W/profile.saved" "$MS/profile.conf"
+        [[ $p1 -eq 1 && $p2 -eq 1 && "$(cat "$W/profile-target")" == keep && -z "$(find "$MS" -maxdepth 1 -name 'profile.conf.*' -print -quit)" ]] \
+            && grep -qx 'USE_MEDIA=1' "$MS/profile.conf" && echo "profile-saved-through-own-temp"
         [[ "$(_wizard_answer '{"use":["media","sharing"],"fix":true,"deep":false,"action":"start","report_dir":"/r"}')" == "use media,sharing"* ]] \
             && OS_PRETTY="Bazzite" CHASSIS=desktop DISK_ENCRYPTED=yes && DETECTED=(["media"]="Jellyfin is installed (Flatpak)") \
             && python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["answers"]["use"]==["gaming","media"] and d["detected"]=={"media":"Jellyfin is installed (Flatpak)"}' "$(_wizard_input)" \
@@ -2648,16 +3409,107 @@ PODMAN
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
         FINDINGS_FILE=""; CURRENT_CHECK=check_listening_services; CHECK_NOTE=()
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4200\nudp\t0.0.0.0\t32414\tPlex?Media?Serv\t4300\n'; }
-        _reachable() { return 0; }; _closable_entries() { return 1; }; _stale_port_entries() { :; }
-        _media_servers() { :; }
+        _reachable() { return 0; }; _stale_port_entries() { :; }
+        # lib/fwreach.py: every socket open from any address, through the
+        # default zone's range 1025-65535 (which bsc-block can block).
+        fwr_fake open
+        # Jellyfin and Plex are found here as services, and their processes
+        # (4200, 4300) run in them; 4400 is a program named jellyfin started
+        # by hand, 4500 the Jellyfin Flatpak, 4600 a Podman container.
+        MR="$W/media-root"; rm -rf "$MR"
+        mkdir -p "$MR/proc/4200" "$MR/proc/4300" "$MR/proc/4400" "$MR/proc/4500" "$MR/proc/4600"
+        echo "0::/system.slice/jellyfin.service" > "$MR/proc/4200/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/plexmediaserver.service" > "$MR/proc/4300/cgroup"
+        echo "0::/user.slice/user-1000.slice/session-2.scope" > "$MR/proc/4400/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.jellyfin.JellyfinServer-77.scope" > "$MR/proc/4500/cgroup"
+        echo "0::/machine.slice/libpod-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope/container" > "$MR/proc/4600/cgroup"
+        # 4700-4900: the same unit, Flatpak and rootless container in another
+        # account's session (uid 1001); 4950 a unit of that name below
+        # another system service.
+        mkdir -p "$MR/proc/4700" "$MR/proc/4800" "$MR/proc/4900" "$MR/proc/4950" "$MR/proc/4960"
+        echo "0::/user.slice/user-1001.slice/user@1001.service/app.slice/plexmediaserver.service" > "$MR/proc/4700/cgroup"
+        echo "0::/user.slice/user-1001.slice/user@1001.service/app.slice/app-flatpak-org.jellyfin.JellyfinServer-78.scope" > "$MR/proc/4800/cgroup"
+        echo "0::/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-0123456789abcdef0123456789abcdef.scope/container" > "$MR/proc/4900/cgroup"
+        echo "0::/system.slice/other.service/jellyfin.service" > "$MR/proc/4950/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-0123456789abcdef0123456789abcdef.scope/container" > "$MR/proc/4960/cgroup"
+        AUDIT_ROOT="$MR"; DESKTOP_UID=1000
+        _media_servers() { printf 'jellyfin\tJellyfin is set up as a service (jellyfin.service)\tunit:jellyfin.service\nplex\tPlex is set up as a service of %s\tuunit:plexmediaserver.service\n' "$U"; }
         # Jellyfin (pid 4200) runs as root, Plex as the desktop user.
         _proc_owner() { if [[ "$1" == 4200 ]]; then echo root; else echo "$U"; fi; }
-        [[ "$(USE_MEDIA=1 _listener_known jellyfin 8096 tcp)" == "Jellyfin media server" && "$(USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp)" == "Plex media server" ]] \
-            && ! USE_MEDIA=0 _listener_known jellyfin 8096 tcp > /dev/null && echo "media-listener-known-only-with-use"
+        [[ "$(USE_MEDIA=1 _listener_known jellyfin 8096 tcp 4200)" == "Jellyfin media server" && "$(USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp 4300)" == "Plex media server" ]] \
+            && ! USE_MEDIA=0 _listener_known jellyfin 8096 tcp 4200 > /dev/null && echo "media-listener-known-only-with-use"
         # Only the server's own ports are expected (Jellyfin's DLNA plugin
         # included), not every port its process opens.
-        [[ "$(USE_MEDIA=1 _listener_known jellyfin 1900 udp)" == "Jellyfin media server" ]] && ! USE_MEDIA=1 _listener_known jellyfin 9999 tcp > /dev/null \
-            && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 8096 tcp > /dev/null && echo "media-own-ports-only"
+        [[ "$(USE_MEDIA=1 _listener_known jellyfin 1900 udp 4200)" == "Jellyfin media server" ]] && ! USE_MEDIA=1 _listener_known jellyfin 9999 tcp 4200 > /dev/null \
+            && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 8096 tcp 4300 > /dev/null && echo "media-own-ports-only"
+        # A program's name is not enough: the process must run in the
+        # service, Flatpak or container the server was found as.
+        ! USE_MEDIA=1 _listener_known jellyfin 8096 tcp 4400 > /dev/null && ! USE_MEDIA=1 _listener_known jellyfin 8096 tcp > /dev/null \
+            && ! _media_server_of jellyfin 4400 > /dev/null && [[ "$(_media_server_of jellyfin 4200)" == jellyfin ]] \
+            && ! _media_server_of jellyfin 4300 > /dev/null \
+            && _pid_in_media 4500 flatpak:org.jellyfin.JellyfinServer && ! _pid_in_media 4500 flatpak:org.jellyfin.Jellyfin \
+            && _pid_in_media 4600 ctr cid:0123456789ab && ! _pid_in_media 4600 unit:jellyfin.service && ! _pid_in_media 4400 ctr unit:jellyfin.service \
+            && ! _pid_in_media 4200 && ! _pid_in_media x unit:jellyfin.service && echo "media-by-found-server-not-name"
+        # Another account's unit, Flatpak or rootless container is not the
+        # server found here; the desktop user's rootless container is.
+        _pid_in_media 4300 uunit:plexmediaserver.service && ! _pid_in_media 4700 uunit:plexmediaserver.service \
+            && ! _pid_in_media 4800 flatpak:org.jellyfin.JellyfinServer && ! _pid_in_media 4900 ctr \
+            && ! _pid_in_media 4950 unit:jellyfin.service && _pid_in_media 4960 ctr cid:0123456789ab && ! _pid_in_media 4200 unit:plexmediaserver.service \
+            && ! DESKTOP_UID="" _pid_in_media 4300 uunit:plexmediaserver.service && ! USE_MEDIA=1 _listener_known 'Plex?Media?Serv' 32400 tcp 4700 > /dev/null \
+            && echo "media-other-account-not-the-server"
+        # A system unit is only system.slice/NAME, a user unit only the
+        # desktop user's app.slice/NAME (or NAME right under user@UID.service):
+        # not a unit of that name deeper down, nor one kind for the other.
+        mkdir -p "$MR/proc/5100" "$MR/proc/5110"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.slice/jellyfin.service" > "$MR/proc/5100/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/jellyfin.service" > "$MR/proc/5110/cgroup"
+        _pid_in_media 4200 unit:jellyfin.service && ! _pid_in_media 4200 uunit:jellyfin.service \
+            && ! _pid_in_media 4300 unit:plexmediaserver.service && ! _pid_in_media 5100 unit:jellyfin.service \
+            && ! _pid_in_media 5100 uunit:jellyfin.service && _pid_in_media 5110 uunit:jellyfin.service \
+            && ! _pid_in_media 5110 unit:jellyfin.service && echo "media-unit-system-or-user-exact-place"
+        # Podman's --cgroups=split (Quadlet): UNIT.service/libpod-payload-ID,
+        # root's in system.slice and the desktop user's in app.slice; only a
+        # container found here (its ID, 12 or 64 characters either way) counts.
+        cq="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        mkdir -p "$MR/proc/5200" "$MR/proc/5210" "$MR/proc/5220"
+        echo "0::/system.slice/media.service/libpod-payload-${cq}" > "$MR/proc/5200/cgroup"
+        echo "0::/user.slice/user-1000.slice/user@1000.service/app.slice/media.service/libpod-payload-${cq}/init" > "$MR/proc/5210/cgroup"
+        echo "0::/user.slice/user-1001.slice/user@1001.service/app.slice/media.service/libpod-payload-${cq}" > "$MR/proc/5220/cgroup"
+        # Either ID may be the short form (12 characters) of the other.
+        mkdir -p "$MR/proc/5240"
+        echo "0::/system.slice/media.service/libpod-payload-${cq:0:12}" > "$MR/proc/5240/cgroup"
+        _pid_in_media 5200 ctr cid:0123456789ab && _pid_in_media 5210 ctr cid:0123456789ab && _pid_in_media 5200 ctr cid:fedcba987654 cid:0123456789ab \
+            && ! _pid_in_media 5200 ctr && ! _pid_in_media 5200 ctr cid:fedcba987654 && ! _pid_in_media 5210 ctr cid:fedcba987654 \
+            && ! _pid_in_media 5220 ctr cid:0123456789ab && ! _pid_in_media 5200 cid:0123456789ab \
+            && _pid_in_media 5200 ctr "cid:${cq}" && _pid_in_media 5240 ctr "cid:${cq}" && _pid_in_media 5240 ctr cid:0123456789ab \
+            && ! _pid_in_media 5240 ctr "cid:fedcba9876543210${cq#0123456789abcdef}" \
+            && echo "media-quadlet-container-by-id"
+        # Docker's or Podman's own scope (docker-ID.scope, libpod-ID.scope)
+        # counts only for a container found here, by its ID (either one the
+        # short form); with no IDs found, no container does (one of another
+        # image could be named jellyfin too).
+        mkdir -p "$MR/proc/5230"
+        echo "0::/system.slice/docker-${cq}.scope" > "$MR/proc/5230/cgroup"
+        _pid_in_media 4600 ctr cid:0123456789ab && _pid_in_media 4960 ctr "cid:${cq}" && _pid_in_media 5230 ctr "cid:${cq}" \
+            && ! _pid_in_media 4600 ctr cid:fedcba987654 && ! _pid_in_media 4960 ctr cid:fedcba987654 \
+            && ! _pid_in_media 5230 ctr cid:fedcba987654 && ! _pid_in_media 5230 ctr && ! _pid_in_media 4960 ctr && ! _pid_in_media 4600 ctr \
+            && echo "media-scope-container-by-id"
+        # A media container without its ID is not found: none of its
+        # processes is taken for it and none of its ports is opened.
+        (
+            _unit_active() { return 1; }; _unit_state() { echo disabled; }; _flatpak_installed() { return 1; }
+            # (_media_servers is stubbed above: take the real one.)
+            eval "$(sed -n '/^_media_servers() {/,/^}/p' "$HERE/../lib/wizard.sh")"
+            DESKTOP_USER=""; _MEDIA_LOOKED=0
+            _ctr_images() { printf 'docker.io/jellyfin/jellyfin:latest\t\nlscr.io/linuxserver/plex:latest\tnot-an-id\n'; }
+            out=$(_media_servers); _media_servers > /dev/null
+            m1=$(_media_server_of jellyfin 4600); m2=$(_media_server_of jellyfin 5230)
+            _MEDIA_LOOKED=0; _ctr_images() { printf 'docker.io/jellyfin/jellyfin:latest\t0123456789ab\n'; }
+            out2=$(_media_servers); _media_servers > /dev/null
+            [[ -z "$out" \
+               && -z "$m1" && -z "$m2" && "$out2" == $'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin:latest)\tctr cid:0123456789ab' \
+               && "$(_media_server_of jellyfin 4600)" == jellyfin ]] && echo "media-container-without-id-matches-nothing"
+        )
         # Players and clients are not media servers: Plexamp, Plex HTPC, Kodi.
         ! _media_proc Plexamp > /dev/null && ! _media_proc 'Plex?HTPC' > /dev/null && ! _media_proc 'Plex?Desktop' > /dev/null \
             && ! USE_MEDIA=1 _listener_known Plexamp 32500 tcp > /dev/null && [[ "$(_media_proc 'Plex?DLNA?Serve')" == plex ]] \
@@ -2670,6 +3522,14 @@ PODMAN
         mapfile -t P < <(_ports_affects "!" s 8096/tcp 32400/tcp 32412/udp 4533/tcp)
         [[ "${P[*]}" == "media!|s" ]] && echo "media-ports-to-feature"
         [[ "$(_ports_affects "!" s 1900/udp)" == "media!|s" ]] && echo "media-ssdp-to-feature"
+        # A port is the media server's only when a server that uses it is
+        # found here: 4533 (Navidrome) and 8200 (MiniDLNA, also Vault and
+        # Duplicati) are not, with Jellyfin and Plex found.
+        [[ -z "$(_ports_affects "!" s 4533/tcp)" && -z "$(_ports_affects "!" s 8200/tcp)" \
+           && "$(_port_typical 8200/tcp)" == "MiniDLNA's default port, also used by Vault and Duplicati" ]] \
+            && ( _media_servers() { printf 'minidlna\tx\tunit:minidlna.service\n'; }
+                 [[ "$(_ports_affects "!" s 8200/tcp)" == "media!|s" && "$(_port_typical 8200/tcp)" == "MiniDLNA (found on this PC)" \
+                    && -z "$(_ports_affects "!" s 8096/tcp)" ]] ) && echo "media-port-only-for-found-server"
         # With the media use, a server on a port that is not one of its own is
         # still reported, and not told to choose the media use again.
         _listeners() { printf 'tcp\t0.0.0.0\t9999\tjellyfin\t4200\n'; }
@@ -2678,64 +3538,353 @@ PODMAN
         [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"not one of its usual ones"* \
            && "${F_DETAIL[0]}" != *"--use media"* ]] && echo "media-unusual-port-with-use"
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4200\nudp\t0.0.0.0\t32414\tPlex?Media?Serv\t4300\n'; }
-        # A firewall of its own, whatever earlier blocks left in the zone
-        # cache: one zone on eth0 opening both ports to the LAN, which a
-        # rule can block.
+        # Both ports open to the LAN through the default zone's range,
+        # which the bsc-block fix can block.
         _fw_running() { return 0; }
-        _listener_reach() { printf 'if\tFedoraWorkstation\topen\t1\teth0\n'; }
-        _closable_in_zone() { return 1; }; _rejectable_in_zone() { return 0; }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
         check_listening_services
-        [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200)  on 0.0.0.0 - Jellyfin media server"* \
+        [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" == *"8096/tcp  jellyfin (pid 4200, unit jellyfin.service)  on 0.0.0.0 - Jellyfin media server"* \
            && "${F_DETAIL[0]}" == *'choose "Media server" in the setup'* && "${F_AFFECT[0]}" == "media!|"* \
            && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin, Plex)"*"Plex Remote Access"* ]] && echo "media-off-named-in-finding"
 
-        # Without a rule that could block them, the fix leaves the ports as
-        # they are, so the media server is only named ("~").
+        # When the helper is not sure of a way in (a rule it cannot
+        # evaluate), the fix leaves the ports as they are, so the media
+        # server is only named ("~").
         (
-            _rejectable_in_zone() { return 1; }
+            fwr_fake open $'unknown\ttable ip x\teth0\tipv4\tany\ta rule it cannot evaluate'
             F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); _FEATURE_SEEN=()
             check_listening_services
             [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_AFFECT[0]}" == "media~|"* ]] && echo "media-off-not-closable-left-alone"
         )
         [[ "${CHECK_NOTE["check_listening_services"]}" == *" Jellyfin runs as root"* && "${CHECK_NOTE["check_listening_services"]}" != *"Plex runs as root"* ]] \
             && echo "media-root-note-only-for-root"
+        # A zone whose name has odd characters (the helper shows them as
+        # "?"): the port fix, a policy of this tool's own, blocks the port
+        # all the same. An unused port entry of that zone is not offered:
+        # the entry fix does not pass such a name to firewall-cmd (manual
+        # steps, said in the problem).
+        (
+            fwr_fake open $'zone\tbad?zone\teth0\tipv4\tany\tport range 1025-65535/tcp'
+            _stale_port_entries() { printf 'bad zone|5000/tcp\nFedoraWorkstation|5001/tcp\n'; }
+            F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); F_FIX=(); CHECK_NOTE=(); _FEATURE_SEEN=()
+            check_listening_services
+            ozi=-1
+            for ozk in "${!F_TITLE[@]}"; do [[ "${F_TITLE[ozk]}" == "The firewall opens 2 port(s) that nothing uses" ]] && ozi=$ozk; done
+            [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_FIX[0]}" == "fix_close_ports 8096/tcp"* \
+               && "${F_DETAIL[0]}" == *"from any address (zone 'bad?zone', port range 1025-65535/tcp)"* && "${F_AFFECT[0]}" == "media!|"* \
+               && $ozi -gt 0 && "${F_FIX[ozi]}" == *"5001/tcp"* && "${F_FIX[ozi]}" != *bad* && "${F_DETAIL[ozi]}" == *"The fix leaves zone(s) 'bad?zone' alone"*"Close those ports by hand"* \
+               && "${F_DETAIL[ozi]}" == *"5000/tcp (zone 'bad?zone')"* && "${F_AFTER[ozi]}" == *"5000/tcp: closed by hand (manual)"* ]] \
+                && echo "odd-zone-name-left-to-manual"
+            # Only ports in such zones: no fix, the change is manual, and the
+            # port of a feature is marked as not closed by the fix ("~").
+            _stale_port_entries() { printf 'bad zone|22000/tcp\n'; }
+            F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); F_FIX=(); F_AFTER=(); CHECK_NOTE=(); _FEATURE_SEEN=()
+            check_listening_services
+            ozi=-1
+            for ozk in "${!F_TITLE[@]}"; do [[ "${F_TITLE[ozk]}" == "The firewall opens 1 port(s) that nothing uses" ]] && ozi=$ozk; done
+            [[ $ozi -ge 0 && -z "${F_FIX[ozi]}" && "${F_AFTER[ozi]}" == "closed in the firewall (manual)" && "${F_AFFECT[ozi]}" == *"sharing~|"* \
+               && "${F_AFFECT[ozi]}" != *"sharing!|"* ]] && echo "unused-port-odd-zone-marked-manual"
+        )
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1
         _proc_owner() { echo "$U"; }
         check_listening_services
         [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Jellyfin media server, 32414/udp Plex media server"* \
            && "${CHECK_NOTE["check_listening_services"]}" != *"runs as root"* ]] && echo "media-on-expected"
+        # A program named jellyfin outside Jellyfin's service is an ordinary
+        # reachable service, with the media use or without.
+        ( _listeners() { printf 'tcp\t0.0.0.0\t8096\tjellyfin\t4400\n'; }
+          F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=1; _FEATURE_SEEN=()
+          check_listening_services
+          [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && "${F_DETAIL[0]}" != *"media server"* \
+             && "${CHECK_NOTE["check_listening_services"]:-}" != *"Media server ("* ]] ) && echo "media-name-alone-not-trusted"
+        # Saved answers from before the media use: off, and a note says how
+        # to turn it on.
+        ( USE_MEDIA=0; MEDIA_UNASKED=1; F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+          check_listening_services
+          [[ "${CHECK_NOTE["check_listening_services"]}" == *"A media server is set up here (Jellyfin is set up as a service (jellyfin.service); Plex is set up as a service of ${U}). Your saved answers are from before"*"--use media"* ]] ) \
+            && ( USE_MEDIA=1; MEDIA_UNASKED=1; CHECK_NOTE=(); check_listening_services
+                 [[ "${CHECK_NOTE["check_listening_services"]}" != *"saved answers are from before"* ]] ) && echo "media-unasked-note"
         # A container's published port on the ports of a media server found
-        # here is named, with the note; other container ports are not.
-        _media_servers() { printf 'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin)\n'; }
+        # here is named, with the note; other container ports are not. With
+        # or without the containers check (Docker, or development use) both
+        # are judged like any program's port.
+        _media_servers() { printf 'jellyfin\tJellyfin runs in a container (docker.io/jellyfin/jellyfin)\tctr cid:0123456789ab\n'; }
         _listeners() { printf 'tcp\t0.0.0.0\t8096\tpasta\t5300\ntcp\t0.0.0.0\t5432\tpasta\t5300\n'; }
+        _has_docker() { return 1; }; udev="$USE_DEV"; USE_DEV=0
+        _ctr_ps_load() { _CTR_OUT=(["rootless"]=$'jelly\t0.0.0.0:8096->8096/tcp\ndb\t0.0.0.0:5432->5432/tcp'); }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=(); USE_MEDIA=0
         check_listening_services
-        [[ "${CHECK_NOTE["check_listening_services"]}" == *"8096/tcp Container port (see the containers check) - Jellyfin media server, 5432/tcp Container port (see the containers check)"$'\n'* \
+        [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" \
+           && "${F_DETAIL[0]}" == *"- 8096/tcp  pasta (pid 5300) for ${DESKTOP_USER}'s container jelly  on 0.0.0.0 - Jellyfin media server in a container: from any address "* \
+           && "${F_DETAIL[0]}" == *"- 5432/tcp  pasta (pid 5300) for ${DESKTOP_USER}'s container db  on 0.0.0.0: from any address "* \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"containers check"* \
            && "${CHECK_NOTE["check_listening_services"]}" == *"Media server (Jellyfin): keep it updated"* \
            && "${CHECK_NOTE["check_listening_services"]}" != *"runs as root"* ]] && echo "media-container-port-named"
+        USE_DEV=1
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+        check_listening_services
+        [[ "${F_TITLE[*]}" == "2 service(s) can be reached from your network" \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"containers check"* ]] \
+            && echo "rootless-ports-same-with-containers-check"
         _media_servers() { :; }
         F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
         check_listening_services
-        [[ "${CHECK_NOTE["check_listening_services"]}" != *"media server"* && "${CHECK_NOTE["check_listening_services"]}" != *"Media server"* ]] \
+        [[ "${F_TITLE[*]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" != *"media server"* \
+           && "${CHECK_NOTE["check_listening_services"]:-}" != *[Mm]"edia server"* ]] \
             && echo "media-container-port-unnamed-without-server"
+        # The forwarder is matched to the container by ID (its own control
+        # group or its parent's, conmon for rootlessport): another
+        # container's forwarder is not the server's. Without an ID, only
+        # when exactly one media container found serves that port.
+        (
+            AUDIT_ROOT="$W/fwd-root"; rm -rf "$AUDIT_ROOT"; mkdir -p "$AUDIT_ROOT/proc/5310" "$AUDIT_ROOT/proc/5311" "$AUDIT_ROOT/proc/5320"
+            printf 'Name:\trootlessport\nPPid:\t5311\n' > "$AUDIT_ROOT/proc/5310/status"
+            echo "0::/user.slice/user-1000.slice/user@1000.service/user.slice/podman-1.scope" > "$AUDIT_ROOT/proc/5310/cgroup"
+            echo "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-conmon-0123456789abcdef.scope" > "$AUDIT_ROOT/proc/5311/cgroup"
+            echo "0::/system.slice/docker-fedcba9876543210.scope" > "$AUDIT_ROOT/proc/5320/cgroup"
+            _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab\n'; }
+            a=$(_ctr_media_for_port 8096 tcp 5310); b=$(_ctr_media_for_port 8096 tcp 5320); c=$(_ctr_media_for_port 8096 tcp 5399)
+            _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cid:abcdefabcdef\n'; }
+            d=$(_ctr_media_for_port 8096 tcp 5399); e=$(_ctr_media_for_port 8096 tcp 5310)
+            _media_servers() { printf 'jellyfin\tx\tctr\n'; }
+            f=$(_ctr_media_for_port 8096 tcp 5399)
+            [[ "$a" == jellyfin && -z "$b" && "$c" == jellyfin && -z "$d" && "$e" == jellyfin && -z "$f" ]] && echo "media-forwarder-matched-by-id"
+            # With the host ports the container publishes known (Jellyfin
+            # with -p 9000:8096): its forwarder's port is matched against
+            # those, not Jellyfin's usual ones; another container that
+            # publishes 8096 is not Jellyfin.
+            _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:9000/tcp,7359/udp\n'; }
+            g=$(_ctr_media_for_port 9000 tcp 5310); h=$(_ctr_media_for_port 8096 tcp 5399); i=$(_ctr_media_for_port 9000 tcp 5399)
+            j=$(_ctr_media_for_port 8096 tcp 5320); k=$(_ctr_media_for_port 8096 tcp 5310)
+            _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:-\n'; }
+            l=$(_ctr_media_for_port 8096 tcp 5399)
+            [[ "$g" == jellyfin && -z "$h" && "$i" == jellyfin && -z "$j" && -z "$k" && -z "$l" ]] && echo "media-forwarder-published-ports"
+        )
+        # Jellyfin found as a service only: a container's port is not its.
+        _media_servers() { printf 'jellyfin\tJellyfin is set up as a service (jellyfin.service)\tunit:jellyfin.service\n'; }
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); CHECK_NOTE=()
+        check_listening_services
+        [[ "${F_TITLE[*]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" != *"Jellyfin media server"* ]] && ! _ctr_media_for_port 8096 tcp > /dev/null \
+            && echo "media-forwarded-port-only-for-container-server"
+        USE_DEV="$udev"
         # The firewall zone fix lists each server found, ticked with the media
         # use; firewalld's service when it has one, else the ports.
-        _media_servers() { printf 'jellyfin\tx\nplex\ty\n'; }
-        _fw_has_service() { [[ "$1" == jellyfin || "$1" == dhcpv6-client || "$1" == mdns ]]; }
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; echo "$1"; shift 3; done; }
+        # The firewall zone fix lists each server found, ticked with the media
+        # use, with the ports it opens: the server's own, never firewalld's
+        # service of that name (its plex service opens 3005 and 8324 too).
+        _media_servers() { printf 'jellyfin\tx\tflatpak:org.jellyfin.JellyfinServer\nplex\ty\tunit:plexmediaserver.service\n'; }
+        _fw_has_service() { [[ "$1" == jellyfin || "$1" == plex || "$1" == dhcpv6-client || "$1" == mdns ]]; }
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 0)" >> "$W/media-labels.txt"; echo "$1"; shift 3; done; }
         apply_change() { printf '%s\n' "$1" > "$W/media-fw.sh"; return 1; }
-        rm -f "$W/media-items.txt"; _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
+        rm -f "$W/media-items.txt" "$W/media-labels.txt"
         _FEATURE_SEEN=(); DETECTED=(["media"]="Jellyfin is installed (Flatpak)")
         fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
         grep -qx 'jellyfin=on' "$W/media-items.txt" && grep -qx 'plex=on' "$W/media-items.txt" \
-            && grep -q -- '--add-service=jellyfin' "$W/media-fw.sh" && grep -q -- '--add-port=32400/tcp' "$W/media-fw.sh" \
+            && grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && grep -q -- '--add-port=32400/tcp' "$W/media-fw.sh" \
             && grep -q -- '--add-port=32412-32414/udp' "$W/media-fw.sh" && echo "media-firewall-zone-items"
+        grep -qx 'plex|Plex media server (ports 32400/tcp, 32469/tcp, 32410/udp, 32412-32414/udp, 1900/udp)' "$W/media-labels.txt" \
+            && grep -qx 'jellyfin|Jellyfin media server (ports 8096/tcp, 8920/tcp, 7359/udp)' "$W/media-labels.txt" \
+            && ! grep -q -- '--add-service=plex\|--add-service=jellyfin' "$W/media-fw.sh" && echo "media-zone-opens-own-ports"
         rm -f "$W/media-items.txt"; USE_MEDIA=0; DETECTED=(); _FEATURE_SEEN=()
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; shift 3; done; }
         fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
         grep -qx 'jellyfin=off' "$W/media-items.txt" && grep -qx 'plex=off' "$W/media-items.txt" && echo "media-firewall-zone-off-without-use"
+        # A media server in a container that is not running now (stopped,
+        # or a Quadlet not started yet) is listed unticked, even with the
+        # media use; ticked, its published ports (else its usual ones) open.
+        _ctr_stopped_media() { printf 'navidrome\tdocker.io/deluan/navidrome:latest\t\nminidlna\tdocker.io/x/minidlna:1\t9200/tcp\n'; }
+        rm -f "$W/media-items.txt" "$W/media-labels.txt"; USE_MEDIA=1; _FEATURE_SEEN=(); DETECTED=(["media"]="Jellyfin is installed (Flatpak)")
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 0)" >> "$W/media-labels.txt"; echo "$1"; shift 3; done; }
+        fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+        grep -qx 'stopped:navidrome=off' "$W/media-items.txt" && grep -qx 'stopped:minidlna=off' "$W/media-items.txt" && grep -qx 'jellyfin=on' "$W/media-items.txt" \
+            && grep -q '^stopped:navidrome|Navidrome media server in a container that is not running now (docker.io/deluan/navidrome:latest; ports 4533/tcp)' "$W/media-labels.txt" \
+            && grep -q -- '--add-port=4533/tcp' "$W/media-fw.sh" && grep -q -- '--add-port=9200/tcp' "$W/media-fw.sh" && ! grep -q -- '--add-port=8200/tcp' "$W/media-fw.sh" \
+            && echo "media-stopped-container-in-zone-fix"
+        # Ticked, it is remembered under the server's own key (as when it
+        # runs): a tick saved for the running server shows here ticked.
+        ( _expected_item_saved() { [[ "$2" == navidrome ]]; }
+          _ctr_stopped_media() { printf 'navidrome\tdocker.io/deluan/navidrome:latest\t\n'; }
+          rm -f "$W/media-items.txt"; USE_MEDIA=0; _FEATURE_SEEN=()
+          fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+          grep -qx 'stopped:navidrome=on' "$W/media-items.txt" ) && echo "media-stopped-ticked-under-server-key"
+        # A server in a running container that publishes other host ports
+        # (-p 9000:8096): those are listed, not its usual ones (only when
+        # the engine listed none, or for a service or Flatpak); a published
+        # port that is not one of the server's usual ones is in an unticked
+        # row of its own (opened here, as the stub ticks every row); its
+        # forwarder's port is named as the server.
+        _ctr_stopped_media() { :; }
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:9000/tcp,7359/udp\n'; }
+        # With another container on 8096 that port has a row of its own, in
+        # that container's name, and never starts ticked for Jellyfin's sake.
+        rm -f "$W/media-items.txt" "$W/media-labels.txt" "$W/media-fw.sh"; USE_MEDIA=1; _FEATURE_SEEN=()
+        fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+        grep -qx 'port:8096/tcp=off' "$W/media-items.txt" && grep -qx 'jellyfin=on' "$W/media-items.txt" && grep -qx 'other:jellyfin=off' "$W/media-items.txt" \
+            && grep -qF "port:8096/tcp|Keep 8096/tcp open for pasta (pid 5300) for ${DESKTOP_USER}'s container jelly (listening now" "$W/media-labels.txt" \
+            && echo "zone-other-container-port-own-row-unticked"
+        # Jellyfin's own forwarder on 9000: its rows have the port, and with
+        # every row ticked 8096 is not opened.
+        _listeners() { printf 'tcp\t0.0.0.0\t9000\tpasta\t5300\ntcp\t0.0.0.0\t5432\tpasta\t5300\n'; }
+        rm -f "$W/media-items.txt" "$W/media-labels.txt" "$W/media-fw.sh"; USE_MEDIA=1; _FEATURE_SEEN=()
+        fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+        ! grep -q '^port:9000/tcp=' "$W/media-items.txt" && grep -qx 'jellyfin|Jellyfin media server (ports 7359/udp)' "$W/media-labels.txt" && grep -qx 'jellyfin=on' "$W/media-items.txt" \
+            && grep -qx "other:jellyfin|Jellyfin media server: ports 9000/tcp published by its container, not the server's usual ports - tick only if other devices should reach it on them" "$W/media-labels.txt" \
+            && grep -qx 'other:jellyfin=off' "$W/media-items.txt" \
+            && grep -q -- '--add-port=9000/tcp' "$W/media-fw.sh" && grep -q -- '--add-port=7359/udp' "$W/media-fw.sh" && ! grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" \
+            && [[ "$(_media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:-)" == "8096/tcp 8920/tcp 7359/udp" \
+                  && "$(_media_open_ports jellyfin ctr cid:0123456789ab)" == "8096/tcp 8920/tcp 7359/udp" \
+                  && "$(_media_open_ports jellyfin unit:jellyfin.service ctr cid:0123456789ab cport:0123456789ab:9000/tcp)" == "9000/tcp 8096/tcp 8920/tcp 7359/udp" \
+                  && "$(_listener_known pasta 9000 tcp)" == "Jellyfin media server in a container" ]] \
+            && ! USE_MEDIA=0 _listener_known pasta 9000 tcp > /dev/null && ! _listener_known pasta 5432 tcp > /dev/null \
+            && echo "media-running-container-published-ports"
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\tpasta\t5300\ntcp\t0.0.0.0\t5432\tpasta\t5300\n'; }
+        # Only the server's usual ports start ticked: a published 22/tcp
+        # (-p 22:22) is in the unticked row, a wide range (-p 1025-65535:80)
+        # is never opened. Nothing the zone may not open by itself (a wide
+        # range a stopped container publishes) is written to the script.
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:8096/tcp,1025-65535/tcp,22/tcp\n'; }
+        _ctr_stopped_media() { printf 'navidrome\tdocker.io/deluan/navidrome:latest\t2000-9000/tcp 9300/tcp\n'; }
+        rm -f "$W/media-items.txt" "$W/media-labels.txt" "$W/media-fw.sh"; USE_MEDIA=1; _FEATURE_SEEN=()
+        fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+        grep -qx 'jellyfin=on' "$W/media-items.txt" && grep -qx 'other:jellyfin=off' "$W/media-items.txt" \
+            && grep -qx 'jellyfin|Jellyfin media server (ports 8096/tcp; 1025-65535/tcp published too, a range too wide to open here (open it by hand if needed))' "$W/media-labels.txt" \
+            && grep -q "^other:jellyfin|Jellyfin media server: ports 22/tcp published by its container, not the server's usual ports - tick only if" "$W/media-labels.txt" \
+            && grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && grep -q -- '--add-port=22/tcp' "$W/media-fw.sh" && grep -q -- '--add-port=9300/tcp' "$W/media-fw.sh" \
+            && ! grep -q -- '--add-port=1025-65535/[a-z]*; }\|--add-port=2000-9000' "$W/media-fw.sh" && echo "media-published-unusual-ports-unticked"
+        _ctr_stopped_media() { :; }
+        # A running container that publishes only a wide range gets no row,
+        # but the fix says which range it left unopened.
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:1025-65535/tcp\n'; }
+        apply_change() { printf '%s\n' "$1" > "$W/media-fw.sh"; printf '%s\n' "${CHANGE_WARN[@]}" > "$W/media-warn.txt"; return 1; }
+        rm -f "$W/media-items.txt" "$W/media-labels.txt" "$W/media-fw.sh" "$W/media-warn.txt"; USE_MEDIA=1; _FEATURE_SEEN=(); CHANGE_WARN=()
+        fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0
+        ! grep -q '^jellyfin\|^other:jellyfin' "$W/media-labels.txt" && ! grep -q -- '--add-port=1025-65535/[a-z]*; }' "$W/media-fw.sh" \
+            && grep -qF 'not opened: a wide range|Not opened in the zone: Jellyfin media server: its container publishes only 1025-65535/tcp - a range too wide to open here.' "$W/media-warn.txt" \
+            && echo "media-wide-range-only-said"
+        apply_change() { printf '%s\n' "$1" > "$W/media-fw.sh"; return 1; }
+        # A container that publishes no port to other devices opens nothing
+        # by itself: listed unticked ("publishes no ports"); one on the
+        # host's network opens its usual ports; a port published on a
+        # loopback address only (127.0.0.1) is not opened, and said. The
+        # Expected store is real here: Jellyfin was ticked by an earlier run
+        # (when its container published ports), and that tick does not tick
+        # the row of a container that publishes none, nor is it dropped.
+        ( STATE_DIR="$W/media-exp-state"; rm -rf "$STATE_DIR"; mkdir -p "$STATE_DIR"; : > "$STATE_DIR/expected"; chmod 600 "$STATE_DIR/expected"
+        KEPT_FILE=""; kept_load; FINDINGS_FILE=""
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; finding medium "The firewall lets in far more than this PC needs" d m true; CURRENT_CHECK=""; CURRENT_FINDING=0
+        _XP_LIST="what stays reachable" expected_items_save 0 "jellyfin" jellyfin; _XP_LIST=""
+        n0=0; _XP_LIST="what stays reachable" _expected_item_saved 0 jellyfin && n0=1; _XP_LIST=""
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 0)" >> "$W/media-labels.txt"; [[ "$3" == on ]] && echo "$1"; shift 3; done; }
+        mz() { rm -f "$W/media-items.txt" "$W/media-labels.txt" "$W/media-fw.sh"; USE_MEDIA=1; _FEATURE_SEEN=(); _expected_pending_drop; fix_firewall_zone FedoraWorkstation "FedoraWorkstation" enp5s0; }
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:-\n'; }; mz
+        n1=0; grep -qx 'jellyfin=off' "$W/media-items.txt" && grep -q '^jellyfin|Jellyfin media server: its container publishes no ports to other devices - tick it only if' "$W/media-labels.txt" \
+            && ! grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && [[ $n0 -eq 1 && $'\n'"$_XP_P_OFF" != *$'\n'"jellyfin"$'\n'* ]] \
+            && _XP_LIST="what stays reachable" _expected_item_saved 0 jellyfin && n1=1
+        _XP_LIST=""
+        [[ $n1 -eq 1 ]] || printf 'no-ports media row gave: n0=%s items=%s off=%s\n' "$n0" "$(paste -sd' ' "$W/media-items.txt" 2>/dev/null)" "${_XP_P_OFF//$'\n'/ }"
+        # The zone opens 8096 (here another program's): its own row is
+        # offered, as for any open port, ticked; kept, never added again.
+        ( fwr_zones 'FedoraWorkstation|default,active|default|enp5s0||0|1025-65535/tcp||ssh|1025-65535/tcp 8096/tcp|'
+          mz
+          n5=0; grep -qx 'jellyfin=off' "$W/media-items.txt" && grep -qx 'port:8096/tcp=on' "$W/media-items.txt" \
+              && grep -q '^port:8096/tcp|Keep 8096/tcp open' "$W/media-labels.txt" && ! grep -q -- '--remove-port=8096/tcp' "$W/media-fw.sh" \
+              && grep -qF -- '--remove-port=1025-65535/tcp; }' "$W/media-fw.sh" && n5=1
+          ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; echo "$1"; shift 3; done; }
+          mz
+          [[ $n5 -eq 1 && "$(grep -c -- '--add-port=8096/tcp; }' "$W/media-fw.sh")" -eq 0 ]] || n5=0
+          [[ $n5 -eq 1 ]] || printf 'no-ports media with 8096 open gave: %s\n' "$(paste -sd' ' "$W/media-items.txt" 2>/dev/null)"
+          [[ $n5 -eq 1 ]] && echo "media-no-ports-open-port-own-row" )
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1=$3" >> "$W/media-items.txt"; printf '%s|%s\n' "$1" "$(_ui_item_part "$2" 0)" >> "$W/media-labels.txt"; [[ "$3" == on ]] && echo "$1"; shift 3; done; }
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:- cnet:0123456789ab:host\n'; }; mz
+        n2=0; grep -qx 'jellyfin=on' "$W/media-items.txt" && grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && n2=1
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:9000/tcp clo:0123456789ab:8920/tcp\n'; }; mz
+        n3=0; grep -qx "jellyfin|Jellyfin media server: ports 9000/tcp published by its container, not the server's usual ports; 8920/tcp published only on this PC (a loopback address), not opened - tick only if other devices should reach it on them" "$W/media-labels.txt" \
+            && grep -qx 'jellyfin=off' "$W/media-items.txt" && ! grep -q -- '--add-port=9000/tcp' "$W/media-fw.sh" && ! grep -q -- '--add-port=8920/tcp' "$W/media-fw.sh" && n3=1
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:- clo:0123456789ab:8096/tcp,8920/tcp\n'; }; mz
+        n4=0; grep -qx 'jellyfin=off' "$W/media-items.txt" && grep -q '^jellyfin|Jellyfin media server: its container publishes no ports to other devices; 8096/tcp, 8920/tcp published only on this PC' "$W/media-labels.txt" \
+            && ! grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && n4=1
+        # On another container's network: its ports are not known, and it
+        # is listed unticked the same way.
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab cport:0123456789ab:- cnet:0123456789ab:other\n'; }; mz
+        n6=0; grep -qx 'jellyfin=off' "$W/media-items.txt" && grep -q "^jellyfin|Jellyfin media server: its container uses another container's network, so the ports it uses are not known - tick it only if" "$W/media-labels.txt" \
+            && ! grep -q -- '--add-port=8096/tcp' "$W/media-fw.sh" && [[ $'\n'"$_XP_P_OFF" != *$'\n'"jellyfin"$'\n'* ]] \
+            && _XP_LIST="what stays reachable" _expected_item_saved 0 jellyfin && n6=1
+        _XP_LIST=""
+        _media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:- > /dev/null; s1=$?
+        _media_open_ports jellyfin ctr cid:0123456789ab cport:0123456789ab:- cnet:0123456789ab:host > /dev/null; s2=$?
+        _media_open_ports jellyfin unit:jellyfin.service ctr cid:0123456789ab cport:0123456789ab:- > /dev/null; s3=$?
+        [[ "$n1$n2$n3$n4" == 1111 && $s1 -eq 2 && $s2 -eq 0 && $s3 -eq 0 ]] && echo "media-container-without-ports-not-opened"
+        [[ $n6 -eq 1 ]] && echo "media-shared-network-listed-unticked" )
+        unset -f _ctr_stopped_media
+    )
+    # Which media containers are not running: listed by "ps -a" (with an
+    # ID) with a state that is not running, and not found running in
+    # another way.
+    (
+        _ctr_images() {
+            [[ "${1:-}" == -a ]] || return 0
+            printf 'running\tdocker.io/jellyfin/jellyfin:latest\t0123456789ab\t-\nstopped\tdocker.io/emby/embyserver:latest\tfedcba987654\t9000/tcp\n'
+            printf 'stopped\tdocker.io/jellyfin/jellyfin:10\tabcdefabcdef\t-\nstopped\tdocker.io/x/navidrome:1\nstopped\tx/postgres\taaaaaaaaaaaa\t-\nrunning\tdocker.io/x/minidlna:1\tbbbbbbbbbbbb\t-\n'
+        }
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab\n'; }
+        [[ "$(_ctr_stopped_media)" == $'emby\tdocker.io/emby/embyserver:latest\t9000/tcp' ]] && echo "media-stopped-containers-listed"
+    )
+    # Each engine is asked once for them ("ps -a" with a state column);
+    # created, exited, paused and the like are not running. One that
+    # publishes its ports on a loopback address only is left out (no other
+    # device would reach it).
+    (
+        mkdir -p "$W/ps-bin"; : > "$W/ps.log"
+        printf '#!/bin/bash\necho "docker $*" >> "%s"\nif [ "$*" = "ps -a --format {{.State}} {{.Image}} {{.ID}} @@{{.Ports}}" ]; then\n' "$W/ps.log" > "$W/ps-bin/docker"
+        printf 'echo "running docker.io/jellyfin/jellyfin:latest 0123456789ab @@0.0.0.0:9000->8096/tcp"\necho "exited docker.io/emby/embyserver:latest fedcba987654 @@0.0.0.0:9100->8096/tcp"\n' >> "$W/ps-bin/docker"
+        printf 'echo "created docker.io/deluan/navidrome:1 abcdefabcdef @@"\necho "paused docker.io/x/minidlna:1 bbbbbbbbbbbb @@"\n' >> "$W/ps-bin/docker"
+        printf 'echo "exited docker.io/plexinc/pms-docker:1 cccccccccccc @@127.0.0.1:32400->32400/tcp"\nfi\n' >> "$W/ps-bin/docker"
+        chmod 755 "$W/ps-bin/docker"
+        PATH="$W/ps-bin:$PATH"; DESKTOP_USER=""
+        _have() { [[ "$1" == docker ]]; }; _unit_active() { [[ "$1" == docker.service ]]; }
+        _media_servers() { printf 'jellyfin\tx\tctr cid:0123456789ab\n'; }
+        out=$(_ctr_stopped_media)
+        [[ "$out" == $'navidrome\tdocker.io/deluan/navidrome:1\t\nemby\tdocker.io/emby/embyserver:latest\t9100/tcp\nminidlna\tdocker.io/x/minidlna:1\t' \
+           && "$(cat "$W/ps.log")" == "docker ps -a --format {{.State}} {{.Image}} {{.ID}} @@{{.Ports}}" ]] \
+            && echo "media-stopped-one-ps-per-engine" || printf 'stopped containers gave: %s\n' "$out" "$(cat "$W/ps.log")"
+    )
+    # "ps" lists a paused container too: it (and a stopping one) is not
+    # running, so it is listed with the ones not running. A container on
+    # another container's network takes that one's mode when it is the
+    # host's; else its ports are not known (not "publishes no ports").
+    (
+        mkdir -p "$W/ps2-bin"
+        cat > "$W/ps2-bin/docker" << 'DOCKER'
+#!/bin/bash
+case "$*" in
+    "ps --format {{.State}} {{.Image}} {{.ID}} @@{{.Ports}}"|"ps -a --format {{.State}} {{.Image}} {{.ID}} @@{{.Ports}}")
+        echo "running docker.io/jellyfin/jellyfin:latest 0123456789ab @@0.0.0.0:9000->8096/tcp"
+        echo "paused docker.io/x/minidlna:1 bbbbbbbbbbbb @@0.0.0.0:8200->8200/tcp"
+        echo "stopping docker.io/emby/embyserver:latest fedcba987654 @@0.0.0.0:9100->8096/tcp"
+        echo "running docker.io/deluan/navidrome:1 dddddddddddd @@"
+        echo "running docker.io/plexinc/pms-docker:1 cccccccccccc @@"
+        echo "running docker.io/x/helper:1 eeeeeeeeeeee @@" ;;
+    "inspect --format {{.Id}} {{.HostConfig.NetworkMode}} "*)
+        echo "0123456789ab bridge"; echo "bbbbbbbbbbbb bridge"; echo "fedcba987654 bridge"
+        echo "dddddddddddd container:eeeeeeeeeeee0000"; echo "cccccccccccc container:0123456789ab"; echo "eeeeeeeeeeee host" ;;
+esac
+exit 0
+DOCKER
+        chmod 755 "$W/ps2-bin/docker"
+        PATH="$W/ps2-bin:$PATH"; DESKTOP_USER=""
+        _have() { [[ "$1" == docker ]]; }; _unit_active() { [[ "$1" == docker.service ]]; }
+        _unit_state() { echo disabled; }; _flatpak_installed() { return 1; }
+        eval "$(sed -n '/^_media_servers() {/,/^}/p' "$HERE/../lib/wizard.sh")"
+        _MEDIA_LOOKED=0; ms=$(_media_servers | cut -f1,3)
+        st=$(_ctr_stopped_media)
+        p3=$(_media_open_ports plex ctr cid:cccccccccccc cport:cccccccccccc:- cnet:cccccccccccc:other); r3=$?
+        [[ "$st" == $'emby\tdocker.io/emby/embyserver:latest\t9100/tcp\nminidlna\tdocker.io/x/minidlna:1\t8200/tcp' && "$ms" != *minidlna* && "$ms" != *emby* ]] \
+            && echo "media-paused-container-not-running" || printf 'paused containers gave: %s\n' "$ms" "$st"
+        [[ "$ms" == $'navidrome\tctr cid:dddddddddddd cport:dddddddddddd:- cnet:dddddddddddd:host\njellyfin\tctr cid:0123456789ab cport:0123456789ab:9000/tcp\nplex\tctr cid:cccccccccccc cport:cccccccccccc:- cnet:cccccccccccc:other' \
+           && $r3 -eq 3 && "$p3" == "32400/tcp 32469/tcp 32410/udp 32412-32414/udp 1900/udp" ]] \
+            && echo "media-container-network-of-another" || printf 'shared network gave: %s\n' "$ms" "$p3 ($r3)"
     )
 
     # Expected: any problem can be marked Expected. It no longer counts (no
@@ -2745,8 +3894,6 @@ PODMAN
         _feature_detect() { [[ "$1" == remote_play ]] && { echo "Steam is installed"; return 0; }; return 1; }
         USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=()
         KS="$W/exp-state"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""
-        # (No zone read by an earlier test: the zones here come from this block's stubs.)
-        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
         ui_msg() { :; }; ui_error() { echo "error: $1" >> "$KS/errors"; }; log() { :; }; write_reports() { :; }
         reset_findings() {
             F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=()
@@ -2849,27 +3996,86 @@ PODMAN
         [[ "$(tr '\n' ' ' < "$KS/list")" == "z|22/tcp=on z|8080/tcp=off " && "${todo[*]}" == "z|22/tcp z|8080/tcp" ]] \
             && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[27036/tcp\\]\t2026-10-01\t\tmedium' "$KS/expected" \
             && echo "expected-pick-preticks-and-untick-drops"
-        # Port fix: block every port except the Expected one: a port the
-        # zone opens itself is removed, one in a range gets a reject rich
-        # rule (runtime and permanent), and the undo takes them away again.
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == 8080/tcp ]] && echo "$1"; shift 3; done; }
+        # Marked Expected at medium, found again at high: it counts, and its
+        # item does not start ticked, so confirming the list as it opens
+        # leaves the medium mark alone instead of saving it at high. (In a
+        # subshell: the port fix below goes on from the list above.)
+        ( cp "$KS/expected" "$KS/expected.keep"
+        reset_findings
+        printf 'check_listening_services\t# service(s) can be reached from your network [22/tcp]\t2026-10-01\t\tmedium\n' > "$KS/expected"; kept_load
+        CURRENT_CHECK=check_listening_services
+        finding high "1 service(s) can be reached from your network" d m true; finding_keep_key "22/tcp"
+        kept_apply
+        CURRENT_FINDING=0; todo=()
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$3" == on ]] && printf '%s\n' "$1"; shift 3; done; return 0; }
+        expected_pick todo "t" "z|22/tcp" "22/tcp" "22" off
+        xw_keys=${#_XP_P_KEYS[@]}
+        _expected_pending_drop
+        [[ "${F_STATE[0]}" == open && "${todo[*]}" == "z|22/tcp" && "$xw_keys" == 0 ]] \
+            && ! _expected_item_saved 0 22/tcp \
+            && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[22/tcp\\]\t2026-10-01\t\tmedium' "$KS/expected" \
+            && echo "expected-worse-not-preticked"
+          cp "$KS/expected.keep" "$KS/expected" )
+        kept_load
+        # Unused port entries (_fix_stale_entries): every one but the
+        # Expected one is removed from its zone, now and saved, with no
+        # reload; the undo adds them back.
+        ( _fwr_run() { printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation\nE\tdevzone\t8000/tcp\tstale\t\nE\tdevzone\t8080/tcp\tstale\t\n'; }
+          _fwr_gate_narrow() { printf 'ok\tnarrow\n'; }
+          ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == 8080/tcp ]] && echo "$1"; shift 3; done; }
+          apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$KS/ports-fix.txt"; }
+          _fwr_reset
+          _fix_stale_entries "devzone|8000/tcp|nothing listening now|port" "devzone|8080/tcp|nothing listening now|port"
+          _expected_pending_commit
+          grep -qF -- '{ _fz_c1=1; _fc --zone=devzone --remove-port=8000/tcp; }' "$KS/ports-fix.txt" \
+              && grep -qF -- '{ _fz_c2=1; _fc --permanent --zone=devzone --remove-port=8000/tcp; }' "$KS/ports-fix.txt" \
+              && grep -qF -- '--zone devzone --removed port:8000/tcp --closed 8000/tcp' "$KS/ports-fix.txt" \
+              && grep -qx '_fc --permanent --zone=devzone --add-port=8000/tcp || true' "$KS/ports-fix.txt" \
+              && ! grep -q '8080' "$KS/ports-fix.txt" && ! grep -q -- '--reload' "$KS/ports-fix.txt" && bash -n <(sed '/^--$/d' "$KS/ports-fix.txt") \
+              && _expected_item_saved 0 8080/tcp && echo "unused-entries-removed-except-expected" )
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$KS/ports-fix.txt"; }
-        firewall-cmd() { case "$*" in *--query-rich-rule*) return 1 ;; *"--query-port=8000/tcp"*) return 0 ;; esac; return 1; }
-        fix_close_ports "FedoraWorkstation|3000/tcp|node (pid 4000, unit dev.service)|reject" "FedoraWorkstation|8080/tcp|jellyfin (pid 5)|reject" "devzone|8000/tcp|nothing listening now|port"
-        _expected_pending_commit
-        r=$(printf '%q' 'rule port port="3000" protocol="tcp" reject')
-        grep -qxF "firewall-cmd --zone=FedoraWorkstation --add-rich-rule=${r}" "$KS/ports-fix.txt" \
-            && grep -qxF "firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule=${r}" "$KS/ports-fix.txt" \
-            && grep -qxF "firewall-cmd --zone=FedoraWorkstation --remove-rich-rule=${r}" "$KS/ports-fix.txt" \
-            && grep -qxF "firewall-cmd --permanent --zone=FedoraWorkstation --remove-rich-rule=${r}" "$KS/ports-fix.txt" \
-            && grep -qx 'firewall-cmd --zone=devzone --remove-port=8000/tcp' "$KS/ports-fix.txt" \
-            && grep -qx 'firewall-cmd --zone=devzone --add-port=8000/tcp' "$KS/ports-fix.txt" \
-            && ! grep -q '8080' "$KS/ports-fix.txt" && bash -n <(sed '/^--$/d' "$KS/ports-fix.txt") \
-            && _expected_item_saved 0 8080/tcp && echo "ports-blocked-except-expected-rich-rules-undo"
         # Everything ticked: nothing to block (the ticks are kept).
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do echo "$1"; shift 3; done; }
         : > "$KS/ports-fix.txt"
         ! fix_close_ports "FedoraWorkstation|3000/tcp|node|reject" && [[ ! -s "$KS/ports-fix.txt" ]] && echo "ports-all-expected-nothing-blocked"
+        # The port fix now: every port but the Expected one gets a reject
+        # rule in this tool's policy bsc-block (made the first time), the
+        # helper checks again inside the script, and the undo takes exactly
+        # those rules out again (firewall-cmd only, no reload).
+        ( fwr_fake open
+          _listeners() { printf 'tcp\t0.0.0.0\t3000\tnode\t4000\ntcp\t0.0.0.0\t8080\tjellyfin\t5\n'; }
+          ui_checklist() { shift; while [[ $# -ge 3 ]]; do [[ "$1" == 8080/tcp ]] && echo "$1"; shift 3; done; }
+          : > "$KS/ports-fix.txt"; CHANGE_WARN=()
+          _fwr_gate() { printf '%s' "$1" > "$KS/gate-mode"; printf 'ok\t%s\n' "$1"; }
+          fix_close_ports "3000/tcp|node (pid 4000, unit dev.service)|3000/tcp /usr/bin/node|1" "8080/tcp|jellyfin (pid 5)|8080/tcp /usr/bin/jellyfin|2"
+          # There is no bsc-block yet: it is made, with one reload, which is said.
+          [[ "$(cat "$KS/gate-mode")" == create && "${CHANGE_WARN[*]}" == *"firewall reload|The first time you block a port, the firewall reloads once"* ]] \
+              && echo "first-block-makes-the-policy-and-says-the-reload"
+          r=$(_q 'rule port port="3000" protocol="tcp" reject')
+          grep -qxF "    _bsc_p1=1; echo p1 >> \"\$_bsc_rec\"; _fc --permanent --policy=bsc-block --add-rich-rule=${r}" "$KS/ports-fix.txt" \
+              && grep -qxF "if _bsc_added p1; then _fc --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$KS/ports-fix.txt" \
+              && grep -qF -- '_fwr gate create || exit 1' "$KS/ports-fix.txt" && grep -qF -- '--closed 3000/tcp --before' "$KS/ports-fix.txt" \
+              && ! grep -q '8080/tcp\|port=\\"8080' "$KS/ports-fix.txt" && ! grep -q -- '--zone=' "$KS/ports-fix.txt" \
+              && bash -n <(sed '/^--$/d' "$KS/ports-fix.txt") ) && echo "ports-blocked-by-policy-except-expected"
+        # A port that may be reachable only because of a firewall rule the
+        # helper does not read: the finding names the rule (table, chain,
+        # handle, what it says), and the fix leaves the port to manual
+        # steps, saying why.
+        ( FWR_FAKE_EXTRA=$'U\t1\toutside\tinet bsctest\tinput\t7\tct mark 1 accept\n'
+          fwr_fake unknown $'zone\tFedoraWorkstation\teth0\tipv4\tany\tport range 1025-65535/tcp (maybe)'
+          _listeners() { printf 'tcp\t0.0.0.0\t3000\tnode\t4000\n'; }
+          F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); F_FIX=(); F_AFTER=(); CHECK_NOTE=(); _FEATURE_SEEN=()
+          check_listening_services
+          [[ "${F_TITLE[0]}" == "1 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
+             && "${F_DETAIL[0]}" == *"3000/tcp  node"*": may be reachable: rule 7 in table inet bsctest, chain input (ct mark 1 accept) is outside what this tool reads"* \
+             && "${F_DETAIL[0]}" == *"3000/tcp: may be reachable. This PC has firewall rules this tool"*"The fix leaves these ports to manual"* \
+             && "${F_AFTER[0]}" == *"3000/tcp: firewall rules this tool does not read, checked by hand (manual)"* ]] \
+              && echo "outside-rule-named-in-finding"
+          ui_checklist() { :; }
+          : > "$KS/ports-fix.txt"; F_FIXNOTE=(); CURRENT_FINDING=0
+          ! fix_close_ports "3000/tcp|node (pid 4000)|3000/tcp /usr/bin/node|1" && [[ ! -s "$KS/ports-fix.txt" ]] \
+              && [[ "${F_FIXNOTE[0]:-}" == *"left to manual steps: 3000/tcp (it may be reachable: rule 7 in table inet bsctest, chain input (ct mark 1 accept) is outside what this tool reads)"* ]] \
+              && echo "outside-rule-fix-left-to-manual" )
         unset -f firewall-cmd
         # A re-check after a fix does not find what is left only of Expected
         # items: the fix is checked as working.
@@ -2904,6 +4110,23 @@ PODMAN
            && "${_XR_TITLE[x1]}" == "sudo <b>works</b> without a password" && "${_XR_STATUS[x1]}" == "Expected: it does not lower the score in this check-up." ]] \
             && python3 -I -c 'import json,sys; r=json.loads(sys.argv[1]); assert [x["id"] for x in r]==["x0","x1"] and r[1]["since"]=="2026-11-12"' "$(_expected_rows_json)" \
             && echo "expected-settings-rows"
+        # Built once while nothing changes (Settings asks for the rows twice
+        # per window), again when the entries change.
+        _XR_STATUS[x0]=cached; _expected_rows
+        xk=$'check_other\tNew'
+        [[ "${_XR_STATUS[x0]}" == cached ]] && KEPT["$xk"]=$'2026-11-02\t\t' && _expected_rows && [[ ${#_XR_ORDER[@]} -eq 3 ]] \
+            && unset 'KEPT[$xk]' && _expected_rows && [[ ${#_XR_ORDER[@]} -eq 2 && "${_XR_STATUS[x0]}" != cached ]] && echo "expected-rows-built-once"
+        # Built again when a finding's items or check change (the state
+        # line says "Remembered for its fix" only for a finding without items).
+        _XR_STATUS[x0]=cached; F_KEYX[0]="${F_KEYX[0]:-}x"; _expected_rows
+        [[ "${_XR_STATUS[x0]}" != cached ]] && _XR_STATUS[x0]=cached && F_KEYX[0]="${F_KEYX[0]%x}" && _expected_rows \
+            && [[ "${_XR_STATUS[x0]}" != cached ]] && _XR_STATUS[x0]=cached && c0="${F_CHECK[0]}" && F_CHECK[0]=check_other_x && _expected_rows \
+            && [[ "${_XR_STATUS[x0]}" != cached ]] && F_CHECK[0]="$c0" && _expected_rows && echo "expected-rows-key-has-items-and-check"
+        # Also when the same items move to another finding (index).
+        kx=("${F_KEYX[@]}")
+        F_KEYX=([0]="q"); _expected_rows; _XR_STATUS[x0]=cached; F_KEYX=([5]="q"); _expected_rows
+        [[ "${_XR_STATUS[x0]}" != cached ]] && echo "expected-rows-key-has-indexes"
+        F_KEYX=("${kx[@]}"); _expected_rows
         expected_remove_rows x1 x99 'x0;rm'
         [[ "$(cat "$KS/expected")" == $'check_other\tSomething #\t2026-11-01\t\t' && "${F_STATE[0]}" == open ]] && echo "expected-settings-remove"
         [[ "$(_settings_answer '{"action":"save","theme":"dark","update_check":false,"extra_sigs":true,"remove_expected":["x1","x0","x1"]}' | tr '\n' ' ')" == "dark 0 1 save x1 x0 " ]] \
@@ -2935,7 +4158,7 @@ PODMAN
              && "$(_proc_label node 42)" == "node (pid 42, unit jellyfin.service)" ]] ) && echo "port-process-named"
     )
 
-    # Expected, after the review: a problem about several things (sudo
+    # Expected: a problem about several things (sudo
     # rules, infected files, ...) is Expected only for the things it had; a
     # port blocked by a reject rule is closed; what a process says about
     # itself is read with care; ticks are saved only for an applied fix;
@@ -2983,20 +4206,25 @@ PODMAN
         grep -q 'finding_keep_key "${f#"${AUDIT_ROOT:-}"} ($(sha256sum' "$HERE/../checks/accounts.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${badk\[@\]}"' "$HERE/../checks/deep.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${fkeys\[@\]}"' "$HERE/../checks/deep.sh" && n=$((n + 1))
-        grep -q 'finding_keep_key "${ninfected} in the summary' "$HERE/../checks/deep.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${nopass\[@\]}"' "$HERE/../checks/desktop.sh" && n=$((n + 1))
-        grep -q 'finding_keep_key "${bkeys\[@\]}"' "$HERE/../checks/system.sh" && n=$((n + 1))
-        [[ $n -eq 7 ]] && echo "expected-multi-thing-findings-keyed"
-
-        # 2. A port that a reject rule of the zone blocks is not reachable,
-        # not offered again, and not closable a second way.
-        ( _fw_running() { return 0; }; _addr_iface() { echo eth0; }; _virtual_iface() { return 1; }; _fw_zone_of() { printf FedoraWorkstation; }
-          _listener_zones() { echo FedoraWorkstation; }
-          _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
-          _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (active)\n  target: default\n  services: ssh\n  ports: 1025-65535/tcp 8000/tcp\n  protocols: \n  rich rules: \n\trule port port="8080" protocol="tcp" reject\n\trule port port="8000" protocol="tcp" reject\n\trule family="ipv4" source address="10.0.0.0/8" port port="9000" protocol="tcp" reject'
-          ! _reachable tcp 192.168.1.5 8080 && ! _reject_zones tcp 192.168.1.5 8080 && ! _closable_entries tcp 192.168.1.5 8000 \
-              && _reachable tcp 192.168.1.5 9000 && _reachable tcp 192.168.1.5 8081 && _reject_zones tcp 192.168.1.5 8081 >/dev/null ) \
-            && echo "reject-rule-port-not-reachable"
+        # The image overrides, run for real: marked Expected, the saved
+        # entry names each removed and replaced package.
+        ( reset_findings; : > "$KS/expected"; kept_load; IS_OSTREE=1; CURRENT_CHECK=check_layered_packages
+          RPMOSTREE_JSON='{"deployments":[{"booted":true,"requested-packages":[],"requested-base-removals":["firefox"],"requested-base-local-replacements":["mesa-dri-drivers-25.1"]}]}'
+          check_layered_packages; CHECK_STATUS=(["check_layered_packages"]=fail); kept_apply; expected_change add 0
+          grep -qF 'replaced mesa-dri-drivers-25.1' < <(grep -E $'^check_layered_packages\t' "$KS/expected" | grep -F 'removed firefox') ) && n=$((n + 1))
+        [[ $n -eq 6 ]] && echo "expected-multi-thing-findings-keyed"
+        # One of them run for real: a polkit rule marked Expected is the file
+        # with what is in it; changed, it counts again.
+        reset_findings; : > "$KS/expected"; kept_load
+        SR="$W/exp2-polkit"; rm -rf "$SR"; mkdir -p "$SR/etc/sudoers.d" "$SR/etc/polkit-1/rules.d"
+        printf 'polkit.addRule(function(a, s) { return polkit.Result.YES; });\n' > "$SR/etc/polkit-1/rules.d/49-all.rules"
+        sudo_run; expected_change add 0
+        sudo_run; pk1="${F_STATE[0]:-}"
+        printf 'polkit.addRule(function(a, s) { if (s.isInGroup("wheel")) return polkit.Result.YES; });\n' > "$SR/etc/polkit-1/rules.d/49-all.rules"
+        sudo_run
+        [[ "$pk1" == expected && ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "A polkit rule approves admin actions without asking" \
+           && "${F_STATE[0]}" == open && "${F_EXP_NOTE[0]}" == *"new: /etc/polkit-1/rules.d/49-all.rules ("* ]] && echo "expected-multi-thing-finding-run"
 
         # 3. .flatpak-info only for a Flatpak scope, only a plain file, never
         # a pipe (no hang) or a link; what a process says is marked as such.
@@ -3061,10 +4289,13 @@ PODMAN
         CHECK_STATUS["check_listening_services"]=fail; kept_apply
         [[ "${F_STATE[0]}" == open ]] && echo "expected-port-other-program-counts-again"
 
-        # 7. Entries of earlier versions: an entry without items covers the
-        # items the problem has at the first run, and is saved with them; an
-        # old all-"#" key moves to the name it belongs to, unless two
-        # problems could be meant.
+        # 7. Entries of earlier versions: an entry without items, for a
+        # problem that now lists items, covers none of them (which ones it
+        # meant is not known: one added since would be Expected unseen); the
+        # problem stays open with a note (to tick them where its fix lists
+        # them, else to mark it again), and the entry stays
+        # as written. An old all-"#" key moves to the name it belongs to,
+        # unless two problems could be meant.
         reset_findings
         printf 'check_sudo\tsudo works without a password\t2026-11-01\t\tmedium\ncheck_accounts\tAccount '"'"'player#'"'"' has no password\t2026-10-01\t\thigh\n' > "$KS/expected"; kept_load
         CURRENT_CHECK=check_sudo
@@ -3072,10 +4303,49 @@ PODMAN
         finding medium "sudo works without a password" d m true; finding_keep_key "/etc/sudoers.d/b: b ALL=(ALL) NOPASSWD: ALL"
         CURRENT_CHECK=check_accounts; finding high "Account 'player1' has no password" d m
         CHECK_STATUS=(["check_sudo"]=fail ["check_accounts"]=fail); kept_apply
-        [[ "${F_STATE[0]}" == expected && "${F_STATE[1]}" == expected && "${F_STATE[2]}" == expected ]] \
-            && grep -qx $'check_sudo\tsudo works without a password \\[/etc/sudoers.d/a: a ALL=(ALL) NOPASSWD: ALL,/etc/sudoers.d/b: b ALL=(ALL) NOPASSWD: ALL\\]\t2026-11-01\t\tmedium' "$KS/expected" \
+        [[ "${F_STATE[0]}" == open && "${F_STATE[1]}" == open && "${F_STATE[2]}" == expected \
+           && "${F_EXP_NOTE[0]}" == "Marked Expected in an earlier version; mark it again if it is still expected." \
+           && "${F_EXP_NOTE[1]}" == "${F_EXP_NOTE[0]}" && -z "${F_EXP_NOTE[2]}" ]] \
+            && grep -qx $'check_sudo\tsudo works without a password\t2026-11-01\t\tmedium' "$KS/expected" \
+            && ! grep -q 'sudo works without a password \[' "$KS/expected" \
             && grep -qx $'check_accounts\tAccount \'player1\' has no password\t2026-10-01\t\thigh' "$KS/expected" && [[ "$(grep -c . "$KS/expected")" == 2 ]] \
             && echo "expected-old-entries-carried-over"
+        # Only a finding whose fix lists items to tick is told to tick them.
+        ( F_FIX[0]="fix_sysctl kernel.kptr_restrict"; _KEPT_MIGRATE=0
+          CHECK_STATUS=(["check_sudo"]=fail ["check_accounts"]=fail); _kept_unapply; kept_apply
+          [[ "${F_EXP_NOTE[0]}" == "Marked Expected in an earlier version, which did not list its items: tick the ones that are expected." \
+             && "${F_EXP_NOTE[1]}" == "Marked Expected in an earlier version; mark it again if it is still expected." ]] ) \
+            && echo "expected-old-tick-note-only-with-list"
+        # Which fixes list items is a list of their names; every function
+        # that calls expected_pick is on it, and each on it calls it.
+        # (Only the tool's own functions, from lib/ and checks/: not this
+        # test's stand-ins.)
+        ( shopt -s extdebug; lf_bad=""
+          for fn in $(compgen -A function); do
+              read -r _ _ lf_src < <(declare -F "$fn")
+              [[ "$lf_src" == */lib/*.sh || "$lf_src" == */checks/*.sh ]] || continue
+              [[ "$fn" != expected_pick ]] && grep -qE 'expected_pick [a-z_]+ ' < <(declare -f "$fn") || continue
+              [[ " ${_ITEM_LIST_FIXES[*]} " == *" $fn "* ]] || lf_bad+=" missing:$fn"
+          done
+          for fn in "${_ITEM_LIST_FIXES[@]}"; do grep -qE 'expected_pick [a-z_]+ ' < <(declare -f "$fn" 2>/dev/null) || lf_bad+=" stale:$fn"; done
+          [[ -z "$lf_bad" && ${#_ITEM_LIST_FIXES[@]} -ge 10 ]] && echo "item-list-fixes-registered" || echo "item-list-fixes:${lf_bad}" )
+        # A problem that cannot be Expected (no item list) but has an entry
+        # from before: it stays open, with a note that the mark no longer applies.
+        ( reset_findings; F_NOEXP=()
+          printf 'check_sudo\tsudo works without a password\t2026-11-01\t\tmedium\n' > "$KS/expected"; kept_load
+          CURRENT_CHECK=check_sudo; finding medium "sudo works without a password" d m true; finding_no_expected
+          finding medium "Other problem" d m true; finding_no_expected
+          CHECK_STATUS=(["check_sudo"]=fail); kept_apply
+          [[ "${F_STATE[0]}" == open && "${F_EXP_NOTE[0]}" == "$_KEPT_NOEXP_NOTE" && "${F_EXP_NOTE[0]}" == *"no longer applies"*"cannot be Expected"* \
+             && -z "${F_EXP_NOTE[1]}" ]] ) && echo "expected-mark-on-noexp-said"
+        # Its items marked, they are Expected, the note goes, and the old
+        # entry is replaced by one with the items.
+        expected_change add 0 1; CHECK_STATUS=(["check_sudo"]=fail ["check_accounts"]=fail); _kept_unapply; kept_apply
+        [[ "${F_STATE[0]}" == expected && "${F_STATE[1]}" == expected && -z "${F_EXP_NOTE[0]}" ]] \
+            && ! grep -qx $'check_sudo\tsudo works without a password\t.*' "$KS/expected" \
+            && grep -qF 'sudo works without a password [/etc/sudoers.d/a: a ALL=(ALL) NOPASSWD: ALL' "$KS/expected" \
+            && grep -qF 'sudo works without a password [/etc/sudoers.d/b: b ALL=(ALL) NOPASSWD: ALL' "$KS/expected" \
+            && echo "expected-old-itemless-entry-ticked"
         reset_findings
         printf 'check_accounts\tAccount '"'"'player#'"'"' has no password\t2026-10-01\t\thigh\n' > "$KS/expected"; kept_load
         CURRENT_CHECK=check_accounts; finding high "Account 'player1' has no password" d m; finding high "Account 'player2' has no password" d m
@@ -3083,10 +4353,10 @@ PODMAN
         [[ "${F_STATE[0]}" == open && "${F_STATE[1]}" == open ]] && grep -q "player#" "$KS/expected" && echo "expected-old-key-ambiguous-not-moved"
     )
 
-    # Expected, after the second review: item keys are whole; port items of
+    # Expected: item keys are whole; port items of
     # an earlier version carry over; only a plain reject rule closes a port;
-    # more problems name their items; SUID pre-ticks only for the image's
-    # files; a port's key is the same in the problem and in its fix.
+    # more problems name their items; no SUID file starts ticked; a port's
+    # key is the same in the problem and in its fix.
     (
         _feature_detect() { return 1; }
         USE_GAMING=0; USE_STREAMING=0; USE_SSH=0; USE_SHARING=0; USE_DEV=0; _FEATURE_SEEN=()
@@ -3121,12 +4391,38 @@ PODMAN
         [[ "${F_STATE[0]}" == expected ]] && _expected_item_saved 0 "8080/tcp /usr/bin/node" \
             && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[8080/tcp /usr/bin/node,9090/tcp\\]\t2026-11-01\t\tmedium' "$KS/expected" \
             && echo "expected-port-items-carried-over"
-        # C. Only a plain reject (or drop) rule closes a port.
-        ( _fw_running() { return 0; }; _addr_iface() { echo eth0; }; _virtual_iface() { return 1; }; _fw_zone_of() { printf Z; }
-          _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
-          _FW_ZONE_ALL["Z"]=$'Z (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule priority="10" port port="8080" protocol="tcp" reject\n\trule port port="8081" protocol="tcp" log prefix="x reject y" level="info" accept\n\trule port port="8082" protocol="tcp" reject limit value="1/m"\n\trule priority="-5" port port="8083" protocol="tcp" accept\n\trule port port="8083" protocol="tcp" reject\n\trule port port="8085" protocol="tcp" reject\n\trule priority="0" port port="8086" protocol="tcp" drop'
-          for p in 8080 8081 8082 8083 8084; do _reachable tcp 192.168.1.5 "$p" || exit 1; done
-          ! _reachable tcp 192.168.1.5 8085 && ! _reachable tcp 192.168.1.5 8086 ) && echo "reject-rule-plain-form-only"
+        # Two programs on 8080 now: the old "8080/tcp" could be either, so it
+        # is carried over to neither, and the problem counts.
+        reset_findings
+        printf 'check_listening_services\t# service(s) can be reached from your network [8080/tcp]\t2026-11-01\t\tmedium\n' > "$KS/expected"; kept_load
+        CURRENT_CHECK=check_listening_services
+        finding medium "2 service(s) can be reached from your network" d m true; finding_keep_key "8080/tcp /usr/bin/node" "8080/tcp /usr/bin/python3"
+        CHECK_STATUS=(["check_listening_services"]=fail); kept_apply
+        [[ "${F_STATE[0]}" == open ]] && ! _expected_item_saved 0 "8080/tcp /usr/bin/node" && ! _expected_item_saved 0 "8080/tcp /usr/bin/python3" \
+            && grep -qx $'check_listening_services\t# service(s) can be reached from your network \\[8080/tcp\\]\t2026-11-01\t\tmedium' "$KS/expected" \
+            && echo "expected-short-port-two-programs-not-carried"
+        # A "*" or "[" in a title is text, not a pattern: the entry of the
+        # title "ab" is not one of "a*", nor "a[b]" one of "a[b]".
+        reset_findings; KEPT=()
+        F_SEV=(medium medium); F_CHECK=(check_t11 check_t11); F_TITLE=("a*" "a[b]"); F_STATE=(open open); F_KEYX=("x" "x")
+        b0=$(_kept_base 0); b1=$(_kept_base 1)
+        KEPT["${b0%\*}b [x]"]=$'2026-12-01\t\t'; KEPT["${b1%\[b\]}b [x]"]=$'2026-12-01\t\t'
+        r1=$(_kept_related 0; _kept_related 1)
+        KEPT["$b0 [x]"]=$'2026-12-01\t\t'
+        [[ "$b0" == *'a*' && "$b1" == *'a[b]' && -z "$r1" && "$(_kept_related 0)" == "cover"$'\t'"$b0 [x]" && -z "$(_kept_related 1)" ]] \
+            && echo "expected-title-pattern-characters-literal"
+        # Saving the items of "a*" leaves the entry of the title "ab" as it is.
+        reset_findings; KEPT=()
+        F_SEV=(medium medium); F_CHECK=(check_t11 check_t11); F_TITLE=("a*" "ab"); F_STATE=(open open); F_KEYX=("y" "x")
+        printf '%s [x]\t2026-12-01\t\tmedium\n%s [y]\t2026-12-01\t\tmedium\n' "$(_kept_base 1)" "$(_kept_base 0)" > "$KS/expected"; kept_load
+        expected_items_save 0 $'y\nz' y z
+        sv1=$(grep -cF "$(_kept_base 1) [x]"$'\t' "$KS/expected"); sv0=$(grep -cF "$(_kept_base 0) [y,z]"$'\t' "$KS/expected")
+        [[ "$sv1" == 1 && "$sv0" == 1 && "$(wc -l < "$KS/expected")" == 2 ]] && echo "expected-save-title-pattern-literal"
+        # An item of "ab" is not one of "a*" (the title is text, not a pattern).
+        reset_findings; KEPT=()
+        F_SEV=(medium medium); F_CHECK=(check_t11 check_t11); F_TITLE=("a*" "ab"); F_STATE=(open open); F_KEYX=("y" "x")
+        KEPT["$(_kept_base 1) [x]"]=$'2026-12-01\t\t'
+        ! _expected_item_saved 0 x && _expected_item_saved 1 x && echo "expected-item-saved-title-literal"
         # D. More problems name what they are about.
         n=0
         grep -q 'badk+=("system: ${f} ($(_content_hash < "$f"))")' "$HERE/../checks/deep.sh" && n=$((n + 1))
@@ -3137,6 +4433,26 @@ PODMAN
         grep -q 'finding_keep_key "${what\[@\]}"' "$HERE/../checks/boot.sh" && n=$((n + 1))
         grep -q 'finding_keep_key "${h} mode ${m}"' "$HERE/../checks/accounts.sh" && n=$((n + 1))
         [[ $n -eq 7 && "$(printf 'x' | _content_hash)" == 2d711642b726b044 ]] && echo "expected-more-problems-keyed"
+        # Two of them run: marked Expected, the same items stay Expected; one
+        # more item (a changed mode, another autostart entry) counts again.
+        (
+            HP="$W/exp3-home"; rm -rf "$HP"; mkdir -p "$HP/alice/.config/autostart"
+            REGULAR_USERS=(alice); hm=757
+            _home_of() { printf '%s/%s' "$HP" "$1"; }
+            _user_cat() { cat -- "$2" 2>/dev/null || true; }
+            _mode() { printf '%s' "$hm"; }
+            printf '[Desktop Entry]\nExec=/tmp/a/run\n' > "$HP/alice/.config/autostart/a.desktop"
+            key_run() { reset_findings; CURRENT_CHECK="$1"; "$1"; CURRENT_CHECK=""; CHECK_STATUS=(["$1"]=fail); kept_load; kept_apply; }
+            : > "$KS/expected"; kept_load; kn=0
+            key_run check_home_permissions; expected_change add 0
+            key_run check_home_permissions; [[ "${F_STATE[0]}" == expected ]] && kn=$((kn + 1))
+            hm=775; key_run check_home_permissions; [[ "${F_STATE[0]}" == open ]] && kn=$((kn + 1))
+            key_run check_deep_autostart; [[ "${F_TITLE[0]}" == "Autostart entries run code from suspicious places" ]] && expected_change add 0
+            key_run check_deep_autostart; [[ "${F_STATE[0]}" == expected ]] && kn=$((kn + 1))
+            printf '[Desktop Entry]\nExec=/tmp/b/run\n' > "$HP/alice/.config/autostart/b.desktop"
+            key_run check_deep_autostart; [[ "${F_TITLE[0]}" == "Autostart entries run code from suspicious places" && "${F_STATE[0]}" == open ]] && kn=$((kn + 1))
+            [[ $kn -eq 4 ]] && echo "expected-more-problems-keyed-run"
+        )
         # The zone fix's ticks are remembered apart from the problem's items.
         reset_findings; : > "$KS/expected"; kept_load
         CURRENT_CHECK=check_firewall
@@ -3147,13 +4463,26 @@ PODMAN
         grep -q $'^check_firewall\tThe firewall lets in far more than this PC needs (what stays reachable) \\[mdns,ssh\\]\t' "$KS/expected" \
             && XP_LIST="what stays reachable" expected_pick todo "t" ssh ssh SSH off \
             && _kept_unapply && kept_apply && [[ "${F_STATE[0]}" == open && -z "${F_EXP_NOTE[0]}" ]] && echo "zone-list-ticks-apart"
-        # SUID: a file named like a system tool, outside /usr, starts unticked;
+        # SUID: a file named like a system tool, in a folder others can write to
+        # (here /tmp), starts unticked;
         # the item has the file's ctime.
         mkdir -p "$KS/bin"; printf 'x\n' > "$KS/bin/sudo"; chmod 4755 "$KS/bin/sudo"
         : > "$KS/list"; CURRENT_FINDING=""
         ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$3" >> "$KS/list"; shift 3; done; return 1; }
         fix_strip_suid "4755|$KS/bin/sudo" || true
-        [[ "$(cat "$KS/list")" == "4755|$KS/bin/sudo=off" && "$(_suid_item "$KS/bin/sudo")" == *" $(stat -c %Z "$KS/bin/sudo"))" ]] && echo "suid-pretick-only-in-image"
+        [[ "$(cat "$KS/list")" == "4755|$KS/bin/sudo=off" && "$(_suid_item "$KS/bin/sudo")" == *" $(stat -c %Z "$KS/bin/sudo"))" ]] && echo "suid-starts-unticked"
+        # The list says plainly what its button does to the unticked files.
+        ui_checklist() { printf '%s' "$1" > "$KS/prompt"; return 1; }
+        fix_strip_suid "4755|$KS/bin/sudo" || true
+        [[ "$(tr '\n' ' ' < "$KS/prompt")" == *'"Remove it from the others" removes the bit from every file left unticked'* ]] && echo "suid-list-says-what-ok-does"
+        # and so does a root's file in root's own folders (0755, as /etc, /var
+        # and /opt are): an attacker's backdoor there looks just the same.
+        : > "$KS/list"
+        ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$3" >> "$KS/list"; shift 3; done; return 1; }
+        ( stat() { echo "root 4755 1 2 3"; }
+          _owner() { echo root; }
+          fix_strip_suid "4755|/opt/x/sudo" "4755|/etc/x/helper" || true )
+        [[ "$(cat "$KS/list")" == $'4755|/opt/x/sudo=off\n4755|/etc/x/helper=off' ]] && echo "suid-root-file-starts-unticked"
         # E. A port's key has no "|", in the problem as in its fix.
         ( AUDIT_ROOT="$KS/none"
           k=$(_port_item 8080/tcp 99 'a|b'); [[ "$k" == "8080/tcp a/b" && "$k" == "${k//|//}" ]] ) && echo "port-key-same-in-fix"
@@ -3165,101 +4494,372 @@ PODMAN
     # 3389 is open to them, 9120 only to 10.10.69.141, 8765 not at all; the
     # wide FedoraWorkstation is left to addresses behind a router.
     (
-        _fw_running() { return 0; }; _fw_default_zone() { echo FedoraWorkstation; }
-        _fw_zone_of() { case "$1" in wlp3s0) echo FedoraWorkstation ;; esac; }
-        firewall-cmd() {
-            case "$*" in
-                --get-active-zones) printf 'FedoraServer\n  sources: 10.0.0.0/8 192.168.0.0/16\nFedoraWorkstation (default)\n  interfaces: wlp3s0\n' ;;
-                --info-service=ssh) printf 'ssh\n  ports: 22/tcp\n' ;;
-                --info-service=cockpit) printf 'cockpit\n  ports: 9090/tcp\n' ;;
-                --info-service=dhcpv6-client) printf 'dhcpv6-client\n  ports: 546/udp\n' ;;
-                --info-service=samba-client) printf 'samba-client\n  ports: 137/udp 138/udp\n' ;;
-            esac
-            return 0
-        }
+        _fw_running() { return 0; }
         ip() { printf '1: lo    inet 127.0.0.1/8 scope host lo\n3: wlp3s0    inet 10.10.69.50/24 brd 10.10.69.255 scope global dynamic noprefixroute wlp3s0\n'; }
-        fams_zones() {
-            _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
-            _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (default, active)\n  target: default\n  interfaces: wlp3s0\n  sources: \n  services: dhcpv6-client samba-client ssh\n  ports: 1025-65535/udp 1025-65535/tcp\n  protocols: \n  rich rules: \n'
-            _FW_ZONE_ALL["FedoraServer"]=$'FedoraServer (active)\n  target: default\n  interfaces: \n  sources: 10.0.0.0/8 192.168.0.0/16\n  services: cockpit dhcpv6-client ssh\n  ports: 10117/tcp 8096/tcp 3389/tcp\n  protocols: \n  rich rules: \n\trule priority="-10" family="ipv4" source address="10.10.69.141" port port="9120" protocol="tcp" accept\n\trule priority="-9" port port="9120" protocol="tcp" reject'
-        }
         fams_run() {
-            fams_zones
+            _fwr_reset
             F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
             FINDINGS_FILE=""; USE_PORTABLE=0; USE_SHARING=0; CURRENT_CHECK="$1"; "$1"; CURRENT_CHECK=""
         }
         _listeners() { printf 'tcp\t0.0.0.0\t3389\txrdp\t999901\ntcp\t0.0.0.0\t8765\tpython3\t999902\ntcp\t0.0.0.0\t9120\thermes\t999903\n'; }
+        # lib/fwreach.py's answer for this PC (the firewall harness proves
+        # source zones against a real firewalld, cases S1-S6): 3389 open to
+        # FedoraServer's networks and, through FedoraWorkstation's range, to
+        # every other address; 8765 only the latter; 9120 from 10.10.69.141
+        # (FedoraServer's rule) and every address outside FedoraServer's
+        # networks. With BOTH=1 both zones let 9120 in from 10.10.69.141
+        # only; with FAMS_9120 set, FedoraServer lets it in from that
+        # network instead.
+        _fwr_run() {
+            local it id ex='any except 10.0.0.0/8,192.168.0.0/16' fw='port range 1025-65535/tcp'
+            printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation\n'
+            for it in ${1//,/ }; do
+                id=${it%%:*}
+                case "${it##*:}" in
+                    3389) printf 'L\t%s\topen\t0\nW\t%s\tzone\tFedoraServer\twlp3s0\tipv4\t10.0.0.0/8,192.168.0.0/16\tport 3389/tcp\nW\t%s\tzone\tFedoraWorkstation\twlp3s0\tipv4\t%s\t%s\n' "$id" "$id" "$id" "$ex" "$fw" ;;
+                    8765) printf 'L\t%s\topen\t0\nW\t%s\tzone\tFedoraWorkstation\twlp3s0\tipv4\t%s\t%s\n' "$id" "$id" "$ex" "$fw" ;;
+                    9120)
+                        if [[ "${BOTH:-0}" == 1 ]]; then
+                            printf 'L\t%s\tlimited\t0\nW\t%s\tzone\tFedoraServer\twlp3s0\tipv4\t10.10.69.141/32\trich rule\nW\t%s\tzone\tFedoraWorkstation\twlp3s0\tipv4\t10.10.69.141/32\trich rule\n' "$id" "$id" "$id"
+                        else
+                            printf 'L\t%s\topen\t0\nW\t%s\tzone\tFedoraServer\twlp3s0\tipv4\t%s\trich rule\nW\t%s\tzone\tFedoraWorkstation\twlp3s0\tipv4\t%s\t%s\n' "$id" "$id" "${FAMS_9120:-10.10.69.141/32}" "$id" "$ex" "$fw"
+                        fi
+                        printf 'K\t%s\trule priority="-2" family="ipv4" source address="10.10.69.141" port port="9120" protocol="tcp" accept\n' "$id" ;;
+                esac
+            done
+        }
+        _fwr_reset
         fams_run check_listening_services
         printf '%s\n' "${F_DETAIL[0]}" > "$W/fams-detail.txt"
         printf '%s\n' "${F_FIX[0]}" > "$W/fams-fix.txt"
-        o="the firewall-cmd stub"
-        grep -qxF -- "- 3389/tcp  xrdp (pid 999901)  on 0.0.0.0: from 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraServer'); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router" "$W/fams-detail.txt" \
-            && grep -qxF -- "- 9120/tcp  hermes (pid 999903)  on 0.0.0.0: only from 10.10.69.141, with an accept rule (zone 'FedoraServer', for 10.0.0.0/8, 192.168.0.0/16); from addresses outside 10.0.0.0/8, 192.168.0.0/16 (zone 'FedoraWorkstation'): no device on wlp3s0's own network has one, so only through a router" "$W/fams-detail.txt" \
-            && grep -qF -- "- 8765/tcp  python3 (pid 999902)  on 0.0.0.0: from addresses outside" "$W/fams-detail.txt" \
-            && [[ "${F_SEV[0]}" == medium && "$o" ]] && echo "source-zone-ports-told-apart"
-        # The fix closes each port where it is let in: 3389 in FedoraServer
-        # (its own entry) and with a rule in FedoraWorkstation (the range);
-        # 9120 and 8765 with a rule in FedoraWorkstation only (FedoraServer
-        # does not let them in; its accept rule for one address stays).
+        grep -qxF -- "- 3389/tcp  xrdp (pid 999901)  on 0.0.0.0: from 10.0.0.0/8,192.168.0.0/16 (zone 'FedoraServer', port 3389/tcp); from any address except 10.0.0.0/8,192.168.0.0/16 (zone 'FedoraWorkstation', port range 1025-65535/tcp)" "$W/fams-detail.txt" \
+            && grep -qxF -- "- 9120/tcp  hermes (pid 999903)  on 0.0.0.0: from 10.10.69.141/32 (zone 'FedoraServer', rich rule); from any address except 10.0.0.0/8,192.168.0.0/16 (zone 'FedoraWorkstation', port range 1025-65535/tcp)" "$W/fams-detail.txt" \
+            && grep -qF -- "- 8765/tcp  python3 (pid 999902)  on 0.0.0.0: from any address except" "$W/fams-detail.txt" \
+            && [[ "${F_SEV[0]}" == medium ]] && echo "source-zone-ports-told-apart"
+        # The fix gets one line per port (the bsc-block policy blocks it in
+        # every zone at once); no zone is named.
         f=$(cat "$W/fams-fix.txt")
-        [[ "$f" == *'FedoraServer\|3389/tcp\|xrdp'*'\|port\|'* && "$f" == *'FedoraWorkstation\|3389/tcp\|xrdp'*'\|reject\|'* \
-           && "$f" == *'FedoraWorkstation\|9120/tcp\|hermes'*'\|reject\|'* && "$f" == *'FedoraWorkstation\|8765/tcp\|python3'*'\|reject\|'* \
-           && "$f" != *'FedoraServer\|9120'* && "$f" != *'FedoraServer\|8765'* ]] && echo "source-zone-fix-targets-open-zones"
-        # Without 3389, nothing is open to the network's own devices: low.
+        [[ "$f" == 'fix_close_ports 3389/tcp\|xrdp'* && "$f" == *' 8765/tcp\|python3'* && "$f" == *' 9120/tcp\|hermes'* \
+           && "$f" != *FedoraServer* && "$f" != *FedoraWorkstation* ]] && echo "source-zone-fix-targets-open-zones"
+        # Without 3389, what is left is open to every address outside the
+        # source zone's networks: a network counts as everyone, not as a
+        # few devices, so it is no less severe.
         _listeners() { printf 'tcp\t0.0.0.0\t8765\tpython3\t999902\ntcp\t0.0.0.0\t9120\thermes\t999903\n'; }
         fams_run check_listening_services
-        [[ "${F_SEV[0]}" == low && "${F_DETAIL[0]}" == *"No device on this PC's own network can reach them freely"* ]] && echo "source-zone-routed-only-is-low"
-        # With an IPv6 address on wlp3s0, its devices can get FedoraWorkstation.
-        # (Only for a program that listens on IPv6 too: "*".)
+        [[ "${F_SEV[0]}" == medium && "${F_TITLE[0]}" == "2 service(s) can be reached from your network" \
+           && "${F_DETAIL[0]}" != *"only through a router"* ]] && echo "source-zone-network-is-everyone"
+        # With an IPv6 address on wlp3s0, its devices can get FedoraWorkstation
+        # (the firewall zone finding asks this).
         ip() { printf '3: wlp3s0    inet 10.10.69.50/24 scope global wlp3s0\n3: wlp3s0    inet6 fe80::1/64 scope link\n'; }
-        _listeners() { printf 'tcp\t*\t8765\tpython3\t999902\ntcp\t0.0.0.0\t9120\thermes\t999903\n'; }
-        fams_run check_listening_services
-        [[ "${F_SEV[0]}" == medium && "${F_DETAIL[0]}" == *"8765/tcp  python3 (pid 999902)  on *: from other addresses (zone 'FedoraWorkstation')"* \
-           && "${F_DETAIL[0]}" == *"9120/tcp  hermes (pid 999903)  on 0.0.0.0: only from 10.10.69.141"*"so only through a router"* ]] \
-            && [[ "$(_others_local wlp3s0 1 1 "10.0.0.0/8 192.168.0.0/16")" == 1 && "$(_others_local wlp3s0 1 0 "10.0.0.0/8 192.168.0.0/16")" == 0 ]] \
+        [[ "$(_others_local wlp3s0 1 1 "10.0.0.0/8 192.168.0.0/16")" == 1 && "$(_others_local wlp3s0 1 0 "10.0.0.0/8 192.168.0.0/16")" == 0 ]] \
             && echo "source-zone-ipv6-counts"
         ip() { printf '3: wlp3s0    inet 10.10.69.50/24 brd 10.10.69.255 scope global dynamic noprefixroute wlp3s0\n'; }
         # The firewall zone problem names the source zone, and is low: the
         # wide zone is left to addresses behind a router.
-        fams_run check_firewall
-        [[ "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && "${F_SEV[0]}" == low \
-           && "${F_DETAIL[0]}" == *"Devices from 10.0.0.0/8, 192.168.0.0/16 get the zone 'FedoraServer' instead (it is bound to those addresses)."* \
-           && "${F_DETAIL[0]}" == *"no device on their own network gets it"* ]] && echo "source-zone-in-firewall-finding"
-        # The verdicts themselves.
-        fams_zones
-        [[ "$(_fw_port_verdict FedoraServer 3389 tcp)" == open && "$(_fw_port_verdict FedoraServer 9120 tcp)" == "only 10.10.69.141" \
-           && "$(_fw_port_verdict FedoraServer 8765 tcp)" == closed && "$(_fw_port_verdict FedoraWorkstation 9120 tcp)" == open ]] && echo "source-zone-verdicts"
+        # (The zones as lib/fwreach.py reports them.)
+        ( fwr_zones 'FedoraServer|active|default||10.0.0.0/8 192.168.0.0/16|0||||10117/tcp 8096/tcp 3389/tcp|' \
+              'FedoraWorkstation|default,active|default|wlp3s0||0|1025-65535/udp 1025-65535/tcp||dhcpv6-client samba-client ssh|1025-65535/udp 1025-65535/tcp|'
+          _lan_ifaces() { printf 'wlp3s0\n'; }
+          F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+          FINDINGS_FILE=""; USE_PORTABLE=0; CURRENT_CHECK=check_firewall; check_firewall; CURRENT_CHECK=""
+          [[ "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && "${F_SEV[0]}" == low \
+             && "${F_DETAIL[0]}" == *"Devices from 10.0.0.0/8, 192.168.0.0/16 get the zone 'FedoraServer' instead (it is bound to those addresses)."* \
+             && "${F_DETAIL[0]}" == *"devices on your own network do not get it"* ]] && echo "source-zone-in-firewall-finding" )
         # As on the real PC: the rules for 9120 in both zones. It is let in
         # only from 10.10.69.141, which the person named: not a problem, a
-        # note. A broad "only from" (a /8) still counts.
+        # note.
         _listeners() { printf 'tcp\t0.0.0.0\t3389\tkrdpserver\t999901\ntcp\t0.0.0.0\t8765\tpython3\t999902\ntcp\t0.0.0.0\t9120\thermes\t999903\n'; }
-        fams_zones() {
-            _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=(); _FW_SRC=(); _FW_SRC_DONE=0
-            _FW_ZONE_ALL["FedoraWorkstation"]=$'FedoraWorkstation (default, active)\n  target: default\n  interfaces: wlp3s0\n  sources: \n  services: dhcpv6-client samba-client ssh\n  ports: 1025-65535/udp 1025-65535/tcp\n  protocols: \n  rich rules: \n'
-            _FW_ZONE_ALL["FedoraServer"]=$'FedoraServer (active)\n  target: default\n  interfaces: \n  sources: 10.0.0.0/8 192.168.0.0/16\n  services: cockpit dhcpv6-client ssh\n  ports: 10117/tcp 8096/tcp 3389/tcp\n  protocols: \n  rich rules: \n\trule priority="-10" family="ipv4" source address="10.10.69.141" port port="9120" protocol="tcp" accept\n\trule priority="-9" port port="9120" protocol="tcp" reject'
-            [[ "${BOTH:-0}" == 1 ]] && _FW_ZONE_ALL["FedoraWorkstation"]+=$'\trule priority="-10" family="ipv4" source address="10.10.69.141" port port="9120" protocol="tcp" accept\n\trule priority="-9" port port="9120" protocol="tcp" reject'
-            return 0
-        }
         BOTH=1; fams_run check_listening_services
         notes="${CHECK_NOTE[check_listening_services]:-}"
         [[ "${F_TITLE[0]}" == "2 service(s) can be reached from your network" && "${F_DETAIL[0]}" != *9120* && "${F_KEYX[0]}" != *9120* \
-           && "$notes" == *"Limited by your firewall rules: 9120/tcp hermes only from 10.10.69.141 (zone 'FedoraServer'); 10.10.69.141 (zone 'FedoraWorkstation')"* ]] \
-            && _narrow_sources 10.10.69.141 192.168.5.0/24 mac:aa:bb ipset:lan fd00::/64 && ! _narrow_sources 10.0.0.0/8 && ! _narrow_sources IPv4 \
-            && ! _narrow_sources not:10.0.0.0/8 && ! _narrow_sources 0.0.0.0/0 && echo "only-from-few-addresses-is-a-note"
+           && "$notes" == *"Limited by your firewall rules: 9120/tcp hermes only from 10.10.69.141/32 (zone 'FedoraServer', rich rule); from 10.10.69.141/32 (zone 'FedoraWorkstation', rich rule)"* ]] && echo "only-from-few-addresses-is-a-note"
         BOTH=0; CHECK_NOTE=()
-        # The fix's list: one row per port, closed in every zone listed.
+        # The same accept rules from a network (192.168.0.0/16): not a few
+        # addresses the person named. 9120 is a problem, not a note.
+        (
+            BOTH=0; FAMS_9120=192.168.0.0/16; CHECK_NOTE=(); fams_run check_listening_services
+            notes="${CHECK_NOTE[check_listening_services]:-}"
+            [[ "${F_DETAIL[0]}" == *"9120/tcp  hermes (pid 999903)  on 0.0.0.0: from 192.168.0.0/16 (zone 'FedoraServer'"* \
+               && "${F_KEYX[0]}" == *9120* && "$notes" != *9120* && "$notes" != *ipset:wide* ]] \
+                && echo "only-from-wide-ipset-is-a-finding"
+        )
+        # A firewall the helper cannot be sure of (here: it could not read
+        # the ruleset at all): a listener may be reachable, is never passed
+        # over as blocked, and the fix does not touch it.
+        (
+            _fwr_run() { printf 'S\tengine\tunavailable\tnft: exit 1\n'; }
+            _listeners() { printf 'tcp\t0.0.0.0\t8765\tpython3\t999902\n'; }
+            fams_run check_listening_services
+            _reachable tcp 0.0.0.0 8765 \
+                && [[ "${F_TITLE[0]:-}" == "1 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
+                      && "${F_DETAIL[0]}" == *"8765/tcp  python3 (pid 999902)  on 0.0.0.0: may be reachable (the firewall rules could not be read)"* \
+                      && "${F_DETAIL[0]}" == *"The firewall rules could not be read (nft: exit 1): these ports may be"* ]] \
+                && echo "unread-source-zone-listener-reachable"
+        )
+        # One program on one port, blocked on its LAN address and reached on
+        # 127.0.0.1 (route_localnet on): the blocked socket does not hide
+        # the reachable one.
+        (
+            _listeners() { printf 'tcp\t192.168.1.50\t8765\tpython3\t999902\t\ntcp\t127.0.0.1\t8765\tpython3\t999902\tlo\n'; }
+            _fwr_run() {
+                printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tFedoraWorkstation\n'
+                printf 'L\t1\tclosed\t0\nL\t2\topen\t0\nW\t2\tzone\tFedoraWorkstation\twlp3s0\tipv4\tany\tport 8765/tcp\n'
+            }
+            fams_run check_listening_services
+            [[ "${F_TITLE[0]:-}" == "1 service(s) can be reached from your network" \
+               && "${F_DETAIL[0]}" == *"8765/tcp  python3 (pid 999902)  on 127.0.0.1: other devices can reach it although it listens on this PC only (route_localnet is on)"* \
+               && "${CHECK_NOTE[check_listening_services]:-}" == *"Listening but blocked by the firewall: 8765/tcp  python3"* ]] \
+                && echo "blocked-socket-hides-no-reachable-one"
+        )
+        # Unused port entries: one row per port, removed from every zone
+        # listed; one the check cannot map to its rule is left, said.
         : > "$W/fams-rows"
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/fams-rows"; shift 3; done; }
-        apply_change() { printf '%s\n' "$1" > "$W/fams-close.txt"; }
-        firewall-cmd() { case "$*" in *--query-port=3389/tcp*) return 0 ;; esac; return 1; }
-        CURRENT_FINDING=""
-        fix_close_ports "FedoraServer|3389/tcp|krdpserver (pid 1)|port|3389/tcp /usr/bin/krdpserver" "FedoraWorkstation|3389/tcp|krdpserver (pid 1)|reject|3389/tcp /usr/bin/krdpserver" \
-            "FedoraWorkstation|8765/tcp|python3 (pid 2)|reject|8765/tcp /usr/bin/python3"
-        [[ "$(grep -c . "$W/fams-rows")" == 2 ]] && grep -q "^3389/tcp=krdpserver (pid 1) · zone 'FedoraServer', zone 'FedoraWorkstation' (blocked with a firewall rule" "$W/fams-rows" \
-            && grep -qx 'firewall-cmd --permanent --zone=FedoraServer --remove-port=3389/tcp' "$W/fams-close.txt" \
-            && grep -q "^firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule=.*3389" "$W/fams-close.txt" \
-            && grep -q "^firewall-cmd --permanent --zone=FedoraWorkstation --add-rich-rule=.*8765" "$W/fams-close.txt" && echo "ports-one-row-per-port-all-zones"
-        unset -f firewall-cmd apply_change
+        ( fwr_zones 'E|FedoraServer|3389/tcp|stale|' 'E|FedoraWorkstation|3389/tcp|stale|' \
+              'E|FedoraWorkstation|8765/tcp|manual|the rules for 8765/tcp in zone FedoraWorkstation are not as its settings say'
+          ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/fams-rows"; shift 3; done; }
+          apply_change() { printf '%s\n' "$1" > "$W/fams-close.txt"; printf '%s\n' "${CHANGE_WARN[@]}" >> "$W/fams-close.txt"; }
+          CURRENT_FINDING=""; CHANGE_WARN=()
+          _fix_stale_entries "FedoraServer|3389/tcp|nothing listening now|port" "FedoraWorkstation|3389/tcp|nothing listening now|port" \
+              "FedoraWorkstation|8765/tcp|nothing listening now|port"
+          [[ "$(grep -c . "$W/fams-rows")" == 2 ]] && grep -q "^3389/tcp=nothing listening now · zone 'FedoraServer', zone 'FedoraWorkstation'" "$W/fams-rows" \
+              && grep -qF '_fz_c1=1; _fc --zone=FedoraServer --remove-port=3389/tcp; }' "$W/fams-close.txt" \
+              && grep -qF '_fc --permanent --zone=FedoraWorkstation --remove-port=3389/tcp; }' "$W/fams-close.txt" \
+              && grep -qF "8765/tcp (zone 'FedoraWorkstation': the rules for 8765/tcp in zone FedoraWorkstation are not as its settings say)" "$W/fams-close.txt" \
+              && ! grep -qF -- '--remove-port=8765/tcp' "$W/fams-close.txt" && echo "ports-one-row-per-port-all-zones" )
+        unset -f apply_change
+    )
+
+    # A zone whose name has a space ("bad zone"): lib/fwreach.py shows it
+    # "?"-masked ("bad?zone"), and the wide-zone fix leaves it out: manual
+    # steps, said in the problem.
+    (
+        _have() { [[ "$1" == firewall-cmd ]]; }; _fw_running() { return 0; }
+        _lan_ifaces() { printf 'eth0\n'; }
+        FWR_FAKE_DEF=home2
+        fwr_zones 'bad?zone|active,oddname|default|eth0|10.0.0.5|1|1025-65535/tcp|||1025-65535/tcp|' 'home2|default,active|default||||||mdns||' \
+            'FedoraWorkstation|active|default|wlp3s0||0|1025-65535/tcp||ssh|1025-65535/tcp|'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        FINDINGS_FILE=""; CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" && -z "${F_FIX[0]}" && "${F_AFTER[0]}" == *"(manual)" \
+           && "${F_DETAIL[0]}" == *"The fix leaves these zones alone (manual steps): 'bad?zone': the name has characters"* ]] && echo "wide-zone-odd-name-left-to-manual"
+        _lan_ifaces() { printf 'eth0\nwlp3s0\n'; }
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_FIX[0]:-}" == "fix_firewall_zone home2 FedoraWorkstation wlp3s0" && "${F_DETAIL[0]}" == *"The fix leaves these zones alone (manual steps): 'bad?zone'"* \
+           && "${F_MANUAL[0]}" == *"firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/tcp"* \
+           && "${F_MANUAL[0]}" != *bad* ]] && echo "wide-zone-fix-leaves-odd-name"
+        # Only bound to addresses (a network: wide), no connection has it: it
+        # is reported with its name as shown, by hand, and no fix is offered.
+        _lan_ifaces() { printf 'eth0\n'; }
+        fwr_zones 'bad?zone|active,oddname|default||192.168.0.0/16|0|1025-65535/tcp|||1025-65535/tcp|' 'home2|default,active|default|eth0|||||mdns||'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && -z "${F_FIX[0]}" && "${F_AFTER[0]}" == *"(manual)" \
+           && "${F_DETAIL[0]}" == *"zone 'bad?zone' (for devices from 192.168.0.0/16) opens 1025-65535/tcp"* \
+           && "${F_DETAIL[0]}" == *"The fix leaves these zones alone (manual steps): 'bad?zone'"* ]] \
+            && echo "wide-source-zone-odd-name-reported-by-hand"
+    )
+
+    # A zone that accepts everything (target ACCEPT), or one made wide only
+    # by an accept rich rule: the fix does not narrow it (manual steps, said
+    # in the problem); no fix is offered for it alone.
+    (
+        _have() { [[ "$1" == firewall-cmd ]]; }; _fw_running() { return 0; }; _lan_ifaces() { printf 'eth0\n'; }
+        FWR_FAKE_DEF=work
+        fwr_zones 'work|default,active|ACCEPT|eth0||0|||||'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        FINDINGS_FILE=""; CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" && "${F_SEV[0]}" == high && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"zone 'work' accepts all incoming connections"* \
+           && "${F_DETAIL[0]}" == *"'work': it accepts every connection (target ACCEPT)"* ]] && echo "wide-zone-accept-target-left-to-manual"
+        fwr_zones 'work|default,active|default|eth0||0||1025-65535/tcp|||'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" && -z "${F_FIX[0]}" && "${F_AFTER[0]}" == *"(manual)" \
+           && "${F_DETAIL[0]}" == *"zone 'work' opens 1025-65535/tcp by a rich rule"* \
+           && "${F_DETAIL[0]}" == *"'work': only 1025-65535/tcp (an accept rich rule) makes it wide"* ]] && echo "wide-zone-rich-only-left-to-manual"
+        # A zone a service makes wide too: narrowed, and what is left said.
+        fwr_zones 'work|default,active|default|eth0||0|1025-65535/tcp 2000-3000/tcp|||1025-65535/tcp|'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_FIX[0]:-}" == "fix_firewall_zone work work eth0" \
+           && "${F_DETAIL[0]}" == *"These keep ports open too, and the fix does not change them (do it by hand): 'work': 2000-3000/tcp (a service)."* ]] \
+            && echo "wide-zone-service-range-said"
+        # A range opened twice: as a port entry and as a whole protocol,
+        # both are removed (said once, nothing left); as a port entry and by
+        # a service, the port entry is removed and the service's is said.
+        fwr_zones 'work|default,active|default|eth0||0|1-65535/tcp 1-65535/tcp|||1-65535/tcp|tcp'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_FIX[0]:-}" == "fix_firewall_zone work work eth0" && "$(_fwr_zone_wide_entries work)" == "port:1-65535/tcp protocol:tcp" \
+           && -z "$(_fwr_zone_left work)" && "${F_DETAIL[0]}" == *"zone 'work' opens 1-65535/tcp "* \
+           && "${F_DETAIL[0]}" != *"1-65535/tcp 1-65535/tcp"* && "${F_DETAIL[0]}" != *"keeps a zone wide"* ]] \
+            && echo "wide-zone-port-and-protocol-both-removed"
+        fwr_zones 'work|default,active|default|eth0||0|1025-65535/tcp 1025-65535/tcp||wide|1025-65535/tcp|'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_FIX[0]:-}" == "fix_firewall_zone work work eth0" && "$(_fwr_zone_wide_entries work)" == "port:1025-65535/tcp" \
+           && "${F_DETAIL[0]}" == *"These keep ports open too, and the fix does not change them (do it by hand): 'work': 1025-65535/tcp (a service)."* ]] \
+            && echo "wide-zone-same-range-service-said"
+        # The connections cannot be read: each zone bound to an interface is
+        # checked as if a connection used it, and that is said.
+        _lan_ifaces() { return 1; }
+        FWR_FAKE_DEF=home
+        fwr_zones 'home|default,active|default|||0|||||' 'work|active|default|eth0||0|1025-65535/tcp|||1025-65535/tcp|'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ "${F_DETAIL[0]:-}" == *"zone 'work' opens 1025-65535/tcp"* \
+           && "${CHECK_NOTE[*]}" == *"the network connections could not be read: every zone bound to an interface is checked"* ]] \
+            && echo "wide-zone-found-when-connections-unread"
+    )
+
+    # A zone that cannot be read: check_firewall says so (a low problem of
+    # its own) and does not count it as tight or wide. With nothing read at
+    # all (the helper could not ask firewalld), one problem says so.
+    (
+        _have() { [[ "$1" == firewall-cmd ]]; }; _fw_running() { return 0; }
+        _lan_ifaces() { printf 'eth0\n'; }; _others_local() { echo 1; }
+        FWR_FAKE_DEF=UZ
+        fwr_zones 'UZ|default,active,unread|||||||||'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); FINDINGS_FILE=""; CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "Could not check firewall zone UZ" && "${F_SEV[0]}" == low && -z "${F_FIX[0]}" \
+           && "${F_MANUAL[0]}" == "firewall-cmd --zone=UZ --list-all" && "${F_DETAIL[0]}" == *"(the default zone)"* \
+           && "${CHECK_NOTE[check_firewall]}" == *"zone UZ could not be read"* \
+           && "$(grep -c 'could not be read' <<< "${CHECK_NOTE[check_firewall]}")" == 1 ]] && echo "unread-zone-noted-not-tight"
+        # One of its rules cannot be read: said so, unless what was read is
+        # wide already, which stays the problem (by hand, no fix).
+        fwr_zones 'UZ|default,active,partly|default||||||||'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "Could not check firewall zone UZ" \
+           && "${F_DETAIL[0]}" == "Some of the rules of the zone UZ (the default zone) could not be read, so"* ]] && echo "partly-read-zone-said"
+        fwr_zones 'UZ|default,active,partly|default|||0|1025-65535/tcp|||1025-65535/tcp|'
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"opens 1025-65535/tcp"*"some of its rules could not be read"* ]] && echo "partly-read-wide-zone-is-wide"
+        _fwr_run() { printf 'S\tengine\tunavailable\tnft: exit 1\nS\tfirewalld\tunread\t\t\t\n'; }; _fwr_reset
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "Could not check the firewall zones" && "${F_SEV[0]}" == low && -z "${F_FIX[0]}" ]] \
+            && echo "zones-unread-without-helper"
+    )
+
+    # The wide zone of the smoke firewall (lib/fwreach.py on the stand-in
+    # firewalld): its keep keys are byte for byte those 1.6 wrote for the
+    # same zone, so a saved Expected entry still matches; the fix narrows it
+    # in place.
+    (
+        KK="$W/kk-state"; rm -rf "$KK"; mkdir -p "$KK"; STATE_DIR="$KK"; KEPT_FILE=""
+        k16=$(for a in "zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp" "zone 'FedoraWorkstation' services: dhcpv6-client samba-client ssh" "connection enp5s0"; do
+                  _item_key "$a"; echo; done | grep -v '^$' | sort -u | paste -sd, -)
+        printf 'check_firewall\tThe firewall lets in far more than this PC needs [%s]\t2026-11-01\t\tmedium\n' "$k16" > "$KK/expected"; chmod 600 "$KK/expected"
+        _fwr_reset
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        CHECK_NOTE=(); FINDINGS_FILE=""; CURRENT_CHECK=check_firewall; check_firewall > /dev/null 2>&1; CURRENT_CHECK=""
+        k0="${F_KEYX[0]:-}"
+        kept_load; CHECK_STATUS=(["check_firewall"]=fail); kept_apply > /dev/null 2>&1
+        [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" && "$k0" == "$k16" && "${F_STATE[0]}" == expected \
+           && "${F_FIX[0]}" == "fix_firewall_zone FedoraWorkstation FedoraWorkstation enp5s0" \
+           && "${F_DETAIL[0]}" == "zone 'FedoraWorkstation' opens 1025-65535/udp 1025-65535/tcp (on: enp5s0)."* \
+           && "${F_MANUAL[0]}" != *bazzite-desktop* && "${F_MANUAL[0]}" != *--reload* ]] && echo "wide-zone-keys-as-1-6"
+        [[ "${CHECK_NOTE[check_firewall]}" == *"firewalld is running; default zone: FedoraWorkstation"* \
+           && "${CHECK_NOTE[check_firewall]}" == *"enp5s0: zone FedoraWorkstation"* ]] && echo "zone-notes-from-helper"
+    )
+
+    # Unused port entries come from the helper (E records): one it can map
+    # is offered to the fix; one it cannot is left to manual steps.
+    (
+        _listeners() { printf 'tcp\t0.0.0.0\t22\tsshd\t600\n'; }
+        fwr_fake closed
+        FWR_FAKE_EXTRA=$'E\tFedoraWorkstation\t5000/tcp\tmanual\tthe rules for 5000/tcp in zone FedoraWorkstation are not as its settings say\nE\tFedoraWorkstation\t5001/tcp\tstale\t\nE\tFedoraWorkstation\t47990/tcp\tstale\t\n'
+        F_SEV=(); F_TITLE=(); F_DETAIL=(); F_AFFECT=(); F_FIX=(); F_AFTER=(); CHECK_NOTE=(); _FEATURE_SEEN=()
+        FINDINGS_FILE=""; CURRENT_CHECK=check_listening_services; check_listening_services > /dev/null 2>&1; CURRENT_CHECK=""
+        ui=-1
+        for uk in "${!F_TITLE[@]}"; do [[ "${F_TITLE[uk]}" == "The firewall opens 2 port(s) that nothing uses" ]] && ui=$uk; done
+        [[ $ui -ge 0 && "${F_FIX[ui]}" == "fix_close_ports FedoraWorkstation"*"5001/tcp"* && "${F_FIX[ui]}" != *5000* \
+           && "${F_DETAIL[ui]}" == *"5000/tcp (zone 'FedoraWorkstation')"* && "${F_DETAIL[ui]}" == *"The fix leaves these alone"*"5000/tcp (zone 'FedoraWorkstation': the rules for 5000/tcp"* \
+           && "${F_MANUAL[ui]}" != *--reload* ]] && echo "unused-port-entries-from-helper"
+    )
+
+    # A wide zone bound to addresses (192.168.0.0/16 to FedoraWorkstation,
+    # the connection on a tight zone) counts like a connection's zone: the
+    # finding names it and its addresses, and the fix narrows that zone in
+    # place (its addresses stay bound to it). One bound to 'trusted' is
+    # high, and left to manual steps. lib/fwreach.py's Z records say which
+    # sources are single devices (a /24 is the whole network).
+    (
+        _have() { [[ "$1" == firewall-cmd ]]; }; _fw_running() { return 0; }
+        ip() { printf '3: wlp3s0    inet 192.168.1.50/24 brd 192.168.1.255 scope global dynamic wlp3s0\n'; }
+        _lan_ifaces() { printf 'wlp3s0\n'; }
+        _listeners() { :; }; _media_servers() { :; }
+        expected_pick() { local -n _xo="$1"; _xo=(); return 0; }
+        apply_change() { printf '%s\n' "$1" > "$W/srcz-fix.txt"; printf '%s\n' "$2" > "$W/srcz-undo.txt"; }
+        FWR_FAKE_DEF=home2
+        home2='home2|default,active|default|wlp3s0||0||||mdns||'
+        srcz_run() {
+            fwr_zones "$home2" "$@"
+            F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+            FINDINGS_FILE=""; USE_PORTABLE=0; CURRENT_CHECK=check_firewall; check_firewall; CURRENT_CHECK=""
+        }
+        srcz_run 'FedoraWorkstation|active|default||192.168.0.0/16|0|1025-65535/udp 1025-65535/tcp||ssh|1025-65535/udp 1025-65535/tcp|'
+        # The zone's problem is said once (not again in the note on sources).
+        d="${F_DETAIL[0]:-}"; rest="${d#*opens 1025-65535/udp 1025-65535/tcp}"
+        [[ "${F_TITLE[0]:-}" == "The firewall lets in far more than this PC needs" && "${F_SEV[0]}" == medium && ${#F_TITLE[@]} -eq 1 \
+           && "$d" == *"zone 'FedoraWorkstation' (for devices from 192.168.0.0/16) opens 1025-65535/udp 1025-65535/tcp"* \
+           && "$d" == *"(for devices from 192.168.0.0/16 (zone 'FedoraWorkstation'))"* \
+           && "$rest" != *"1025-65535"* && "$d" != *"get the zone 'FedoraWorkstation' instead"* \
+           && "$d" != *"devices on your own network do not get it"* && "${F_FIX[0]}" == "fix_firewall_zone home2 FedoraWorkstation" \
+           && "${F_MANUAL[0]}" == *"firewall-cmd --zone=FedoraWorkstation --remove-port=1025-65535/tcp && firewall-cmd --permanent --zone=FedoraWorkstation --remove-port=1025-65535/tcp"* ]] \
+            && echo "source-zone-wide-is-a-finding"
+        # The fix narrows the zone in place: no source moves, no new zone,
+        # no reload; the undo puts the ranges back.
+        CHANGE_WARN=(); CHANGE_AFTER=""; rm -f "$W/srcz-fix.txt" "$W/srcz-undo.txt"
+        fix_firewall_zone home2 "FedoraWorkstation"
+        grep -qF '{ _fz_c1=1; _fc --zone=FedoraWorkstation --remove-port=1025-65535/udp; }' "$W/srcz-fix.txt" \
+            && ! grep -qF -- '--remove-service=ssh' "$W/srcz-fix.txt" \
+            && ! grep -q -- '-source\|--reload\|--new-zone\|--set-default-zone\|nmcli' "$W/srcz-fix.txt" "$W/srcz-undo.txt" \
+            && grep -qxF '_fc --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp || true' "$W/srcz-undo.txt" \
+            && [[ "$CHANGE_AFTER" == "zone 'FedoraWorkstation' allows: services ssh"* ]] \
+            && echo "source-zone-narrowed-in-place"
+        # Bound to 'trusted' (target ACCEPT) with a network: high, and left to
+        # manual steps (no fix when it is the only wide zone).
+        srcz_run 'trusted|active|ACCEPT||192.168.0.0/16|0|||||'
+        t1=0
+        [[ "${F_SEV[0]:-}" == high && ${#F_TITLE[@]} -eq 1 && -z "${F_FIX[0]}" && "${F_DETAIL[0]}" == *"zone 'trusted' (for devices from 192.168.0.0/16) accepts all incoming connections"* \
+           && "${F_DETAIL[0]}" == *"The fix leaves these zones alone (manual steps): 'trusted': it accepts every connection (target ACCEPT)"* \
+           && "${F_AFTER[0]}" == *"(manual)" ]] && t1=1
+        # Single devices bound to a wide zone: let in on purpose, a low
+        # problem of its own with manual steps only. A /24 (here the PC's
+        # own network, every device at home) is the wide finding, with the fix.
+        srcz_run 'trusted|active|ACCEPT||192.168.1.20|1|||||'
+        t2=0
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_SEV[0]:-}" == low && "${F_TITLE[0]}" == "A few devices get a wide firewall zone" && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"zone 'trusted' (for devices from 192.168.1.20) accepts all incoming connections"* \
+           && "${F_MANUAL[0]}" == *"firewall-cmd --permanent --zone=trusted --remove-source=192.168.1.20"* \
+           && "${F_MANUAL[0]}" == *"firewall-cmd --permanent --zone=NEWZONE --add-source=192.168.1.20"* \
+           && "${F_MANUAL[0]}" != *bazzite-desktop* ]] && t2=1
+        srcz_run 'FedoraWorkstation|active|default||192.168.1.0/24|0|1025-65535/tcp|||1025-65535/tcp|'
+        [[ $t1 -eq 1 && $t2 -eq 1 && ${#F_TITLE[@]} -eq 1 && "${F_SEV[0]:-}" == medium \
+           && "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" && "${F_FIX[0]}" == "fix_firewall_zone home2 FedoraWorkstation" ]] \
+            && echo "source-zone-trusted-high-and-left"
+        # A wide zone bound to a few addresses that is also a connection's
+        # zone, or the default zone no connection uses: the wide finding
+        # has it (once), not also "a few devices".
+        home2='home2|default,active|default|||0||||mdns||'
+        srcz_run 'FedoraWorkstation|active|default|wlp3s0|192.168.1.20|1|1025-65535/tcp|||1025-65535/tcp|'
+        a1=0
+        [[ ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" \
+           && "${F_DETAIL[0]}" == *"Devices from 192.168.1.20 get the zone 'FedoraWorkstation' too (it is also bound to those addresses)."* \
+           && "$(grep -o "zone 'FedoraWorkstation' opens" <<< "${F_DETAIL[0]}" | grep -c .)" -eq 1 ]] && a1=1
+        home2='home2|active|default|wlp3s0||0||||mdns||'; FWR_FAKE_DEF=FedoraWorkstation
+        srcz_run 'FedoraWorkstation|default,active|default||192.168.1.20|1|1025-65535/tcp|||1025-65535/tcp|'
+        [[ $a1 -eq 1 && ${#F_TITLE[@]} -eq 1 && "${F_TITLE[0]}" == "The firewall lets in far more than this PC needs" \
+           && "${F_DETAIL[0]}" == *"the default zone 'FedoraWorkstation', which new connections get,"* \
+           && "${F_DETAIL[0]}" == *"Devices from 192.168.1.20 get the zone 'FedoraWorkstation' too"* ]] && echo "source-zone-few-on-a-connection-said-once"
+        home2='home2|default,active|default|wlp3s0||0||||mdns||'; FWR_FAKE_DEF=home2
+        unset -f apply_change ip
     )
 
     # A fix's re-check leaves only what was ticked Expected in its list:
@@ -3292,7 +4892,7 @@ PODMAN
         pgrep() { [[ "$*" == "-x krdpserver" ]] && echo 4242; return 0; }
         [[ "$(_ports_affects "!" s 3389/tcp 7070/tcp 21116/tcp)" == "remote_desktop!|s" \
            && "$(AUDIT_ROOT="$KS/fx"; feature_status remote_desktop)" == in$'\t'"krdpserver is running" \
-           && "$(AUDIT_ROOT="$KS/fx"; _port_close_risk 3389/tcp)" == "high|Closing it stops Remote desktop from other devices (in use here: krdpserver is running).|off" ]] \
+           && "$(AUDIT_ROOT="$KS/fx"; _port_close_risk 3389/tcp)" == "high|Closing it stops Remote desktop from other devices (in use here: krdpserver is running)." ]] \
             && echo "remote-desktop-feature"
         # A process named xrdp that runs some other file (any account can
         # start one): whether remote desktop is used cannot be told.
@@ -3332,9 +4932,10 @@ PODMAN
         eval "$(sed -n '/^ui_checklist() {/,/^}/p;/^ui_choice3() {/,/^}/p;/^_ui_dialog() {/,/^}/p' "$HERE/../lib/ui.sh")"
         _qml_ok() { return 0; }
         ui_app() { [[ "$1" == confirm ]] && printf '%s' "$2" > "$W/exp5-confirm.json"; [[ "$1" == choose ]] && printf '{"tags":["3389/tcp"]}'; [[ "$1" == confirm ]] && printf '{"choice":"skip"}'; return 0; }
-        firewall-cmd() { return 1; }
-        fix_close_ports "Z|3389/tcp|krdpserver (pid 1)|reject|3389/tcp /usr/bin/krdpserver" "Z|8765/tcp|python3 (pid 2)|reject|8765/tcp /usr/bin/python3" || true
-        unset -f firewall-cmd
+        # lib/fwreach.py (a stand-in here): both ports open, blockable.
+        # Lines of 1.6 are still taken; the zone in them is not used.
+        ( fwr_fake open
+          fix_close_ports "Z|3389/tcp|krdpserver (pid 1)|reject|3389/tcp /usr/bin/krdpserver" "Z|8765/tcp|python3 (pid 2)|reject|8765/tcp /usr/bin/python3" || true )
         python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["affects"]==[], d["affects"]; assert "8765" in d["commands"] and "3389" not in d["commands"]' "$W/exp5-confirm.json" \
             && [[ "${F_AFFECT[0]}" == $'remote_desktop!|Other devices can no longer reach it.\nsharing~|x' ]] && echo "confirm-affects-only-what-changes"
         # The undo question: HTML in the window (title and commands), as in kdialog.
@@ -3344,9 +4945,8 @@ PODMAN
             && echo "undo-question-rich-in-window"
     )
 
-    # Expected keys are compared byte for byte; an accept word in a log
-    # prefix is not an accept rule; blocking a port in a range keeps the
-    # addresses the person's own accept rules allow.
+    # Expected keys are compared byte for byte, and a port's key keeps the
+    # program's path as it is.
     (
         _csv_has "a?b,c" "a?b" && ! _csv_has "a?b,c" "axb" && ! _csv_has "a*" "ab" && ! _csv_has "[ab]" "a" && echo "expected-keys-literal"
         mkdir -p "$W/exp6/proc/51" "$W/exp6/proc/52"
@@ -3354,54 +4954,6 @@ PODMAN
         ( AUDIT_ROOT="$W/exp6"
           k1=$(_port_item 8080/tcp 51 x); k2=$(_port_item 8080/tcp 52 x)
           [[ "$k1" == "8080/tcp /opt/my app" && "$k2" == "8080/tcp /opt/my?app" && "$k1" != "$k2" ]] ) && echo "port-key-keeps-the-path"
-        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=(); _FW_SVC_PORTS=()
-        _FW_ZONE_ALL["LZ"]=$'LZ (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule port port="8080" protocol="tcp" log prefix="accept" level="info" reject\n\trule family="ipv4" source address="10.0.0.5" port port="9090" protocol="tcp" accept'
-        ! _fw_rich_accepts LZ 8080 tcp && _fw_rich_accepts LZ 9090 tcp && echo "rich-accept-not-from-log-prefix"
-        # Block 9090: 10.0.0.5's accept rule goes before the reject, both
-        # at a negative priority; the undo takes away exactly those.
-        : > "$W/exp6-rows"
-        ui_checklist() { shift; while [[ $# -ge 3 ]]; do printf '%s=%s\n' "$1" "$(_ui_item_part "$2" 1)" >> "$W/exp6-rows"; shift 3; done; }
-        apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/exp6-fix.txt"; }
-        firewall-cmd() { return 1; }
-        CURRENT_FINDING=""
-        fix_close_ports "LZ|9090/tcp|web (pid 3)|reject|9090/tcp /usr/bin/web" || true
-        unset -f firewall-cmd
-        acc=$(printf '%q' 'rule priority="-2" family="ipv4" source address="10.0.0.5" port port="9090" protocol="tcp" accept')
-        rej=$(printf '%q' 'rule priority="-1" port port="9090" protocol="tcp" reject')
-        mapfile -t fixl < "$W/exp6-fix.txt"
-        [[ "${fixl[0]}" == "firewall-cmd --zone=LZ --add-rich-rule=${acc}" && "${fixl[1]}" == "firewall-cmd --permanent --zone=LZ --add-rich-rule=${acc}" \
-           && "${fixl[2]}" == "firewall-cmd --zone=LZ --add-rich-rule=${rej}" && "${fixl[3]}" == "firewall-cmd --permanent --zone=LZ --add-rich-rule=${rej}" \
-           && "${fixl[4]}" == "--" && "${fixl[5]}" == "firewall-cmd --zone=LZ --remove-rich-rule=${rej}" \
-           && "${fixl[6]}" == "firewall-cmd --zone=LZ --remove-rich-rule=${acc}" && "${fixl[7]}" == "firewall-cmd --permanent --zone=LZ --remove-rich-rule=${rej}" \
-           && "${fixl[8]}" == "firewall-cmd --permanent --zone=LZ --remove-rich-rule=${acc}" && ${#fixl[@]} -eq 9 ]] \
-            && grep -q "addresses your rules allow (10.0.0.5) keep access" "$W/exp6-rows" \
-            && [[ "$(_rule_at_priority 'rule priority="5" source address="1.2.3.4" accept' -2)" == 'rule priority="-2" source address="1.2.3.4" accept' ]] \
-            && echo "block-keeps-limited-accepts"
-        # With those rules in place, 9090 is open only to 10.0.0.5 (a note,
-        # not a problem), and not offered again.
-        _FW_ZONE_ALL["LZ"]+=$'\n\trule priority="-2" family="ipv4" source address="10.0.0.5" port port="9090" protocol="tcp" accept\n\trule priority="-1" port port="9090" protocol="tcp" reject'
-        _FW_ZONE_OPEN=()
-        [[ "$(_fw_port_verdict LZ 9090 tcp)" == "only 10.0.0.5" ]] && ! _rejectable_in_zone LZ 9090 tcp && _narrow_sources 10.0.0.5 \
-            && echo "block-keeps-limited-accepts-verdict"
-        # Only accepts for this port from a real source are kept, and the copy
-        # names this port alone: one for every port, or only for a family, is
-        # not copied; one for a service is copied for that service's port.
-        _FW_ZONE_ALL["LZ2"]=$'LZ2 (active)\n  target: default\n  ports: 1025-65535/tcp\n  rich rules: \n\trule family="ipv4" source address="10.0.0.9" accept\n\trule family="ipv4" port port="8080" protocol="tcp" accept\n\trule family="ipv4" source address="10.0.0.7" service name="websvc" accept'
-        _FW_SVC_PORTS["websvc"]="4000/tcp"
-        [[ -z "$(_fw_limited_accepts LZ2 3000 tcp)" && -z "$(_fw_limited_accepts LZ2 8080 tcp)" \
-           && "$(_fw_limited_accepts LZ2 4000 tcp)" == "10.0.0.7"$'\t''rule priority="-2" family="ipv4" source address="10.0.0.7" port port="4000" protocol="tcp" accept' ]] \
-            && echo "limited-accepts-real-sources-this-port"
-        ui_checklist() { return 0; }
-        apply_change() { printf '%s\n' "$1" > "$W/exp6-fix2.txt"; }
-        firewall-cmd() { return 1; }
-        fix_close_ports "LZ2|3000/tcp|node (pid 4)|reject|3000/tcp /usr/bin/node" || true
-        unset -f firewall-cmd
-        r3=$(printf '%q' 'rule port port="3000" protocol="tcp" reject')
-        [[ "$(cat "$W/exp6-fix2.txt")" == "firewall-cmd --zone=LZ2 --add-rich-rule=${r3}"$'\n'"firewall-cmd --permanent --zone=LZ2 --add-rich-rule=${r3}" ]] \
-            && echo "portless-accept-not-copied"
-        # The priority is where firewalld writes it, right after "rule".
-        [[ "$(_rule_priority 'rule priority="-3" port port="1" protocol="tcp" accept')" == -3 \
-           && "$(_rule_priority 'rule family="ipv4" source address="1.2.3.4" log prefix="priority=-5" level="info" accept')" == 0 ]] && echo "rule-priority-from-its-place"
         # Everything ticked but the Expected list cannot be saved: said, and
         # not counted as done.
         KS6="$W/exp6-state"; rm -rf "$KS6"; mkdir -p "$KS6"; STATE_DIR="$KS6"; KEPT_FILE=""
@@ -3411,6 +4963,179 @@ PODMAN
         ui_error() { printf '%s\n' "$1" >> "$W/exp6-err"; }
         : > "$W/exp6-err"
         ! expected_pick todo "t" a a A off && grep -q '^Could not save the Expected list' "$W/exp6-err" && echo "expected-ticks-save-failure-said"
+    )
+
+    # Two programs on one port are two listeners; the same program on IPv4
+    # and IPv6 is one, on both families ("*").
+    (
+        _have() { [[ "$1" == ss ]]; }
+        mkdir -p "$W/v6o/proc/sys/net/ipv6"; echo 0 > "$W/v6o/proc/sys/net/ipv6/bindv6only"
+        AUDIT_ROOT="$W/v6o"
+        ss() {
+            printf '%s\n' 'tcp   LISTEN 0 511 0.0.0.0:8080 0.0.0.0:* users:(("node",pid=11,fd=20))' \
+                'tcp   LISTEN 0 511 [::]:8080 [::]:* users:(("node",pid=11,fd=21))' \
+                'tcp   LISTEN 0 5 0.0.0.0:8080 0.0.0.0:* users:(("python3",pid=12,fd=3))'
+        }
+        mapfile -t L < <(_listeners)
+        [[ ${#L[@]} -eq 2 && "${L[*]}" == *$'\tnode\t11'* && "${L[*]}" == *$'\tpython3\t12'* ]] && echo "listeners-two-programs-one-port"
+        # One program on two of the PC's own addresses: "*", so a rule for
+        # one of them does not make the port look closed. 0.0.0.0 alone
+        # stays as it was; 0.0.0.0 and :: together are "*".
+        ss() {
+            printf '%s\n' 'tcp   LISTEN 0 511 192.168.1.5:8080 0.0.0.0:* users:(("node",pid=11,fd=20))' \
+                'tcp   LISTEN 0 511 10.0.0.5:8080 0.0.0.0:* users:(("node",pid=11,fd=21))' \
+                'tcp   LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=13,fd=3))' \
+                'tcp   LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=13,fd=4))' \
+                'tcp   LISTEN 0 5 192.168.1.5:9000 0.0.0.0:* users:(("app",pid=14,fd=3))'
+        }
+        mapfile -t L < <(_listeners)
+        [[ ${#L[@]} -eq 3 && "${L[0]}" == $'tcp\t*\t22\tsshd\t13' && "${L[1]}" == $'tcp\t*\t8080\tnode\t11' \
+           && "${L[2]}" == $'tcp\t192.168.1.5\t9000\tapp\t14' ]] && echo "listeners-own-addresses-wildcard"
+        # A lone [::] takes IPv4 too unless bindv6only is 1 (unread: as 0);
+        # ss's "*" (an IPv6 socket that takes IPv4) is both; 0.0.0.0 alone
+        # is IPv4 only; [::1] stays loopback.
+        ss() {
+            printf '%s\n' 'tcp   LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=13,fd=4))' \
+                'tcp   LISTEN 0 50 *:8096 *:* users:(("jellyfin",pid=15,fd=9))' \
+                'udp   UNCONN 0 0 [::]:5353 [::]:* users:(("avahi-daemon",pid=16,fd=13))' \
+                'udp   UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("avahi-daemon",pid=16,fd=12))' \
+                'tcp   LISTEN 0 5 0.0.0.0:7000 0.0.0.0:* users:(("app",pid=17,fd=3))' \
+                'tcp   LISTEN 0 5 [::1]:631 [::]:* users:(("cupsd",pid=18,fd=7))'
+        }
+        mapfile -t L < <(_listeners lo)
+        [[ ${#L[@]} -eq 5 && "${L[0]}" == $'tcp\t::1\t631\tcupsd\t18\tlo' && "${L[1]}" == $'tcp\t*\t2222\tsshd\t13' \
+           && "${L[2]}" == $'tcp\t0.0.0.0\t7000\tapp\t17' && "${L[3]}" == $'tcp\t*\t8096\tjellyfin\t15' \
+           && "${L[4]}" == $'udp\t*\t5353\tavahi-daemon\t16' ]] && echo "listeners-v6-wildcard-dual-stack"
+        rm -f "$W/v6o/proc/sys/net/ipv6/bindv6only"
+        mapfile -t L < <(_listeners)
+        [[ ${#L[@]} -eq 4 && "${L[0]}" == $'tcp\t*\t2222\tsshd\t13' ]] && echo "listeners-v6-wildcard-unread-dual-stack"
+        echo 1 > "$W/v6o/proc/sys/net/ipv6/bindv6only"
+        mapfile -t L < <(_listeners)
+        [[ ${#L[@]} -eq 4 && "${L[0]}" == $'tcp\t::\t2222\tsshd\t13' && "${L[3]}" == $'udp\t*\t5353\tavahi-daemon\t16' ]] \
+            && echo "listeners-v6-wildcard-v6only"
+        # What _fwr_load asks the helper: IPv6 bracketed, one item each,
+        # every one of them parsed (none "bad").
+        _fwr_run() { printf '%s\n' "$1" > "$W/v6o/spec"; }
+        _fwr_lan() { printf 'eth0'; }
+        _fwr_load
+        [[ "$(< "$W/v6o/spec")" == "1:tcp:[::1]:631,2:tcp:[::]:2222,3:tcp:0.0.0.0:7000,4:tcp:*:8096,5:udp:*:5353" ]] \
+            && python3 -I -c 'import importlib.util as u,sys; s=u.spec_from_file_location("f",sys.argv[1]); f=u.module_from_spec(s); s.loader.exec_module(f); b=[]; L=f.parse_listeners(sys.argv[2],b); assert not b and [x.addr for x in L]==["::1","::","0.0.0.0","*","*"] and L[1].fams==(6,), (b,[x.addr for x in L])' \
+                "$SCRIPT_DIR/lib/fwreach.py" "$(< "$W/v6o/spec")" \
+            && echo "fwr-load-spec-v6-bracketed"
+    )
+
+    # Container image names come from the user's own store: only plain
+    # characters, at most 120 of them, reach root's dialogs and reports.
+    (
+        cp "$STUB/docker" "$W/docker.bak"
+        stub docker << 'DOCKER'
+#!/bin/bash
+[[ "$1" == "ps" ]] && printf 'running %s\n' $'evil<b>x</b>\e[31m:latest' docker.io/jellyfin/jellyfin:latest "$(printf 'a%.0s' {1..200})" 'docker.io/x/navidrome:1 abcdef0123456789' 'x y 12345'
+exit 0
+DOCKER
+        _have() { [[ "$1" == docker ]]; }; _unit_active() { [[ "$1" == docker.service ]]; }; DESKTOP_USER=""
+        out=$(_ctr_images)
+        cp "$W/docker.bak" "$STUB/docker"
+        mapfile -t L <<< "$out"
+        [[ ${#L[@]} -eq 5 && "$out" == *"evil_b_x_/b___31m:latest"* && "$out" == *"docker.io/jellyfin/jellyfin:latest"$'\n'* && "$out" != *$'\e'* ]] \
+            && [[ "$out" == *$'docker.io/x/navidrome:1\tabcdef0123456789'* && "$out" == *"x_y_12345"* ]] \
+            && ! grep -q '.\{121\}' <<< "$out" && echo "container-image-names-cleaned"
+    )
+    # The host ports each container publishes are read with it (the host
+    # side of each mapping, once), and become the media server's "cport:";
+    # those published on a loopback address only (127.0.0.1, ::1) are its
+    # "clo:" instead, and one "inspect" per engine tells which container
+    # uses the host's network ("cnet:").
+    (
+        cp "$STUB/docker" "$W/docker.bak"
+        stub docker << 'DOCKER'
+#!/bin/bash
+[[ "$1" == "ps" && "$*" == *" @@{{.Ports}}" ]] && printf 'running %s\n' 'docker.io/jellyfin/jellyfin:latest 0123456789ab @@0.0.0.0:9000->8096/tcp, [::]:9000->8096/tcp, 7359/udp, 0.0.0.0:7400-7401->7359-7360/udp, 127.0.0.1:8920->8920/tcp, [::1]:8930->8930/tcp, 127.0.0.1:9000->8096/tcp' 'docker.io/deluan/navidrome:1 abcdefabcdef @@'
+[[ "$1" == inspect && "$*" == *" 0123456789ab abcdefabcdef" ]] && printf '%s\n' '0123456789ab0000000000000000000000000000000000000000000000000000 bridge' 'abcdefabcdef0000000000000000000000000000000000000000000000000000 host'
+exit 0
+DOCKER
+        _have() { [[ "$1" == docker ]]; }; _unit_active() { [[ "$1" == docker.service ]]; }; DESKTOP_USER=""
+        _unit_state() { echo disabled; }; _flatpak_installed() { return 1; }
+        eval "$(sed -n '/^_media_servers() {/,/^}/p' "$HERE/../lib/wizard.sh")"
+        out=$(_ctr_images); _MEDIA_LOOKED=0; ms=$(_media_servers)
+        cp "$W/docker.bak" "$STUB/docker"
+        [[ "$out" == $'docker.io/deluan/navidrome:1\tabcdefabcdef\t-\thost\t-\ndocker.io/jellyfin/jellyfin:latest\t0123456789ab\t9000/tcp 7400-7401/udp\t-\t8920/tcp 8930/tcp' \
+           && "$(cut -f3 <<< "$ms")" == $'ctr cid:abcdefabcdef cport:abcdefabcdef:- cnet:abcdefabcdef:host\nctr cid:0123456789ab cport:0123456789ab:9000/tcp,7400-7401/udp clo:0123456789ab:8920/tcp,8930/tcp' ]] \
+            && echo "container-published-ports-read"
+    )
+
+    # Saved answers from before the media use: a media server found does
+    # not turn it on by itself; the wizard offers it ticked.
+    (
+        MS="$W/media-state2"; rm -rf "$MS"; mkdir -p "$MS"; STATE_DIR="$MS"; _SET_USE=0; MEDIA_UNASKED=0
+        printf 'USE_GAMING=1\nUSE_STREAMING=0\nUSE_DEV=0\nUSE_SSH=0\nUSE_SHARING=0\nUSE_PORTABLE=0\nDEEP=0\nFIX_MODE=confirm\nREPORT_DIR=/r\n' > "$MS/profile.conf"
+        DETECTED=(["media"]="Jellyfin is installed (Flatpak)"); USE_MEDIA=1
+        load_profile
+        [[ "$USE_MEDIA" == 0 && "$MEDIA_UNASKED" == 1 && "$(_usecase_summary)" != *media* ]] && _media_preselect \
+            && OS_PRETTY="Bazzite" CHASSIS=desktop DISK_ENCRYPTED=yes \
+            && python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert "media" in d["answers"]["use"], d' "$(_wizard_input)" \
+            && save_profile && [[ "$MEDIA_UNASKED" == 0 ]] && grep -qx 'USE_MEDIA=0' "$MS/profile.conf" && ! _media_preselect \
+            && echo "media-use-not-turned-on-by-upgrade"
+    )
+
+    # Expected item keys: "%", commas, brackets and control characters are
+    # written as %XX, so different items never share a key and a 0x1f byte
+    # can be saved; items an earlier version wrote (";" for ",") carry over.
+    (
+        log() { :; }
+        k1=$(_item_key "a,b"); k2=$(_item_key "a;b"); k3=$(_item_key "x[1]"); k4=$(_item_key "x(1)"); k5=$(_item_key $'bad\x1fname\tx'); k6=$(_item_key "50%")
+        [[ "$k1" == "a%2Cb" && "$k1" != "$k2" && "$k3" == "x%5B1%5D" && "$k3" != "$k4" && "$k5" == "bad%1Fname%09x" && "$k6" == "50%25" \
+           && "$(_item_text "$k1")" == "a,b" && "$(_item_text "$k6")" == "50%" && "$(_item_key "8080/tcp /opt/my app")" == "8080/tcp /opt/my app" \
+           && "$(_item_key_old "$k1")" == "a;b" && "$(_item_key_old "$k3")" == "x(1)" && "$(_items_text "$k1,$k3")" == "a,b, x[1]" ]] \
+            && echo "item-keys-percent-encoded"
+        # Byte by byte, whatever the locale: a UTF-8 name keeps its letters
+        # (U+0085 is not a control character there) and comes back the same.
+        n=$'caf\xc3\xa9 \xc2\x85x,1'
+        ka=$(LC_ALL=C.UTF-8 _item_key "$n"); kb=$(LC_ALL=C _item_key "$n")
+        [[ "$ka" == "$kb" && "$ka" == $'caf\xc3\xa9 \xc2\x85x%2C1' && "$(LC_ALL=C.UTF-8 _item_text "$ka")" == "$n" && "$(LC_ALL=C _item_text "$kb")" == "$n" \
+           && "$(LC_ALL=C.UTF-8 _item_key $'caf\xc3\xa9')" == $'caf\xc3\xa9' ]] && echo "item-key-same-in-every-locale"
+        KS="$W/exp-keys"; rm -rf "$KS"; mkdir -p "$KS"; STATE_DIR="$KS"; KEPT_FILE=""; kept_load
+        _kept_save "check_t7"$'\t'"P [${k5},${k1}]"$'\t2026-12-18\t\t' && kept_load
+        [[ ${#KEPT[@]} -eq 1 && $KEPT_BAD -eq 0 ]] && _csv_has "$(_entry_items "${!KEPT[*]}")" "$k5" && echo "item-key-control-chars-saved"
+        # (A file an earlier version wrote: no expected-keys beside it.)
+        rm -f "$KS/expected-keys"; printf 'check_t8\tP [a;b,c]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
+        F_SEV=(medium); F_CHECK=(check_t8); F_TITLE=(P); F_STATE=(open); F_KEYX=("a%2Cb,c")
+        (( KEPT_OLD_KEYS )) && _expected_item_saved 0 "a,b" && _KEPT_MIGRATE=1 && _kept_migrate
+        [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qxF $'check_t8\tP [a%2Cb,c]\t2026-12-01\t\t' "$KS/expected" \
+            && [[ -f "$KS/expected-keys" ]] && echo "item-key-old-entries-carried-over"
+        # Once a check's entries are recorded as this version's (its line in
+        # expected-keys), an item is read as it is written: a literal "a;b"
+        # is not the item "a,b".
+        printf 'check_t9\tQ [a;b]\t2026-12-01\t\t\n' > "$KS/expected"; printf 'check_t9\n' >> "$KS/expected-keys"; kept_load
+        F_SEV=(medium); F_CHECK=(check_t9); F_TITLE=(Q); F_STATE=(open); F_KEYX=("a%2Cb")
+        ! _kept_old_form check_t9 && ! _expected_item_saved 0 "a,b" && _expected_item_saved 0 "a;b" && _kept_migrate \
+            && [[ -n "${KEPT[$'check_t9\tQ [a;b]']+x}" && ${#KEPT[@]} -eq 1 ]] && grep -qxF $'check_t9\tQ [a;b]\t2026-12-01\t\t' "$KS/expected" \
+            && echo "item-key-old-form-only-before-first-save"
+        # An entry of a check that did not run may still have items the old
+        # way: only the checks that ran are recorded in expected-keys, and
+        # the other one's old items are still matched.
+        rm -f "$KS/expected-keys"; CHECK_STATUS=()
+        printf 'check_t8\tP [a;b,c]\t2026-12-01\t\t\ncheck_t10\tZ [x;y]\t2026-12-01\t\t\n' > "$KS/expected"; kept_load
+        F_SEV=(medium); F_CHECK=(check_t8); F_TITLE=(P); F_STATE=(open); F_KEYX=("a%2Cb,c"); _KEPT_MIGRATE=1
+        _kept_migrate; kept_load
+        [[ -n "${KEPT[$'check_t8\tP [a%2Cb,c]']+x}" && -n "${KEPT[$'check_t10\tZ [x;y]']+x}" && "$(cat "$KS/expected-keys")" == check_t8 ]] && (( KEPT_OLD_KEYS )) \
+            && ! _kept_old_form check_t8 && _kept_old_form check_t10 \
+            && F_CHECK=(check_t10) && F_TITLE=(Z) && F_KEYX=("x%2Cy") && _expected_item_saved 0 "x,y" \
+            && echo "expected-keys-only-without-old-items"
+        # A SUID file's item has "(" and ")" ("PATH (owner mode inode size
+        # ctime)"): found again by its check, that check is recorded all the
+        # same; a check that did not run is not.
+        rm -f "$KS/expected-keys"; si="/usr/bin/x (root 4755 12 34 56)"
+        printf 'check_suid_files\tS [%s]\t2026-12-01\t\t\ncheck_t10\tZ [x;y]\t2026-12-01\t\t\n' "$si" > "$KS/expected"; kept_load
+        F_SEV=(medium); F_CHECK=(check_suid_files); F_TITLE=(S); F_STATE=(open); F_KEYX=("$si"); CHECK_STATUS=(["check_suid_files"]=fail); _KEPT_MIGRATE=1
+        _kept_migrate; kept_load
+        [[ "$(cat "$KS/expected-keys")" == check_suid_files ]] && ! _kept_old_form check_suid_files && _kept_old_form check_t10 && (( KEPT_OLD_KEYS )) \
+            && _kept_match 0 > /dev/null && echo "expected-keys-suid-item-and-unrun-check"
+        # A file this version starts is read as written for every check.
+        rm -rf "$KS"; mkdir -p "$KS"; kept_load
+        _kept_save "check_t8"$'\t'"P [a%2Cb]"$'\t2026-12-01\t\t' && [[ "$(cat "$KS/expected-keys")" == all ]] && kept_load && (( ! KEPT_OLD_KEYS )) \
+            && ! _kept_old_form check_t10 && echo "expected-keys-all-for-a-new-file"
+        CHECK_STATUS=()
     )
 
     # Progress: the bar shows finished checks scaled to 90%, so it never
@@ -3435,35 +5160,191 @@ PODMAN
       ui_choice3 "<html>q" "" Apply Skip Stop 2>/dev/null; b=$?
       [[ $a -eq 0 && $b -eq 1 ]] && echo "choice3-tty-default" )
 
-    # Ports a zone opens by hand are closed by the fix (the dev server that
-    # listens on one, and one nothing uses); ports a service opens are not.
+    # A port the firewall lets other devices reach is offered to the fix
+    # (the dev server); a port entry nothing uses (the helper's E record) is
+    # the zone's entry fix; ports a service opens are not.
     (
         F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
         F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=()
         FINDINGS_FILE=""; USE_SHARING=0; CURRENT_CHECK=check_listening_services
-        _FW_ZONE_ALL=(); _FW_ZONE_OPEN=()
-        printf 'devzone\n' > "$W/iface-zone"
+        # lib/fwreach.py (a stand-in): devzone opens 3000 to everyone, the
+        # rest is closed; its entry 8000/tcp is unused (removing it closes
+        # the port).
+        fwr_fake closed
+        _fwr_gate_narrow() { printf 'ok\tnarrow\n'; }
+        _fwr_run() {
+            local it
+            printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tdevzone\n'
+            printf 'E\tdevzone\t8000/tcp\tstale\t\n'
+            for it in ${1//,/ }; do
+                if [[ "$it" == *:3000 ]]; then
+                    printf 'L\t%s\topen\t0\nW\t%s\tzone\tdevzone\tenp5s0\tipv4\tany\tport 3000/tcp\n' "${it%%:*}" "${it%%:*}"
+                else
+                    printf 'L\t%s\tclosed\t0\n' "${it%%:*}"
+                fi
+            done
+        }
+        _fwr_reset
         check_listening_services
-        rm -f "$W/iface-zone"
         for i in "${!F_TITLE[@]}"; do printf '%s|%s|%s\n' "${F_TITLE[$i]}" "${F_FIX[$i]}" "${F_AFTER[$i]}"; done > "$W/close.txt"
-        grep -qF '|blocked by the firewall' < <(grep -F '1 service(s) can be reached from your network|fix_close_ports devzone\|3000/tcp\|node' "$W/close.txt") \
+        grep -qF '|blocked by the firewall' < <(grep -F '1 service(s) can be reached from your network|fix_close_ports 3000/tcp\|node' "$W/close.txt") \
             && grep -qF 'The firewall opens 1 port(s) that nothing uses|fix_close_ports devzone\|8000/tcp\|' "$W/close.txt" \
             && ! grep -qF '47984/tcp' "$W/close.txt" && ! grep -qF '9000/tcp' "$W/close.txt" \
             && ! grep -qF '1720/udp' "$W/close.txt" && echo "exposed-port-fix-offered"
         _fw_running() { return 0; }
-        _listener_zones() { echo devzone; }
-        ! _closable_entries tcp 0.0.0.0 22 && echo "service-port-not-closable"
         ui_checklist() { return 0; }        # nothing Expected: every port is closed
         apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$W/close-fix.txt"; }
         fix_close_ports "devzone|3000/tcp|node"
-        grep -qx 'firewall-cmd --zone=devzone --remove-port=3000/tcp' "$W/close-fix.txt" \
-            && grep -qx 'firewall-cmd --permanent --zone=devzone --remove-port=3000/tcp' "$W/close-fix.txt" \
-            && grep -qx 'firewall-cmd --permanent --zone=devzone --add-port=3000/tcp' "$W/close-fix.txt" \
-            && ! grep -q -- '--reload' "$W/close-fix.txt" && echo "close-ports-fix-and-undo"
+        r=$(_q 'rule port port="3000" protocol="tcp" reject')
+        grep -qF -- "_fc --permanent --policy=bsc-block --add-rich-rule=${r}" "$W/close-fix.txt" \
+            && grep -qF -- "_fc --policy=bsc-block --add-rich-rule=${r}" "$W/close-fix.txt" \
+            && grep -qxF -- "if _bsc_added p1; then _fc --permanent --policy=bsc-block --remove-rich-rule=${r} || true; fi" "$W/close-fix.txt" \
+            && ! grep -q -- '--zone=' "$W/close-fix.txt" \
+            && ! grep -q -- '--reload' < <(sed -n '/^--$/,$p' "$W/close-fix.txt") && echo "close-ports-fix-and-undo"
+        # The entry is removed now, and from the saved settings only when it
+        # is there (a runtime-only entry); an odd line is never used.
         fix_close_ports "devzone|8000/tcp|nothing listening now" "bad zone;x|8001/tcp|evil"
-        grep -qx 'firewall-cmd --zone=devzone --remove-port=8000/tcp' "$W/close-fix.txt" \
-            && ! grep -q -- '--permanent' "$W/close-fix.txt" && ! grep -q 'evil\|8001' "$W/close-fix.txt" \
-            && echo "runtime-only-port-and-bad-zone"
+        grep -qxF '_fcq --zone=devzone --query-port=8000/tcp && { _fz_c1=1; _fc --zone=devzone --remove-port=8000/tcp; }' "$W/close-fix.txt" \
+            && grep -qxF '_fcq --permanent --zone=devzone --query-port=8000/tcp && { _fz_c2=1; _fc --permanent --zone=devzone --remove-port=8000/tcp; }' "$W/close-fix.txt" \
+            && grep -qF -- '--zone devzone --removed port:8000/tcp --closed 8000/tcp' "$W/close-fix.txt" \
+            && ! grep -q 'evil\|8001' "$W/close-fix.txt" && echo "runtime-only-port-and-bad-zone"
+    )
+
+    # What lib/fwreach.py says, as the listening-services check reads it: a
+    # loopback socket counts when other devices may reach it (route_localnet
+    # on, or not read: "unknown" is shown as may be reachable, never hidden,
+    # and left to manual steps); a forwarded port and a socket the helper cannot
+    # be sure of go to manual steps; saved settings that differ are said;
+    # the helper runs once for the check and the sockets it asks about. The
+    # fix copies a device's accept before the block, and leaves the
+    # forwarded port to manual steps.
+    (
+        F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=()
+        F_NOW=(); F_AFTER=(); F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=()
+        FINDINGS_FILE=""; USE_SHARING=0; CURRENT_CHECK=check_listening_services; CHECK_NOTE=()
+        _stale_port_entries() { :; }
+        _listeners() { printf 'tcp\t127.0.0.1\t6000\tapp\t1\tlo\ntcp\t127.0.0.1\t6001\tapp2\t2\tlo\ntcp\t0.0.0.0\t3000\tnode\t3\ntcp\t0.0.0.0\t8765\tweb\t4\n'; }
+        _fwr_run() {
+            local it id
+            echo x >> "$RW/fwr-calls"
+            printf 'S\tengine\tnft\t\nS\tfirewalld\trunning\t2.5.2\tnftables\tpublic\nD\tzone public: ports\n'
+            for it in ${1//,/ }; do
+                id=${it%%:*}
+                case "$it" in
+                    *:127.0.0.1:6000) printf 'L\t%s\topen\t0\nW\t%s\tzone\tpublic\teth0\tipv4\tany\tport range 1025-65535/tcp\n' "$id" "$id" ;;
+                    *:127.0.0.1:6001) printf 'L\t%s\tunknown\t0\n' "$id" ;;
+                    *:3000) printf 'L\t%s\topen\t0\nW\t%s\tzone\tpublic\teth0\tipv4\tany\tport range 1025-65535/tcp\nW\t%s\tzone\thome\teth0\tipv4\t192.168.1.20/32\trich rule\nK\t%s\trule priority="-2" family="ipv4" source address="192.168.1.20" port port="3000" protocol="tcp" accept\n' "$id" "$id" "$id" "$id" ;;
+                    *:8765) printf 'L\t%s\topen\t0\nW\t%s\tdnat\tzone public\teth0\tipv4\tany\tforwarded port 8080/tcp\n' "$id" "$id" ;;
+                esac
+            done
+        }
+        _fwr_gate() { printf 'ok\tuse\n'; }
+        : > "$RW/fwr-calls"; _fwr_reset
+        check_listening_services
+        _reachable tcp 0.0.0.0 3000 && _reachable tcp 127.0.0.1 6001 && n1=$(grep -c . "$RW/fwr-calls")
+        [[ "${F_TITLE[0]}" == "4 service(s) can be reached from your network" && "${n1:-}" == 1 \
+           && "${F_DETAIL[0]}" == *"- 6000/tcp  app (pid 1)  on 127.0.0.1: other devices can reach it although it listens on this PC only (route_localnet is on); from any address (zone 'public', port range 1025-65535/tcp)"* \
+           && "${F_DETAIL[0]}" == *"- 3000/tcp  node (pid 3)  on 0.0.0.0: from any address (zone 'public', port range 1025-65535/tcp); from 192.168.1.20/32 (zone 'home', rich rule)"* \
+           && "${F_DETAIL[0]}" == *"- 8765/tcp  web (pid 4)  on 0.0.0.0: through forwarded port 8080/tcp (zone public): remove the forward-port by hand"* \
+           && "${F_DETAIL[0]}" == *"The saved firewall settings differ from what runs now (zone public: ports)"* \
+           && "${F_DETAIL[0]}" == *"- 6001/tcp  app2 (pid 2)  on 127.0.0.1: other devices may reach it although it listens on this PC only (route_localnet is on or could not be read)"* \
+           && "${F_FIX[0]}" != *6001* && "${F_AFTER[0]}" == *"6001/tcp"*"(manual)"* \
+           && "${F_FIX[0]}" == *"6000/tcp"* && "${F_FIX[0]}" == *"3000/tcp"* && "${F_FIX[0]}" != *8765* \
+           && "${F_AFTER[0]}" == *"8765/tcp: listen on 127.0.0.1 only (manual)"* ]] && echo "listeners-read-from-helper"
+        CHANGE_WARN=()
+        ui_checklist() { return 0; }        # nothing Expected
+        apply_change() { printf '%s\n--\n%s\n' "$1" "$2" > "$RW/fwr-fix.txt"; printf '%s\n' "${CHANGE_WARN[@]}" > "$RW/fwr-warn.txt"; }
+        fix_close_ports "3000/tcp|node (pid 3)|3000/tcp node|3" "8765/tcp|web (pid 4)|8765/tcp web|4"
+        k=$(_q 'rule priority="-2" family="ipv4" source address="192.168.1.20" port port="3000" protocol="tcp" accept')
+        r=$(_q 'rule priority="-1" port port="3000" protocol="tcp" reject')
+        grep -qF -- "--permanent --policy=bsc-block --add-rich-rule=${k}" "$RW/fwr-fix.txt" \
+            && grep -qF -- "--permanent --policy=bsc-block --add-rich-rule=${r}" "$RW/fwr-fix.txt" \
+            && ! grep -q 'port=\\"8765' "$RW/fwr-fix.txt" \
+            && grep -qF 'left to manual steps|Not blocked, left to manual steps: 8765/tcp (reached through a forwarded port: remove the forward-port by hand)' "$RW/fwr-warn.txt" \
+            && grep -qF 'devices keep access|' "$RW/fwr-warn.txt" && [[ "$(grep -c . "$RW/fwr-calls")" == 2 ]] \
+            && echo "port-fix-keeps-devices-and-leaves-forwards"
+        rm -f "$RW/fwr-calls" "$RW/fwr-fix.txt" "$RW/fwr-warn.txt"
+    )
+
+    # Jellyfin in root's Podman: conmon holds the published 8096, and the
+    # container's own firewall rules send what comes in on to it (a W record
+    # of kind forward). Never "blocked": listed once, by the containers check
+    # when it is run (Docker here, or development use), else here, with where
+    # it goes; expected with the media use; the port fix leaves it alone.
+    (
+        FINDINGS_FILE=""; USE_SHARING=0; USE_DEV=0; USE_MEDIA=0; CURRENT_CHECK=check_listening_services
+        fwd_clear() { F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=()
+                      F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); CHECK_NOTE=(); _FEATURE_SEEN=(); }
+        _stale_port_entries() { :; }; _has_docker() { return 1; }; _proc_owner() { echo "$U"; }
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\tconmon\t5300\n'; }
+        _media_servers() { printf 'jellyfin\tJellyfin runs in a container\tctr cid:0123456789ab cport:0123456789ab:8096/tcp\n'; }
+        _ctr_ps_load() { _CTR_OUT=(["podman"]=$'jellyfin\t0.0.0.0:8096->8096/tcp'); }
+        fwr_fake unknown $'forward\t10.88.0.2\teth0\tipv4\tany\tport 8096/tcp'
+        fwd_to="forwarded to a container or another device at 10.88.0.2 (port 8096/tcp), so the port rules for this PC do not decide who reaches it"
+        fwd_clear; check_listening_services
+        [[ "${F_TITLE[*]}" == "1 service(s) can be reached from your network" && -z "${F_FIX[0]}" \
+           && "${F_DETAIL[0]}" == *"- 8096/tcp  conmon (pid 5300) for container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: may be reachable: ${fwd_to}"$'\n'* \
+           && "${F_AFTER[0]}" == "only reachable from this PC, or not forwarded any more (manual)" && "${F_KEYX[0]}" == *8096* \
+           && "${CHECK_NOTE["check_listening_services"]}" != *"blocked by the firewall"* ]] && echo "forwarded-container-port-not-blocked"
+        USE_MEDIA=1; fwd_clear; check_listening_services
+        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Jellyfin media server in a container (may be reachable: ${fwd_to})"* ]] \
+            && echo "forwarded-media-port-expected-with-use"
+        USE_DEV=1; USE_MEDIA=0; fwd_clear; check_listening_services
+        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Container port (see the containers check) - Jellyfin media server (may be reachable: ${fwd_to})"* ]] \
+            && echo "forwarded-port-left-to-the-containers-check"
+        ui_checklist() { return 0; }        # nothing Expected
+        apply_change() { echo applied > "$RW/fwd-fix.txt"; }
+        print_status() { printf '%s\n' "$2" >> "$RW/fwd-said.txt"; }
+        rm -f "$RW/fwd-fix.txt" "$RW/fwd-said.txt"
+        fwd_rc=0; fix_close_ports "8096/tcp|conmon (pid 5300)|8096/tcp conmon|1" || fwd_rc=$?
+        [[ $fwd_rc -eq 1 && ! -e "$RW/fwd-fix.txt" ]] \
+            && grep -qF "left to manual steps: 8096/tcp (it may be reachable: ${fwd_to}; publish it on 127.0.0.1 only, or remove that port forward)" "$RW/fwd-said.txt" \
+            && echo "forwarded-port-not-offered-a-block"
+        rm -f "$RW/fwd-fix.txt" "$RW/fwd-said.txt"
+    )
+
+    # Jellyfin in a rootless container: its port comes in as any program's
+    # does. Without the media use it is a problem the port fix can block;
+    # Expected with the media use, or when it is marked; the same with
+    # development use or Docker, and no problem of the containers check too.
+    (
+        FINDINGS_FILE=""; USE_SHARING=0; USE_DEV=0; USE_MEDIA=0; CURRENT_CHECK=check_listening_services
+        rl_clear() { F_SEV=(); F_CHECK=(); F_TITLE=(); F_DETAIL=(); F_MANUAL=(); F_FIX=(); F_STATE=(); F_NOW=(); F_AFTER=()
+                     F_WARN=(); F_VERIFY=(); F_RECHECK=(); F_AFFECT=(); F_KEYX=(); CHECK_NOTE=(); _FEATURE_SEEN=(); }
+        _stale_port_entries() { :; }; _has_docker() { return "$RL_DOCKER"; }; _proc_owner() { echo "$U"; }
+        _proc_exe() { echo /usr/libexec/podman/rootlessport; }
+        _listeners() { printf 'tcp\t0.0.0.0\t8096\trootlessport\t5300\n'; }
+        _media_servers() { printf 'jellyfin\tJellyfin runs in a container\tctr cid:0123456789ab cport:0123456789ab:8096/tcp\n'; }
+        _ctr_ps_load() { _CTR_OUT=(["podman"]="" ["rootless"]=$'jellyfin\t0.0.0.0:8096->8096/tcp'); }
+        DESKTOP_USER="$U"; RL_DOCKER=1; fwr_fake open
+        rl_key="8096/tcp /usr/libexec/podman/rootlessport"
+        rl_clear; check_listening_services
+        [[ "${F_TITLE[*]}" == "1 service(s) can be reached from your network" && "${F_FIX[0]}" == "fix_close_ports 8096/tcp"* \
+           && "${F_DETAIL[0]}" == *"- 8096/tcp  rootlessport (pid 5300) for ${U}'s container jellyfin  on 0.0.0.0 - Jellyfin media server in a container: from any address (zone 'FedoraWorkstation', port range 1025-65535/tcp)"$'\n'* \
+           && "${F_KEYX[0]}" == "$rl_key" && "${CHECK_NOTE["check_listening_services"]}" != *"containers check"* ]] && echo "rootless-port-is-a-problem-with-a-fix"
+        # Marked Expected, it is; an earlier version's mark of the bare port
+        # was another program's (it never listed a container's port).
+        ( STATE_DIR="$W/rl-state"; rm -rf "$STATE_DIR"; mkdir -p "$STATE_DIR"; KEPT_FILE=""; KEPT=(); log() { :; }
+          rl_head=$'check_listening_services\t# service(s) can be reached from your network'
+          printf '%s [%s]\t2026-12-01\t\t%s\n' "$rl_head" "$rl_key" "${F_SEV[0]}" > "$STATE_DIR/expected"
+          CHECK_STATUS=(["check_listening_services"]=fail); kept_load; kept_apply; r1="${F_STATE[0]}"
+          rl_clear; check_listening_services
+          printf '%s [8096/tcp]\t2026-12-01\t\t%s\n' "$rl_head" "${F_SEV[0]}" > "$STATE_DIR/expected"
+          KEPT_FILE=""; KEPT=(); kept_load; kept_apply
+          [[ "$r1" == expected && "${F_STATE[0]}" == open ]] && grep -qF '[8096/tcp]' "$STATE_DIR/expected" ) && echo "rootless-port-expected-only-when-marked"
+        USE_MEDIA=1; rl_clear; check_listening_services
+        [[ ${#F_TITLE[@]} -eq 0 && "${CHECK_NOTE["check_listening_services"]}" == *"Expected: 8096/tcp Jellyfin media server in a container"$'\n'* ]] \
+            && echo "rootless-media-port-expected-with-use"
+        # Development use, then Docker: one problem, of this check.
+        USE_MEDIA=0; rl_ok=1
+        for rl_n in 1 2; do
+            USE_DEV=$((2 - rl_n)); RL_DOCKER=$((2 - rl_n))
+            rl_clear; check_listening_services
+            [[ "${F_TITLE[*]}" == "1 service(s) can be reached from your network" && "${F_FIX[0]}" == "fix_close_ports 8096/tcp"* && "${F_KEYX[0]}" == "$rl_key" ]] || rl_ok=0
+            rl_clear; CURRENT_CHECK=check_containers; check_containers; CURRENT_CHECK=check_listening_services
+            [[ "${F_TITLE[*]}" != *rootless* && "${CHECK_NOTE["check_containers"]}" == *"Rootless containers of ${U} that publish ports: jellyfin: 0.0.0.0:8096. "* ]] || rl_ok=0
+        done
+        [[ $rl_ok -eq 1 ]] && echo "rootless-port-listed-once"
     )
 
     # The app install: a root-owned copy, a menu entry for everyone that
@@ -3865,7 +5746,7 @@ PODMAN
     apply_change() { printf '%s\n' "$1" > "$W/repo-fix.sh"; return 1; }
     fix_repo_setting "$W/none.repo" "x'; touch $W/pwned; echo '" gpgcheck 1
     bash "$W/repo-fix.sh" > /dev/null 2>&1
-    [[ ! -e "$W/pwned" ]] && grep -q 'sed -i' "$W/repo-fix.sh" && echo "repo-section-not-run"
+    [[ ! -e "$W/pwned" ]] && grep -q '^sed ' "$W/repo-fix.sh" && echo "repo-section-not-run"
     unset -f apply_change
 
     # Fix scripts run with a normal umask, and only from the private folder.
@@ -3873,6 +5754,32 @@ PODMAN
     RUN_TMP=$(mktemp -d "$W/runtmp.XXXXXX")
     _run_change "t6 umask" "touch $W/umask-probe" "" > /dev/null
     [[ "$(stat -c %a "$W/umask-probe")" == 644 ]] && echo "fix-umask-022"
+    # What a fix leaves to do by hand (written to $_fix_note) is said once
+    # it worked; its file does not stay.
+    rc=0; o=$(QUIET=0 _run_change "t6 note" 'printf "%s\n" "Delete the old files by hand." > "$_fix_note"' "" 2>&1) || rc=$?
+    o2=$(QUIET=0 _run_change "t6 quiet" "true" "" 2>&1)
+    [[ $rc -eq 0 && "$o" == *"t6 note: Delete the old files by hand."* && "$o2" != *"t6 quiet:"* \
+       && -z "$(find "$RUN_TMP" -name 'bazzite-note.*' -print -quit)" ]] && echo "fix-after-note-shown"
+    # The note stays with its finding: the report says it where it says
+    # the finding was fixed.
+    (
+        finding medium "t6 noted" "d" "m"; CURRENT_FINDING=$(( ${#F_SEV[@]} - 1 ))
+        _run_change "t6 noted" 'printf "%s\n" "Delete the old files by hand." > "$_fix_note"' "" > /dev/null 2>&1 || exit 0
+        F_STATE[CURRENT_FINDING]=fixed; F_VERIFY[CURRENT_FINDING]=verified
+        [[ "$(_finding_state_label "$CURRENT_FINDING")" == "Fixed during this run - checked again: gone. Delete the old files by hand." \
+           && "$(_write_markdown 2> /dev/null)" == *"gone. Delete the old files by hand."* \
+           && "$(_write_html 2> /dev/null)" == *"gone. Delete the old files by hand."* ]] && echo "fix-after-note-in-report"
+    )
+    # A fix that failed keeps its note too, and the report says it.
+    (
+        ui_error() { :; }
+        finding medium "t6 noted fail" "d" "m"; CURRENT_FINDING=$(( ${#F_SEV[@]} - 1 ))
+        _run_change "t6 noted fail" 'printf "%s\n" "Block port 9 by hand." > "$_fix_note"; exit 1' "" > /dev/null 2>&1 && exit 0
+        F_STATE[CURRENT_FINDING]=failed
+        [[ "$(_finding_state_label "$CURRENT_FINDING")" == "Fix attempted, failed. Block port 9 by hand." \
+           && "$(_write_markdown 2> /dev/null)" == *"failed. Block port 9 by hand."* \
+           && "$(_write_html 2> /dev/null)" == *"failed. Block port 9 by hand."* ]] && echo "fix-after-note-failed-in-report"
+    )
     RUN_TMP=""
     rc=0; _run_change "t6 no tmp" "touch $W/no-private-tmp" "" > /dev/null 2>&1 || rc=$?
     [[ $rc -eq 3 && ! -e "$W/no-private-tmp" ]] && echo "fix-needs-private-tmp"
@@ -3974,44 +5881,171 @@ PODMAN
     AUDIT_ROOT="$FX"; CURRENT_CHECK=""
 ) > "$W/t6.out" 2>&1
 for m in backup-ok restore-ok symlink-restore-blocked symlink-backup-refused secret-not-copied \
-         sudo-rule-kept ssh-not-effective-refused ssh-restored ssh-effective-applied kdialog-fallback-ok mdns-known \
-         failed-backup-no-truncate delta-key-ok report-dir-checked timer-copy-compared ssh-T-failure-named \
-         kdialog-not-retried nokey-listed ssh-log-by-program pkexec-explained \
-         pkexec-explain-continue pkexec-no-desktop-ok verify-still verify-gone score-now-counts-verified \
-         verify-reboot-kept undo-sync-ok undo-sync-once undo-body-without-header \
-         dialog-answers-not-evaluated firewall-tags-checked firewall-cancel-cancels pending-fix-not-open \
-         dependent-recheck-gone gone-labelled undo-brings-back-gone \
-         checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \
-         firewall-extras-named protocol-counts-as-open sysctl-source-order undo-all-ok \
-         choice3-tty-default dashboard-answer-checked dashboard-input-json dashboard-input-one-line dashboard-actions-offered-only progress-90-until-done busy-no-percent update-verified update-tamper-rejected settings-answer-checked settings-saved-and-loaded wizard-answer-checked wizard-input-json front-end-not-without-kde anticheat-lockdown-with-secure-boot anticheat-pending-and-gaming-only anticheat-staged-lockdown-sb-off anticheat-kargs-read-failed anticheat-all-active-ok anticheat-runtime-only-not-enough anticheat-conf-lockdown-sb-off anticheat-runtime-mismatch-no-noop-fix anticheat-staged-deletion-caught anticheat-bios-iommu-off anticheat-unreadable-cmdline anticheat-conflicting-kargs anticheat-handheld-skips-iommu anticheat-non-ostree-manual anticheat-fix-and-undo ctr-unsafe-cases-manual ctr-run-kept-old ctr-compose-all-files ctr-compose-manual-forms ctr-rollback-touches-nothing ctr-docker-undo-gated ctr-compose-shared-file flatpak-host-forms flatpak-risk-graded flatpak-low-preset exposed-port-fix-offered service-port-not-closable close-ports-fix-and-undo app-installed app-removed-copy-kept copy-removed-when-unused runtime-only-port-and-bad-zone firewall-extras-blank-lines sysctl-mask-honoured sysctl-conf-in-place \
-         avc-count-sources rootless-by-protocol-no-docker-fix pkexec-error-shown \
-         undo-ignores-swapped-symlink root-chmod-on-root-path chmod-by-hand-left-out undo-ignores-swapped-folder undo-ignores-swapped-file \
-         interrupt-keeps-undo password-line-break-refused md-text-not-markup copy-changeable-noted ctr-other-account-warned \
-         fix-args-kept repo-section-not-run fix-umask-022 \
-         fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
-         affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
-         dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops ports-blocked-except-expected-rich-rules-undo ports-all-expected-nothing-blocked expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed reject-rule-port-not-reachable proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over reject-rule-plain-form-only expected-more-problems-keyed zone-list-ticks-apart suid-pretick-only-in-image port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-routed-only-is-low source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-verdicts only-from-few-addresses-is-a-note ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path rich-accept-not-from-log-prefix block-keeps-limited-accepts block-keeps-limited-accepts-verdict remote-desktop-the-program-itself limited-accepts-real-sources-this-port portless-accept-not-copied rule-priority-from-its-place expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
-         yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
-         undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
-         kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
-         kdialog-own-exits-mapped failed-fix-left-keeps-undo failed-fix-rolled-back-keeps-nothing tty-enter-is-no-for-a-change \
-         failed-rollback-keeps-undo-once failed-fix-interrupted-at-question-keeps-undo action-end-after-lost-window \
-         failed-fix-left-says-so rolled-back-attempt-not-an-undo rollback-interrupted-is-marked failed-fix-left-not-twice-on-terminal \
-         front-end-layered-on-install front-end-kirigami-too front-end-declined front-end-pending-not-asked front-end-failure-shown \
-         front-end-nothing-to-do front-end-dnf front-end-no-tool front-end-removed-with-the-app front-end-offered-once front-end-install-says-restart \
-         front-end-layered-but-broken front-end-probe-without-desktop-user front-end-list-link-ignored front-end-dnf-keeps-what-others-need front-end-offer-wired front-end-layered-fix-warns \
-         front-end-probe-only-missing-pyside front-end-installed-but-broken front-end-nobody-asked-not-remembered front-end-gone-already \
-         front-end-busy-rpm-keeps-list-and-app front-end-probe-unknown-offers-nothing front-end-remove-app-anyway front-end-rpm-read-in-english \
-         front-end-dnf-gone-already front-end-booted-layer-offered front-end-unknown-status-keeps-list front-end-uninstall-failure-keeps-app \
-         front-end-mixed-names-broken front-end-waiting-and-broken front-end-waiting-beats-installed front-end-uninstall-status-wired \
-         front-end-dnf-keep-checks-nothing \
-         media-detected-with-reason media-found-once-all-listed media-user-container-found media-cli-use media-profile-round-trip \
-         media-profile-checked media-wizard-answer-and-input media-listener-known-only-with-use media-ports-to-feature \
-         media-off-named-in-finding media-off-not-closable-left-alone media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use \
-         media-image-names-anchored media-own-ports-only media-plexamp-not-a-server media-kodi-not-a-server media-mdns-stays-mdns \
-         media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
-         media-user-podman-not-asked-unused media-unusual-port-with-use; do
+ sudo-rule-kept rollback-says-not-restored ssh-not-effective-refused ssh-restored ssh-effective-applied \
+ sudo-fix-refuses-link-and-open-folder ssh-dropin-link-refused kdialog-fallback-ok mdns-known \
+ failed-backup-no-truncate root-backup-restore-refuse-symlink root-backup-restore-refuse-open-folder root-backup-every-folder-above owner-restore-failure-fails-the-undo root-undo-delete-failure-fails-the-undo root-files-edited-beside-and-swapped delta-key-ok report-dir-checked timer-copy-compared ssh-T-failure-named \
+ kdialog-not-retried nokey-listed ssh-log-by-program pkexec-explained \
+ pkexec-explain-continue pkexec-no-desktop-ok verify-still verify-gone score-now-counts-verified \
+ verify-reboot-kept undo-sync-ok undo-sync-once undo-body-without-header \
+ dialog-answers-not-evaluated firewall-tags-checked unticked-app-own-port-entries-removed ssh-row-keeps-the-port-in-use ssh-row-own-port-entry-removed ssh-ports-found \
+ shared-connection-not-wide own-container-network-not-wide ss-failure-is-not-nothing-open known-program-own-port-listed own-containers-only-is-not-reachable firewall-cancel-cancels pending-fix-not-open \
+ blocked-socket-hides-no-reachable-one \
+ dependent-recheck-gone gone-labelled undo-brings-back-gone \
+ checklist-unoffered-dropped menu-unoffered-dropped radiolist-unoffered-dropped \
+ sysctl-source-order undo-all-ok \
+ choice3-tty-default dashboard-answer-checked dashboard-input-json dashboard-input-one-line dashboard-actions-offered-only progress-90-until-done busy-no-percent update-verified update-tamper-rejected settings-answer-checked settings-saved-and-loaded settings-saved-through-own-temp-file wizard-answer-checked wizard-input-json front-end-not-without-kde anticheat-lockdown-with-secure-boot anticheat-pending-and-gaming-only anticheat-staged-lockdown-sb-off anticheat-kargs-read-failed anticheat-all-active-ok anticheat-runtime-only-not-enough anticheat-conf-lockdown-sb-off anticheat-runtime-mismatch-no-noop-fix anticheat-staged-deletion-caught anticheat-bios-iommu-off anticheat-unreadable-cmdline anticheat-conflicting-kargs anticheat-handheld-skips-iommu anticheat-non-ostree-manual anticheat-fix-and-undo ctr-unsafe-cases-manual ctr-run-kept-old ctr-compose-all-files ctr-compose-manual-forms ctr-rollback-touches-nothing ctr-docker-undo-gated ctr-compose-shared-file flatpak-host-forms flatpak-risk-graded flatpak-low-preset exposed-port-fix-offered close-ports-fix-and-undo app-installed app-removed-copy-kept copy-removed-when-unused runtime-only-port-and-bad-zone sysctl-mask-honoured sysctl-conf-in-place \
+ avc-count-sources rootless-only-named-no-docker-fix pkexec-error-shown \
+ undo-ignores-swapped-symlink root-chmod-on-root-path chmod-by-hand-left-out undo-ignores-swapped-folder undo-ignores-swapped-file \
+ interrupt-keeps-undo password-line-break-refused md-text-not-markup copy-changeable-noted ctr-other-account-warned \
+ fix-args-kept repo-section-not-run fix-umask-022 fix-after-note-shown fix-after-note-in-report \
+ fix-needs-private-tmp newline-path-not-split sudo-shell-rules-found image-policy-read \
+ affects-in-use-first affects-html-escaped affects-tags affects-none-not-in-use fix-in-use-unticked ports-to-features \
+ media-forwarder-published-ports media-stopped-container-in-zone-fix media-stopped-ticked-under-server-key media-running-container-published-ports media-published-unusual-ports-unticked media-wide-range-only-said media-container-without-ports-not-opened media-no-ports-open-port-own-row media-shared-network-listed-unticked media-stopped-containers-listed media-stopped-one-ps-per-engine media-paused-container-not-running media-container-network-of-another container-published-ports-read item-list-fixes-registered expected-mark-on-noexp-said dashboard-keep-action affects-change-not-unticked anticheat-lockdown-mark-only-when-added detect-honest-steam-and-servers sunshine-admin-port-not-streaming expected-reads-old-kept-file expected-not-scored-still-listed expected-any-problem-migrates-file expected-unmark-counts-at-once expected-worse-counts-again expected-items-add-up expected-new-item-counts-again expected-choices-applied expected-pick-saves-ticks expected-pick-preticks-and-untick-drops expected-worse-not-preticked ports-all-expected-nothing-blocked ports-blocked-by-policy-except-expected first-block-makes-the-policy-and-says-the-reload outside-rule-named-in-finding outside-rule-fix-left-to-manual zone-outside-rule-named listeners-read-from-helper forwarded-container-port-not-blocked forwarded-media-port-expected-with-use \
+ forwarded-port-left-to-the-containers-check forwarded-port-not-offered-a-block rootless-port-is-a-problem-with-a-fix \
+ rootless-port-expected-only-when-marked rootless-media-port-expected-with-use rootless-port-listed-once rootless-ports-same-with-containers-check zone-other-container-port-own-row-unticked port-fix-keeps-devices-and-leaves-forwards expected-recheck-skips-expected expected-report-section expected-not-resolved-not-new expected-settings-rows expected-settings-remove expected-settings-answer-checked expected-symlink-refused expected-not-root-locked expected-save-validates-lines port-process-named review-input-json review-fixes-chosen-or-list expected-same-title-new-rule-counts expected-names-keep-their-digits expected-multi-thing-findings-keyed expected-multi-thing-finding-run proc-info-read-with-care suid-item-is-the-file expected-ticks-saved-only-when-applied port-and-container-keys-name-what-makes-them-worse expected-port-other-program-counts-again expected-old-entries-carried-over expected-old-tick-note-only-with-list expected-old-itemless-entry-ticked expected-old-key-ambiguous-not-moved expected-item-keys-whole expected-port-items-carried-over expected-short-port-two-programs-not-carried expected-title-pattern-characters-literal expected-more-problems-keyed zone-list-ticks-apart suid-starts-unticked suid-list-says-what-ok-does port-key-same-in-fix source-zone-ports-told-apart source-zone-fix-targets-open-zones source-zone-network-is-everyone source-zone-ipv6-counts source-zone-in-firewall-finding source-zone-wide-is-a-finding source-zone-trusted-high-and-left source-zone-few-on-a-connection-said-once only-from-few-addresses-is-a-note only-from-wide-ipset-is-a-finding ports-one-row-per-port-all-zones recheck-says-fixed-and-expected remote-desktop-feature recheck-still-leaves-out-expected confirm-affects-only-what-changes undo-question-rich-in-window remote-desktop-not-by-name-alone expected-keys-literal port-key-keeps-the-path remote-desktop-the-program-itself expected-ticks-save-failure-said dashboard-button-counts-review ui-item-parts choose-input-json choose-answer-offered-only confirm-answer-checked check-answer-checked check-input-json check-page-fixes-offered-only port-close-risk firewall-list-no-low-only fix-item-maybe-medium confirm-fallback-and-close-skips dialog-answer-checked dialog-button-in-range \
+ odd-zone-name-left-to-manual unread-zone-noted-not-tight partly-read-zone-said partly-read-wide-zone-is-wide port-entry-out-of-span-refused zone-ticked-range-cover-and-inside wide-zone-odd-name-left-to-manual wide-zone-fix-leaves-odd-name wide-source-zone-odd-name-reported-by-hand unused-port-odd-zone-marked-manual fix-after-note-failed-in-report expected-more-problems-keyed-run expected-save-title-pattern-literal expected-item-saved-title-literal \
+ yesno-enter-follows-the-default-never-a-change choice3-enter-follows-the-default-never-a-change apply-fallback-enter-is-skip \
+ undo-enter-is-cancel-then-keep-it careful-questions-use-the-kdialog-warning root-changing-questions-are-marked \
+ kdialog-enter-is-not-yes kdialog-failure-asks-on kdialog-wrapper-failure-is-not-yes kdialog-own-exit-1-is-yes \
+ kdialog-own-exits-mapped failed-fix-left-keeps-undo failed-fix-rolled-back-keeps-nothing tty-enter-is-no-for-a-change \
+ failed-rollback-keeps-undo-once failed-fix-interrupted-at-question-keeps-undo action-end-after-lost-window \
+ failed-fix-left-says-so rolled-back-attempt-not-an-undo rollback-interrupted-is-marked failed-fix-left-not-twice-on-terminal \
+ front-end-layered-on-install front-end-kirigami-too front-end-declined front-end-pending-not-asked front-end-failure-shown \
+ front-end-nothing-to-do front-end-dnf front-end-no-tool front-end-removed-with-the-app front-end-offered-once front-end-install-says-restart \
+ front-end-layered-but-broken front-end-probe-without-desktop-user front-end-list-link-ignored front-end-dnf-keeps-what-others-need front-end-offer-wired front-end-layered-fix-warns \
+ front-end-probe-only-missing-pyside front-end-installed-but-broken front-end-nobody-asked-not-remembered front-end-gone-already \
+ front-end-busy-rpm-keeps-list-and-app front-end-probe-unknown-offers-nothing front-end-remove-app-anyway front-end-rpm-read-in-english \
+ front-end-dnf-gone-already front-end-booted-layer-offered front-end-unknown-status-keeps-list front-end-uninstall-failure-keeps-app \
+ front-end-mixed-names-broken front-end-waiting-and-broken front-end-waiting-beats-installed front-end-uninstall-status-wired \
+ front-end-dnf-keep-checks-nothing \
+ media-detected-with-reason media-found-once-all-listed media-user-container-found media-stopped-container-not-found media-cli-use media-profile-round-trip \
+ media-profile-checked profile-saved-through-own-temp media-wizard-answer-and-input media-listener-known-only-with-use media-ports-to-feature \
+ media-off-named-in-finding media-off-not-closable-left-alone media-on-expected media-firewall-zone-items media-firewall-zone-off-without-use \
+ media-image-names-anchored media-own-ports-only media-plexamp-not-a-server media-kodi-not-a-server media-mdns-stays-mdns \
+ media-ssdp-to-feature media-root-note-only-for-root media-container-port-named media-container-port-unnamed-without-server \
+ media-user-podman-not-asked-unused media-unusual-port-with-use \
+ media-by-found-server-not-name media-port-only-for-found-server media-name-alone-not-trusted media-unasked-note \
+ media-forwarded-port-only-for-container-server media-forwarder-matched-by-id media-zone-opens-own-ports media-other-account-not-the-server media-unit-system-or-user-exact-place media-quadlet-container-by-id media-scope-container-by-id media-container-without-id-matches-nothing media-system-and-user-units-apart media-use-not-turned-on-by-upgrade \
+ container-image-names-cleaned \
+ listeners-two-programs-one-port listeners-own-addresses-wildcard listeners-v6-wildcard-dual-stack \
+ listeners-v6-wildcard-unread-dual-stack listeners-v6-wildcard-v6only fwr-load-spec-v6-bracketed \
+ item-keys-percent-encoded item-key-same-in-every-locale item-key-control-chars-saved item-key-old-entries-carried-over item-key-old-form-only-before-first-save expected-keys-only-without-old-items expected-keys-suid-item-and-unrun-check expected-keys-all-for-a-new-file suid-root-file-starts-unticked \
+ dashboard-review-without-fixes expected-rows-built-once unread-source-zone-listener-reachable expected-rows-key-has-items-and-check expected-rows-key-has-indexes source-zone-narrowed-in-place unused-entries-removed-except-expected unused-port-entries-from-helper wide-zone-accept-target-left-to-manual wide-zone-keys-as-1-6 wide-zone-rich-only-left-to-manual wide-zone-service-range-said wide-zone-port-and-protocol-both-removed wide-zone-same-range-service-said wide-zone-found-when-connections-unread zone-notes-from-helper zones-unread-without-helper; do
     expect "$W/t6.out" "$m" "$m"
+done
+# The bsc-block fix scripts (plan section 2): the text only, nothing runs.
+# fix_close_ports offers them (see section 6); tests/fw/test_fwfix.py runs
+# the scripts with stand-ins, the firewall harness against a real firewalld.
+(
+    # shellcheck source=../lib/common.sh
+    source "$HERE/../lib/common.sh"
+    # shellcheck source=../checks/network.sh
+    source "$HERE/../checks/network.sh"
+    SCRIPT_DIR=/opt/bsc-t6; RUN_TMP=/run/bsc-t6
+    bk='rule priority="-2" family="ipv4" source address="192.168.1.20" port port="3000" protocol="tcp" accept'
+    brk=$(_bsc_reject_rule 3000/tcp keep)
+    br40=$(_bsc_reject_rule 40000/udp)
+    brec=/var/lib/bsc-t6/backups/t6/f1/bsc-block.added
+    bs=$(_bsc_block_script "$brec" '1:tcp:*:3000,2:udp:*:40000' enp5s0 3000/tcp,40000/udp '' "$bk" "$brk" "$br40")
+    bu=$(_bsc_undo_script "$brec" "$bk" "$brk" "$br40")
+    [[ "$brk" == 'rule priority="-1" port port="3000" protocol="tcp" reject' \
+       && "$br40" == 'rule port port="40000" protocol="udp" reject' ]] && echo "bsc-reject-rules"
+    [[ "$bs" == *$'\n    _fwr gate create || exit 1\n'* && "$bs" == *"--permanent --new-policy=bsc-block"* \
+       && "$bs" == *"--set-priority=-32768"* && "$bs" == *"--set-target=CONTINUE"* \
+       && "$bs" == *"--add-ingress-zone=ANY"* && "$bs" == *"--add-egress-zone=HOST"* ]] && echo "bsc-create-branch"
+    [[ "$bs" == *$'\n    _fwr gate use || exit 1\n'* \
+       && "$bs" == *"_fcq --policy=bsc-block --query-rich-rule=$(_q "$br40") || { _bsc_t3=1; echo t3 >> \"\$_bsc_rec\"; _fc --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* \
+       && "$bs" == *"_fcq --permanent --policy=bsc-block --query-rich-rule=$(_q "$br40") || { _bsc_p3=1; echo p3 >> \"\$_bsc_rec\"; _fc --permanent --policy=bsc-block --add-rich-rule=$(_q "$br40"); }"* ]] \
+        && echo "bsc-use-branch"
+    bka="--permanent --policy=bsc-block --add-rich-rule=$(_q "$bk")"
+    bra="--permanent --policy=bsc-block --add-rich-rule=$(_q "$brk")"
+    # In each branch (use, then create): the copy of the kept device first.
+    buse=${bs%%$'\nelse\n'*} bnew=${bs#*$'\nelse\n'}
+    [[ "$buse" == *"$bka"*"$bra"* && "$buse" != *"$bra"*"$bka"* \
+       && "$bnew" == *"$bka"*"$bra"* && "$bnew" != *"$bra"*"$bka"* ]] && echo "bsc-keeper-before-reject"
+    [[ "$bs" == *"_fwr verify --listeners 1:tcp:\\*:3000\\,2:udp:\\*:40000 --lan enp5s0 --closed 3000/tcp\\,40000/udp --before \"\$_bsc_before\" --policy bsc-block || "* ]] \
+        && echo "bsc-two-ports-verified"
+    # --reload only once, in the create branch, after gate create and bindings save.
+    bn=0 bseen=""
+    while IFS= read -r bl; do
+        case "$bl" in
+            else) bseen+=e ;;
+            *"_fwr gate create"*) bseen+=g ;;
+            *"_fwr bindings save"*) bseen+=s ;;
+            *--reload*) bn=$((bn + 1)); bseen+=r ;;
+            fi) bseen+=f ;;
+        esac
+    done <<< "$bs"
+    [[ $bn -eq 1 && "$bseen" == egsrf ]] && echo "bsc-reload-only-when-created"
+    [[ "$bu" != *fwreach* && "$bu" != *--reload* && "$bu" == *"_fc --permanent --delete-policy=bsc-block"* \
+       && "$bu" == *"--remove-rich-rule=$(_q "$br40")"*"--remove-rich-rule=$(_q "$bk")"* ]] && echo "bsc-undo-firewall-cmd-only"
+    # The undo takes out only what the block recorded it added itself.
+    [[ "$bs" == *"_bsc_rec=${brec}"* && "$bu" == *"_bsc_rec=${brec}"* \
+       && "$bu" == *"if _bsc_added p3; then _fc --permanent --policy=bsc-block --remove-rich-rule=$(_q "$br40") || true; fi"* \
+       && "$bu" == *"if _bsc_added t1; then _bsc_gone "* ]] \
+        && ! _bsc_undo_script bsc-block.added "$bk" "$brk" > /dev/null \
+        && ! _bsc_block_script /a/../b '1:tcp:*:3000' enp5s0 3000/tcp '' "$brk" > /dev/null && echo "bsc-undo-only-what-was-added"
+    # Every call of the helper is python3 -I: in the script, and in checks/ and lib/.
+    bi=1
+    while IFS= read -r bl; do
+        [[ "$bl" != *fwreach.py* || "$bl" == *"python3 -I "* ]] || bi=0
+    done <<< "$bs"
+    while IFS= read -r bl; do
+        [[ "$bl" != *python3* || "$bl" == *"python3 -I"* ]] || bi=0
+    done < <(cat "$HERE"/../checks/*.sh "$HERE"/../lib/*.sh | grep -F fwreach)
+    [[ $bi -eq 1 && "$bs" == *"python3 -I /opt/bsc-t6/lib/fwreach.py"* ]] && echo "bsc-helper-python-I"
+    # Nothing reads firewalld's text output any more (lib/fwreach.py asks
+    # over D-Bus): no zone, service or ipset text is parsed in checks/ or
+    # lib/. Manual steps may still name --list-all for the person to run.
+    ! grep -qE -- '(\$\(|<\()[^#]*firewall-cmd[^#]*(--list-all|--info-ipset|--get-active-zones|--info-service|--get-zone-of)|_fw_rule_split|_FW_ZONE_ALL|_listener_reach' \
+        "$HERE"/../checks/*.sh "$HERE"/../lib/*.sh && echo "no-firewalld-text-parsing"
+    # The strict rule form: quotes, "$", backslashes, line breaks, no
+    # protocol, priority 0, a network as the kept device: refused.
+    bok=1
+    for br in 'rule port port="3000" protocol="tcp" reject"' 'rule port port="3$00" protocol="tcp" reject' \
+              'rule port port="30\00" protocol="tcp" reject' $'rule port port="3000" protocol="tcp" reject\n' \
+              $'rule port port="3000" protocol="tcp" reject\nrule port port="22" protocol="tcp" accept' \
+              'rule port port="3000" reject' 'rule priority="0" port port="3000" protocol="tcp" reject' \
+              'rule priority="-2" family="ipv4" source address="192.168.1.0/24" port port="3000" protocol="tcp" accept' \
+              'rule priority="-1" family="ipv4" source address="192.168.1.20" port port="3000" protocol="tcp" accept'; do
+        _bsc_rule_ok "$br" && bok=0
+    done
+    _bsc_rule_ok "$bk" && _bsc_rule_ok "$brk" && _bsc_rule_ok "$br40" || bok=0
+    [[ $bok -eq 1 ]] && echo "bsc-rule-form-strict"
+    # A device kept needs the reject after it (priority -1), not at 0: the
+    # same call with the -1 reject is written, so only the priority refuses.
+    _bsc_block_script "$brec" '1:tcp:*:3000' enp5s0 3000/tcp '' "$bk" "$brk" > /dev/null \
+        && ! _bsc_block_script "$brec" '1:tcp:*:3000' enp5s0 3000/tcp '' "$bk" 'rule port port="3000" protocol="tcp" reject' > /dev/null \
+        && echo "bsc-keeper-needs-reject-at-1"
+    # Narrowing a zone in place (plan 2.7, 2.8): each change now and in the
+    # saved settings, only when needed, the wide range out before a port is
+    # added; no reload; the undo is firewall-cmd only, what was added out
+    # first.
+    zs=$(_zone_narrow_script '1:tcp:*:22' enp5s0 FedoraWorkstation 'port:1025-65535/tcp' 'service:mdns,port:5000/tcp' '')
+    zu=$(_zone_narrow_undo FedoraWorkstation 'port:1025-65535/tcp' 'service:mdns,port:5000/tcp' '')
+    [[ "$zs" == *"_fcq --zone=FedoraWorkstation --query-port=1025-65535/tcp && { _fz_c1=1; _fc --zone=FedoraWorkstation --remove-port=1025-65535/tcp; }"* \
+       && "$zs" == *"_fcq --permanent --zone=FedoraWorkstation --query-service=mdns || { _fz_c4=1; _fc --permanent --zone=FedoraWorkstation --add-service=mdns; }"*"--add-port=5000/tcp; }"* \
+       && "$zs" == *"_fwr gate narrow --zone FedoraWorkstation --remove port:1025-65535/tcp --add service:mdns\,port:5000/tcp || exit 1"* \
+       && "$zs" == *"_fwr verify --listeners 1:tcp:\\*:22 --lan enp5s0 --before \"\$_fz_before\" --zone FedoraWorkstation"* \
+       && "$zs" != *--reload* && "$zu" != *--reload* && "$zu" != *fwreach* \
+       && "$zu" == *"_fc --zone=FedoraWorkstation --remove-port=5000/tcp || true"*"_fc --permanent --zone=FedoraWorkstation --add-port=1025-65535/tcp || true"* ]] \
+        && echo "zone-narrow-now-and-saved-no-reload"
+    # Its undo checks each entry after its step and fails plainly.
+    [[ "$zu" == *"_fz_is 1 $(_q "zone FedoraWorkstation (the running firewall)") port:5000/tcp --zone=FedoraWorkstation --query-port=5000/tcp"* \
+       && "$zu" == *"_fz_is 0 $(_q "zone FedoraWorkstation (the saved settings)") port:1025-65535/tcp --permanent --zone=FedoraWorkstation --query-port=1025-65535/tcp"* \
+       && "$zu" == *"$(_q "The undo did not finish")"* ]] && echo "zone-undo-checks-each-entry"
+    # The same call with a plain zone and entry is written, so each refusal
+    # is for the odd zone name or the odd entry alone.
+    _zone_narrow_script '1:tcp:*:22' enp5s0 FedoraWorkstation 'port:1025-65535/tcp' '' '' > /dev/null \
+        && ! _zone_narrow_script '1:tcp:*:22' enp5s0 'odd zone' 'port:1025-65535/tcp' '' '' > /dev/null \
+        && ! _zone_narrow_script '1:tcp:*:22' enp5s0 FedoraWorkstation 'port:1025-65535/tcp;id' '' '' > /dev/null \
+        && echo "zone-narrow-refuses-odd-arguments"
+) > "$W/t6bsc.out" 2>&1
+for m in no-firewalld-text-parsing bsc-reject-rules bsc-create-branch bsc-use-branch bsc-keeper-before-reject bsc-two-ports-verified \
+         bsc-reload-only-when-created bsc-undo-firewall-cmd-only bsc-helper-python-I bsc-rule-form-strict \
+         bsc-keeper-needs-reject-at-1 zone-narrow-now-and-saved-no-reload zone-narrow-refuses-odd-arguments \
+         bsc-undo-only-what-was-added zone-undo-checks-each-entry; do
+    expect "$W/t6bsc.out" "$m" "$m"
 done
 # --install and the other actions that change the PC only after a "yes"
 # say so and stop when nobody can answer (no terminal, no desktop).
@@ -4475,14 +6509,19 @@ sys.exit(0 if sorted(set(d) - set(own)) == ["0", "1", "2"] else 1)' "$a" && echo
     [[ -s "$W/front-kills" ]] && kills_in_tree && echo "front-stuck-signals-only-its-processes"
     # It is asked to end (TERM) before it is ended (KILL) ...
     [[ "$(awk -v p="$fpid" '$1 == p { print $4 }' "$W/front-kills" | uniq | tr '\n' ' ')" == "TERM KILL " ]] && echo "front-stuck-term-before-kill"
-    # ... and one that ends when asked is not sent KILL at all.
-    new_run; ui_front_start; _ui_front_send '{"deaf":true}'
-    for _ in $(seq 1 100); do grep -qx deaf "$FL" && break; sleep 0.1; done
-    fpid=$(awk '$1 == "pid" { print $2 }' "$FL"); mapfile -t tree < <(_proc_tree "$_UI_FRONT_PID" "$_UI_FRONT_START")
-    : > "$W/front-kills"
-    ui_front_stop
-    grep -qx deaf "$FL" && [[ -n "$fpid" ]] && ! _proc_stat "$fpid" && [[ -z "$(_procs_left "${tree[@]}")" ]] && kills_in_tree \
-        && grep -q "^$fpid .* TERM\$" "$W/front-kills" && ! grep -q ' KILL$' "$W/front-kills" && echo "front-that-ends-on-term-gets-no-kill"
+    # ... and one that ends when asked is not sent KILL at all. (It has a
+    # moment to end in, which a busy machine may not give it: one try of
+    # three must show that; a tool that always sends KILL fails them all.)
+    for _ in 1 2 3; do
+        new_run; ui_front_start; _ui_front_send '{"deaf":true}'
+        for _ in $(seq 1 100); do grep -qx deaf "$FL" && break; sleep 0.1; done
+        fpid=$(awk '$1 == "pid" { print $2 }' "$FL"); mapfile -t tree < <(_proc_tree "$_UI_FRONT_PID" "$_UI_FRONT_START")
+        : > "$W/front-kills"
+        ui_front_stop
+        grep -qx deaf "$FL" && [[ -n "$fpid" ]] && ! _proc_stat "$fpid" && [[ -z "$(_procs_left "${tree[@]}")" ]] && kills_in_tree \
+            && grep -q "^$fpid .* TERM\$" "$W/front-kills" && ! grep -q ' KILL$' "$W/front-kills" \
+            && echo "front-that-ends-on-term-gets-no-kill" && break
+    done
     # The same when the helper has ended before it (ended from outside):
     # there is no process to find the front end from, so what was seen
     # below the helper while it lived is what is ended.
@@ -5049,20 +7088,32 @@ expect "$MD6" "The system image is 41 days old" "image age changed"
 expect "$MD6" "- No changes." "changed numbers are not new findings"
 reject "$W/run6c.out" "since last check" "summary shows no new or resolved findings"
 
-# The default zone is judged even when no connection uses it right now.
+# The default zone is judged even when no connection uses it right now:
+# enp5s0 is bound to the tight zone home, FedoraWorkstation stays the
+# default (the stand-in firewalld's state says so).
 sleep 1
-echo home > "$W/iface-zone"
-: > "$W/calls.log"
+python3 -I -c '
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["active_zones"] = {"home": {"interfaces": ["enp5s0"], "sources": []}}
+st["zones"]["FedoraWorkstation"]["interfaces"] = []
+st["zones"]["home"] = {"target": "default", "interfaces": ["enp5s0"], "services": ["dhcpv6-client", "mdns"], "ports": []}
+json.dump(st, open(sys.argv[2], "w"))' "$W/fw-state0.json" "$W/fw-state.json"
+: > "$W/calls.log"; : > "$W/busctl.log"
 "$TOOL" --no-gui --no-wizard --report-only --use gaming --check firewall --report-dir "$UH/Documents/r6" \
     < /dev/null > "$W/run6d.out" 2>&1
 MD6=$(ls -t "$UH"/Documents/r6/*.md | head -n1)
 expect "$MD6" "the default zone 'FedoraWorkstation', which new connections get" "unused default zone checked"
 expect "$MD6" "### [LOW] The firewall lets in far more" "lower severity while no connection uses it"
+# Each zone's settings are read once in the run (lib/fwreach.py asks
+# firewalld over D-Bus; the check keeps its answer), and nothing parses
+# firewall-cmd --list-all.
 for z in home FedoraWorkstation; do
-    n=$(grep -c -- "--zone=${z} --list-all" "$W/calls.log" || true)
+    n=$(grep -c -- " getZoneSettings2 s ${z}\$" "$W/busctl.log" || true)
     [[ "$n" -eq 1 ]] && ok "zone ${z} read once" || bad "zone ${z} read ${n} times"
 done
-rm -f "$W/iface-zone"
+reject "$W/calls.log" "--list-all" "zones not read from firewall-cmd text"
+cp "$W/fw-state0.json" "$W/fw-state.json"
 
 # Undoing an older run while a newer one has changes asks first.
 mkdir -p "$STATE/undo/29991231-235959"
@@ -5166,6 +7217,28 @@ if sed -n "/<< 'KEYS'\$/,/^KEYS\$/p" "$GET" | sed '1d;$d' | cmp -s - "$HERE/../r
 else
     bad "get.sh's release key (between << 'KEYS' and KEYS) differs from release-signers"
 fi
+out=$(bash -s -- --help < "$GET" 2>&1) && [[ "$out" == "get.sh [--install"* && "$out" != *unbound* ]] \
+    && ok "get.sh --help works piped into bash (set -u, no BASH_SOURCE)" || bad "get.sh --help piped: $out"
+# Under pipefail "cmd | grep -q" fails at random (grep ends at the first
+# match, cmd then by SIGPIPE): the tool reads with "grep -q ... < <(cmd)".
+# Lines continued with "\" or after a "|" are joined first, so a pipe that
+# goes on in the next line is seen too ("||" is no pipe).
+_gq_scan() {
+    local f
+    for f in "$@"; do
+        awk -v F="$f" '{ l = l $0 }
+            /\\[[:space:]]*$/ { sub(/\\[[:space:]]*$/, "", l); next }
+            /(^|[^|])\|[[:space:]]*$/ { next }
+            { print F ":" NR ": " l; l = "" }' "$f"
+    done | grep -E '(^|[^|])\|[[:space:]]*(e|f)?grep[^|;&]*[[:space:]]-(-quiet|-silent|[a-zA-Z0-9]*q)'
+}
+printf 'a | grep -q x\nb |\\\n    grep -q y\nc |\n  grep -qx z\nd ||\n  grep -q w\ne || grep -q v\nf | \\\n  sort | \\\n  grep -c u\n' > "$W/gq-sample.sh"
+gq=$(_gq_scan "$W/gq-sample.sh")
+[[ "$(wc -l <<< "$gq")" == 3 && "$gq" == *" a | grep -q x"* && "$gq" == *"b |    grep -q y"* && "$gq" == *"c |  grep -qx z"* ]] \
+    && ok "no-grep-q-pipes-sees-continued-lines" || bad "no-grep-q-pipes-sees-continued-lines: $gq"
+mapfile -t GQF < <(find "$HERE/../lib" "$HERE/../checks" "$HERE/../ui" -type f -name '*.sh'; printf '%s\n' "$TOOL" "$HERE/../get.sh")
+gq=$(_gq_scan "${GQF[@]}")
+[[ -z "$gq" ]] && ok "no-grep-q-pipes" || bad "no-grep-q-pipes: $gq"
 if command -v ssh-keygen > /dev/null; then
     G="$W/get"; mkdir -p "$G/k" "$G/bin" "$G/pkg/bazzite-sec-audit-9.9.9/lib" "$G/pkg/bazzite-sec-audit-9.9.9/checks" "$G/pkg/bazzite-sec-audit-9.9.9/ui" "$G/rel/v9.9.9" "$G/home"
     ssh-keygen -q -t ed25519 -N '' -f "$G/k/key"; ssh-keygen -q -t ed25519 -N '' -f "$G/k/other"
@@ -5273,6 +7346,48 @@ PY
     else
         bad "get.sh replace checks: ${g9:-0}${g10:-0}${g11:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
     fi
+    # "Latest" (unsigned, from GitHub) older than the copy in place is
+    # refused, saying how to force it; --version takes it; a newer copy is
+    # not needed for the same or a newer "latest".
+    printf 'readonly SCRIPT_VERSION="10.0.0"\n' >> "$D/bazzite-sec-audit.sh"; echo old > "$D/.got-by-get-sh"
+    ! rget --download-only && grep -q "older than the 10.0.0 in $D" "$G/out.txt" && grep -q -- "--version 9.9.9" "$G/out.txt" \
+        && [[ "$(cat "$D/.got-by-get-sh")" == old ]] && g12=1
+    rget --download-only --version 9.9.9 && [[ "$(cat "$D/.got-by-get-sh")" == 9.9.9 ]] && g13=1
+    printf 'readonly SCRIPT_VERSION="9.9.9"\n' >> "$D/bazzite-sec-audit.sh"
+    rget --download-only && [[ "$(cat "$D/.got-by-get-sh")" == 9.9.9 ]] && g14=1
+    if [[ ${g12:-0}${g13:-0}${g14:-0} == 111 ]]; then
+        ok "get.sh refuses a latest release older than the copy in place, unless asked for by --version"
+    else
+        bad "get.sh downgrade checks: ${g12:-0}${g13:-0}${g14:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
+    fi
+    # The app installed with --install counts too (here in $G/installed in
+    # place of /usr/local/libexec/bazzite-sec-audit): a newer one there
+    # refuses an older "latest", named with its folder; --version takes it.
+    sed "s#/usr/local/libexec/bazzite-sec-audit#$G/installed#" "$G/get.sh" > "$G/get-i.sh"; chmod a+r "$G/get-i.sh"
+    mkdir -p "$G/installed"; printf 'readonly SCRIPT_VERSION="10.1.0"\n' > "$G/installed/bazzite-sec-audit.sh"; chmod -R a+rX "$G/installed"
+    echo old > "$D/.got-by-get-sh"
+    ! runuser -u "$U" -- env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get-i.sh" --download-only < /dev/null > "$G/out.txt" 2>&1 \
+        && grep -q "older than the 10.1.0 in $G/installed" "$G/out.txt" && [[ "$(cat "$D/.got-by-get-sh")" == old ]] && g15=1
+    runuser -u "$U" -- env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get-i.sh" --download-only --version 9.9.9 < /dev/null > "$G/out.txt" 2>&1 \
+        && [[ "$(cat "$D/.got-by-get-sh")" == 9.9.9 ]] && g16=1
+    # An installed app older than the release is no reason to refuse it.
+    printf 'readonly SCRIPT_VERSION="9.9.8"\n' > "$G/installed/bazzite-sec-audit.sh"
+    runuser -u "$U" -- env HOME="$G/home" PATH="$G/bin:$PATH" bash "$G/get-i.sh" --download-only < /dev/null > "$G/out.txt" 2>&1 && g17=1
+    rm -rf "$G/installed"
+    if [[ ${g15:-0}${g16:-0}${g17:-0} == 111 ]]; then
+        ok "get.sh counts the installed app's version for a latest release"
+    else
+        bad "get.sh installed-app downgrade checks: ${g15:-0}${g16:-0}${g17:-0} (want 111): $(tr '\n' ' ' < "$G/out.txt")"
+    fi
+    # Versions compare number by number: 2, 3 or 4 parts, leading zeros.
+    gold=0
+    # shellcheck source=/dev/null
+    ( source <(sed -n '/^    _older() {/,/^    }$/p' "$GET")
+      _older 1.2 1.10 && ! _older 1.10 1.9 && _older 1.2 1.2.1 && ! _older 1.2.1 1.2 && ! _older 1.0 1.0.0 && ! _older 1.0.0 1.0 \
+        && _older 1.0.0 1.0.1 && _older 1.2.3.4 1.2.3.5 && ! _older 1.2.3.10 1.2.3.9 && _older 1.2.3 1.2.3.1 \
+        && _older 1.08 1.9 && ! _older 1.010 1.9 && ! _older 01.0 1.0 && ! _older 1.0 01.0 && _older 0009.9.9 10.0.0 \
+        && [[ "$(type -t _older)" == function ]] ) && gold=1
+    [[ $gold -eq 1 ]] && ok "get.sh compares versions by number (2-4 parts, leading zeros)" || bad "get.sh _older comparisons"
     # A home folder with a single quote in its name: placed, and the temporary folder is still cleaned up.
     QH="$G/it's home"; mkdir -p "$QH"; chown "$U" "$QH"
     if runuser -u "$U" -- env HOME="$QH" PATH="$G/bin:$PATH" bash "$G/get.sh" --download-only < /dev/null > "$G/out.txt" 2>&1 \
@@ -5286,5 +7401,6 @@ else
 fi
 
 echo
+rm -rf -- "$RW"
 echo "passed: $PASS  failed: $FAIL   (work dir: $W)"
 [[ $FAIL -eq 0 ]]

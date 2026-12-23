@@ -1,0 +1,6 @@
+ID L1
+DESC the host probing its own address goes through lo and is always accepted
+DOC self-probes are not evidence of LAN reachability
+ZONE vh drop
+PROBE host>198.18.0.1 tcp 2222 -> ACCEPT
+PROBE host>fd00:b5c::1 tcp 2222 -> ACCEPT
