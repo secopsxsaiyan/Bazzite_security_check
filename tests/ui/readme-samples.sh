@@ -37,7 +37,7 @@ trap 'rm -rf "$OUT"' EXIT
     _sunshine_installed() { return 0; }
     # alex's screen locker settings: never locks by itself, nor on waking.
     _home_of() { mkdir -p "$OUT/home/$1/.config"; echo "$OUT/home/$1"; }
-    _user_ini_get() { case "$4" in Autolock|LockOnResume) echo false ;; esac; }
+    _user_read() { printf '[Daemon]\nAutolock=false\nLockOnResume=false\n'; }
     _kwriteconfig() { echo kwriteconfig6; }
     id() { echo 1000; }
     _undo_available() { return 0; }    # the fixes of this run left undo steps

@@ -9,10 +9,11 @@ REPORT_FALLBACK=0     # 1: the report folder could not be written; only the root
 # _finding_state_label I — where finding I stands after this run's fixes;
 # for a fixed, failed or skipped one, with what the fix left to do by hand
 # (F_FIXNOTE).
-_finding_state_label() {
+_finding_state_label() { local REPLY; _finding_state_label_v "$1"; echo "$REPLY"; }
+_finding_state_label_v() {
     local i="$1" s
     if [[ "${F_STATE[$i]}" != "fixed" && "${F_VERIFY[$i]}" == "gone" ]]; then
-        echo "Gone - no longer found after this run's fixes (checked again)"
+        REPLY="Gone - no longer found after this run's fixes (checked again)"
         return 0
     fi
     case "${F_STATE[$i]}" in
@@ -23,16 +24,17 @@ _finding_state_label() {
                 reboot)   s="Fixed during this run - takes effect after a reboot" ;;
                 *)        s="Fixed during this run (not checked again)" ;;
             esac
-            echo "${s}${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
-        expected) echo "Expected$([[ -n ${F_EXP_DATE[$i]:-} ]] && printf ' since %s' "${F_EXP_DATE[$i]}")$([[ -n ${F_EXP_FEATS[$i]:-} ]] && printf ' (for %s)' "${F_EXP_FEATS[$i]}") - not counted" ;;
-        skipped) echo "Fix offered, skipped${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
-        failed)  echo "Fix attempted, failed${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
+            s+="${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
+        expected) s="Expected${F_EXP_DATE[$i]:+ since ${F_EXP_DATE[$i]}}${F_EXP_FEATS[$i]:+ (for ${F_EXP_FEATS[$i]})} - not counted" ;;
+        skipped) s="Fix offered, skipped${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
+        failed)  s="Fix attempted, failed${F_FIXNOTE[$i]:+. ${F_FIXNOTE[$i]}}" ;;
         *)
-            if [[ -n "${F_EXP_NOTE[$i]:-}" ]]; then echo "Counts again. ${F_EXP_NOTE[$i]}"
-            elif [[ "${F_VERIFY[$i]}" == "undone" ]]; then echo "Open (fixed during this run, then undone)"
-            elif [[ -n "${F_FIX[$i]}" ]]; then echo "Open - can be fixed by this tool"
-            else echo "Open"; fi ;;
+            if [[ -n "${F_EXP_NOTE[$i]:-}" ]]; then s="Counts again. ${F_EXP_NOTE[$i]}"
+            elif [[ "${F_VERIFY[$i]}" == "undone" ]]; then s="Open (fixed during this run, then undone)"
+            elif [[ -n "${F_FIX[$i]}" ]]; then s="Open - can be fixed by this tool"
+            else s="Open"; fi ;;
     esac
+    _chomp_v "$s"
 }
 
 # _score_line — the score, and the score after verified fixes when it changed.
@@ -51,20 +53,27 @@ _open_counts() {
         "$(_open_count high)" "$(_open_count medium)" "$(_open_count low)" "$(_open_count info)"
 }
 
-_status_label() {
+_status_label_v() {
     case "$1" in
-        pass) echo "Passed" ;; fail) echo "Findings" ;; na) echo "Not applicable" ;;
-        skipped) echo "Skipped" ;; error) echo "Did not complete" ;; *) echo "-" ;;
+        pass) REPLY="Passed" ;; fail) REPLY="Findings" ;; na) REPLY="Not applicable" ;;
+        skipped) REPLY="Skipped" ;; error) REPLY="Did not complete" ;; *) REPLY="-" ;;
     esac
 }
 
-# _sorted_findings — finding indexes, most severe first.
-_sorted_findings() {
+# _by_severity_v INDEX... — REPLY is these finding indexes, one per line,
+# most severe first; those of one severity stay in the order given.
+_by_severity_v() {
     local i
-    for i in "${!F_SEV[@]}"; do
-        printf '%s\t%s\n' "$(_sev_rank "${F_SEV[$i]}")" "$i"
-    done | sort -n -k1,1 -s | cut -f2
+    local -a rows=("" "" "" "")   # by _sev_rank
+    for i in "$@"; do
+        _sev_rank_v "${F_SEV[$i]}"
+        rows[REPLY]+="$i"$'\n'
+    done
+    REPLY="${rows[0]}${rows[1]}${rows[2]}${rows[3]}"
 }
+
+# _sorted_findings — finding indexes, most severe first.
+_sorted_findings() { local REPLY; _by_severity_v "${!F_SEV[@]}"; printf '%s' "$REPLY"; }
 
 _profile_line() {
     printf '%s · %s · fixes: %s' "$(_usecase_summary)" "$(_depth_label)" \
@@ -87,15 +96,65 @@ protect on a personal machine (or would break games and tools):
 EOF
 }
 
+# Every variable the report shows (or decides by). Together with the host
+# name and undo-all.sh they tell whether the report on disk is still right.
+# (_CF only sorts F_CHECK and F_SEV. The smoke test compares this list with
+# what the functions that write the report read.)
+readonly -a _REPORT_VARS=(
+    F_SEV F_CHECK F_TITLE F_DETAIL F_MANUAL F_FIX F_STATE F_NOW F_AFTER F_WARN F_VERIFY F_RECHECK F_FIXNOTE
+    F_AFFECT F_EXP_NOTE F_EXP_DATE F_EXP_FEATS F_EXP_ITEMS _FEATURE_SEEN DETECTED
+    CHECK_ORDER CHECK_TITLE CHECK_STATUS CHECK_NOTE CHECK_NA CHECK_SKIPPED _CSTATE
+    SCORE GRADE SCORE_NOW GRADE_NOW FIX_MODE FIX_APPLIED FIX_SKIPPED FIX_FAILED
+    NEEDS_REBOOT REBOOT_REASONS HAD_PREVIOUS_RUN DELTA_NEW DELTA_GONE
+    USE_GAMING USE_STREAMING USE_DEV USE_SSH USE_SHARING USE_MEDIA USE_PORTABLE DEEP
+    OS_PRETTY IMAGE_NAME IMAGE_TAG IMAGE_VERSION CHASSIS VIRT DISK_ENCRYPTED SCRIPT_VERSION
+    RUN_ID RUN_LOG STATE_DIR REPORT_DIR DESKTOP_USER DESKTOP_HOME
+)
+_REPORT_SAVED=""      # _report_state when every copy was last written; empty: write again
+
+# _not_checked_note CHECK — for the table of checks, into REPLY: what of
+# CHECK was not checked. A check with a result says "Not checked:" before it;
+# for a skipped one the result column says it.
+_not_checked_note() {
+    REPLY="${CHECK_SKIPPED[$1]:-}"
+    [[ -z "$REPLY" || "${CHECK_STATUS[$1]:-}" == skipped ]] || REPLY="Not checked: ${REPLY}"
+}
+
+# _report_state — everything the report shows, as one text to compare.
+_report_state() {
+    declare -p "${_REPORT_VARS[@]}" 2>/dev/null
+    hostname 2>/dev/null
+    [[ -f "$(_undo_dir)/undo-all.sh" ]] && echo "undo-all.sh"
+    return 0
+}
+
+# _report_current STATE MD HTML — the last write_reports wrote every copy,
+# with the same STATE, and they are all still there. MD and HTML are root's
+# copies. The desktop user's are compared by the user, not by root (the
+# folder is theirs): one that was deleted or changed is written again.
+_report_current() {
+    [[ -n "$_REPORT_SAVED" && "$1" == "$_REPORT_SAVED" && -s "$2" && -s "$3" ]] || return 1
+    [[ "$REPORT_MD" == "$2" ]] || { _same_as_desktop_user "$REPORT_MD" < "$2" && _same_as_desktop_user "$REPORT_HTML" < "$3"; }
+}
+
+# write_reports — write the reports, unless those on disk already show how
+# things stand now.
 write_reports() {
-    local stamp base tmp_md tmp_html
-    stamp="$RUN_ID"
-    base="bazzite-security-${stamp}"
-    mkdir -p "$STATE_DIR/reports"
+    local base tmp_md tmp_html state text REPLY saved=1
+    base="bazzite-security-${RUN_ID}"
     tmp_md="$STATE_DIR/reports/${base}.md"
     tmp_html="$STATE_DIR/reports/${base}.html"
-    _write_markdown > "$tmp_md"
-    _write_html > "$tmp_html"
+    state=$(_report_state)
+    _report_current "$state" "$tmp_md" "$tmp_html" && return 0
+    _REPORT_SAVED=""
+    mkdir -p "$STATE_DIR/reports"
+    # Each written in one go: its status then tells whether all of it was
+    # written (the disk may be full). One that could not be put together to
+    # its end is written as far as it got, and not taken as saved.
+    text=$(_write_markdown) || saved=0
+    printf '%s\n' "$text" > "$tmp_md" || saved=0
+    text=$(_write_html) || saved=0
+    printf '%s\n' "$text" > "$tmp_html" || saved=0
     REPORT_MD="$tmp_md"
     REPORT_HTML="$tmp_html"
 
@@ -103,21 +162,35 @@ write_reports() {
     # the user, not by root: the folder is theirs, so a symlink in its path
     # must not let root create files elsewhere.
     if [[ -n "$DESKTOP_USER" && -n "$REPORT_DIR" && "$REPORT_DIR" != "$STATE_DIR/reports" ]]; then
-        if _as_desktop_user mkdir -p -- "$REPORT_DIR" 2>/dev/null \
+        if _as_desktop_user_limited 60 mkdir -p -- "$REPORT_DIR" 2>/dev/null \
            && _write_as_desktop_user "$REPORT_DIR/${base}.md" < "$tmp_md" \
            && _write_as_desktop_user "$REPORT_DIR/${base}.html" < "$tmp_html"; then
             REPORT_MD="$REPORT_DIR/${base}.md"
             REPORT_HTML="$REPORT_DIR/${base}.html"
+            REPORT_FALLBACK=0
         else
+            saved=0
             [[ "$REPORT_FALLBACK" -eq 1 ]] || print_status "WARN" "Could not write to ${REPORT_DIR}; the report is in ${STATE_DIR}/reports"
             REPORT_FALLBACK=1
         fi
     fi
+    [[ "$saved" -eq 0 ]] || _REPORT_SAVED="$state"
 }
 
 # _write_as_desktop_user DEST — write stdin to DEST (mode 600) as the desktop user.
+# With a time limit (see _as_user): the folder is that account's, and one that
+# never answers must not hold up the weekly check. (Not _as_desktop_user_limited,
+# which gives the program no input.)
 _write_as_desktop_user() {
+    local _AS_USER_SECS=60
     _as_desktop_user sh -c 'umask 077; cat > "$1"' sh "$1"
+}
+
+# _same_as_desktop_user FILE — FILE, read as the desktop user, is a regular
+# file with the same content as stdin.
+_same_as_desktop_user() {
+    local _AS_USER_SECS=60
+    _as_desktop_user sh -c '[ -f "$1" ] && cmp -s -- - "$1"' sh "$1"
 }
 
 # _md TEXT — TEXT as plain text in the Markdown report. Findings quote file
@@ -126,27 +199,31 @@ _write_as_desktop_user() {
 # no HTML (which could run a script or load a page), no links or images
 # (a plain [name] stays as it is), no code span that swallows the rest of
 # the line.
-_md() {
-    local s="$1" bs='\'
+_md() { local LC_ALL=C REPLY; _md_v "$1."; printf '%s' "${REPLY%.}"; }   # "." as in _html
+_md_v() {
+    local LC_ALL=C s="$1" bs='\'
     s=${s//"$bs"/"$bs$bs"}
     s=${s//"<"/"$bs<"}
     s=${s//'`'/"$bs"'`'}
     s=${s//"!["/"!${bs}["}
     s=${s//"]("/"]${bs}("}
     s=${s//"]:"/"]${bs}:"}
-    printf '%s' "$s"
+    _chomp_v "$s"
 }
 
 # _md_fence TEXT — a code fence longer than any run of backticks in TEXT, so
 # nothing in TEXT can close the block.
-_md_fence() {
-    local s="$1" fence='```'
-    while [[ "$s" == *"$fence"* ]]; do fence+='`'; done
-    printf '%s' "$fence"
+_md_fence() { local REPLY; _md_fence_v "$1"; printf '%s' "$REPLY"; }
+_md_fence_v() {
+    REPLY='```'
+    while [[ "$1" == *"$REPLY"* ]]; do REPLY+='`'; done
 }
 
 _write_markdown() {
-    local i sev w fence
+    local i w sorted found open kept check state
+    _by_severity_v "${!F_SEV[@]}"; sorted="$REPLY"
+    found="$(_sev_count high) high · $(_sev_count medium) medium · $(_sev_count low) low · $(_sev_count info) info"
+    open=$(_open_counts); kept=$(kept_count)
     printf '# Bazzite Security Check - %s\n\n' "$(_md "$(hostname 2>/dev/null)")"
     printf '| | |\n|---|---|\n'
     printf '| Date | %s |\n' "$(date '+%Y-%m-%d %H:%M')"
@@ -155,20 +232,17 @@ _write_markdown() {
         "$([[ $DISK_ENCRYPTED == yes ]] && echo ', encrypted disk')"
     printf '| Profile | %s |\n' "$(_profile_line)"
     printf '| **Score** | **%s** |\n' "$(_score_line)"
-    printf '| Findings | %s high · %s medium · %s low · %s info |\n' \
-        "$(_sev_count high)" "$(_sev_count medium)" "$(_sev_count low)" "$(_sev_count info)"
-    [[ "$(kept_count)" -gt 0 ]] && printf '| Expected | %s (not counted) |\n' "$(kept_count)"
-    if [[ "$(_open_counts)" != "$(_sev_count high) high · $(_sev_count medium) medium · $(_sev_count low) low · $(_sev_count info) info" ]]; then
-        printf '| Still open | %s |\n' "$(_open_counts)"
-    fi
+    printf '| Findings | %s |\n' "$found"
+    [[ "$kept" -gt 0 ]] && printf '| Expected | %s (not counted) |\n' "$kept"
+    [[ "$open" != "$found" ]] && printf '| Still open | %s |\n' "$open"
     if [[ "$FIX_APPLIED$FIX_SKIPPED$FIX_FAILED" != "000" ]]; then
         printf '| Fixes | %s applied · %s skipped · %s failed |\n' "$FIX_APPLIED" "$FIX_SKIPPED" "$FIX_FAILED"
     fi
     printf '\n'
     if [[ "${HAD_PREVIOUS_RUN:-0}" -eq 1 ]]; then
         printf '## Since the last check\n\n'
-        for w in "${DELTA_GONE[@]}"; do printf -- '- Resolved: %s\n' "$(_md "$w")"; done
-        for w in "${DELTA_NEW[@]}"; do printf -- '- New: %s\n' "$(_md "$w")"; done
+        for w in "${DELTA_GONE[@]}"; do _md_v "$w"; printf -- '- Resolved: %s\n' "$REPLY"; done
+        for w in "${DELTA_NEW[@]}"; do _md_v "$w"; printf -- '- New: %s\n' "$REPLY"; done
         [[ ${#DELTA_GONE[@]} -eq 0 && ${#DELTA_NEW[@]} -eq 0 ]] && printf -- '- No changes.\n'
         printf '\n'
     fi
@@ -179,47 +253,60 @@ _write_markdown() {
     printf '## Findings\n\n'
     if [[ ${#F_SEV[@]} -eq 0 ]]; then
         printf 'Nothing to report - well done.\n\n'
-    elif [[ ${#F_SEV[@]} -eq "$(kept_count)" ]]; then
+    elif [[ ${#F_SEV[@]} -eq "$kept" ]]; then
         printf 'Every finding is Expected and not counted (see below).\n\n'
     fi
     while IFS= read -r i; do
         [[ -n "$i" && "${F_STATE[$i]}" != "expected" ]] || continue
-        sev=$(_sev_label "${F_SEV[$i]}")
-        printf '### [%s] %s\n\n' "$sev" "$(_md "${F_TITLE[$i]}")"
-        printf '*%s* · %s\n\n' "$(_md "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}")" "$(_md "$(_finding_state_label "$i")")"
-        [[ -n "${F_NOW[$i]}" ]] && printf -- '- **Now:** %s\n' "$(_md "${F_NOW[$i]}")"
-        [[ -n "${F_AFTER[$i]}" ]] && printf -- '- **%s:** %s\n' "$([[ -n ${F_FIX[$i]} ]] && echo "After the fix" || echo "Goal")" "$(_md "${F_AFTER[$i]}")"
+        _sev_label_v "${F_SEV[$i]}"; printf '### [%s] ' "$REPLY"
+        _md_v "${F_TITLE[$i]}"; printf '%s\n\n' "$REPLY"
+        _md_v "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}"; check="$REPLY"
+        _finding_state_label_v "$i"; _md_v "$REPLY"; state="$REPLY"
+        printf '*%s* · %s\n\n' "$check" "$state"
+        if [[ -n "${F_NOW[$i]}" ]]; then
+            _md_v "${F_NOW[$i]}"; printf -- '- **Now:** %s\n' "$REPLY"
+        fi
+        if [[ -n "${F_AFTER[$i]}" ]]; then
+            _after_label_v "$i"; printf -- '- **%s:** ' "$REPLY"
+            _md_v "${F_AFTER[$i]}"; printf '%s\n' "$REPLY"
+        fi
         [[ -n "${F_NOW[$i]}${F_AFTER[$i]}" ]] && printf '\n'
-        printf '%s\n\n' "$(_md "${F_DETAIL[$i]}")"
+        _md_v "${F_DETAIL[$i]}"; printf '%s\n\n' "$REPLY"
         if [[ -n "${F_AFFECT[$i]:-}" ]] && _still_open "$i"; then
             printf '**What this affects on Bazzite:**\n\n'
+            _affects_text_v "$i"
             while IFS= read -r w; do
-                [[ -n "$w" ]] && printf -- '- %s\n' "$(_md "$w")"
-            done < <(affects_text "$i")
+                [[ -n "$w" ]] || continue
+                _md_v "$w"; printf -- '- %s\n' "$REPLY"
+            done <<< "$REPLY"
             printf '\n'
         fi
         if [[ -n "${F_FIX[$i]}" && "${F_STATE[$i]}" != "fixed" && -n "${F_WARN[$i]}" ]]; then
             printf '**Before applying the fix:**\n\n'
             while IFS= read -r w; do
-                [[ -n "$w" ]] && printf -- '- %s: %s\n' "$(_md "$(_warn_tag "$w")")" "$(_md "$(_warn_text "$w")")"
+                [[ -n "$w" ]] || continue
+                _md_v "${w%%|*}"; printf -- '- %s: ' "$REPLY"   # "tag|text"
+                _md_v "${w#*|}"; printf '%s\n' "$REPLY"
             done <<< "${F_WARN[$i]}"
             printf '\n'
         fi
         if [[ -n "${F_MANUAL[$i]}" && "${F_STATE[$i]}" != "fixed" ]]; then
-            fence=$(_md_fence "${F_MANUAL[$i]}")
-            printf '**How to fix it yourself:**\n\n%s\n%s\n%s\n\n' "$fence" "${F_MANUAL[$i]}" "$fence"
+            _md_fence_v "${F_MANUAL[$i]}"
+            printf '**How to fix it yourself:**\n\n%s\n%s\n%s\n\n' "$REPLY" "${F_MANUAL[$i]}" "$REPLY"
         fi
-    done < <(_sorted_findings)
+    done <<< "$sorted"
 
-    if [[ "$(kept_count)" -gt 0 ]]; then
+    if [[ "$kept" -gt 0 ]]; then
         printf '## Expected (not counted)\n\n'
         printf 'Problems you marked Expected: they do not lower the score and are not offered as fixes. Each counts again if it gets worse.\n\n'
         while IFS= read -r i; do
             [[ -n "$i" && "${F_STATE[$i]}" == "expected" ]] || continue
-            printf -- '- [%s] %s (%s; %s%s)\n' "$(_sev_label "${F_SEV[$i]}")" "$(_md "${F_TITLE[$i]//$'\n'/ }")" \
-                "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}" "$(_md "$(_finding_state_label "$i")")" \
+            _sev_label_v "${F_SEV[$i]}"; printf -- '- [%s] ' "$REPLY"
+            _md_v "${F_TITLE[$i]//$'\n'/ }"; printf '%s ' "$REPLY"
+            _finding_state_label_v "$i"; _md_v "$REPLY"
+            printf '(%s; %s%s)\n' "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}" "$REPLY" \
                 "$([[ -n ${F_EXP_ITEMS[$i]:-} ]] && printf '; Expected: %s' "$(_md "$(_items_text "${F_EXP_ITEMS[$i]}")")")"
-        done < <(_sorted_findings)
+        done <<< "$sorted"
         printf '\n'
     fi
     printf '## All checks\n\n| Check | Result | Notes |\n|---|---|---|\n'
@@ -227,11 +314,11 @@ _write_markdown() {
     for id in "${CHECK_ORDER[@]}"; do
         note="${CHECK_NOTE[$id]:-}"
         [[ -n "${CHECK_NA[$id]:-}" ]] && note+="${note:+; }${CHECK_NA[$id]}"
-        [[ -n "${CHECK_SKIPPED[$id]:-}" ]] && note+="${note:+; }${CHECK_SKIPPED[$id]}"
+        _not_checked_note "$id"; note+="${REPLY:+${note:+; }${REPLY}}"
         note="${note//$'\n'/; }"
-        note=$(_md "$note")
-        note="${note//|/\\|}"
-        printf '| %s | %s | %s |\n' "${CHECK_TITLE[$id]}" "$(_status_label "${CHECK_STATUS[$id]:-}")" "$note"
+        _md_v "$note"; note="${REPLY//|/\\|}"
+        _status_label_v "${CHECK_STATUS[$id]:-}"
+        printf '| %s | %s | %s |\n' "${CHECK_TITLE[$id]}" "$REPLY" "$note"
     done
     printf '\n## Not checked on purpose\n\n'
     _not_checked_text
@@ -250,28 +337,34 @@ _write_markdown() {
 
 # _report_group I — the report section of finding I: attention (high or
 # medium open), look (low open), expected, notes (info) or fixed.
-_report_group() {
-    if ! _still_open "$1"; then echo fixed
-    elif [[ "${F_STATE[$1]}" == expected ]]; then echo expected
-    elif [[ "${F_SEV[$1]}" == info ]]; then echo notes
-    elif [[ "${F_SEV[$1]}" == low ]]; then echo look
-    else echo attention; fi
+_report_group() { local REPLY; _report_group_v "$1"; echo "$REPLY"; }
+_report_group_v() {
+    if ! _still_open "$1"; then REPLY=fixed
+    elif [[ "${F_STATE[$1]}" == expected ]]; then REPLY=expected
+    elif [[ "${F_SEV[$1]}" == info ]]; then REPLY=notes
+    elif [[ "${F_SEV[$1]}" == low ]]; then REPLY=look
+    else REPLY=attention; fi
 }
 
-# _report_todo I — the one thing to do about finding I.
-_report_todo() {
-    local i="$1" first
+# _after_label_v I — what finding I's "after" is: the fix's result, or the
+# goal of the manual steps.
+_after_label_v() { if [[ -n "${F_FIX[$1]}" ]]; then REPLY="After the fix"; else REPLY="Goal"; fi; }
+
+# _report_todo_v I — the one thing to do about finding I.
+_report_todo_v() {
+    local i="$1" first="${F_MANUAL[$1]%%$'\n'*}"
     if [[ -n "${F_FIX[$i]}" && "$FIX_MODE" != "confirm" && -n "${F_MANUAL[$i]}" ]]; then
         # Report-only run: no fix is offered in it.
-        printf 'By hand: %s (or run Security Check with fixes offered)' "$(_clip "${F_MANUAL[$i]%%$'\n'*}" 140)"
+        _clip_v "$first" 140
+        REPLY="By hand: ${REPLY} (or run Security Check with fixes offered)"
     elif [[ -n "${F_FIX[$i]}" ]]; then
-        printf 'Fix it in Security Check: dashboard → %s → %s (shown with its commands first; can be undone).' \
-            "$(_check_area "${F_CHECK[$i]}")" "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}"
+        _check_area_v "${F_CHECK[$i]}"
+        REPLY="Fix it in Security Check: dashboard → ${REPLY} → ${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}} (shown with its commands first; can be undone)."
     elif [[ -n "${F_MANUAL[$i]}" ]]; then
-        first="${F_MANUAL[$i]%%$'\n'*}"
-        printf 'By hand: %s' "$(_clip "$first" 160)"
+        _clip_v "$first" 160
+        REPLY="By hand: ${REPLY}"
     else
-        printf 'Read the details below.'
+        REPLY='Read the details below.'
     fi
 }
 
@@ -279,49 +372,66 @@ _report_todo() {
 # do, what it affects, side effects; long details and the manual steps fold.
 _report_card() {
     local i="$1" sev="${F_SEV[$1]}" cls w nlines head rest
+    local -a lines=()
     cls="$sev"; _still_open "$i" || cls+=" fixed"; [[ "${F_STATE[$i]}" == expected ]] && cls+=" expected"
-    printf '<div class="f %s" id="f%s"><h3>%s</h3><div class="meta">%s · %s · %s</div>' \
-        "$cls" "$i" "$(_html "${F_TITLE[$i]}")" "$(_sev_label "$sev")" \
-        "$(_html "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}")" "$(_html "$(_finding_state_label "$i")")"
+    _html_v "${F_TITLE[$i]}"; printf '<div class="f %s" id="f%s"><h3>%s</h3>' "$cls" "$i" "$REPLY"
+    _sev_label_v "$sev"; printf '<div class="meta">%s · ' "$REPLY"
+    _html_v "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}"; printf '%s · ' "$REPLY"
+    _finding_state_label_v "$i"; _html_v "$REPLY"; printf '%s</div>' "$REPLY"
     if [[ -n "${F_NOW[$i]}${F_AFTER[$i]}" ]]; then
         printf '<table class="na">'
-        [[ -n "${F_NOW[$i]}" ]] && printf '<tr><th>Now</th><td>%s</td></tr>' "$(_html "${F_NOW[$i]}")"
-        [[ -n "${F_AFTER[$i]}" ]] && printf '<tr><th>%s</th><td>%s</td></tr>' \
-            "$([[ -n ${F_FIX[$i]} ]] && echo "After the fix" || echo "Goal")" "$(_html "${F_AFTER[$i]}")"
+        if [[ -n "${F_NOW[$i]}" ]]; then
+            _html_v "${F_NOW[$i]}"; printf '<tr><th>Now</th><td>%s</td></tr>' "$REPLY"
+        fi
+        if [[ -n "${F_AFTER[$i]}" ]]; then
+            _after_label_v "$i"; printf '<tr><th>%s</th>' "$REPLY"
+            _html_v "${F_AFTER[$i]}"; printf '<td>%s</td></tr>' "$REPLY"
+        fi
         printf '</table>'
     fi
-    _still_open "$i" && [[ "${F_STATE[$i]}" != expected ]] && printf '<div class="todo"><b>What to do</b>%s</div>' "$(_html "$(_report_todo "$i")")"
+    if _still_open "$i" && [[ "${F_STATE[$i]}" != expected ]]; then
+        _report_todo_v "$i"; _html_v "$REPLY"
+        printf '<div class="todo"><b>What to do</b>%s</div>' "$REPLY"
+    fi
     # Long lists (files, apps) fold after the first lines.
-    nlines=$(grep -c '' <<< "${F_DETAIL[$i]}")
+    mapfile -t lines <<< "${F_DETAIL[$i]}"; nlines=${#lines[@]}
     if (( nlines > 10 )); then
         head=$(head -n 6 <<< "${F_DETAIL[$i]}"); rest=$(tail -n +7 <<< "${F_DETAIL[$i]}")
-        printf '<p>%s</p><details><summary>Show the other %s lines</summary><p>%s</p></details>' \
-            "$(_reflow_html "$head")" "$(( nlines - 6 ))" "$(_reflow_html "$rest")"
+        _reflow_html_v "$head"; printf '<p>%s</p><details>' "$REPLY"
+        _reflow_html_v "$rest"
+        printf '<summary>Show the other %s lines</summary><p>%s</p></details>' "$(( nlines - 6 ))" "$REPLY"
     else
-        printf '<p>%s</p>' "$(_reflow_html "${F_DETAIL[$i]}")"
+        _reflow_html_v "${F_DETAIL[$i]}"; printf '<p>%s</p>' "$REPLY"
     fi
     if [[ -n "${F_AFFECT[$i]:-}" ]] && _still_open "$i"; then
         printf '<div class="meta">What this affects on Bazzite:</div><ul class="affects">'
+        _affects_text_v "$i"
         while IFS= read -r w; do
-            [[ -n "$w" ]] && printf '<li>%s</li>' "$(_html "$w")"
-        done < <(affects_text "$i")
+            [[ -n "$w" ]] || continue
+            _html_v "$w"; printf '<li>%s</li>' "$REPLY"
+        done <<< "$REPLY"
         printf '</ul>'
     fi
     if [[ -n "${F_FIX[$i]}" && "${F_STATE[$i]}" != "fixed" && -n "${F_WARN[$i]}" ]]; then
         printf '<div class="meta">Before applying the fix:</div><ul class="warn">'
         while IFS= read -r w; do
-            [[ -n "$w" ]] && printf '<li><b>%s</b> - %s</li>' "$(_html "$(_warn_tag "$w")")" "$(_html "$(_warn_text "$w")")"
+            [[ -n "$w" ]] || continue
+            _html_v "${w%%|*}"; printf '<li><b>%s</b> - ' "$REPLY"   # "tag|text"
+            _html_v "${w#*|}"; printf '%s</li>' "$REPLY"
         done <<< "${F_WARN[$i]}"
         printf '</ul>'
     fi
     if [[ -n "${F_MANUAL[$i]}" && "${F_STATE[$i]}" != "fixed" ]]; then
-        printf '<details><summary>How to fix it yourself</summary><pre>%s</pre></details>' "$(_html "${F_MANUAL[$i]}")"
+        _html_v "${F_MANUAL[$i]}"
+        printf '<details><summary>How to fix it yourself</summary><pre>%s</pre></details>' "$REPLY"
     fi
     printf '</div>\n'
 }
 
 _write_html() {
-    local i sev cls id note w
+    local i id note sorted kept
+    _by_severity_v "${!F_SEV[@]}"; sorted="$REPLY"
+    kept=$(kept_count)
     cat << 'EOF'
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -412,26 +522,30 @@ EOF
     # Areas at a glance and a short way through the page.
     printf '<div class="areas">'
     local area ast
+    _area_states_v
     while IFS=$'\t' read -r area ast; do
-        [[ -n "$area" ]] && printf '<span class="area %s">%s %s</span>' "$ast" "$(_state_icon "$ast")" "$(_html "$area")"
-    done < <(_area_states)
+        [[ -n "$area" ]] || continue
+        _state_icon_v "$ast"; printf '<span class="area %s">%s ' "$ast" "$REPLY"
+        _html_v "$area"; printf '%s</span>' "$REPLY"
+    done <<< "$REPLY"
     printf '</div>\n<nav><a href="#next">What to do next</a><a href="#attention">Needs attention</a><a href="#look">Worth a look</a>%s<a href="#notes">Notes</a><a href="#checks">All checks</a><a href="#undo">Undo</a></nav>\n' \
-        "$([[ "$(kept_count)" -gt 0 ]] && echo '<a href="#expected">Expected</a>')"
+        "$([[ "$kept" -gt 0 ]] && echo '<a href="#expected">Expected</a>')"
 
     # What to do next: the open problems, most severe first, each with the
     # one thing to do about it.
     printf '<h2 id="next">What to do next</h2>\n'
-    local n=0 todo
+    local n=0
     while IFS= read -r i; do
         [[ -n "$i" ]] && _still_open "$i" && [[ "${F_SEV[$i]}" =~ ^(high|medium|low)$ && "${F_STATE[$i]}" != expected ]] || continue
         (( n == 0 )) && printf '<ol class="next">'
         n=$((n + 1))
-        printf '<li><span class="tag t-%s">%s</span><span><a href="#f%s">%s</a><span class="do">%s</span></span></li>' \
-            "${F_SEV[$i]}" "$(_sev_label "${F_SEV[$i]}")" "$i" "$(_html "${F_TITLE[$i]}")" "$(_html "$(_report_todo "$i")")"
+        _sev_label_v "${F_SEV[$i]}"; printf '<li><span class="tag t-%s">%s</span>' "${F_SEV[$i]}" "$REPLY"
+        _html_v "${F_TITLE[$i]}"; printf '<span><a href="#f%s">%s</a>' "$i" "$REPLY"
+        _report_todo_v "$i"; _html_v "$REPLY"; printf '<span class="do">%s</span></span></li>' "$REPLY"
         (( n >= 10 )) && break
-    done < <(_sorted_findings)
+    done <<< "$sorted"
     if (( n > 0 )); then printf '</ol>\n'
-    elif [[ "$(kept_count)" -gt 0 ]]; then printf '<div class="note">Nothing needs doing: what is left is Expected and not counted.</div>\n'
+    elif [[ "$kept" -gt 0 ]]; then printf '<div class="note">Nothing needs doing: what is left is Expected and not counted.</div>\n'
     else printf '<div class="note">Nothing needs doing - well done.</div>\n'; fi
 
     # The findings, by how urgent they are.
@@ -446,12 +560,11 @@ EOF
         esac
         any=0
         while IFS= read -r i; do
-            [[ -n "$i" ]] || continue
-            [[ "$(_report_group "$i")" == "$group" ]] || continue
+            [[ -n "$i" ]] && _report_group_v "$i" && [[ "$REPLY" == "$group" ]] || continue
             (( any )) || printf '<h2 id="%s">%s</h2>\n' "$group" "$gtitle"
             any=1
             _report_card "$i"
-        done < <(_sorted_findings)
+        done <<< "$sorted"
         (( any )) || [[ "$group" == fixed || "$group" == expected ]] || printf '<h2 id="%s">%s</h2><div class="note empty">None.</div>\n' "$group" "$gtitle"
     done
 
@@ -459,10 +572,10 @@ EOF
     for id in "${CHECK_ORDER[@]}"; do
         note="${CHECK_NOTE[$id]:-}"
         [[ -n "${CHECK_NA[$id]:-}" ]] && note+="${note:+; }${CHECK_NA[$id]}"
-        [[ -n "${CHECK_SKIPPED[$id]:-}" ]] && note+="${note:+; }${CHECK_SKIPPED[$id]}"
-        printf '<tr><td>%s</td><td class="s-%s">%s</td><td>%s</td></tr>\n' \
-            "$(_html "${CHECK_TITLE[$id]}")" "${CHECK_STATUS[$id]:-na}" \
-            "$(_status_label "${CHECK_STATUS[$id]:-}")" "$(_rich "$note")"
+        _not_checked_note "$id"; note+="${REPLY:+${note:+; }${REPLY}}"
+        _html_v "${CHECK_TITLE[$id]}"; printf '<tr><td>%s</td>' "$REPLY"
+        _status_label_v "${CHECK_STATUS[$id]:-}"; printf '<td class="s-%s">%s</td>' "${CHECK_STATUS[$id]:-na}" "$REPLY"
+        _reflow_html_v "$note"; printf '<td>%s</td></tr>\n' "$REPLY"
     done
     printf '</table>\n<h2>Not checked on purpose</h2><div class="note"><p>%s</p></div>\n' \
         "$(_html "$(_not_checked_text)")"

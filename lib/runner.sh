@@ -105,6 +105,14 @@ _run_check() {
     local errors="${CHECK_ERRORS[$fn]:-0}"
     if [[ -n "${CHECK_FAILED[$fn]:-}" ]]; then
         CHECK_STATUS["$fn"]="fail"
+        # Part of it was not checked (mark_partial, or a command that
+        # failed unexpectedly): the history says so, and what is missing in
+        # it is not taken for fixed.
+        if [[ -n "${CHECK_SKIPPED[$fn]:-}" ]]; then
+            record_finding "$fn" "partly checked" "partial" "${CHECK_SKIPPED[$fn]}"
+        elif [[ "$errors" -gt 0 ]]; then
+            record_finding "$fn" "partly checked" "partial" "${errors} unexpected error(s); see the run log"
+        fi
     elif [[ -n "${CHECK_NA[$fn]:-}" ]]; then
         CHECK_STATUS["$fn"]="na"
         record_finding "$fn" "not applicable" "na" "${CHECK_NA[$fn]}"
@@ -277,7 +285,8 @@ _delta_key() {
 # compute_delta — findings that are new or gone compared with earlier runs.
 # Each check is compared with its last known result (the newest earlier run
 # in which it ran), so a run limited with --check does not make older
-# findings look new or fixed.
+# findings look new or fixed. A run in which the check was skipped or got
+# only part of the way says nothing about what it did not find.
 compute_delta() {
     DELTA_NEW=(); DELTA_GONE=()
     local -a prev=()
@@ -299,13 +308,14 @@ for path in sys.argv[1:]:            # newest first
     except Exception:
         continue
     checks = {r.get("check_id") for r in rows} - seen
+    part = {r.get("check_id") for r in rows if r.get("status") in ("partial", "skipped", "error")}
     for r in rows:
         if r.get("check_id") in checks and r.get("status") in ("high", "medium", "low"):
             title = r["title"].replace("\n", " ").replace("\t", " ")
             # \x27 is a quote character (this program is in single quotes).
             key = re.sub(r"(?<![A-Za-z0-9_\x27-])[0-9]+(?![A-Za-z0-9_\x27-])", "#", title)
             out.append(r["check_id"] + " | " + key + "\t" + title)
-    seen |= checks
+    seen |= checks - part
 print("\n".join(out))' "${prev[@]}" 2>/dev/null || true)
     HAD_PREVIOUS_RUN=1
     local i cid
@@ -324,6 +334,7 @@ print("\n".join(out))' "${prev[@]}" 2>/dev/null || true)
     for key in "${!old[@]}"; do
         cid="${key%% | *}"
         [[ "${CHECK_STATUS[$cid]:-}" == "pass" || "${CHECK_STATUS[$cid]:-}" == "fail" ]] || continue
+        [[ -z "${CHECK_SKIPPED[$cid]:-}" && "${CHECK_ERRORS[$cid]:-0}" -eq 0 ]] || continue
         [[ -z "${cur[$key]:-}" ]] && DELTA_GONE+=("${old[$key]}")
     done
     return 0

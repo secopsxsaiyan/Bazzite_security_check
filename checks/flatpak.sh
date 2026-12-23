@@ -34,7 +34,7 @@ check_flatpak() {
         mark_na "Flatpak is not installed"
         return 0
     fi
-    local r u h
+    local r u h rc remotes n_r
     while IFS= read -r r; do
         [[ -n "$r" ]] || continue
         finding high "Flatpak remote '${r}' is not signature-checked" \
@@ -46,30 +46,39 @@ or remove it: flatpak remote-delete ${r}"
     done < <([[ -f "$(_r /var/lib/flatpak/repo/config)" ]] && _flatpak_unverified_remotes < "$(_r /var/lib/flatpak/repo/config)")
     for u in "${REGULAR_USERS[@]}"; do
         h=$(_home_of "$u")
+        rc=0; n_r=0
+        remotes=$(_user_read "$u" "${h}/.local/share/flatpak/repo/config" | _flatpak_unverified_remotes) || rc=$?
+        [[ $rc -gt 1 ]] && mark_partial "the Flatpak remotes of ${u} (their settings could not be read)"
         while IFS= read -r r; do
             [[ -n "$r" ]] || continue
+            # A person has a few; thousands would only fill the report.
+            (( ++n_r <= 20 )) || { check_note "${u} has more than 20 Flatpak remotes that are not signature-checked; the first 20 are listed."; break; }
             finding high "${u}'s Flatpak remote '${r}' is not signature-checked" \
 "The per-user remote '${r}' of ${u} has gpg-verify=false." \
 "As ${u}: flatpak remote-modify --user --gpg-verify --gpg-import=KEYFILE ${r}
 or: flatpak remote-delete --user ${r}"
             finding_change "remote '${r}' (${u}): gpg-verify=false" "gpg-verify=true with the publisher's key (manual)"
-        done < <(_user_cat "$u" "${h}/.local/share/flatpak/repo/config" | _flatpak_unverified_remotes)
+        done <<< "$remotes"
     done
 
     # Pending updates (needs the network; skipped quietly when offline).
-    local sys_n=0 out rc=0 total=0 any_ok=0
+    local sys_n=0 out total=0 any_ok=0
     local -a users=()
+    rc=0
     out=$(timeout 60 flatpak remote-ls --updates --system --columns=application 2>/dev/null) || rc=$?
     if [[ $rc -eq 0 ]]; then
         any_ok=1
         sys_n=$(grep -c . <<< "$out" || true)
+    elif _timed_out "$rc"; then
+        mark_partial "updates of the Flatpak apps (no answer in time)"
     fi
     total=$sys_n
     mapfile -t users < <(_flatpak_user_installs)
     local -a upd_users=()
     for u in "${users[@]}"; do
         rc=0
-        out=$(_as_user "$u" timeout 60 flatpak remote-ls --updates --user --columns=application 2>/dev/null) || rc=$?
+        out=$(_user_flatpak 60 "$u" remote-ls --updates --user --columns=application 2>/dev/null) || rc=$?
+        _cut_short "$rc" && mark_partial "updates of ${u}'s own Flatpak apps (no answer in time)"
         [[ $rc -eq 0 ]] || continue
         any_ok=1
         local n
@@ -247,7 +256,7 @@ check_flatpak_sandbox() {
         mark_na "Flatpak is not installed"
         return 0
     fi
-    local app inst flags u tdir tmp1 tmp2 e
+    local app inst flags u tdir tmp1 tmp2 e rc
     local -a lines=() items=()
     tdir=$(mktemp -d "${RUN_TMP:-${TMPDIR:-/tmp}}/flatpak.XXXXXX") || { mark_skip "could not create a temporary folder"; return 0; }
     tmp1="$tdir/perms"; tmp2="$tdir/overrides"
@@ -255,7 +264,10 @@ check_flatpak_sandbox() {
     {
         flatpak list --system --app --columns=application 2>/dev/null | sed 's/^/system\t/' || true
         for u in $(_flatpak_user_installs); do
-            _as_user "$u" flatpak list --user --app --columns=application 2>/dev/null | sed "s/^/${u}\t/" || true
+            rc=0
+            _user_flatpak 60 "$u" list --user --app --columns=application > "$tmp1" 2>/dev/null || rc=$?
+            _cut_short "$rc" && mark_partial "some of ${u}'s own Flatpak apps (no answer in time)"
+            sed "s/^/${u}\t/" "$tmp1" || true
         done
     } > "$tdir/list"
     while IFS=$'\t' read -r inst app; do
@@ -264,10 +276,19 @@ check_flatpak_sandbox() {
             flatpak info --system --show-permissions "$app" > "$tmp1" 2>/dev/null || continue
             flatpak override --system --show "$app" > "$tmp2" 2>/dev/null || : > "$tmp2"
             # The desktop user's own overrides (Flatseal) apply on top.
-            [[ -n "$DESKTOP_USER" ]] && _as_desktop_user flatpak override --user --show "$app" >> "$tmp2" 2>/dev/null
+            if [[ -n "$DESKTOP_USER" ]]; then
+                rc=0
+                _user_flatpak 20 "$DESKTOP_USER" override --user --show "$app" >> "$tmp2" 2>/dev/null || rc=$?
+                _cut_short "$rc" && mark_partial "${DESKTOP_USER}'s own changes to app permissions, from Flatseal for example (no answer in time)"
+            fi
         else
-            _as_user "$inst" flatpak info --user --show-permissions "$app" > "$tmp1" 2>/dev/null || continue
-            _as_user "$inst" flatpak override --user --show "$app" > "$tmp2" 2>/dev/null || : > "$tmp2"
+            rc=0
+            _user_flatpak 20 "$inst" info --user --show-permissions "$app" > "$tmp1" 2>/dev/null || rc=$?
+            _cut_short "$rc" && mark_partial "some of ${inst}'s own Flatpak apps (no answer in time)"
+            [[ $rc -eq 0 ]] || continue
+            _user_flatpak 20 "$inst" override --user --show "$app" > "$tmp2" 2>/dev/null || rc=$?
+            _cut_short "$rc" && mark_partial "some of ${inst}'s own Flatpak apps (no answer in time)"
+            [[ $rc -eq 0 ]] || : > "$tmp2"
         fi
         flags=$(_flatpak_perm_flags "$tmp1" "$tmp2" | paste -sd, - || true)
         [[ -n "$flags" ]] || continue

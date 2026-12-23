@@ -215,15 +215,18 @@ feature_status() {
 
 # _affect_key ENTRY / _affect_mark ENTRY — the feature key of a
 # finding_affects entry, and its mark ("!", "?", "+" or empty).
-_affect_key() { local k="${1%%|*}"; printf '%s' "${k%[+?!~]}"; }
-_affect_mark() { local k="${1%%|*}"; [[ "$k" == *[+?!~] ]] && printf '%s' "${k: -1}"; return 0; }
+_affect_key() { local REPLY; _affect_key_v "$1"; printf '%s' "$REPLY"; }
+_affect_key_v() { REPLY="${1%%|*}"; REPLY="${REPLY%[+?!~]}"; }
+_affect_mark() { local REPLY; _affect_mark_v "$1"; printf '%s' "$REPLY"; }
+_affect_mark_v() { REPLY="${1%%|*}"; if [[ "$REPLY" == *[+?!~] ]]; then REPLY="${REPLY: -1}"; else REPLY=""; fi; }
 
 # _affects_in_use I — finding I's fix stops a feature this PC uses.
 _affects_in_use() {
-    local a
+    local a REPLY
     while IFS= read -r a; do
-        [[ -n "$a" && "$(_affect_mark "$a")" == "!" ]] || continue
-        [[ "$(feature_status "$(_affect_key "$a")")" == in* ]] && return 0
+        [[ -n "$a" ]] && _affect_mark_v "$a" && [[ "$REPLY" == "!" ]] || continue
+        _affect_key_v "$a"
+        [[ "$(feature_status "$REPLY")" == in* ]] && return 0
     done <<< "${F_AFFECT[$1]:-}"
     return 1
 }
@@ -245,34 +248,40 @@ _affects_maybe_in_use() {
 # per line: "KEY<TAB>NAME<TAB>STATUS<TAB>WHY<TAB>MARK<TAB>SENTENCE" (STATUS
 # in, out or unknown; WHY "-" when there is none; MARK "!", "?", "+", "~"
 # or "-"). No field is empty: "read" with a tab IFS would merge empty ones.
-affects_list() {
-    local a key st why mark
+affects_list() { local REPLY; _affects_list_v "$1"; printf '%s' "$REPLY"; }
+_affects_list_v() {
+    local a key mark st why rank
+    local -a rows=("" "" "")   # in use, unknown, out
     while IFS= read -r a; do
         [[ -n "$a" ]] || continue
-        key=$(_affect_key "$a"); mark=$(_affect_mark "$a")
+        _affect_key_v "$a"; key="$REPLY"
+        _affect_mark_v "$a"; mark="$REPLY"
         st=$(feature_status "$key")
         why=""; [[ "$st" == *$'\t'* ]] && why="${st#*$'\t'}"; why="${why//$'\t'/ }"
         st="${st%%$'\t'*}"
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$([[ $st == in ]] && echo 0 || { [[ $st == unknown ]] && echo 1 || echo 2; })" \
-            "$key" "${FEATURE_NAME[$key]}" "$st" "${why:--}" "${mark:--}" "${a#*|}"
-    done <<< "${F_AFFECT[$1]:-}" | sort -n -k1,1 -s | cut -f2-
+        case "$st" in in) rank=0 ;; unknown) rank=1 ;; *) rank=2 ;; esac
+        rows[rank]+="$key"$'\t'"${FEATURE_NAME[$key]}"$'\t'"$st"$'\t'"${why:--}"$'\t'"${mark:--}"$'\t'"${a#*|}"$'\n'
+    done <<< "${F_AFFECT[$1]:-}"
+    REPLY="${rows[0]}${rows[1]}${rows[2]}"
 }
 
 # _mark_text MARK — how the fix touches the feature, for the person.
-_mark_text() {
+_mark_text() { local REPLY; _mark_text_v "$1"; echo "$REPLY"; }
+_mark_text_v() {
     case "$1" in
-        "!") echo "stops it" ;; "?") echo "you choose in the fix" ;; "+") echo "helps it" ;;
-        "~") echo "left as it is" ;; *) echo "changes it" ;;
+        "!") REPLY="stops it" ;; "?") REPLY="you choose in the fix" ;; "+") REPLY="helps it" ;;
+        "~") REPLY="left as it is" ;; *) REPLY="changes it" ;;
     esac
 }
 
 # _affect_status_text STATUS WHY — how the person reads a feature's status.
-_affect_status_text() {
+_affect_status_text() { local REPLY; _affect_status_text_v "$1" "$2"; echo "$REPLY"; }
+_affect_status_text_v() {
     case "$1" in
-        in) echo "in use here: $2" ;;
-        unknown) if [[ -n "$2" && "$2" != "-" ]]; then echo "$2 - whether you use it can't be told; you know best"
-                 else echo "can't be told from here - you know best"; fi ;;
-        *) echo "not set up on this PC" ;;
+        in) REPLY="in use here: $2" ;;
+        unknown) if [[ -n "$2" && "$2" != "-" ]]; then REPLY="$2 - whether you use it can't be told; you know best"
+                 else REPLY="can't be told from here - you know best"; fi ;;
+        *) REPLY="not set up on this PC" ;;
     esac
 }
 
@@ -307,21 +316,32 @@ affects_html() {
 # Kirigami windows: name, how the fix touches it, where (in use here ...),
 # status, mark, whether the fix stops it, and the sentence.
 affects_json() {
-    local key name st why mark sent out=""
+    local key name st why mark sent stops out="" REPLY
+    _affects_list_v "$1"
     while IFS=$'\t' read -r key name st why mark sent; do
         [[ -n "$key" ]] || continue
-        out+="${out:+,}{\"name\":$(_json_str "$name"),\"how\":$(_json_str "$(_mark_text "$mark")"),\"where\":$(_json_str "$(_affect_status_text "$st" "$why")")"
-        out+=",\"status\":$(_json_str "$st"),\"mark\":$(_json_str "$mark"),\"stops\":$([[ $mark == "!" ]] && echo true || echo false),\"sentence\":$(_json_str "$sent")}"
-    done < <(affects_list "$1")
+        stops=false; [[ "$mark" == "!" ]] && stops=true
+        _json_str_v "$name"; out+="${out:+,}{\"name\":${REPLY}"
+        _mark_text_v "$mark"; _json_str_v "$REPLY"; out+=",\"how\":${REPLY}"
+        _affect_status_text_v "$st" "$why"; _json_str_v "$REPLY"; out+=",\"where\":${REPLY}"
+        _json_str_v "$st"; out+=",\"status\":${REPLY}"
+        _json_str_v "$mark"; out+=",\"mark\":${REPLY},\"stops\":${stops}"
+        _json_str_v "$sent"; out+=",\"sentence\":${REPLY}}"
+    done <<< "$REPLY"
     printf '[%s]' "$out"
 }
 
-# affects_text I — the same as plain lines "NAME (status): sentence".
-affects_text() {
-    local key name st why mark s
+# _affects_text_v I — the same as plain lines "NAME (status): sentence".
+_affects_text_v() {
+    local key name st why mark s how out=""
+    _affects_list_v "$1"
     while IFS=$'\t' read -r key name st why mark s; do
-        [[ -n "$key" ]] && printf '%s - %s (%s): %s\n' "$name" "$(_mark_text "$mark")" "$(_affect_status_text "$st" "$why")" "$s"
-    done < <(affects_list "$1")
+        [[ -n "$key" ]] || continue
+        _mark_text_v "$mark"; how="$REPLY"
+        _affect_status_text_v "$st" "$why"
+        out+="${name} - ${how} (${REPLY}): ${s}"$'\n'
+    done <<< "$REPLY"
+    REPLY="$out"
 }
 
 # _ports_affects MARK SENTENCE PORT/PROTO... — finding_affects arguments for

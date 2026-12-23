@@ -14,17 +14,26 @@ check_screen_lock() {
         mark_na "not a KDE Plasma desktop"
         return 0
     fi
-    local u h rc autolock timeout resume e key type new old unit
+    local u h text rc autolock timeout resume e key type new old unit
     local -a issues=() sets=() now=() after=()
     local checked=0
     for u in "${REGULAR_USERS[@]}"; do
         h=$(_home_of "$u")
         [[ -d "$h/.config" ]] || continue
         checked=$((checked + 1))
-        rc="$h/.config/kscreenlockerrc"
-        autolock=$(_user_ini_get "$u" "$rc" Daemon Autolock)
-        timeout=$(_user_ini_get "$u" "$rc" Daemon Timeout)
-        resume=$(_user_ini_get "$u" "$rc" Daemon LockOnResume)
+        # Read once. Not there, or not readable for the account: Plasma uses
+        # its defaults. Anything else that kept it from being read says
+        # nothing about the lock.
+        rc=0
+        text=$(_user_read "$u" "$h/.config/kscreenlockerrc" | tr -d '\0') || rc=$?
+        if [[ $rc -gt 1 ]]; then
+            mark_partial "the screen lock settings of ${u} (kscreenlockerrc in ${h}/.config could not be read)"
+            continue
+        fi
+        # (Real values are short; the text goes into the report.)
+        autolock=$(_ini_parse Daemon Autolock <<< "$text"); autolock="${autolock:0:64}"
+        timeout=$(_ini_parse Daemon Timeout <<< "$text"); timeout="${timeout:0:64}"
+        resume=$(_ini_parse Daemon LockOnResume <<< "$text"); resume="${resume:0:64}"
         # Plasma's defaults: lock after 5 minutes, and on waking from sleep.
         check_note "${u}: $([[ ${autolock,,} == false ]] && echo "never locks by itself" || echo "locks after ${timeout:-5} min$([[ -z $timeout ]] && echo " (default)")"); $([[ ${resume,,} == false ]] && echo "does not lock on waking" || echo "locks on waking")"
         issues=(); sets=()
@@ -110,8 +119,26 @@ _other_readable() {
     [[ "$m" =~ ^[0-7]+$ ]] && (( (8#$m & 8#004) != 0 ))
 }
 
+# _user_grep USER FILE GREP_ARGS... — whether FILE (read as USER, see
+# _user_read) has a match: status 0 yes, 1 no (or nothing USER can read),
+# 2 not known (not read in time, or too large to read whole).
+_user_grep() {
+    local u="$1" f="$2"
+    local -a st
+    shift 2
+    _user_read "$u" "$f" | grep "$@" > /dev/null
+    st=("${PIPESTATUS[@]}")
+    [[ ${st[1]} -ne 0 ]] || return 0
+    [[ ${st[0]} -le 1 ]] || return 2
+    return 1
+}
+
+# The most seconds given to the keys and credential files of one account
+# (each file has its own limit as well).
+_SECRETS_SECS=120
+
 check_secrets() {
-    local u h home_open f rel what pat m n
+    local u h home_open f rel what pat m n rc until found big
     local -a perm_items=() perm_lines=() plain=() nopass=()
     for u in "${REGULAR_USERS[@]}"; do
         h=$(_home_of "$u")
@@ -120,10 +147,12 @@ check_secrets() {
         m=$(_mode "$h")
         [[ "$m" =~ ^[0-7]+$ ]] && (( (8#$m & 8#001) != 0 )) && home_open=1
 
+        until=$(( SECONDS + _SECRETS_SECS ))
         # SSH private keys: permissions and passphrases.
         if [[ -d "$h/.ssh" && ! -L "$h/.ssh" ]]; then
             for f in "$h/.ssh"/*; do
                 [[ -f "$f" && ! -L "$f" ]] || continue
+                (( SECONDS < until )) || { mark_partial "some files in ${h}/.ssh (they could not be read in time)"; break; }
                 [[ "$f" == *.pub || "${f##*/}" == known_hosts* || "${f##*/}" == authorized_keys* || "${f##*/}" == config ]] && continue
                 # Read as the account (see _user_cat). A key root owns
                 # (copied in with sudo) is read by root, through _root_cat,
@@ -133,7 +162,10 @@ check_secrets() {
                 if [[ $key_root -eq 1 ]]; then
                     grep -qE "$_PRIVKEY_RE" < <(_root_cat "$f" | head -c 4096) || continue
                 else
-                    grep -qE "$_PRIVKEY_RE" < <(_as_user "$u" timeout 5 head -c 4096 -- "$f" 2>/dev/null < /dev/null) || continue
+                    rc=0
+                    found=$(_user_out 5 "$u" head -c 4096 -- "$f" 2>/dev/null | tr -d '\0') || rc=$?
+                    _cut_short "$rc" && mark_partial "some files in ${h}/.ssh (they could not be read in time)"
+                    grep -qE "$_PRIVKEY_RE" < <(printf '%s\n' "$found") || continue
                 fi
                 if _other_readable "$f"; then
                     perm_items+=("${u}|$(_mode "$f")|${f}")
@@ -146,9 +178,14 @@ check_secrets() {
                     if [[ $key_root -eq 1 ]]; then
                         pub=$(_root_cat "$f" | timeout 5 ssh-keygen -y -P "" -f /dev/stdin 2>/dev/null) || pub=""
                         [[ -n "$pub" && "$pub" != sk-* ]] && nopass+=("${f}")
-                    elif pub=$(_as_user "$u" timeout 5 sh -c 'cat -- "$1" | ssh-keygen -y -P "" -f /dev/stdin' sh "$f" 2>/dev/null) \
-                       && [[ "$pub" != sk-* ]]; then
-                        nopass+=("${f}")
+                    else
+                        rc=0
+                        pub=$(_user_out 5 "$u" sh -c 'cat -- "$1" | ssh-keygen -y -P "" -f /dev/stdin' sh "$f" 2>/dev/null) || rc=$?
+                        if _cut_short "$rc"; then
+                            mark_partial "some files in ${h}/.ssh (they could not be read in time)"
+                        elif [[ $rc -eq 0 && "$pub" != sk-* ]]; then
+                            nopass+=("${f}")
+                        fi
                     fi
                 fi
             done
@@ -164,24 +201,39 @@ check_secrets() {
                 perm_items+=("${u}|$(_mode "$f")|${f}")
                 perm_lines+=("${f} - ${what} (mode $(_mode "$f"))")
             fi
-            if _as_user "$u" grep -qsE -- "$pat" "$f" 2>/dev/null < /dev/null; then
-                [[ "$rel" == ".docker/config.json" ]] && _as_user "$u" grep -qs '"credsStore"' "$f" < /dev/null && continue
+            (( SECONDS < until )) || { mark_partial "some credential files of ${u} (they could not be read in time)"; break; }
+            rc=0
+            _user_grep "$u" "$f" -E -- "$pat" || rc=$?
+            if [[ $rc -eq 0 ]]; then
+                [[ "$rel" == ".docker/config.json" ]] && _user_grep "$u" "$f" -- '"credsStore"' && continue
                 plain+=("~${u}/${rel} (${what})")
+            elif [[ $rc -eq 2 ]]; then
+                mark_partial "${f} (it could not be read whole)"
             fi
         done
 
-        # .env files with secrets that other accounts can read.
-        while IFS= read -r f; do
-            [[ -n "$f" ]] || continue
-            _as_user "$u" grep -qsiE '^(export[[:space:]]+)?[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*[[:space:]]*=[[:space:]]*[^[:space:]]' "$f" < /dev/null || continue
-            perm_items+=("${u}|$(_mode "$f")|${f}")
-            perm_lines+=("${f} - .env with secrets (mode $(_mode "$f"))")
-        done < <(_as_user "$u" timeout 60 find "$h" -maxdepth 5 \
+        # .env files with secrets that other accounts can read. Found and
+        # read in one go, under one limit; one over 1 MiB is only counted
+        # (its line starts with "?"). The search's status comes last: a line
+        # that a limit cut off has no line break and is dropped by "read".
+        found=$(_user_out 60 "$u" find "$h" -maxdepth 5 \
                     \( -name node_modules -o -name .git -o -name .cache -o -name .var -o -name .local \
                        -o -name .steam -o -name steamapps -o -name .wine -o -name .cargo -o -name .rustup \
                        -o -name .npm -o -name go -o -name Games -o -name .mozilla \) -prune \
                     -o -type f \( -name '.env' -o -name '.env.*' \) ! -name '*.example' ! -name '*.sample' \
-                       ! -name '*.template' ! -path $'*\n*' -perm -o=r -print 2>/dev/null < /dev/null || true)
+                       ! -name '*.template' ! -path $'*\n*' -perm -o=r \
+                       \( -size +1048576c -printf '?%p\n' -o -exec grep -lsiE --line-buffered -- \
+                          '^(export[[:space:]]+)?[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*[[:space:]]*=[[:space:]]*[^[:space:]]' \
+                          {} + \) 2>/dev/null; echo "end $?") || true
+        rc="${found##*end }"; found="${found%end *}"; big=0
+        _cut_short "$rc" && mark_partial "some .env files of ${u} (the search took too long)"
+        while IFS= read -r f; do
+            [[ -n "$f" ]] || continue
+            [[ "$f" != \?* ]] || { big=$((big + 1)); continue; }
+            perm_items+=("${u}|$(_mode "$f")|${f}")
+            perm_lines+=("${f} - .env with secrets (mode $(_mode "$f"))")
+        done < <(printf '%s' "$found")
+        [[ $big -eq 0 ]] || mark_partial "${big} .env file(s) of ${u} (too large)"
 
         if [[ ${#perm_items[@]} -gt 0 ]]; then
             n=${#perm_items[@]}

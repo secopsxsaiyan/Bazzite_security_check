@@ -3,35 +3,260 @@
 # these look at what can change on this PC: /etc, /var (which holds /home)
 # and /opt.
 
-# Paths that are big, belong to container/VM tools, or are caches.
+# File systems whose files are on another computer (or on the host of a
+# virtual machine): slow to walk, and not this PC's to fix. "fuse" without
+# a name is what WebDAV and FTP mounts report. A local drive is none of
+# these: NTFS and exFAT through FUSE say "fuseblk".
+_DEEP_NET_FS=(
+    nfs nfs4 cifs smb3 smbfs ncpfs afs coda ceph 9p virtiofs lustre beegfs orangefs davfs
+    fuse fuse.sshfs fuse.rclone fuse.smbnetfs fuse.kio-fuse fuse.gvfsd-fuse fuse.portal
+    fuse.davfs fuse.davfs2 fuse.curlftpfs fuse.s3fs fuse.goofys fuse.gcsfuse fuse.mount-s3 fuse.geesefs
+    fuse.google-drive-ocamlfuse fuse.onedriver fuse.juicefs fuse.JuiceFS fuse.seaweedfs
+    fuse.ceph-fuse fuse.ceph fuse.glusterfs fuse.moosefs fuse.mfs fuse.lizardfs fuse.ipfs
+)
+
+# _deep_net_mounts OUT — the mount points of those file systems, from the
+# list of mounts. Not with find's -fstype: it cannot tell the file system
+# of a btrfs subvolume (Bazzite's /var), and then reads the whole list of
+# mounts again for every file.
+_DEEP_MOUNTINFO=/proc/self/mountinfo
+_deep_net_mounts() {
+    local -n _nm="$1"
+    local _mp _rest _p
+    local -A _type=()
+    _nm=()
+    while read -r _ _ _ _ _mp _rest; do
+        [[ -n "$_mp" ]] || continue
+        _rest="${_rest#* - }"
+        # The last mount on a folder is the one that is seen.
+        _type["$_mp"]="${_rest%% *}"
+    done 2>/dev/null < "$_DEEP_MOUNTINFO" || true
+    for _mp in "${!_type[@]}"; do
+        [[ " ${_DEEP_NET_FS[*]} " == *" ${_type[$_mp]} "* ]] || continue
+        _p="${_mp//\\040/ }"; _p="${_p//\\011/$'\t'}"; _p="${_p//\\012/$'\n'}"; _p="${_p//\\134/\\}"
+        _nm+=("$_p")
+    done
+}
+
+# Folders that are big, belong to container/VM tools, or are caches; other
+# computers' files; and btrfs snapshots (old copies of the same files:
+# snapper's and btrbk's folders, and Timeshift's - in them, only what is a
+# subvolume of its own, which has inode 256). /var and /var/home are file
+# systems of their own on Bazzite, and games are often on a second drive:
+# the walk never stops at a mount as such.
+_DEEP_SUBVOLUME=256
 _deep_prune_args() {
     local -n _o="$1"
-    _o=( \( -path /var/lib/containers -o -path /var/lib/docker -o -path /var/lib/flatpak
+    local -a _net=()
+    local _m
+    _o=( -type d \( -path /var/lib/containers -o -path /var/lib/docker -o -path /var/lib/flatpak
             -o -path /var/lib/waydroid -o -path /var/lib/libvirt -o -path /var/lib/incus
             -o -path /var/cache -o -path /var/log -o -path /var/tmp -o -path /var/lib/ostree
             -o -path /var/home/linuxbrew -o -path '*/.local/share/containers' -o -path '*/.local/share/Steam'
             -o -path '*/.steam' -o -path '*/steamapps' -o -path '*/.var/app' -o -path '*/.cache'
             -o -path '*/node_modules' -o -path '*/.wine' -o -path '*/compatdata'
-            -o -fstype nfs -o -fstype nfs4 -o -fstype cifs -o -fstype smb3 -o -fstype fuse.sshfs \) -prune -o )
+            -o \( -inum "$_DEEP_SUBVOLUME" \( -path '*/.snapshots/*' -o -path '*/btrbk_snapshots/*' \
+                  -o -path '*/timeshift-btrfs/snapshots/*' \) \) )
+    _deep_net_mounts _net
+    for _m in "${_net[@]}"; do
+        # -path takes a pattern: the path as it is.
+        _m="${_m//\\/\\\\}"; _m="${_m//\*/\\*}"; _m="${_m//\?/\\?}"; _m="${_m//\[/\\[}"
+        _o+=(-o -path "$_m")
+    done
+    _o+=( \) -prune -o )
 }
 
-# _deep_find OUT ODD FIND_ARGS... — up to 50 paths that find prints, into
-# the array OUT. Paths are read NUL-separated: a line break in a file name
-# must not turn one path into two (the second could name any file on the
-# PC). Paths with control characters go to ODD instead, shell-quoted so
-# they can be shown; no fix is offered for them.
-_deep_find() {
-    local -n _out="$1" _odd="$2"
-    shift 2
-    local -a _prune=() _all=()
-    local _p
-    _deep_prune_args _prune
-    _out=(); _odd=()
-    mapfile -d '' -t _all < <(timeout 600 find /etc /var /opt "${_prune[@]}" "$@" -print0 2>/dev/null | head -z -n 50 || true)
-    for _p in "${_all[@]}"; do
-        [[ -n "$_p" ]] || continue
-        if [[ "$_p" == *[[:cntrl:]]* ]]; then _odd+=("$(printf '%q' "$_p")"); else _out+=("$_p"); fi
+_DEEP_ROOTS=(/etc /var /opt)
+_DEEP_WALK_LIMIT=600   # seconds
+_DEEP_SHOWN=50         # paths listed (and offered for a fix) in one finding
+
+# _DEEP_WALK_PY — run find (argv 2...) and sort what it reports. Its records
+# end with NUL, so a line break in a name cannot make two paths of one. Only
+# the argv[1] most important paths of each kind are kept, whatever find
+# reports: root's files first, then other system accounts', then people's.
+# The rest is counted, with a fingerprint of it that does not depend on the
+# order. "P" is a folder that only its owner can enter; find reports a
+# folder before what is in it, and all of that before anything else.
+# Prints, each ending with NUL: KIND|OWNER|MODE|PATH lines, KIND=TOTAL|REST
+# lines, and last "end|WHY|CLOSED|FILES|FOLDERS": why the walk is incomplete
+# ("", time, error), folders root may not open, and what is only on paper
+# writable by everyone. Without that last line the walk did not finish.
+readonly _DEEP_WALK_PY='
+import hashlib, os, pwd, subprocess, sys, threading
+shown = int(sys.argv[1])
+env = dict(os.environ, LC_ALL="C")
+p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+# A file that went away meanwhile is no error, nor is a folder mounted
+# inside itself.
+GONE = (b"No such file or directory", b"Not a directory")
+SHUT = (b"Permission denied", b"Operation not permitted", b"Transport endpoint is not connected",
+        b"Stale file handle", b"Host is down", b"No route to host", b"Connection timed out", b"Required key not available")
+errs = {"known": 0, "shut": 0, "other": 0}
+def errors():
+    for line in iter(lambda: p.stderr.readline(65536), b""):
+        if not line.endswith(b"\n"): continue
+        line = line.rstrip()
+        if line.endswith(GONE) or b"ile system loop detected" in line: errs["known"] += 1
+        elif line.endswith(SHUT): errs["shut"] += 1
+        else: errs["other"] += 1
+t = threading.Thread(target=errors)
+t.start()
+top = {b"S": [], b"W": [], b"D": []}
+total = dict.fromkeys(top, 0)
+prints = dict.fromkeys(top, 0)
+paper = {b"W": 0, b"D": 0}
+closed = None
+def mark(kind, e):
+    # A SUID file is the file it was, as in _suid_item; others are their path.
+    what = b" ".join(e[2:]) + b" " + e[1] if kind == b"S" else e[1]
+    return int.from_bytes(hashlib.sha256(what).digest(), "big")
+def cut(kind):
+    top[kind].sort()
+    del top[kind][shown:]
+def record(r):
+    global closed
+    kind, uid, mode, ino, size, ctime, path = r.split(b" ", 6)
+    if kind == b"P":
+        if closed is None or not path.startswith(closed + b"/"): closed = path
+        return
+    if kind != b"S" and closed is not None and (path == closed or path.startswith(closed + b"/")):
+        paper[kind] += 1
+        return
+    n = int(uid)
+    e = (0 if n == 0 and (kind != b"S" or int(mode, 8) & 0o4000) else 1 if n < 1000 else 2, path, uid, mode, ino, size, ctime)
+    total[kind] += 1
+    prints[kind] += mark(kind, e)
+    top[kind].append(e)
+    if len(top[kind]) > 50 * shown: cut(kind)
+buf = b""
+while True:
+    chunk = p.stdout.read1(1 << 20)
+    if not chunk: break
+    recs = (buf + chunk).split(b"\0")
+    buf = recs.pop()
+    for r in recs: record(r)
+rc = p.wait()
+t.join()
+out = sys.stdout.buffer
+for kind in top:
+    cut(kind)
+    for e in top[kind]:
+        prints[kind] -= mark(kind, e)
+        try: owner = os.fsencode(pwd.getpwuid(int(e[2])).pw_name)
+        except KeyError: owner = b"UNKNOWN"
+        out.write(b"|".join((kind, owner, e[3], e[1])) + b"\0")
+    out.write(kind + b"=%d|%016x\0" % (total[kind], prints[kind] % (1 << 64)))
+why = ""
+if rc in (124, 137): why = "time"
+elif rc not in (0, 1) or errs["other"] or (rc == 1 and not errs["known"] + errs["shut"]): why = "error"
+out.write(b"end|%s|%d|%d|%d\0" % (why.encode(), errs["shut"], paper[b"W"], paper[b"D"]))
+'
+
+# _deep_walk — one walk for the SUID/SGID, writable-file and writable-folder
+# lists, done once per run, whichever of the checks comes first. A check
+# that asks a second time (it is run again) gets a new walk. Fills:
+#   _DW_S _DW_W _DW_D  the paths to list, as OWNER|MODE|PATH
+#   _DW_TOTAL _DW_REST by kind (S, W, D): how many there are, and the
+#                      fingerprint of those not listed
+#   _DW_WHY            why the walk is incomplete ("" when it is complete)
+#   _DW_SHUT           folders that even root could not open
+#   _DW_PAPER_W/_D     files and folders with write access for everyone
+#                      that nobody else can reach
+_DW_USED=""
+declare -ga _DW_S=() _DW_W=() _DW_D=()
+declare -gA _DW_TOTAL=() _DW_REST=()
+_DW_WHY="" _DW_SHUT=0 _DW_PAPER_W=0 _DW_PAPER_D=0
+_deep_walk() {
+    local id="${CURRENT_CHECK:-unknown}" r end="" rec='%U %m %i %s %C@ %p\0'
+    if [[ -n "$_DW_USED" && " ${_DW_USED} " != *" ${id} "* ]]; then
+        _DW_USED+=" ${id}"
+        return 0
+    fi
+    local -a prune=() all=()
+    _DW_USED="$id"
+    _DW_S=(); _DW_W=(); _DW_D=(); _DW_TOTAL=([S]=0 [W]=0 [D]=0); _DW_REST=([S]="" [W]="" [D]="")
+    _DW_WHY=""; _DW_SHUT=0; _DW_PAPER_W=0; _DW_PAPER_D=0
+    _deep_prune_args prune
+    # (KILL after TERM: find may wait for a drive that does not answer.)
+    mapfile -d '' -t all < <(python3 -I -c "$_DEEP_WALK_PY" "$_DEEP_SHOWN" \
+        timeout -k 10 "$_DEEP_WALK_LIMIT" find "${_DEEP_ROOTS[@]}" "${prune[@]}" \
+        \( \( -type d ! -perm /0011 -printf "P ${rec}" \) , \( -type f -perm /6000 -printf "S ${rec}" \) \
+           , \( -type f -perm -0002 -printf "W ${rec}" \) \
+           , \( -type d -perm -0002 ! -perm -1000 -printf "D ${rec}" \) \) 2>/dev/null || true)
+    for r in "${all[@]}"; do
+        case "$r" in
+            S\|*) _DW_S+=("${r#*|}") ;;
+            W\|*) _DW_W+=("${r#*|}") ;;
+            D\|*) _DW_D+=("${r#*|}") ;;
+            [SWD]=*) end="${r#*=}"; _DW_TOTAL["${r:0:1}"]="${end%%|*}"; _DW_REST["${r:0:1}"]="${end#*|}"; end="" ;;
+            end\|*) end="$r"; IFS='|' read -r _ _DW_WHY _DW_SHUT _DW_PAPER_W _DW_PAPER_D <<< "$r" ;;
+        esac
     done
+    [[ -n "$end" ]] || _DW_WHY="error"
+    log "deep walk: ${_DW_TOTAL[S]} SUID/SGID, ${_DW_TOTAL[W]} writable file(s), ${_DW_TOTAL[D]} writable folder(s); out of reach: ${_DW_PAPER_W} file(s), ${_DW_PAPER_D} folder(s); could not open ${_DW_SHUT}; ${_DW_WHY:-complete}"
+    return 0
+}
+
+# _deep_split KIND PATHS ODD [ENTRIES] — the listed paths of KIND into the
+# array PATHS, their OWNER|MODE|PATH into ENTRIES. Paths with control
+# characters go to ODD instead, shell-quoted so they can be shown; no fix
+# is offered for them.
+_deep_split() {
+    local -n _src="_DW_$1" _paths="$2" _odd="$3"
+    local -a _none=()
+    local -n _entries="${4:-_none}"
+    local _e _p
+    _paths=(); _odd=(); _entries=()
+    for _e in "${_src[@]}"; do
+        _p="${_e#*|}"; _p="${_p#*|}"
+        if [[ "$_p" == *[[:cntrl:]]* ]]; then _odd+=("$(printf '%q' "$_p")"); else _paths+=("$_p"); _entries+=("$_e"); fi
+    done
+}
+
+# _deep_more KIND FINDARGS — a paragraph when a finding lists only some of
+# what was found.
+_deep_more() {
+    local n=$(( _DW_TOTAL[$1] - _DEEP_SHOWN ))
+    (( n > 0 )) || return 0
+    printf '\n\nOnly %s of %s are listed, the ones that matter most first (those of root, then of\nsystem services, then of people). Once these are fixed, the next deep check\nlists the next ones. To see all of them:\n  sudo find %s %s\n' \
+        "$_DEEP_SHOWN" "${_DW_TOTAL[$1]}" "$(_join ' ' "${_DEEP_ROOTS[@]}")" "$2"
+}
+
+# _deep_rest_key KIND — what is not listed, as one item for Expected (its
+# number and fingerprint): marking the finding Expected covers what was
+# there then, and another file among them makes it count again. Into the
+# caller's array "rest": empty when everything is listed.
+_deep_rest_key() {
+    local n=$(( _DW_TOTAL[$1] - _DEEP_SHOWN ))
+    rest=()
+    (( n <= 0 )) || rest=("${n} more not listed (fingerprint ${_DW_REST[$1]})")
+}
+
+# _deep_unfinished WHAT FOUND — for a check whose walk did not get to its
+# end (or not everywhere): said in the check, which never counts as passed.
+# With nothing found it was not checked; what was found (FOUND of them)
+# could all be Expected, so a problem of its own says that there may be more.
+_deep_unfinished() {
+    local why=""
+    [[ "$_DW_SHUT" -eq 0 ]] || check_note "${_DW_SHUT} file(s) or folder(s) could not be opened, even as administrator, and were left out (usually a cloud or network folder that an app connected)."
+    case "$_DW_WHY" in
+        "")   return 0 ;;
+        time) why="it was stopped after $(( _DEEP_WALK_LIMIT / 60 )) minutes, before it finished (a very large or slow drive can cause this)" ;;
+        *)    why="some folders could not be read, or it stopped with an error (a drive with problems can cause this)" ;;
+    esac
+    if [[ "$2" -eq 0 ]]; then
+        mark_skip "the search for $1 is incomplete: ${why}"
+        return 0
+    fi
+    # (What it did not find this time is not "resolved" either.)
+    mark_partial "some folders (the search did not finish)"
+    finding low "The search for $1 is incomplete" \
+"The search went through /etc, /var and /opt, but ${why}.
+There may be more than what is listed for this check." \
+"Run the deep check again while the PC is not busy. If this comes back, check
+your drives (KDE's Info Center shows their health)."
+    # Nothing tells what was missed this time from what is missed next time.
+    finding_no_expected
 }
 
 # _odd_names_text NAME... — a paragraph about paths with control characters.
@@ -52,28 +277,30 @@ _suid_item() {
 
 # ====================== SUID / SGID ======================
 check_deep_suid() {
-    local -a files=() odd=() items=() fix=()
-    local f
-    _deep_find files odd -type f -perm /6000
-    [[ $(( ${#files[@]} + ${#odd[@]} )) -gt 0 ]] || return 0
-    for f in "${files[@]}"; do
-        items+=("$(_mode "$f")|${f}")
-    done
-    [[ ${#items[@]} -gt 0 ]] && fix=(fix_strip_suid "${items[@]}")
-    finding medium "$(( ${#files[@]} + ${#odd[@]} )) SUID/SGID program(s) outside the system image" \
+    local -a files=() odd=() found=() items=() fix=() rest=()
+    local f n
+    _deep_walk
+    _deep_split S files odd found
+    n=${_DW_TOTAL[S]}
+    if [[ $n -gt 0 ]]; then
+        for f in "${found[@]}"; do items+=("${f#*|}"); done
+        [[ ${#items[@]} -gt 0 ]] && fix=(fix_strip_suid "${items[@]}")
+        finding medium "${n} SUID/SGID program(s) outside the system image" \
 "Programs that run with their owner's rights (usually root) were found outside
 the read-only, signed /usr:
 $([[ ${#files[@]} -gt 0 ]] && printf -- '- %s\n' "${files[@]}")
 $(_odd_names_text "${odd[@]}")
 Bazzite ships none there. They may come from a game installer, an AppImage
-extracted by hand or a tool you installed - or they can be a backdoor." \
+extracted by hand or a tool you installed - or they can be a backdoor.$(_deep_more S "-type f -perm /6000")" \
 "Check where each came from; if not needed: sudo chmod u-s,g-s FILE" \
-        "${fix[@]}"
-    finding_change "$(( ${#files[@]} + ${#odd[@]} )) SUID/SGID file(s) in /etc, /var or /opt" "the files not ticked as Expected lose the SUID/SGID bit" \
-        "programs may break|A program that needs the bit (some game helpers, sandboxes, VPN clients) stops working until you undo it."
-    local -a skeys=()
-    for f in "${files[@]}"; do skeys+=("$(_suid_item "$f")"); done
-    finding_keep_key "${skeys[@]}" "${odd[@]}"
+            "${fix[@]}"
+        finding_change "${n} SUID/SGID file(s) in /etc, /var or /opt" "the $([[ $n -gt $_DEEP_SHOWN ]] && echo "listed ")files not ticked as Expected lose the SUID/SGID bit" \
+            "programs may break|A program that needs the bit (some game helpers, sandboxes, VPN clients) stops working until you undo it."
+        local -a skeys=()
+        for f in "${files[@]}"; do skeys+=("$(_suid_item "$f")"); done
+        _deep_rest_key S; finding_keep_key "${skeys[@]}" "${odd[@]}" "${rest[@]}"
+    fi
+    _deep_unfinished "SUID/SGID files" "$n"
     return 0
 }
 
@@ -150,34 +377,38 @@ _deep_chmod_apply() {
 
 # ====================== WORLD-WRITABLE ======================
 check_deep_world_writable() {
-    local -a files=() dirs=() odd=() odd_dirs=()
-    _deep_find files odd -type f -perm -0002
-    _deep_find dirs odd_dirs -type d -perm -0002 ! -perm -1000
+    local -a files=() dirs=() odd=() odd_dirs=() items=() fix=() rest=()
+    local n nd
+    _deep_walk
+    _deep_split W files odd items
+    _deep_split D dirs odd_dirs
     dirs+=("${odd_dirs[@]}")
-    if [[ $(( ${#files[@]} + ${#odd[@]} )) -gt 0 ]]; then
-        local -a items=() fix=()
-        local f
-        for f in "${files[@]}"; do items+=("$(_owner "$f")|$(_mode "$f")|${f}"); done
+    n=${_DW_TOTAL[W]}; nd=${_DW_TOTAL[D]}
+    if [[ $n -gt 0 ]]; then
         [[ ${#items[@]} -gt 0 ]] && fix=(fix_remove_world_write "${items[@]}")
-        finding medium "$(( ${#files[@]} + ${#odd[@]} )) file(s) anyone can change" \
+        finding medium "${n} file(s) anyone can change" \
 "Every account and service on this PC can modify:
 $([[ ${#files[@]} -gt 0 ]] && printf -- '- %s\n' "${files[@]}")
 $(_odd_names_text "${odd[@]}")
 If one of them is a script or config that something runs, that is a way to take
-over whatever runs it." \
+over whatever runs it.$(_deep_more W "-type f -perm -0002")" \
 "chmod o-w FILE   (for each file above)" \
             "${fix[@]}"
-        finding_change "$(( ${#files[@]} + ${#odd[@]} )) file(s) writable by every account" "other accounts can no longer change them (except files ticked as Expected)"
-        finding_keep_key "${files[@]}" "${odd[@]}"
+        finding_change "${n} file(s) writable by every account" "other accounts can no longer change $([[ $n -gt $_DEEP_SHOWN ]] && echo "the listed ones" || echo "them") (except files ticked as Expected)"
+        _deep_rest_key W; finding_keep_key "${files[@]}" "${odd[@]}" "${rest[@]}"
     fi
-    if [[ ${#dirs[@]} -gt 0 ]]; then
-        finding low "${#dirs[@]} folder(s) anyone can write to without protection" \
+    if [[ $nd -gt 0 ]]; then
+        finding low "${nd} folder(s) anyone can write to without protection" \
 "These folders are world-writable without the sticky bit, so any account can
 delete or replace files of other accounts in them:
-$(printf -- '- %s\n' "${dirs[@]}")" \
+$(printf -- '- %s\n' "${dirs[@]}")$(_deep_more D "-type d -perm -0002 ! -perm -1000")" \
 "chmod o-w DIR  (or chmod +t DIR if it is meant to be shared, like /tmp)"
-        finding_keep_key "${dirs[@]}"
+        _deep_rest_key D; finding_keep_key "${dirs[@]}" "${rest[@]}"
     fi
+    if [[ $(( _DW_PAPER_W + _DW_PAPER_D )) -gt 0 ]]; then
+        check_note "Not counted: ${_DW_PAPER_W} file(s) and ${_DW_PAPER_D} folder(s) that allow changes by everyone, but are inside a private folder (such as a home folder only its owner can open), so other accounts cannot reach them."
+    fi
+    _deep_unfinished "files and folders anyone can change" "$(( n + nd ))"
     return 0
 }
 
@@ -210,84 +441,293 @@ $(_expected_pick_text "can then only be changed by its owner")" "${list[@]}" || 
 
 # ====================== AUTOSTART / PERSISTENCE ======================
 # Hidden folders that toolchains and launchers really install programs into.
-readonly _KNOWN_DOT_DIRS="local config var steam cargo rustup nix-profile npm-global nvm bun deno volta pyenv rbenv asdf sdkman dotnet linuxbrew"
+readonly _KNOWN_DOT_DIRS="local config var steam cargo rustup nix-profile npm-global nvm bun deno volta pyenv rbenv asdf sdkman dotnet linuxbrew bashrc.d"
+# Hidden files in a home folder that shells and the desktop really run.
+readonly _KNOWN_DOT_FILES="bashrc bash_profile bash_login bash_logout bash_aliases profile zshrc zprofile zshenv zlogin zlogout kshrc xinitrc xprofile xsession xsessionrc env envrc fzf.bash fzf.zsh fehbg"
 
-# _suspicious_exec CMD — commands that run from temporary or hidden places,
-# or download and run code.
-_suspicious_exec() {
-    local c="$1" rest comp
-    [[ "$c" =~ (^|[[:space:]\"\'])(/tmp/|/var/tmp/|/dev/shm/) ]] && return 0
-    [[ "$c" =~ (curl|wget)[^|]*\|[[:space:]]*(ba|z)?sh ]] && return 0
-    [[ "$c" =~ base64[[:space:]]+(-d|--decode) ]] && return 0
-    # Every hidden folder in the command counts on its own, so a known one
-    # elsewhere in it (~/.config/...) does not excuse ~/.local/share/.x/payload.
-    rest="$c"
-    while [[ "$rest" =~ /\.([A-Za-z0-9_-]+)/ ]]; do
-        comp="${BASH_REMATCH[1]}"
-        [[ " ${_KNOWN_DOT_DIRS} " == *" ${comp} "* ]] || return 0
-        rest="${rest#*"/.${comp}"}"
-    done
-    return 1
+# _AUTOSTART_AWK — find the commands in an autostart file (stdin) that run
+# from temporary or hidden places, or download and run code. The first line
+# printed is the first command of the file; each further one is a suspicious
+# command. "mode" says what the file is:
+#   desktop   Exec= lines
+#   unit      every Exec...= line of a systemd unit (ExecStartPre, ...)
+#   login     a script Plasma runs at login or logout
+#   usercron  an account's crontab
+#   cron      a file of /etc/cron.d (with an account name before the command)
+#   profile   a shell script of /etc/profile.d
+# In the last two, and in the lines of a unit or .desktop file after its
+# first command, only what is run counts, not every path that is named:
+# such lines make folders in /tmp, clean it up and read settings from
+# hidden folders all the time.
+# One pass over the text, whatever is in it: an account writes these files,
+# and a pattern that goes back and forth over 1 MB would hold up the check.
+readonly _AUTOSTART_AWK='
+function set_of(list, out,   n, i, a) { n = split(list, a, " "); for (i = 1; i <= n; i++) out[a[i]] = 1 }
+BEGIN {
+    set_of(dirs, DIR); set_of(files, FILE)
+    set_of("sh bash zsh dash ksh ash fish python python3 perl ruby node php eval source .", RUNS)
+    set_of("sudo doas env nohup setsid exec command builtin nice ionice time timeout stdbuf systemd-run systemd-inhibit dbus-run-session xargs if then else elif while until do { !", WRAPS)
+    wide = (mode != "cron" && mode != "profile")
+    first = ""; nfirst = 0; nbad = 0; buf = ""
+}
+# A hidden folder in the path that no toolchain or launcher uses. Each one
+# counts on its own: ~/.config/... does not excuse ~/.local/share/.x/run.
+function hidden_dir(s,   n, i, a) {
+    n = split(s, a, "/")
+    for (i = 2; i < n; i++)
+        if (a[i] ~ /^\.[^ \t"\047;|&()<>]+$/ && a[i] != ".." && !(substr(a[i], 2) in DIR)) return 1
+    return 0
+}
+# A program or script at path p is started from a suspicious place.
+function bad_path(p,   base) {
+    if (p ~ /^\/(tmp|var\/tmp|dev\/shm)\/./) return 1
+    # (Shell scripts and scheduled jobs read settings from hidden files.)
+    if (src && mode != "unit" && mode != "desktop" || p !~ /\//) return 0
+    if (hidden_dir(p)) return 1
+    base = p; sub(/.*\//, "", base)
+    return (base ~ /^\../ && base != ".." && !(substr(base, 2) in FILE))
+}
+# Go through the commands of a line, and look at what each one starts: also
+# behind sudo, env and the like, and the script given to a shell.
+function runs_bad(s,   n, i, w, x, base, want, wrapped, script, depth, after, tick, assign) {
+    gsub(/[0-9]*>&[ \t]*-?/, " > ", s); gsub(/&>>?/, " > ", s); gsub(/>\|/, " > ", s)
+    if (mode == "profile" || mode == "login") sub(/^[ \t]*[^ \t()"\047$]+\)/, "", s)   # the pattern of a "case"
+    gsub(/\[\[[^]`(]*\]\]/, " : ", s)
+    gsub(/[A-Za-z_][A-Za-z0-9_]*\+?="([^"$`]|\$[^(])*"/, " A= ", s)
+    gsub(/=\([^)]*\)/, "= ", s)
+    gsub(/["\047\\]/, "", s)
+    gsub(/[;|&]/, " ; ", s); gsub(/`/, " ` ", s); gsub(/\$?\(/, " ( ", s); gsub(/\)/, " ) ", s)
+    gsub(/\/(\.?\/)+/, "/", s)
+    n = split(s, w, /[ \t]+/)
+    want = 1; src = 0; wrapped = 0; script = 0; depth = 0; tick = 0; assign = 0
+    for (i = 1; i <= n; i++) {
+        x = w[i]
+        if (x == "") continue
+        if (x == ";") { want = 1; src = 0; wrapped = 0; script = 0; assign = 0; continue }
+        # What stands after "$(...)" is another word of the same command.
+        if (x == "(" || x == "`" && !tick) {
+            after[++depth] = (want && assign); want = 1; src = 0; wrapped = 0; script = 0; assign = 0
+            if (x == "`") tick = 1
+            continue
+        }
+        if (x == ")" || x == "`") {
+            want = depth ? after[depth--] : 1
+            src = 0; wrapped = 0; script = 0; assign = 0
+            if (x == "`") tick = 0
+            continue
+        }
+        if (!want) continue
+        assign = 0
+        if (x ~ /^[0-9]*[<>]/) { if (x ~ /[<>]$/ && w[i + 1] !~ /^[;(]$/) i++; continue }
+        if (x ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { assign = 1; continue }
+        if (x ~ /^[-+]/) {
+            # An option of sudo, bash, ...; else a test: ( -f FILE )
+            if (!wrapped && !script) want = 0
+            else if (wrapped && x ~ /^-[ugUDp]$/) i++
+            continue
+        }
+        if (wrapped && x ~ /^([0-9]+\.?[0-9]*|\.[0-9]+)[smhd]?$/) continue
+        if (bad_path(x)) return 1
+        base = x; sub(/.*\//, "", base)
+        if (base in WRAPS) { wrapped = 1; continue }
+        if (base in RUNS) { wrapped = 0; script = 1; src = (base == "." || base == "source"); continue }
+        want = 0
+    }
+    return 0
+}
+# The command of a crontab line ("" for a setting).
+function cron_command(s) {
+    if (s ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*=/) return ""
+    if (s ~ /^[ \t]*@/) sub(/^[ \t]*@[A-Za-z]+[ \t]+/, "", s)
+    else sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+/, "", s)
+    if (mode == "cron") sub(/^[^ \t]+[ \t]+/, "", s)
+    return s
+}
+function look(s, raw,   sus) {
+    if (s ~ /^[ \t]*$/) return
+    if (mode == "desktop" || mode == "unit") {
+        if (!nfirst++) first = raw
+        wide = (nfirst == 1)
+    }
+    # A download (or its text) goes straight into a shell.
+    sus = s ~ /(curl|wget).*[^|]\|&?[ \t]*((sudo|env|nohup|exec)[ \t]+(-[^ \t]+[ \t]+)*)*([^ \t|;&]*\/)?(ba|z|da|k|a|fi)?sh([^A-Za-z0-9_.\/-]|$)/ \
+       || s ~ /(sh|source|\.)[ \t]+(-[^ \t]+[ \t]+)*<\([ \t]*(curl|wget)/ \
+       || s ~ /(sh[ \t]+-[a-z]*c|eval)[ \t]+["\047]*(\$\(|`)[ \t]*(curl|wget)/ \
+       || s ~ /base64[ \t]+(-d|--decode)/
+    if (!sus && wide) sus = s ~ /(^|[ \t"\047])(\/tmp\/|\/var\/tmp\/|\/dev\/shm\/)/ || hidden_dir(s)
+    if (!sus) sus = runs_bad(mode ~ /cron/ ? cron_command(s) : s)
+    if (sus) bad[++nbad] = raw
+}
+function script_line(s) { look(s, s); buf = "" }
+mode == "desktop" {
+    sub(/\r$/, "")
+    if (sub(/^[ \t]*Exec[ \t]*=[ \t]*/, "")) look($0, $0)
+    next
+}
+mode == "unit" {
+    # A line that ends with "\" goes on after the comments that follow it.
+    if ($0 ~ /^[ \t]*[#;]/) next
+    if ($0 ~ /\\$/ && length(buf) < 65536) { buf = buf substr($0, 1, length($0) - 1) " "; next }
+    unit_line(buf $0); buf = ""
+    next
+}
+function unit_line(s,   raw) {
+    if (!sub(/^[ \t]*Exec(Condition|StartPre|StartPost|Start|Reload|StopPre|StopPost|Stop)[ \t]*=[ \t]*/, "", s)) return
+    raw = s
+    sub(/^[-@:+!|]+[ \t]*/, "", s)
+    gsub(/%h/, "~", s); gsub(/%T/, "/tmp", s); gsub(/%V/, "/var/tmp", s)
+    look(s, raw)
+}
+/^[ \t]*(#|$)/ && buf == "" { next }
+mode ~ /cron/ { look($0, $0); next }
+{
+    if ($0 ~ /\\$/ && length(buf) < 65536) { buf = buf substr($0, 1, length($0) - 1) " "; next }
+    script_line(buf $0)
+}
+END {
+    if (buf != "") { if (mode == "unit") unit_line(buf); else script_line(buf) }
+    print substr(first, 1, 1000)
+    for (i = 1; i <= nbad; i++) print bad[i]
+}'
+
+# _autostart_scan MODE — look through the text in _AS_TEXT (see
+# _AUTOSTART_AWK): its first command into _AS_FIRST, the suspicious ones
+# into _AS_BAD. A text made to keep the search busy is suspicious itself;
+# after three of them (_AS_SLOW), an account's other files are not waited
+# for either.
+_AUTOSTART_SCAN_LIMIT=10  # seconds; an ordinary file takes a few milliseconds
+_AS_SLOW=0
+_autostart_scan() {
+    local out="" rc=124
+    local -a lines=()
+    [[ $_AS_SLOW -ge 3 ]] || { rc=0; out=$(printf '%s\n' "$_AS_TEXT" | LC_ALL=C timeout -k 1 "$_AUTOSTART_SCAN_LIMIT" awk -v mode="$1" \
+        -v dirs="$_KNOWN_DOT_DIRS" -v files="$_KNOWN_DOT_FILES" "$_AUTOSTART_AWK" 2>/dev/null) || rc=$?; }
+    _AS_FIRST=""; _AS_BAD=()
+    if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+        _AS_SLOW=$((_AS_SLOW + 1))
+        _AS_BAD=("(it takes far too long to check, which is not normal for such a file)")
+        return 0
+    fi
+    [[ -n "$out" ]] || return 0
+    mapfile -t lines <<< "$out"
+    _AS_FIRST="${lines[0]}"
+    _AS_BAD=("${lines[@]:1}")
+}
+
+# _as_load — the text on stdin into _AS_TEXT, whole: a NUL byte, which bash
+# would drop, counts as a character (padding made of them is still padding).
+# _AS_BIG is 1 when the text reaches the size at which reading stops.
+_as_load() {
+    local LC_ALL=C max="${_USER_CAT_MAX:-1048576}"
+    # (The dot keeps the line breaks at the end, which "$(...)" removes.)
+    _AS_TEXT=$(head -c "$max" | tr '\000' '\001'; printf .)
+    _AS_TEXT="${_AS_TEXT%.}"
+    _AS_BIG=0
+    [[ ${#_AS_TEXT} -lt $max ]] || _AS_BIG=1
 }
 
 # _content_hash — the start of a SHA-256 of stdin (its first MiB): part of
 # an Expected item, so a file that changes counts again.
 _content_hash() { head -c 1048576 | sha256sum | cut -c1-16; }
 
+# _autostart_add LABEL ITEM MODE FILE — for check_deep_autostart: list the
+# file just loaded, and report it when a command in it is suspicious. ITEM
+# (with a hash of the content) is its key for Expected. A file so large that
+# it was not read to its end is never a real autostart entry: what is after
+# the part that was read could be anything.
+_autostart_add() {
+    local entry="$1" shown more=""
+    if [[ $_AS_BIG -eq 1 ]]; then
+        entry+=" → far too large for such a file (1 MB or more), so it was not checked"
+        all+=("$entry"); bad+=("$entry")
+        badk+=("$2 ($(printf '%s' "$_AS_TEXT" | _content_hash))")
+        return 0
+    fi
+    _autostart_scan "$3"
+    shown="$_AS_FIRST"
+    if [[ ${#_AS_BAD[@]} -gt 0 ]]; then
+        shown="${_AS_BAD[0]}"
+        [[ ${#_AS_BAD[@]} -eq 1 ]] || more=" (and $(( ${#_AS_BAD[@]} - 1 )) more)"
+    fi
+    [[ ${#shown} -le 300 ]] || shown="${shown:0:300}…"
+    [[ -n "$_AS_TEXT" || ! -s "$4" ]] || entry+=" (could not be read)"
+    all+=("${entry}${_AS_FIRST:+ → ${_AS_FIRST:0:300}}")
+    if [[ ${#_AS_BAD[@]} -gt 0 ]]; then
+        bad+=("${entry} → ${shown}${more}")
+        badk+=("$2 ($(printf '%s' "$_AS_TEXT" | _content_hash))")
+    fi
+    return 0
+}
+
 check_deep_autostart() {
-    local u h f exec_line entry
-    local -a all=() bad=() badk=()
+    local u h f mode line n _AS_TEXT="" _AS_BIG=0 _AS_FIRST="" _AS_SLOW=0
+    local -a all=() bad=() badk=() _AS_BAD=()
     for u in "${REGULAR_USERS[@]}"; do
-        h=$(_home_of "$u")
+        h=$(_home_of "$u"); _AS_SLOW=0
+        # Files in a home folder are read as that account, once (see
+        # _user_cat), and only regular files: a pipe or a device put there
+        # would never end.
         for f in "$h"/.config/autostart/*.desktop; do
             [[ -f "$f" ]] || continue
-            # Files in a home folder are read as that account (see _user_cat).
-            grep -qiE '^Hidden[[:space:]]*=[[:space:]]*true' < <(_user_cat "$u" "$f") && continue
-            exec_line=$(_user_cat "$u" "$f" | sed -n 's/^Exec[[:space:]]*=[[:space:]]*//p' | head -n1)
-            entry="${u}: autostart ${f##*/} → ${exec_line}"
-            all+=("$entry")
-            _suspicious_exec "$exec_line" && { bad+=("$entry"); badk+=("${u}: ${f} ($(_user_cat "$u" "$f" | _content_hash))"); }
+            _as_load < <(_user_cat "$u" "$f")
+            [[ $_AS_BIG -eq 0 && "$(_ini_parse "Desktop Entry" Hidden <<< "$_AS_TEXT")" =~ ^[Tt][Rr][Uu][Ee]$ ]] && continue
+            _autostart_add "${u}: autostart ${f##*/}" "${u}: ${f}" desktop "$f"
         done
         for f in "$h"/.config/plasma-workspace/env/* "$h"/.config/plasma-workspace/shutdown/*; do
             [[ -f "$f" ]] || continue
-            entry="${u}: Plasma login/logout script ${f#"$h"/}"
-            all+=("$entry")
-            _suspicious_exec "$(_user_cat "$u" "$f")" && { bad+=("$entry"); badk+=("${u}: ${f} ($(_user_cat "$u" "$f" | _content_hash))"); }
+            _as_load < <(_user_cat "$u" "$f")
+            _autostart_add "${u}: Plasma login/logout script ${f#"$h"/}" "${u}: ${f}" login "$f"
         done
         for f in "$h"/.config/systemd/user/*.wants/*; do
             [[ -e "$f" || -L "$f" ]] || continue
-            exec_line=$(_user_cat "$u" "$f" | grep '^ExecStart' | head -n1 || true)
-            entry="${u}: user service ${f##*/}${exec_line:+ → ${exec_line#ExecStart=}}"
-            all+=("$entry")
-            _suspicious_exec "$exec_line" && { bad+=("$entry"); badk+=("${u}: ${f} ($(_user_cat "$u" "$f" | _content_hash))"); }
+            if [[ -e "$f" && ! -f "$f" ]]; then
+                all+=("${u}: user service ${f##*/} (not a regular file, not read)")
+                continue
+            fi
+            _as_load < <(_user_cat "$u" "$f")
+            _autostart_add "${u}: user service ${f##*/}" "${u}: ${f}" unit "$f"
         done
-        if [[ -s "/var/spool/cron/${u}" ]]; then
-            all+=("${u}: crontab ($(grep -cvE '^[[:space:]]*(#|$)' "/var/spool/cron/${u}" || true) job(s))")
-            while IFS= read -r exec_line; do
-                _suspicious_exec "$exec_line" && { bad+=("${u}: cron → ${exec_line}"); badk+=("${u}: cron → ${exec_line}"); }
-            done < <(grep -vE '^[[:space:]]*(#|$)' "/var/spool/cron/${u}" 2>/dev/null || true)
+        f="/var/spool/cron/${u}"
+        if [[ -f "$f" && -s "$f" ]]; then
+            _as_load < "$f"
+            n=$(grep -cvE '^[[:space:]]*(#|$)' <<< "$_AS_TEXT" || true)
+            all+=("${u}: crontab (${n} job(s))")
+            if [[ $_AS_BIG -eq 1 ]]; then
+                bad+=("${u}: crontab → far too large (1 MB or more), so it was not checked")
+                badk+=("${u}: crontab ($(printf '%s' "$_AS_TEXT" | _content_hash))")
+            else
+                _autostart_scan usercron
+                for line in "${_AS_BAD[@]}"; do
+                    bad+=("${u}: cron → ${line}"); badk+=("${u}: cron → ${line}")
+                done
+            fi
         fi
     done
     # System-wide additions that do not come from the image.
     local d
+    _AS_SLOW=0
     for d in /etc/systemd/system /etc/xdg/autostart /etc/cron.d /etc/profile.d; do
+        case "$d" in
+            /etc/systemd/system) mode=unit ;;
+            /etc/xdg/autostart)  mode=desktop ;;
+            /etc/cron.d)         mode=cron ;;
+            *)                   mode=profile ;;
+        esac
         for f in "$d"/*; do
             [[ -f "$f" && ! -L "$f" ]] || continue
             [[ -e "/usr${f}" ]] && continue
             # This tool's own weekly check (--install-timer).
             [[ "$f" == "/etc/systemd/system/${UNIT_NAME}".* ]] && continue
-            entry="system: ${f}"
-            all+=("$entry")
-            _suspicious_exec "$(grep -hsE '^(ExecStart|Exec)=' "$f" | head -n3 || true)" \
-                && { bad+=("$entry"); badk+=("system: ${f} ($(_content_hash < "$f"))"); }
+            _as_load < "$f"
+            _autostart_add "system: ${f}" "system: ${f}" "$mode" "$f"
         done
     done
 
     if [[ ${#bad[@]} -gt 0 ]]; then
         finding high "Autostart entries run code from suspicious places" \
 "$(printf -- '- %s\n' "${bad[@]}")
-Malware commonly persists like this: running from /tmp or a hidden folder, or
-downloading a script and piping it into a shell." \
+Malware commonly persists like this: running from /tmp or from a hidden file or
+folder, or downloading a script and piping it into a shell." \
 "Look at each entry; if you don't recognise it, disable it (System Settings →
 Autostart, systemctl --user disable UNIT, crontab -e) and scan your files."
         # Each entry by its file and what is in it: another entry, or this
@@ -397,7 +837,7 @@ _etc_area() {
 
 # ====================== MALWARE SCAN ======================
 readonly _CLAMUI_APP="io.github.linx_systems.ClamUI"
-readonly _CLAMAV_SCAN_LIMIT=1800     # seconds for one account's folders
+_CLAMAV_SCAN_LIMIT=1800     # seconds for one account's folders
 readonly _CLAMAV_DEFS_OLD=7          # days before the definitions count as old
 # clamd for ClamUI: Fedora's instance and its settings (package clamd).
 readonly _CLAMD_UNIT="clamd@scan.service"
@@ -1049,7 +1489,7 @@ _clamd_user_ok() {
 _clamd_reach_check() {
     local sock="$1" u="${DESKTOP_USER:-}" dir grp in_etc=0
     [[ -n "$u" ]] || return 0
-    _as_user "$u" test -w "$sock" < /dev/null 2>/dev/null && return 0
+    _as_user_limited 10 "$u" test -w "$sock" 2>/dev/null && return 0
     dir=$(dirname -- "$sock")
     grp=$(stat -c %G -- "$(_r "$dir")" 2>/dev/null || true)
     case "$grp" in
@@ -1902,7 +2342,10 @@ sudo systemctl restart clamav-freshclam.service"
 _clamav_scan_counts() {
     local out="$1" sum files errors infected
     [[ "$out" == *$'\n----------- SCAN SUMMARY -----------\n'* ]] || return 0
-    sum="${out##*$'\n----------- SCAN SUMMARY -----------\n'}"
+    # The lines after the last such line (a summary has about a dozen), in
+    # one pass, as _clamav_before_summary.
+    sum=$(LC_ALL=C awk '$0 == "----------- SCAN SUMMARY -----------" && NR > 1 { n = NR; split("", l); next }
+        n && NR <= n + 20 { l[NR - n] = $0 } END { for (i = 1; i in l; i++) print l[i] }' <<< "$out")
     files=$(sed -n 's/^Scanned files: \([0-9]\{1,9\}\)$/\1/p' <<< "$sum" | head -n 1)
     [[ -n "$files" ]] || return 0
     errors=$(sed -n 's/^Total errors: \([0-9]\{1,9\}\)$/\1/p' <<< "$sum" | head -n 1)
@@ -1915,10 +2358,35 @@ _clamav_scan_counts() {
 # itself, or libclamav without a temporary folder. (clamscan may log an
 # error about the date after the summary; that does not stop anything.)
 _clamav_stop_line() {
-    local out="$1"
-    [[ "$out" == *$'\n----------- SCAN SUMMARY -----------\n'* ]] && out="${out%$'\n----------- SCAN SUMMARY -----------\n'*}"
+    local out
+    out=$(_clamav_before_summary "$1")
     # (A hit's line, which starts with a file name, is never taken.)
     grep -v ' FOUND$' <<< "$out" | grep -m 1 -E "^ERROR:|^LibClamAV Error: Can't create temporary directory" | cut -c1-200 || true
+}
+
+# _clamav_before_summary TEXT — what a scan printed before its (last)
+# summary; all of it when there is none. In one pass: bash's own ${x%...}
+# takes minutes on a megabyte.
+_clamav_before_summary() {
+    LC_ALL=C awk '{ l[NR] = $0 } $0 == "----------- SCAN SUMMARY -----------" && NR > 1 { last = NR }
+        END { n = last ? last - 1 : NR; for (i = 1; i <= n; i++) print l[i] }' <<< "$1"
+}
+
+# _clamav_scan_as USER CMD... — run a scan as USER and print what it says:
+# at most _CLAMAV_OUT_MAX bytes (some 40,000 infected files; the scan ends
+# there, without its summary, so it counts as not finished). Status 124 when
+# the time limit stopped it. The limit is root's (see _as_user) and ends the scan by force, which gives 137, as does
+# a scanner that ran out of memory: the time tells them apart. The reader has
+# a limit too, as in _user_out: a program of USER's that kept the output open
+# must not hold up the check.
+_CLAMAV_OUT_MAX=4194304
+_clamav_scan_as() {
+    local t0=$SECONDS
+    local -a st
+    _as_user_limited "$_CLAMAV_SCAN_LIMIT" "$@" 2>&1 | timeout "$(( _CLAMAV_SCAN_LIMIT + 5 ))" head -c "$_CLAMAV_OUT_MAX"
+    st=("${PIPESTATUS[@]}")
+    if [[ ${st[1]} -eq 124 ]] || (( st[0] == 137 && SECONDS - t0 >= _CLAMAV_SCAN_LIMIT )); then return 124; fi
+    return "${st[0]}"
 }
 
 check_deep_malware() {
@@ -2003,7 +2471,12 @@ the scan misses what came since. They are not being updated$([[ $(_freshclam_pla
     local -A by_user=()
     for u in "${REGULAR_USERS[@]}"; do
         h=$(_home_of "$u")
-        d=$(_as_user "$u" xdg-user-dir DOWNLOAD 2>/dev/null < /dev/null || true)
+        # (It runs a file of the account, which may never end or leave a
+        # program behind that keeps the output open: neither is waited for,
+        # and a name that was printed counts.)
+        d=""
+        IFS= read -r -d '' -t 15 d < <(_as_user_limited 10 "$u" xdg-user-dir DOWNLOAD 2>/dev/null) || true
+        d="${d%$'\n'}"
         [[ "$d" == /* && "$d" != *$'\n'* && -d "$d" ]] || d="$h/Downloads"
         for d in "$d" "$h/Desktop" "$h/.local/bin" "$h/bin" "$h/.config/autostart"; do
             [[ -d "$d" ]] || continue
@@ -2036,21 +2509,21 @@ the scan misses what came since. They are not being updated$([[ $(_freshclam_pla
     # puts the definitions (the ones checked above).
     [[ "$host" -eq 1 && -n "$db" ]] && dbopt=("--database=${db}")
     if [[ "${scanner[0]}" == "flatpak" ]]; then
-        out=$(_as_desktop_user timeout "$_CLAMAV_SCAN_LIMIT" "${scanner[@]}" "${opts[@]}" "${targets[@]}" 2>&1 < /dev/null) || rc=$?
+        out=$(_clamav_scan_as "$DESKTOP_USER" "${scanner[@]}" "${opts[@]}" "${targets[@]}") || rc=$?
         counts=$(_clamav_scan_counts "$out")
         if [[ -n "$counts" ]]; then read -r nfiles nerrors ninfected <<< "$counts"; else counted=0; fi
         stopped=$(_clamav_stop_line "$out")
-        pre="${out%$'\n----------- SCAN SUMMARY -----------\n'*}"
+        pre=$(_clamav_before_summary "$out")
     else
         for owner in "${!by_user[@]}"; do
             local -a mine=()
             mapfile -t mine <<< "${by_user[$owner]}"
             prc=0
-            part=$(_as_user "$owner" timeout "$_CLAMAV_SCAN_LIMIT" "${scanner[@]}" "${opts[@]}" "${dbopt[@]}" "${mine[@]}" 2>&1 < /dev/null) || prc=$?
+            part=$(_clamav_scan_as "$owner" "${scanner[@]}" "${opts[@]}" "${dbopt[@]}" "${mine[@]}") || prc=$?
             out+="${part}"$'\n'
             # What each scan printed before its summary (clamscan may log a
             # date error after it).
-            pre+="${part%$'\n----------- SCAN SUMMARY -----------\n'*}"$'\n'
+            pre+="$(_clamav_before_summary "$part")"$'\n'
             if [[ -z "$stopped" ]]; then
                 stopped=$(_clamav_stop_line "$part")
                 [[ -n "$stopped" ]] && stopped_as="$owner"

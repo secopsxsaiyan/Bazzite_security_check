@@ -375,6 +375,31 @@ All notable changes to this project are listed here. The format follows
   dropping it silently.
 - The screen-reader name of a problem's card in the window is its title as
   plain text (tags removed, entities decoded).
+- A file or program in an account that never answers, or a huge file, can no
+  longer freeze the check or fill its memory. What could not be read is shown
+  as "not checked", never as passed. The weekly check is stopped after 6 hours
+  if it hangs, so later checks can run; one that is already set up gets this
+  with the update.
+- The deep check searches `/etc`, `/var` and `/opt` once instead of three
+  times, gives the real number of files (it lists the 50 most important), and
+  says when the search did not finish instead of passing. Files in private
+  folders are no longer reported as "anyone can change", and more network and
+  cloud folders and btrfs snapshots are skipped. (With more than 50 files, a
+  problem marked Expected before counts once more: the files that are not
+  listed are part of the mark now, and a change among them counts again.)
+- The deep check's autostart part reads scheduled jobs in `/etc/cron.d`,
+  scripts in `/etc/profile.d` and every command of a service, and notices
+  hidden files in a home folder and files padded to hide a command.
+- A program that only calls itself "sshd", "steam" or another known name no
+  longer hides its open port: the check looks at what really runs, and says
+  what does not fit.
+- Undoing "SSH server is on" or "Sunshine starts automatically" puts the
+  service back exactly as it was, instead of always turning it on at every
+  start.
+- The fix for containers started with podman-compose no longer lets settings
+  in another account's home folder run programs as administrator.
+- The report, the dashboard and the review page appear several times faster,
+  and an unchanged report is not written again.
 
 ## [1.6.0] - 2026-11-21
 

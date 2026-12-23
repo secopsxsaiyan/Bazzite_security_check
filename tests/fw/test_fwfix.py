@@ -1553,7 +1553,7 @@ class ForwardedPorts(unittest.TestCase):
 for f in features wizard runner; do source "$1/lib/$f.sh"; done; source "$1/checks/devgaming.sh"
 set -u
 D=$2 CID=$3 USE_MEDIA=$5 USE_DEV=$6 UI_MODE=none USE_SHARING=0 MEDIA_UNASKED=0 DESKTOP_USER="${7:+gamer}" RUN_LOG=/dev/null FINDINGS_FILE=""
-CTR_USER=$7; _as_desktop_user() { [[ "$*" == *"podman ps"* ]] && printf '%b' "$CTR_USER"; }
+CTR_USER=$7; _user_out() { [[ "$*" == *"podman ps"* ]] && printf '%b' "$CTR_USER"; }
 [[ -z "$8" ]] || SKIP_CHECKS=("$8")
 _listeners() { printf '%b' "$LISTENERS"; }
 LISTENERS=$4

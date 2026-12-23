@@ -61,47 +61,70 @@ _log_foreign() {
 }
 
 # ====================== ESCAPING ======================
+# Each $(...) starts a process. The report and the dashboard need thousands
+# of these short texts, so a helper NAME can have a twin NAME_v that puts in
+# REPLY what $(NAME ...) would give (so without line breaks at the end).
+# NAME itself only prints what its twin makes: one set of rules for both.
+#
+# They work byte by byte (LC_ALL=C): what they replace is ASCII, which is
+# never part of a UTF-8 character. In a UTF-8 locale bash needs minutes to
+# replace something in a long list with an "é" in it, and ${text%x} can give
+# bytes that were never in a text with a broken character.
+
 # _json_str TEXT — TEXT as a JSON string literal (with quotes).
-_json_str() {
-    local s="$1"
+_json_str() { local REPLY; _json_str_v "$1"; printf '%s' "$REPLY"; }
+_json_str_v() {
+    local LC_ALL=C s="$1"
     s=${s//\\/\\\\}
     s=${s//\"/\\\"}
     s=${s//$'\n'/\\n}
     s=${s//$'\r'/\\r}
     s=${s//$'\t'/\\t}
-    if [[ "$s" == *[[:cntrl:]]* ]]; then
-        s=$(printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037\177')
-    fi
-    printf '"%s"' "$s"
+    s=${s//[[:cntrl:]]/}
+    REPLY="\"$s\""
 }
 
 # _html TEXT — TEXT escaped for HTML (and for KDE rich-text dialogs).
-_html() {
-    local s="$1"
-    s=${s//&/"&amp;"}
-    s=${s//</"&lt;"}
-    s=${s//>/"&gt;"}
-    s=${s//\"/"&quot;"}
-    printf '%s' "$s"
+# (The "." keeps the line breaks at the end of TEXT, which _html_v drops.)
+_html() { local LC_ALL=C REPLY; _html_v "$1."; printf '%s' "${REPLY%.}"; }
+_html_v() {
+    local LC_ALL=C
+    REPLY="$1"
+    REPLY=${REPLY//&/"&amp;"}
+    REPLY=${REPLY//</"&lt;"}
+    REPLY=${REPLY//>/"&gt;"}
+    REPLY=${REPLY//\"/"&quot;"}
+    _chomp_v "$REPLY"
+}
+
+# _chomp_v TEXT — REPLY is TEXT without the line breaks at its end, as
+# $(...) drops them.
+_chomp_v() {
+    local LC_ALL=C
+    REPLY="$1"
+    while [[ "$REPLY" == *$'\n' ]]; do REPLY="${REPLY%$'\n'}"; done
 }
 
 # _reflow_html TEXT — TEXT escaped for HTML, with the source's hard line
 # wraps joined into flowing lines. Real breaks are kept: blank lines, list
 # items ("- ...") and lines after one ending in ":".
-_reflow_html() {
-    _html "$1" | awk '
-        {
-            line = $0
-            if (NR == 1) { out = line; prev = line; next }
-            if (line == "" || prev == "" || line ~ /^[ \t]*(- |• |[0-9]+\. )/ || prev ~ /^[ \t]*(- |• |[0-9]+\. )/ \
-                || prev ~ /:$/ || line ~ /^ {2,}/) {
-                out = out "<br>" line
-            } else {
-                out = out " " line
-            }
-            prev = line
-        }
-        END { printf "%s", out }'
+_reflow_html() { local REPLY; _reflow_html_v "$1"; printf '%s' "$REPLY"; }
+_reflow_html_v() {
+    local LC_ALL=C text line out="" prev="" item=0 prev_item=0 first=1
+    local list_item=$'^[ \t]*(- |• |[0-9]+\\. )'
+    _html_v "$1."; text="${REPLY%.}"
+    while IFS= read -r line; do
+        item=0; [[ "$line" =~ $list_item ]] && item=1
+        if (( first )); then
+            out="$line"; first=0
+        elif [[ -z "$line" || -z "$prev" || "$prev" == *: || "$line" == "  "* ]] || (( item || prev_item )); then
+            out+="<br>$line"
+        else
+            out+=" $line"
+        fi
+        prev="$line"; prev_item=$item
+    done <<< "${text%$'\n'}"
+    REPLY="$out"
 }
 
 # _q WORD — WORD quoted for use in a generated shell command.
@@ -160,12 +183,14 @@ _sev_points() {
     case "$1" in high) echo 10 ;; medium) echo 5 ;; low) echo 2 ;; *) echo 0 ;; esac
 }
 
-_sev_rank() {
-    case "$1" in high) echo 0 ;; medium) echo 1 ;; low) echo 2 ;; *) echo 3 ;; esac
+_sev_rank() { local REPLY; _sev_rank_v "$1"; echo "$REPLY"; }
+_sev_rank_v() {
+    case "$1" in high) REPLY=0 ;; medium) REPLY=1 ;; low) REPLY=2 ;; *) REPLY=3 ;; esac
 }
 
-_sev_label() {
-    case "$1" in high) echo "HIGH" ;; medium) echo "MEDIUM" ;; low) echo "LOW" ;; *) echo "INFO" ;; esac
+_sev_label() { local REPLY; _sev_label_v "$1"; echo "$REPLY"; }
+_sev_label_v() {
+    case "$1" in high) REPLY="HIGH" ;; medium) REPLY="MEDIUM" ;; low) REPLY="LOW" ;; *) REPLY="INFO" ;; esac
 }
 
 # Colours for KDE dialogs (Breeze's palette; readable on light and dark).
@@ -249,6 +274,18 @@ mark_skip() {
     return 0
 }
 
+# mark_partial WHAT — part of this check could not be done (a program or a
+# file of an account did not answer in time). With no findings the check
+# then counts as skipped, never as passed; findings it did make stay. WHAT
+# is read after "Not checked:". The same WHAT is noted once.
+mark_partial() {
+    local id="${CURRENT_CHECK:-unknown}" have
+    have="${CHECK_SKIPPED[$id]:-}"
+    [[ "; ${have}; " != *"; $1; "* ]] || return 0
+    CHECK_SKIPPED["$id"]="${have:+${have}; }$1"
+    log "${id}: not checked: $1"
+}
+
 # _ctx PORTABLE_SEV HOME_SEV — pick a severity by how the PC is used: a
 # laptop or handheld that leaves the house gets the stricter one.
 _ctx() {
@@ -290,11 +327,28 @@ _ini_get() {
     _ini_parse "$2" "$3" < "$1"
 }
 
-# _user_cat USER FILE — FILE from USER's home, read as USER. Root never
+# _user_read USER FILE — FILE from USER's home, read as USER. Root never
 # opens a path an account controls: a link planted there would make root
-# read (and report on) a file that account may not see.
+# read (and report on) a file that account may not see. The account could
+# also put something there that never ends, so only a regular file (or a
+# link to one) is read, only its first _USER_CAT_MAX bytes, and for at most
+# _USER_READ_SECS seconds. It is opened without waiting ("nonblock"): a pipe
+# put in its place after the test cannot hold the check up. Status 0: all of
+# it; 1: nothing there that USER can read; 3: not a regular file; 4: only
+# the first _USER_CAT_MAX bytes; or stopped by a limit (see _cut_short).
+_USER_CAT_MAX=1048576
+_USER_READ_SECS=10
+_user_read() {
+    _user_out "$_USER_READ_SECS" "$1" sh -c '
+        [ -f "$1" ] || { [ -e "$1" ] && exit 3; exit 1; }
+        dd if="$1" iflag=nonblock,fullblock,count_bytes bs=65536 count="$2" status=none || exit 1
+        [ "$(stat -L -c %s -- "$1")" -le "$2" ] || exit 4' sh "$2" "$_USER_CAT_MAX" 2>/dev/null
+}
+
+# _user_cat USER FILE — the same, always with status 0: for a caller to
+# whom a file that cannot be read is the same as none.
 _user_cat() {
-    _as_user "$1" cat -- "$2" 2>/dev/null < /dev/null || true
+    _user_read "$1" "$2" || true
 }
 
 # _root_cat FILE — a file root owns that sits in a home folder (a deploy key
@@ -310,11 +364,6 @@ try:
         sys.stdout.buffer.write(os.read(fd, 65536))
 except OSError:
     pass' "$1" 2>/dev/null || true
-}
-
-# _user_ini_get USER FILE SECTION KEY — _ini_get for a file in USER's home.
-_user_ini_get() {
-    _user_cat "$1" "$2" | _ini_parse "$3" "$4"
 }
 
 # _is_admin_user USER — USER may administer this PC (wheel or sudo group).
@@ -490,21 +539,90 @@ _run_lock_close() {
 }
 
 # _as_user USER CMD... — run CMD as USER in USER's session environment.
+# There is no time limit unless _AS_USER_SECS is set, which is what
+# _as_user_limited does. The limit is root's own "timeout", around the whole
+# chain (runuser, env, CMD and what CMD started): one that ran as USER could
+# be paused by USER. It ends all of them by force: asked to stop, runuser
+# would leave at once and what does not listen would stay. (Only a program
+# that moved to a session of its own is out of its reach; see _user_out.)
+_AS_USER_SECS=""
 _as_user() {
     local u="$1"
     shift
-    local -a _UENV=()
+    local -a _UENV=() limit=()
+    [[ -z "$_AS_USER_SECS" ]] || limit=(timeout -s KILL "$_AS_USER_SECS")
     _user_env "$u" || return 1
     if [[ "$(id -u)" -eq "$(id -u "$u")" ]]; then
         # No runuser needed, but CMD gets as little as through _no_tty:
         # neither the window's two pipes nor the run's lock.
         (
             _private_fds_close
-            exec env -i "${_UENV[@]}" "$@"
+            exec "${limit[@]}" env -i "${_UENV[@]}" "$@"
         )
     else
-        _no_tty runuser -u "$u" -- env -i "${_UENV[@]}" "$@"
+        _no_tty "${limit[@]}" runuser -u "$u" -- env -i "${_UENV[@]}" "$@"
     fi
+}
+
+# _as_user_limited SECONDS USER CMD... — _as_user with a time limit and no
+# input: for everything that runs without a person waiting for it (checks,
+# detection, the start). An account decides what its programs read (a pipe
+# in place of a settings file never ends), and must not be able to keep
+# root's check waiting. Not for windows a person answers, nor for fixes.
+_as_user_limited() {
+    local _AS_USER_SECS="$1" rc=0
+    shift
+    _as_user "$@" < /dev/null || rc=$?
+    _timed_out "$rc" && log "$2 as $1: stopped after ${_AS_USER_SECS} s"
+    return "$rc"
+}
+
+# _as_desktop_user_limited SECONDS CMD... — the same for the desktop user.
+_as_desktop_user_limited() {
+    local _AS_USER_SECS="$1" rc=0
+    shift
+    _as_desktop_user "$@" < /dev/null || rc=$?
+    _timed_out "$rc" && log "$1 as ${DESKTOP_USER}: stopped after ${_AS_USER_SECS} s"
+    return "$rc"
+}
+
+# _timed_out STATUS — "timeout" stopped the command (137: by force).
+# _cut_short STATUS — that, or it printed more than is read (141).
+_timed_out() { [[ "$1" == 124 || "$1" == 137 ]]; }
+_cut_short() { _timed_out "$1" || [[ "$1" == 141 ]]; }
+
+# _user_out SECONDS USER CMD... — what CMD, run as USER, prints: at most
+# _USER_CAT_MAX bytes. The status is CMD's. The reader has a time limit too
+# (status 124, and what was read may be lost): a process that left CMD's
+# session, or that even force does not end (it waits for a file system of
+# the account's own), keeps the pipe open.
+_user_out() {
+    local -a st
+    _as_user_limited "$@" | timeout "$(( $1 + 2 ))" head -c "$_USER_CAT_MAX"
+    st=("${PIPESTATUS[@]}")
+    [[ ${st[0]} -ne 0 || ${st[1]} -ne 124 ]] || return 124
+    return "${st[0]}"
+}
+
+# _user_flatpak SECONDS USER ARGS... — "flatpak ARGS" as USER (see
+# _user_out). It is asked for app after app, so an account whose Flatpak did
+# not answer once, or took _USER_FLATPAK_BUDGET seconds in all, is not asked
+# again in this run: status 124 at once. (Remembered only when this is not
+# called in a subshell.)
+_USER_FLATPAK_BUDGET=300
+declare -gA _USER_FLATPAK_SPENT=()
+# _user_flatpak_silent USER — USER's Flatpak is not asked any more.
+_user_flatpak_silent() { (( ${_USER_FLATPAK_SPENT[$1]:-0} >= _USER_FLATPAK_BUDGET )); }
+_user_flatpak() {
+    local secs="$1" u="$2" rc=0 t0=$SECONDS spent
+    shift 2
+    spent="${_USER_FLATPAK_SPENT[$u]:-0}"
+    ! _user_flatpak_silent "$u" || return 124
+    _user_out "$secs" "$u" flatpak "$@" || rc=$?
+    spent=$(( spent + SECONDS - t0 ))
+    _timed_out "$rc" && spent=$_USER_FLATPAK_BUDGET
+    _USER_FLATPAK_SPENT["$u"]=$spent
+    return "$rc"
 }
 
 _as_desktop_user() {
@@ -512,12 +630,31 @@ _as_desktop_user() {
     _as_user "$DESKTOP_USER" "$@"
 }
 
+# _user_systemctl USER ARGS... — "systemctl --user ARGS" for USER. The
+# answer comes from a service manager that runs as USER, so there is a
+# limit; one that did not answer once is not asked again in this run: status
+# 124 at once. (Remembered only when this is not called in a subshell.)
+_USER_SYSTEMCTL_SECS=20
+declare -gA _USER_MANAGER_SILENT=()
+_user_systemctl() {
+    local u="$1" rc=0
+    shift
+    [[ -z "${_USER_MANAGER_SILENT[$u]:-}" ]] || return 124
+    timeout -k 5 "$_USER_SYSTEMCTL_SECS" systemctl --user -M "${u}@" "$@" 2>/dev/null || rc=$?
+    if _timed_out "$rc"; then
+        _USER_MANAGER_SILENT["$u"]=1
+        log "the service manager of ${u} did not answer within ${_USER_SYSTEMCTL_SECS} s"
+    fi
+    return "$rc"
+}
+
 # _user_unit_state USER UNIT — enabled/disabled/... of a systemd --user unit.
 _user_unit_state() {
     local u="$1" unit="$2" s="" home
-    s=$(systemctl --user -M "${u}@" is-enabled "$unit" 2>/dev/null) || true
+    s=$(_user_systemctl "$u" is-enabled "$unit" | head -c 64) || true
     if [[ -z "$s" ]]; then
-        # User manager not running (not logged in): look at the unit links.
+        # User manager not running (not logged in), or it does not answer:
+        # look at the unit links.
         home=$(_home_of "$u")
         if compgen -G "${home}/.config/systemd/user/*.wants/${unit}" >/dev/null 2>&1 \
            || compgen -G "${home}/.config/systemd/user/*.wants/${unit}.service" >/dev/null 2>&1; then
@@ -530,7 +667,7 @@ _user_unit_state() {
 }
 
 _user_unit_active() {
-    systemctl --user -M "${1}@" is-active --quiet "$2" 2>/dev/null
+    _user_systemctl "$1" is-active --quiet "$2"
 }
 
 # ====================== FACTS ======================

@@ -445,6 +445,11 @@ Many checks will not apply. Continue anyway?" "Continue" "Quit" "n"; then
     [[ -n "$REPORT_DIR" ]] || REPORT_DIR=$(_default_report_dir)
     ui_interactive || FIX_MODE="report"
     offer_front_end_once
+    # The weekly check's unit is brought up to date in every kind of run (the
+    # weekly one as well): an update is put in place by the version before it,
+    # which does not know what the new one's unit needs. Only the installed
+    # copy does this, not a copy someone tries out.
+    ! _is_installed_copy || _refresh_timer_unit || true
 
     FINDINGS_FILE="$STATE_DIR/history/findings-${RUN_ID}.jsonl"
     : > "$FINDINGS_FILE"

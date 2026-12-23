@@ -80,7 +80,7 @@ _qml_ok() {
     if [[ -z "$_QML_OK" ]]; then
         _QML_OK=no
         if [[ "$UI_MODE" == "kde" && -f "$SCRIPT_DIR/ui/app.py" ]] && _kirigami_here \
-           && _as_desktop_user python3 -I -c "$_PYSIDE_PROBE" >/dev/null 2>&1; then
+           && _as_desktop_user_limited 60 python3 -I -c "$_PYSIDE_PROBE" >/dev/null 2>&1; then
             _QML_OK=yes
         fi
     fi
@@ -735,7 +735,7 @@ ui_theme_prepare() {
     # (No more is read of what a program of that account prints than a
     # path can be long.)
     d=$(set -o pipefail
-        _as_desktop_user python3 -I "$SCRIPT_DIR/ui/app.py" theme-dir "$UI_THEME" 2>/dev/null | head -c 4097) || d=""
+        _user_out 20 "$DESKTOP_USER" python3 -I "$SCRIPT_DIR/ui/app.py" theme-dir "$UI_THEME" 2>/dev/null | head -c 4097) || d=""
     home=$(_home_of "$DESKTOP_USER")
     # Only a folder in that person's home is used.
     [[ -n "$home" && "$d" == "$home"/* && "$d" != *$'\n'* && "$d" != *..* ]] && _UI_THEME_DIR="$d"

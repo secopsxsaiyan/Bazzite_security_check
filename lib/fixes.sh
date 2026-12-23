@@ -262,7 +262,7 @@ _fix_warnings() {
     [[ -z "$undo" ]] && all+=("$W_NOUNDO")
     for w in "${all[@]}"; do
         [[ -n "$w" ]] || continue
-        tag=$(_warn_tag "$w")
+        tag="${w%%|*}"
         [[ -n "${seen[$tag]:-}" ]] && continue
         seen["$tag"]=1
         printf '%s\n' "$w"
@@ -293,9 +293,11 @@ _warnings_html() {
 
 # _warnings_json WARNING... — "tag|text" side effects as a JSON list.
 _warnings_json() {
-    local w out=""
+    local w out="" REPLY
     for w in "$@"; do
-        [[ -n "$w" ]] && out+="${out:+,}{\"tag\":$(_json_str "$(_warn_tag "$w")"),\"text\":$(_json_str "$(_warn_text "$w")")}"
+        [[ -n "$w" ]] || continue
+        _json_str_v "${w%%|*}"; out+="${out:+,}{\"tag\":${REPLY}"
+        _json_str_v "${w#*|}"; out+=",\"text\":${REPLY}}"
     done
     printf '[%s]' "$out"
 }
@@ -517,18 +519,22 @@ _undo_run() { _run_logged "undo: " "$@"; }
 # _fix_candidates — findings with a fix that is not applied yet (open, or
 # skipped/failed earlier in this run; not Expected), most severe first.
 _fix_candidates() {
-    local i fn
+    local i fn REPLY
+    local -a cand=()
     for i in "${!F_FIX[@]}"; do
         [[ -n "${F_FIX[$i]}" && "${F_STATE[$i]}" != "fixed" && "${F_STATE[$i]}" != "expected" && "${F_VERIFY[$i]}" != "gone" ]] || continue
         fn="${F_FIX[$i]%% *}"
         declare -F "$fn" >/dev/null || continue
-        printf '%s\t%s\n' "$(_sev_rank "${F_SEV[$i]}")" "$i"
-    done | sort -n -k1,1 -s | cut -f2
+        cand+=("$i")
+    done
+    _by_severity_v "${cand[@]}"
+    printf '%s' "$REPLY"
 }
 
 # _clip TEXT MAX — TEXT shortened to MAX characters.
-_clip() {
-    if (( ${#1} > $2 )); then printf '%s…' "${1:0:$(( $2 - 1 ))}"; else printf '%s' "$1"; fi
+_clip() { local REPLY; _clip_v "$1" "$2"; printf '%s' "$REPLY"; }
+_clip_v() {
+    if (( ${#1} > $2 )); then REPLY="${1:0:$(( $2 - 1 ))}…"; else _chomp_v "$1"; fi
 }
 
 # _fix_row I — one line of the fix list: severity, title, now -> after and
