@@ -5,17 +5,18 @@
 # problems, open the report or undo changes. It stays open until Finish.
 
 # _check_area CHECK — the area a check belongs to.
-_check_area() {
+_check_area() { local REPLY; _check_area_v "$1"; echo "$REPLY"; }
+_check_area_v() {
     case "${1#check_}" in
-        image_signature|system_updates|layered_packages|repos) echo "System" ;;
-        flatpak|flatpak_sandbox) echo "Apps" ;;
-        firmware|secure_boot|disk_encryption|kernel_args|selinux|sysctl) echo "Boot" ;;
-        firewall|listening_services|ssh_server) echo "Network" ;;
-        accounts|sudo|autologin) echo "Accounts" ;;
-        screen_lock|home_permissions|secrets) echo "Desktop" ;;
-        containers|game_streaming) echo "Dev & gaming" ;;
-        deep_*) echo "Deep" ;;
-        *) echo "Other" ;;
+        image_signature|system_updates|layered_packages|repos) REPLY="System" ;;
+        flatpak|flatpak_sandbox) REPLY="Apps" ;;
+        firmware|secure_boot|disk_encryption|kernel_args|selinux|sysctl) REPLY="Boot" ;;
+        firewall|listening_services|ssh_server) REPLY="Network" ;;
+        accounts|sudo|autologin) REPLY="Accounts" ;;
+        screen_lock|home_permissions|secrets) REPLY="Desktop" ;;
+        containers|game_streaming) REPLY="Dev & gaming" ;;
+        deep_*) REPLY="Deep" ;;
+        *) REPLY="Other" ;;
     esac
 }
 
@@ -27,36 +28,38 @@ _CF_READY=0
 
 # _dash_index — fill _CF in one pass over the findings, most severe first.
 _dash_index() {
-    local _r i
+    local i REPLY
     _CF=()
-    while IFS=$'\t' read -r _r i; do
+    _by_severity_v "${!F_CHECK[@]}"
+    while IFS= read -r i; do
         [[ -n "$i" ]] && _CF["${F_CHECK[$i]}"]+="${i}"$'\n'
-    done < <(for i in "${!F_CHECK[@]}"; do printf '%s\t%s\n' "$(_sev_rank "${F_SEV[$i]}")" "$i"; done | sort -n -k1,1 -s)
+    done <<< "$REPLY"
     _CF_READY=1
 }
 
 # _check_findings CHECK — CHECK's finding indexes, most severe first.
-_check_findings() {
+_check_findings() { local REPLY; _check_findings_v "$1"; printf '%s' "$REPLY"; }
+_check_findings_v() {
     if [[ "$_CF_READY" -eq 1 ]]; then
-        printf '%s' "${_CF[$1]:-}"
+        REPLY="${_CF[$1]:-}"
         return 0
     fi
     local i
-    for i in "${!F_CHECK[@]}"; do
-        [[ "${F_CHECK[$i]}" == "$1" ]] && printf '%s\t%s\n' "$(_sev_rank "${F_SEV[$i]}")" "$i"
-    done | sort -n -k1,1 -s | cut -f2
+    local -a mine=()
+    for i in "${!F_CHECK[@]}"; do [[ "${F_CHECK[$i]}" == "$1" ]] && mine+=("$i"); done
+    _by_severity_v "${mine[@]}"
 }
 
 # _check_state CHECK — one word for where CHECK stands now:
 #   bad (high/medium open)  warn (low open)  reboot (fixed, needs a reboot)
 #   fixed  note (only info)  ok  na  skipped  error
-_check_state() {
+_check_state() { local REPLY; _check_state_v "$1"; echo "$REPLY"; }
+_check_state_v() {
     local id="$1" i bad=0 warn=0 note=0 reboot=0 fixed=0
     case "${CHECK_STATUS[$id]:-}" in
-        na) echo na; return 0 ;;
-        skipped) echo skipped; return 0 ;;
-        error) echo error; return 0 ;;
+        na|skipped|error) REPLY="${CHECK_STATUS[$id]}"; return 0 ;;
     esac
+    _check_findings_v "$id"
     while IFS= read -r i; do
         [[ -n "$i" ]] || continue
         if [[ "${F_VERIFY[$i]}" == "gone" ]]; then fixed=1; continue; fi
@@ -70,19 +73,26 @@ _check_state() {
             low) warn=1 ;;
             *) note=1 ;;
         esac
-    done < <(_check_findings "$id")
-    if   (( bad ));    then echo bad
-    elif (( warn ));   then echo warn
-    elif (( reboot )); then echo reboot
-    elif (( fixed ));  then echo fixed
-    elif (( note ));   then echo note
-    else echo ok; fi
+    done <<< "$REPLY"
+    if   (( bad ));    then REPLY=bad
+    elif (( warn ));   then REPLY=warn
+    elif (( reboot )); then REPLY=reboot
+    elif (( fixed ));  then REPLY=fixed
+    elif (( note ));   then REPLY=note
+    else REPLY=ok; fi
 }
 
-_state_icon() {
+# _shown_state_v CHECK — CHECK's state from this redraw's cache, or now.
+_shown_state_v() {
+    REPLY="${_CSTATE[$1]:-}"
+    [[ -n "$REPLY" ]] || _check_state_v "$1"
+}
+
+_state_icon() { local REPLY; _state_icon_v "$1"; echo "$REPLY"; }
+_state_icon_v() {
     case "$1" in
-        bad) echo "✖" ;; warn) echo "⚠" ;; reboot) echo "↻" ;; fixed|ok) echo "✔" ;;
-        note) echo "ℹ" ;; na) echo "–" ;; *) echo "?" ;;
+        bad) REPLY="✖" ;; warn) REPLY="⚠" ;; reboot) REPLY="↻" ;; fixed|ok) REPLY="✔" ;;
+        note) REPLY="ℹ" ;; na) REPLY="–" ;; *) REPLY="?" ;;
     esac
 }
 
@@ -94,10 +104,12 @@ _state_color() {
 }
 
 # _check_row CHECK — the dashboard row: icon, title and what stands now.
-_check_row() {
+_check_row() { local REPLY; _check_row_v "$1"; printf '%s' "$REPLY"; }
+_check_row_v() {
     local id="$1" st i sum="" fixable=0 still=0 kept=0
     local -A n=()
-    st="${_CSTATE[$id]:-$(_check_state "$id")}"
+    _shown_state_v "$id"; st="$REPLY"
+    _check_findings_v "$id"
     while IFS= read -r i; do
         [[ -n "$i" ]] || continue
         [[ "${F_VERIFY[$i]}" == "gone" ]] && continue
@@ -109,7 +121,7 @@ _check_row() {
             fixable=1
         fi
         n["${F_SEV[$i]}"]=$(( ${n[${F_SEV[$i]}]:-0} + 1 ))
-    done < <(_check_findings "$id")
+    done <<< "$REPLY"
     case "$st" in
         bad|warn)
             local s
@@ -121,26 +133,29 @@ _check_row() {
         reboot)  sum="fixed - active after a reboot" ;;
         fixed)   sum="fixed in this run" ;;
         note)    sum="${n[info]:-1} note(s)"
-                 [[ $kept -gt 0 ]] && sum="${kept} Expected$([[ ${n[info]:-0} -gt 0 ]] && echo ", ${n[info]} note(s)")" ;;
+                 [[ $kept -gt 0 ]] && sum="${kept} Expected${n[info]:+, ${n[info]} note(s)}" ;;
         ok)      sum="OK" ;;
-        na)      sum="not applicable: $(_clip "${CHECK_NA[$id]:-}" 60)" ;;
-        skipped) sum="not checked: $(_clip "${CHECK_SKIPPED[$id]:-}" 60)" ;;
+        na)      _clip_v "${CHECK_NA[$id]:-}" 60; sum="not applicable: ${REPLY}" ;;
+        skipped) _clip_v "${CHECK_SKIPPED[$id]:-}" 60; sum="not checked: ${REPLY}" ;;
         error)   sum="did not complete (see the run log)" ;;
     esac
-    printf '%s  %s  —  %s' "$(_state_icon "$st")" "${CHECK_TITLE[$id]}" "$sum"
+    _state_icon_v "$st"
+    REPLY="${REPLY}  ${CHECK_TITLE[$id]}  —  ${sum}"
 }
 
-# _check_affects CHECK — for the dashboard row: the features in use that the
+# _check_affects_v CHECK — for the dashboard row: the features in use that the
 # fixes of CHECK's open findings would stop, or ask about (Expected ones
 # are not offered as fixes).
 # Only features known to be in use are named here; ones whose use cannot
 # be told (Remote Play with only Steam installed) are named on the check's
 # page and in the Apply dialog.
-_check_affects() {
+_check_affects_v() {
     local i key name st why mark x stop="" ask="" out=""
     local -A seen=() names=()
+    _check_findings_v "$1"
     while IFS= read -r i; do
         [[ -n "$i" && "${F_STATE[$i]}" != "expected" ]] && _still_open "$i" || continue
+        _affects_list_v "$i"
         while IFS=$'\t' read -r key name st why mark x; do
             [[ "$st" == in ]] || continue
             case "$mark" in
@@ -148,8 +163,10 @@ _check_affects() {
                 "?") [[ -n "${seen[$key]:-}" ]] || seen["$key"]='?' ;;
             esac
             names["$key"]="$name"
-        done < <(affects_list "$i")
-    done < <(_check_findings "$1")
+        done <<< "$REPLY"
+    done <<< "$REPLY"
+    REPLY=""
+    [[ ${#seen[@]} -gt 0 ]] || return 0
     # "Stops" wins over "asks" for a feature two findings touch.
     # Sorted by name so the row reads the same every time.
     while IFS=$'\t' read -r name key; do
@@ -158,32 +175,36 @@ _check_affects() {
     done < <(for key in "${!seen[@]}"; do printf '%s\t%s\n' "${names[$key]}" "$key"; done | sort)
     [[ -n "$stop" ]] && out="fix would stop ${stop}"
     [[ -n "$ask" ]] && out+="${out:+; }fix asks what to keep for ${ask}"
-    [[ -n "$out" ]] && printf 'In use here: %s' "$out"
+    [[ -n "$out" ]] && REPLY="In use here: ${out}"
     return 0
 }
 
-# _state_rank STATE — how bad a check state is (for an area's summary).
-_state_rank() {
-    case "$1" in bad) echo 5 ;; warn) echo 4 ;; reboot) echo 3 ;; error|skipped) echo 2 ;; note) echo 1 ;; *) echo 0 ;; esac
+# _state_rank_v STATE — how bad a check state is (for an area's summary).
+_state_rank_v() {
+    case "$1" in bad) REPLY=5 ;; warn) REPLY=4 ;; reboot) REPLY=3 ;; error|skipped) REPLY=2 ;; note) REPLY=1 ;; *) REPLY=0 ;; esac
 }
 
 # _area_states — "AREA<TAB>STATE" per area, in check order: the worst
 # state of its checks (notes and n/a count as ok).
-_area_states() {
-    local id a st
+_area_states() { local REPLY; _area_states_v; printf '%s' "$REPLY"; }
+_area_states_v() {
+    local id a st rank out=""
     local -a order=()
     local -A worst=()
     for id in "${CHECK_ORDER[@]}"; do
-        a=$(_check_area "$id")
+        _check_area_v "$id"; a="$REPLY"
         [[ -n "${worst[$a]+x}" ]] || { order+=("$a"); worst["$a"]=ok; }
-        st="${_CSTATE[$id]:-$(_check_state "$id")}"
-        (( $(_state_rank "$st") > $(_state_rank "${worst[$a]}") )) && worst["$a"]="$st"
+        _shown_state_v "$id"; st="$REPLY"
+        _state_rank_v "$st"; rank="$REPLY"
+        _state_rank_v "${worst[$a]}"
+        (( rank > REPLY )) && worst["$a"]="$st"
     done
     for a in "${order[@]}"; do
         st="${worst[$a]}"
         [[ "$st" == "note" || "$st" == "na" ]] && st=ok
-        printf '%s\t%s\n' "$a" "$st"
+        out+="$a"$'\t'"$st"$'\n'
     done
+    REPLY="$out"
 }
 
 # _areas_html — one coloured status per area, the worst of its checks.
@@ -289,47 +310,62 @@ _check_fixable() { [[ "${F_STATE[$1]}" != "expected" ]] && _fix_possible "$1"; }
 # with: Expected when it is; Fix for a high or medium problem with a fix,
 # unless the fix would stop a feature this PC uses (as the fix list ticks);
 # otherwise Ignore.
-_pill_default() {
-    if [[ "${F_STATE[$1]}" == "expected" ]]; then echo expected
-    elif _check_fixable "$1" && [[ "${F_SEV[$1]}" =~ ^(high|medium)$ ]] && ! _affects_in_use "$1"; then echo fix
-    else echo ignore; fi
+_pill_default() { local REPLY; _pill_default_v "$1"; echo "$REPLY"; }
+_pill_default_v() {
+    if [[ "${F_STATE[$1]}" == "expected" ]]; then REPLY=expected
+    elif _check_fixable "$1" && [[ "${F_SEV[$1]}" =~ ^(high|medium)$ ]] && ! _affects_in_use "$1"; then REPLY=fix
+    else REPLY=ignore; fi
 }
 
 # _finding_json I [CHECK] — finding I for a Kirigami page (with its check's
 # title when CHECK is 1): what its fix changes and affects, and its Fix |
 # Expected | Ignore choice ("pill": it has one; "expected": marked before).
 _finding_json() {
-    local i="$1" pill=false fixable=false out
+    local i="$1" pill=false fixable=false expected=false open=0 out REPLY
     local -a warns=()
     _expectable "$i" && pill=true
     _fix_possible "$i" && fixable=true
-    if _still_open "$i" && [[ -n "${F_FIX[$i]}" ]]; then
+    [[ "${F_STATE[$i]}" == expected ]] && expected=true
+    _still_open "$i" && open=1
+    if (( open )) && [[ -n "${F_FIX[$i]}" ]]; then
         mapfile -t warns < <(_fix_warnings "$i" "x" "")
         [[ -n "${warns[0]:-}" ]] || warns=()
     fi
-    out="{\"id\":\"$i\",\"sev\":$(_json_str "${F_SEV[$i]}"),\"title\":$(_json_str "${F_TITLE[$i]}")"
-    [[ "${2:-0}" == 1 ]] && out+=",\"check\":$(_json_str "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}")"
+    _json_str_v "${F_SEV[$i]}";   out="{\"id\":\"$i\",\"sev\":${REPLY}"
+    _json_str_v "${F_TITLE[$i]}"; out+=",\"title\":${REPLY}"
+    if [[ "${2:-0}" == 1 ]]; then
+        _json_str_v "${CHECK_TITLE[${F_CHECK[$i]}]:-${F_CHECK[$i]}}"; out+=",\"check\":${REPLY}"
+    fi
     # A problem that counts again says what changed on a line of its own.
-    out+=",\"status\":$(_json_str "$([[ -n ${F_EXP_NOTE[$i]:-} && ${F_STATE[$i]} == open ]] && echo "Counts again" || _finding_state_label "$i")"),\"now\":$(_json_str "${F_NOW[$i]}"),\"after\":$(_json_str "${F_AFTER[$i]}")"
-    out+=",\"after_label\":$(_json_str "$([[ -n ${F_FIX[$i]} ]] && echo "After the fix" || echo "Goal")"),\"detail\":$(_json_str "${F_DETAIL[$i]}")"
-    out+=",\"affects\":$(if _still_open "$i"; then affects_json "$i"; else echo '[]'; fi),\"warnings\":$(_warnings_json "${warns[@]}")"
-    out+=",\"manual\":$(_json_str "$(_still_open "$i" && printf '%s' "${F_MANUAL[$i]}")"),\"fixable\":${fixable}"
-    out+=",\"pill\":${pill},\"expected\":$([[ ${F_STATE[$i]} == expected ]] && echo true || echo false)"
-    out+=",\"choice\":$(_json_str "$([[ $pill == true ]] && _pill_default "$i")"),\"changed\":$(_json_str "${F_EXP_NOTE[$i]:-}")}"
+    if [[ -n "${F_EXP_NOTE[$i]:-}" && "${F_STATE[$i]}" == open ]]; then REPLY="Counts again"
+    else _finding_state_label_v "$i"; fi
+    _json_str_v "$REPLY";          out+=",\"status\":${REPLY}"
+    _json_str_v "${F_NOW[$i]}";    out+=",\"now\":${REPLY}"
+    _json_str_v "${F_AFTER[$i]}";  out+=",\"after\":${REPLY}"
+    _after_label_v "$i"
+    _json_str_v "$REPLY";          out+=",\"after_label\":${REPLY}"
+    _json_str_v "${F_DETAIL[$i]}"; out+=",\"detail\":${REPLY}"
+    out+=",\"affects\":$(if (( open )); then affects_json "$i"; else echo '[]'; fi),\"warnings\":$(_warnings_json "${warns[@]}")"
+    REPLY=""; (( open )) && _chomp_v "${F_MANUAL[$i]}"
+    _json_str_v "$REPLY"; out+=",\"manual\":${REPLY},\"fixable\":${fixable},\"pill\":${pill},\"expected\":${expected}"
+    REPLY=""; [[ $pill == true ]] && _pill_default_v "$i"
+    _json_str_v "$REPLY"; out+=",\"choice\":${REPLY}"
+    _json_str_v "${F_EXP_NOTE[$i]:-}"; out+=",\"changed\":${REPLY}}"
     printf '%s' "$out"
 }
 
 # _check_input CHECK — the Kirigami check page's input (JSON): the check,
 # what it saw and each finding with what its fix changes and affects.
 _check_input() {
-    local id="$1" st i n out="" notes=""
+    local id="$1" st i n out="" notes="" REPLY
     st=$(_check_state "$id")
     while IFS= read -r n; do
-        [[ -n "$n" ]] && notes+="${notes:+,}$(_json_str "$n")"
+        [[ -n "$n" ]] && _json_str_v "$n" && notes+="${notes:+,}${REPLY}"
     done <<< "${CHECK_NOTE[$id]:-}${CHECK_NA[$id]:+$'\n'Not applicable: ${CHECK_NA[$id]}}${CHECK_SKIPPED[$id]:+$'\n'Not checked: ${CHECK_SKIPPED[$id]}}"
+    _check_findings_v "$id"
     while IFS= read -r i; do
         [[ -n "$i" ]] && out+="${out:+,}$(_finding_json "$i")"
-    done < <(_check_findings "$id")
+    done <<< "$REPLY"
     printf '{"id":%s,"title":%s,"area":%s,"state":%s,"summary":%s,"notes":[%s],"findings":[%s]}\n' \
         "$(_json_str "$id")" "$(_json_str "${CHECK_TITLE[$id]}")" "$(_json_str "$(_check_area "$id")")" "$(_json_str "$st")" \
         "$(_json_str "$(_check_row "$id" | sed 's/^.*  —  //')")" "$notes" "$out"
@@ -512,7 +548,7 @@ _open_report() {
     fi
     # Open it in the background (xdg-open may run the browser itself); say
     # where the report is when no program for web pages is set up.
-    if ! _have xdg-mime || [[ -n "$(_as_desktop_user xdg-mime query default text/html 2>/dev/null)" ]]; then
+    if ! _have xdg-mime || [[ -n "$(_user_out 20 "$DESKTOP_USER" xdg-mime query default text/html 2>/dev/null)" ]]; then
         _as_desktop_user setsid -f xdg-open "$REPORT_HTML" >/dev/null 2>&1 || true
     else
         log "report: no handler for text/html"
@@ -522,13 +558,14 @@ _open_report() {
 
 # run_dashboard — show the dashboard until Finish.
 # _one_line TEXT — TEXT without tabs or line breaks (one field of a line).
-_one_line() { local t="${1//$'\t'/ }"; t="${t//$'\r'/ }"; printf '%s' "${t//$'\n'/ }"; }
+_one_line() { local REPLY; _one_line_v "$1"; printf '%s' "$REPLY"; }
+_one_line_v() { REPLY="${1//$'\t'/ }"; REPLY="${REPLY//$'\r'/ }"; REPLY="${REPLY//$'\n'/ }"; }
 
 # _dashboard_input NFIX — the Kirigami dashboard's input (JSON): the score,
 # the PC, open problems, area states, notices, actions and every check
 # with its state and summary.
 _dashboard_input() {
-    local nfix="$1" id st row s i fixed=0 verified=0 reboot=0
+    local nfix="$1" id s i REPLY fixed=0 verified=0 reboot=0
     for i in "${!F_STATE[@]}"; do
         [[ "${F_STATE[$i]}" == "fixed" ]] || continue
         fixed=$((fixed + 1))
@@ -554,11 +591,15 @@ _dashboard_input() {
         # every one): it says that number.
         [[ "$FIX_MODE" == "confirm" ]] && printf 'nreview\t%s\n' "$(_review_count)"
         printf 'keep\t%s\nkept\t%s\n' "$(kept_offered && echo 1 || echo 0)" "$(kept_count)"
-        while IFS=$'\t' read -r s st; do [[ -n "$s" ]] && printf 'area\t%s\t%s\n' "$(_one_line "$s")" "$st"; done < <(_area_states)
+        _area_states_v
+        while IFS= read -r s; do [[ -n "$s" ]] && printf 'area\t%s\n' "$s"; done <<< "$REPLY"
         for id in "${CHECK_ORDER[@]}"; do
-            st="${_CSTATE[$id]:-$(_check_state "$id")}"
-            row=$(_check_row "$id")
-            printf 'check\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(_one_line "${CHECK_TITLE[$id]}")" "$(_one_line "$(_check_area "$id")")" "$st" "$(_one_line "$(_check_affects "$id")")" "$(_one_line "${row#*  —  }")"
+            printf 'check\t%s' "$id"
+            _one_line_v "${CHECK_TITLE[$id]}";     printf '\t%s' "$REPLY"
+            _check_area_v "$id";                   printf '\t%s' "$REPLY"
+            _shown_state_v "$id";                  printf '\t%s' "$REPLY"
+            _check_affects_v "$id"; _one_line_v "$REPLY"; printf '\t%s' "$REPLY"
+            _check_row_v "$id"; _one_line_v "${REPLY#*  —  }"; printf '\t%s\n' "$REPLY"
         done
     } | python3 -I -c '
 import json, sys
@@ -641,14 +682,14 @@ _dashboard_app_choice() {
 }
 
 run_dashboard() {
-    local choice id nfix
+    local choice id nfix REPLY
     local -a items=()
     _dash_index
     while ui_interactive; do
         _ui_sync
         items=()
         _CSTATE=()
-        for id in "${CHECK_ORDER[@]}"; do _CSTATE["$id"]=$(_check_state "$id"); done
+        for id in "${CHECK_ORDER[@]}"; do _check_state_v "$id"; _CSTATE["$id"]="$REPLY"; done
         nfix=$(_fix_candidates | grep -c . || true)
         if [[ "$FIX_MODE" == "confirm" && "$nfix" -gt 0 ]]; then
             items+=(fix "▶  Review and fix problems  —  ${nfix} can be fixed here")
@@ -658,7 +699,7 @@ run_dashboard() {
         kept_offered && items+=(keep "✓  Expected problems (not counted)…  —  $(kept_count) Expected")
         items+=(settings "⚙  Settings: theme and updates…")
         for id in "${CHECK_ORDER[@]}"; do
-            items+=("check:${id}" "$(_check_row "$id")")
+            _check_row_v "$id"; items+=("check:${id}" "$REPLY")
         done
         # The Kirigami dashboard when it can run, else the kdialog list.
         if choice=$(_dashboard_app_choice "$([[ $FIX_MODE == confirm ]] && echo "$nfix" || echo 0)"); then

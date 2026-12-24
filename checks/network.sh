@@ -1428,8 +1428,8 @@ $(_expected_pick_text "is closed in the firewall")" "${items[@]}" || { _fwr_rese
 # ====================== LISTENING SERVICES ======================
 # _listeners — "proto<TAB>address<TAB>port<TAB>process<TAB>pid" for every
 # socket listening on a non-loopback address (DHCP client ports excluded):
-# one line per protocol, port and program (two programs on one port are
-# two lines; a program on several addresses, one of them its own, has the
+# one line per protocol, port and process (two programs on one port are
+# two lines, also when both have the same name; a program on several addresses, one of them its own, has the
 # address "*"). "*" is every address of both families: ss writes it for an
 # IPv6 socket that takes IPv4 too, and it is also the address of a program
 # on both 0.0.0.0 and [::], and of a lone [::] unless
@@ -1438,6 +1438,9 @@ $(_expected_pick_text "is closed in the firewall")" "${items[@]}" || { _fwr_rese
 # _listeners lo — the same, and the sockets on loopback addresses too, as
 # lines of their own with a sixth field "lo" (lib/fwreach.py is asked about
 # them: with route_localnet on, other devices can reach 127.0.0.0/8).
+# The process is the first one ss names. A program chooses its own name, and
+# one with a quote in it can look like more of ss's text (sshd",pid=1,): then
+# the name is "?" and the pid the last one, which ss itself wrote.
 _listeners() {
     local lo=0 v6only out
     # Status 1 when they could not be listed: no list is not an empty one.
@@ -1454,15 +1457,19 @@ _listeners() {
             if (host ~ /%lo$/ || host ~ /^127\./ || host == "::1" || host ~ /^::ffff:127\./) { if (!lo) next; isl = "lo" }
             if (proto == "udp" && (port == 68 || port == 546)) next
             proc = "?"; pid = ""
-            if (match($0, /users:\(\("[^"]*",pid=[0-9]+/)) {
-                s = substr($0, RSTART + 9, RLENGTH - 9)
-                proc = s; sub(/".*/, "", proc)
-                pid = s; sub(/.*pid=/, "", pid)
+            if (match($0, /users:\(\(".*$/)) {
+                s = substr($0, RSTART + 9)
+                if (s ~ /^[^"]+",pid=[0-9]+(,fd=[0-9]+)?\)(,\("[^"]*",pid=[0-9]+(,fd=[0-9]+)?\))*\)[ \t]*$/) {
+                    proc = s; sub(/".*/, "", proc)
+                    pid = substr(s, length(proc) + 7); sub(/[^0-9].*/, "", pid)
+                } else if (match(s, /",pid=[0-9]+(,fd=[0-9]+)?\)\)[ \t]*$/)) {
+                    pid = substr(s, RSTART + 6); sub(/[^0-9].*/, "", pid)
+                }
             }
             gsub(/[^A-Za-z0-9._@:+-]/, "?", proc)
             print proto "\t" host "\t" port "\t" proc "\t" pid "\t" isl
-        }' <<< "$out" | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 -k6,6 | awk -F'\t' -v OFS='\t' -v v6only="$v6only" '
-        # One line per protocol, port and program (a loopback socket: per
+        }' <<< "$out" | sort -s -t$'\t' -k1,1 -k3,3n -k4,4 -k6,6 -k5,5n | awk -F'\t' -v OFS='\t' -v v6only="$v6only" '
+        # One line per protocol, port and process (a loopback socket: per
         # address too, never "*"). A program on more than one address, one
         # of them its own (not 0.0.0.0, :: or *), has the address "*": a
         # rule for one local address must not make the port
@@ -1476,7 +1483,7 @@ _listeners() {
             else print line[1], line[2], line[3], line[4], line[5]
         }
         {
-            key = $1 "\t" $3 "\t" $4 "\t" $6 ($6 == "lo" ? "\t" $2 : "")
+            key = $1 "\t" $3 "\t" $4 "\t" $5 "\t" $6 ($6 == "lo" ? "\t" $2 : "")
             if (key != k) { flush(); k = key; delete line; split($0, line, "\t"); multi = 0; own = 0; any = 0; w4 = 0; w6 = 0 }
             else if ($2 != line[2]) multi = 1
             if ($2 == "0.0.0.0") w4 = 1
@@ -1592,7 +1599,8 @@ _media_ports() {
     return 0
 }
 
-# _ctr_forwarder PROCESS — the process forwards a container's published port.
+# _ctr_forwarder PROCESS — the process forwards a container's published port
+# (by its name; see _prog_is for whether it is that program).
 _ctr_forwarder() {
     case "$1" in
         docker-proxy|rootlessport|pasta|pasta.avx2|conmon|slirp4netns) return 0 ;;
@@ -1760,12 +1768,205 @@ _media_server_of() {
 # _proc_owner PID — the account a process runs as.
 _proc_owner() { stat -c %U "/proc/$1" 2>/dev/null; }
 
+# _proc_ruid PID — the real user ID of a process (nothing when not known).
+_proc_ruid() {
+    local k v
+    [[ "$1" =~ ^[0-9]+$ ]] || return 0
+    while read -r k v _; do
+        [[ "$k" == Uid: ]] || continue
+        printf '%s' "$v"
+        return 0
+    done 2>/dev/null < "$(_r "/proc/$1/status")"
+    return 0
+}
+
+# ---------------------- is it that program? ----------------------
+# A name proves nothing: any program can call itself "sshd" or "steam".
+
+# _proc_prog PID — the file name of the program a process runs, as the
+# kernel has it ("python3.14" for a script or a link named "steam"); status
+# 1 when it cannot be read (the process has ended).
+_proc_prog() {
+    local exe
+    [[ "$1" =~ ^[0-9]+$ ]] || return 1
+    exe=$(readlink -- "$(_r "/proc/$1/exe")" 2>/dev/null) || return 1
+    exe="${exe% (deleted)}"; exe="${exe##*/}"
+    [[ -n "$exe" ]] || return 1
+    printf '%s' "${exe//[^A-Za-z0-9._+-]/?}"
+}
+
+# _prog_is PID PATTERN... — the program's file name matches one of the
+# patterns (whatever its case): status 0 yes, 1 no, 2 not known.
+_prog_is() {
+    local prog pat
+    prog=$(_proc_prog "$1") || return 2
+    shift
+    # shellcheck disable=SC2053  # a pattern, on purpose
+    for pat in "$@"; do [[ "${prog,,}" == $pat ]] && return 0; done
+    return 1
+}
+
+# _daemon_is PROCESS PID — the process is the part of the system its name
+# says: run by root or by that service's own system account (the real user
+# ID, which no normal account's program has), from a root-owned program in
+# /usr of that name, and not in a container (whose /usr is not this PC's).
+# Status 0 yes, 1 no, 2 not known (/proc not readable: the process ended).
+_daemon_is() {
+    local p="$1" pid="$2" d uid own cg exe a n
+    local -a accounts=() progs=("$1")
+    # The accounts beside root; the program's file name where it differs.
+    case "$p" in
+        sshd|cupsd|NetworkManager|dhclient|tailscaled|smbd|nmbd|samba-dcerpcd|wsdd2) ;;
+        avahi-daemon)    accounts=(avahi) ;;
+        cups-browsed)    accounts=(cups-browsed cups lp) ;;
+        systemd-resolve) accounts=(systemd-resolve); progs=(systemd-resolved) ;;
+        dhcpcd)          accounts=(dhcpcd) ;;
+        chronyd)         accounts=(chrony _chrony) ;;
+        # Started by libvirt, NetworkManager, Waydroid, LXC or Incus.
+        dnsmasq)         accounts=(dnsmasq nobody libvirt-dnsmasq lxc-dnsmasq incus lxd) ;;
+        zerotier-one)    accounts=(zerotier-one) ;;
+        wsdd)            accounts=(wsdd); progs=(wsdd 'python3*') ;;
+        systemd)         [[ "$pid" == 1 ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 2
+    d=$(_r "/proc/${pid}")
+    uid=$(timeout 2 awk '/^Uid:/ { print $2; exit }' "$d/status" 2>/dev/null) || return 2
+    [[ "$uid" =~ ^[0-9]+$ ]] || return 2
+    if [[ "$uid" != 0 ]]; then
+        # Never a person's account, whatever it is called.
+        [[ "$uid" -lt "$(_uid_min)" || "$uid" -ge 60000 ]] || return 1
+        for a in "${accounts[@]}" ""; do
+            [[ -n "$a" ]] || return 1
+            n=$(id -u -- "$a" 2>/dev/null) || continue
+            [[ "$n" == "$uid" ]] && break
+        done
+    fi
+    exe=$(readlink -- "$d/exe" 2>/dev/null) || return 2
+    own=$(timeout 2 stat -L -c %u -- "$d/exe" 2>/dev/null) || return 2
+    cg=$(timeout 2 head -c 65536 -- "$d/cgroup" 2>/dev/null) || return 2
+    [[ "$exe" == /usr/* || "$exe" == /var/usrlocal/* ]] && [[ "$own" == 0 ]] || return 1
+    [[ ! "$cg" =~ [0-9a-f]{64}|:/machine\.slice/|lxc\.payload ]] || return 1
+    _prog_is "$pid" "${progs[@],,}"
+}
+
+# _daemon_usual_ports PROCESS — where that part of the system usually
+# listens: what counts when /proc could not be read. (Otherwise a process
+# that is what it says is expected on any port: its settings are root's.)
+_daemon_usual_ports() {
+    case "$1" in
+        sshd|systemd)       echo "22/tcp" ;;
+        cupsd|cups-browsed) echo "631/tcp 631/udp" ;;
+        avahi-daemon)       echo "5353/udp" ;;
+        systemd-resolve)    echo "53/tcp 53/udp 5355/tcp 5355/udp" ;;
+        chronyd)            echo "123/udp 323/udp" ;;
+        dnsmasq)            echo "53/tcp 53/udp 67/udp 547/udp" ;;
+        tailscaled)         echo "41641/udp" ;;
+        zerotier-one)       echo "9993/tcp 9993/udp" ;;
+        smbd|samba-dcerpcd) echo "139/tcp 445/tcp" ;;
+        nmbd)               echo "137/udp 138/udp" ;;
+        wsdd|wsdd2)         echo "3702/tcp 3702/udp 5357/tcp" ;;
+    esac
+}
+
+# _daemon_known PROCESS PID PORT/PROTO LABEL WHAT — LABEL when the process is
+# that part of the system; else status 2, and why not (WHAT: "SSH server").
+_daemon_known() {
+    local rc=0
+    _daemon_is "$1" "$2" || rc=$?
+    # Not known: by the port (avahi, chrony and others also talk out from a
+    # UDP port the kernel chose).
+    if [[ $rc -eq 2 ]] && { _ports_cover "$(_daemon_usual_ports "$1")" "${3%/*}" "${3#*/}" || { [[ "$3" == */udp ]] && _tmp_port "${3%/*}"; }; }; then rc=0; fi
+    if [[ $rc -eq 0 ]]; then
+        echo "$4"
+        return 0
+    fi
+    if [[ $rc -eq 2 ]]; then echo "it is named like ${5}, but this could not be checked"
+    else echo "it is named like ${5}, but it is not the one that came with the system"; fi
+    return 2
+}
+
+# _tmp_port PORT — PORT is one the kernel hands out by itself, for a
+# program that did not ask for a certain one.
+_tmp_port() {
+    local lo="" hi=""
+    read -r lo hi < <(cat "$(_r /proc/sys/net/ipv4/ip_local_port_range)" 2>/dev/null) || true
+    [[ "$lo" =~ ^[0-9]{1,5}$ && "$hi" =~ ^[0-9]{1,5}$ ]] || { lo=32768; hi=60999; }
+    (( 10#$1 >= 10#$lo && 10#$1 <= 10#$hi ))
+}
+
+# What _sunshine_ports said, once _fwr_load saw Sunshine listen: its settings
+# are read once, not for every port.
+_SUNSHINE_PORTS=""
+
+# _sunshine_ports — the ports Sunshine serves on. All of them follow from
+# its "port" setting (47989 unless the person changed it, 1029-65514).
+_sunshine_ports() {
+    local base="" o out=""
+    [[ -z "${DESKTOP_USER:-}" ]] || base=$(_sunshine_conf_get "$DESKTOP_USER" "$(_sunshine_conf_dir "$DESKTOP_USER")/sunshine.conf" port)
+    [[ "$base" =~ ^[1-9][0-9]{3,4}$ ]] && (( base >= 1029 && base <= 65514 )) || base=47989
+    for o in -5/tcp 0/tcp 1/tcp 21/tcp 9/udp 10/udp 11/udp 13/udp 21/udp; do out+=" $((base + ${o%/*}))/${o#*/}"; done
+    printf '%s' "${out# }"
+}
+
+# _app_known PROCESS PID PORT/PROTO — a program people run themselves: its
+# name when the process runs a program of that name, on a port that program
+# uses; else status 2 and what does not fit. Its files are mostly the
+# account's own (Steam lives in the home folder), so this is no proof of what
+# it is: it keeps other programs, and other ports, out of the expected ones.
+# A UDP port the kernel chose is one a program talks out from (voice chat,
+# streaming), so it is expected too; Spotify also takes such a TCP port (for
+# Spotify Connect).
+# Ports: firewalld's services; Steam's "Required Ports" and Remote Play help
+# pages; Sunshine, LocalSend, Syncthing and KDE Connect documentation.
+_app_known() {
+    local p="$1" pid="$2" port="${3%/*}" proto="${3#*/}" name ports label="" tcptmp=0 rc=0
+    local -a progs=()
+    case "$p" in
+        steam|steamwebhelper)
+            name="Steam"; progs=(steam steamwebhelper)
+            ports="$(_fw_item_ports steam) 10400-10405/udp 27000-27100/udp 3478/udp 4379-4380/udp" ;;
+        kdeconnectd|kdeconnect*)
+            name="KDE Connect"; progs=('kdeconnect*'); ports=$(_fw_item_ports kdeconnect) ;;
+        sunshine|Sunshine)
+            name="Sunshine"; label="Sunshine (see the game streaming check)"
+            progs=('sunshine*'); ports="" ;;   # below
+        localsend*|LocalSend*)
+            name="LocalSend"; progs=('localsend*'); ports=$(_fw_item_ports localsend) ;;
+        spotify)
+            name="Spotify"; label="Spotify device discovery"; tcptmp=1
+            progs=(spotify); ports="57621/tcp 57621/udp 1900/udp" ;;
+        syncthing)
+            name="Syncthing"; progs=('syncthing*'); ports=$(_fw_svc_ports syncthing) ;;
+        # GNOME's file manager starts it for the account that looks for PCs.
+        wsdd)
+            name="Windows network discovery"; label="File sharing (Samba)"
+            progs=(wsdd 'python3*'); ports="3702/udp 5357/tcp" ;;
+        *) return 1 ;;
+    esac
+    _prog_is "$pid" "${progs[@]}" || rc=$?
+    if [[ $rc -eq 1 ]]; then
+        echo "it is named like ${name}, but the program it runs is $(_proc_prog "$pid" | head -c 60)"
+        return 2
+    fi
+    # (From the account's settings: only for a program that is Sunshine.)
+    [[ "$name" != Sunshine ]] || ports="${_SUNSHINE_PORTS:-$(_sunshine_ports)}"
+    if _ports_cover "$ports" "$port" "$proto" || { [[ "$proto" == udp || $tcptmp -eq 1 ]] && _tmp_port "$port"; }; then
+        echo "${label:-$name}"
+        return 0
+    fi
+    echo "it is named like ${name}, which does not normally use this port"
+    return 2
+}
+
 # _listener_known PROCESS PORT [PROTO [PID [ADDRESS]]] — print a friendly
-# name for expected desktop services (status 1 for anything else). A port of
+# name for expected desktop services. Status 1 for anything else; status 2
+# for a program that only has the name of one, or uses another port than it:
+# what does not fit is printed instead. A port of
 # Docker's or root's Podman needs ADDRESS, and _CTR_OUT loaded, to be left
 # to the containers check (_ctr_listed).
 _listener_known() {
-    local p="$1" port="$2" proto="${3:-}" pid="${4:-}" k
+    local p="$1" port="$2" proto="${3:-}" pid="${4:-}" k rc=0
     # Browsers, Electron apps (Discord, VS Code, Spotify) and Chromecast
     # support listen for mDNS answers; the mdns firewall service covers it.
     if [[ "$proto" == "udp" && "$port" == "5353" ]]; then
@@ -1788,6 +1989,12 @@ _listener_known() {
     # is named as that server, and is expected when this PC is one. Any other
     # (a rootless container's, always) is judged as every listening program is.
     if _ctr_forwarder "$p"; then
+        # (Podman starts rootlessport from its own program in some versions.)
+        _prog_is "$pid" "${p%.avx2}*" podman 'passt*' || rc=$?
+        if [[ $rc -eq 1 ]]; then
+            echo "it is named like a part of Docker or Podman, but it is a different program"
+            return 2
+        fi
         k=$(_ctr_media_for_port "$port" "$proto" "$pid") || k=""
         if [[ -n "${5:-}" ]] && _ctr_listed "$port" "$proto" "$5"; then
             echo "Container port (see the containers check)${k:+ - $(_media_name "$k") media server}"
@@ -1799,26 +2006,30 @@ _listener_known() {
         return 0
     fi
     case "$p" in
-        steam|steamwebhelper)          echo "Steam" ;;
-        kdeconnectd|kdeconnect*)       echo "KDE Connect" ;;
-        sunshine|Sunshine)             echo "Sunshine (see the game streaming check)" ;;
-        avahi-daemon)                  echo "mDNS device discovery" ;;
-        cupsd|cups-browsed)            echo "Printing" ;;
-        systemd-resolve)               echo "Name resolution (LLMNR)" ;;
-        sshd|sshd-session)             echo "SSH (see the SSH check)" ;;
-        NetworkManager|dhclient|dhcpcd) echo "Network setup (DHCP)" ;;
-        chronyd)                       echo "Time sync" ;;
-        dnsmasq)                       echo "VM network DNS/DHCP" ;;
-        tailscaled|zerotier-one)       echo "VPN" ;;
-        localsend*|LocalSend*)         echo "LocalSend" ;;
-        spotify)                       echo "Spotify device discovery" ;;
-        smbd|nmbd|samba-dcerpcd|wsdd|wsdd2) [[ "$USE_SHARING" -eq 1 ]] && echo "File sharing (Samba)" || return 1 ;;
-        syncthing)                     [[ "$USE_SHARING" -eq 1 ]] && echo "Syncthing" || return 1 ;;
+        steam|steamwebhelper|kdeconnectd|kdeconnect*|sunshine|Sunshine|localsend*|LocalSend*|spotify)
+            _app_known "$p" "$pid" "${port}/${proto}"; return ;;
+        avahi-daemon)          _daemon_known "$p" "$pid" "${port}/${proto}" "mDNS device discovery" "the system's device discovery"; return ;;
+        cupsd|cups-browsed)    _daemon_known "$p" "$pid" "${port}/${proto}" "Printing" "the printing service"; return ;;
+        systemd-resolve)       _daemon_known "$p" "$pid" "${port}/${proto}" "Name resolution (LLMNR)" "the system's name resolution"; return ;;
+        sshd)                  _daemon_known "$p" "$pid" "${port}/${proto}" "SSH (see the SSH check)" "the SSH server"; return ;;
+        # It handles one login; the server's own port is sshd's.
+        sshd-session)          echo "a port opened through an SSH login (port forwarding), not the SSH server's own"; return 2 ;;
+        NetworkManager|dhclient|dhcpcd) _daemon_known "$p" "$pid" "${port}/${proto}" "Network setup (DHCP)" "the network setup"; return ;;
+        chronyd)               _daemon_known "$p" "$pid" "${port}/${proto}" "Time sync" "the time sync service"; return ;;
+        dnsmasq)               _daemon_known "$p" "$pid" "${port}/${proto}" "VM network DNS/DHCP" "the network service for virtual machines"; return ;;
+        tailscaled|zerotier-one) _daemon_known "$p" "$pid" "${port}/${proto}" "VPN" "a VPN service"; return ;;
+        smbd|nmbd|samba-dcerpcd|wsdd|wsdd2)
+            [[ "$USE_SHARING" -eq 1 ]] || return 1
+            if [[ "$p" == wsdd ]] && ! _daemon_is "$p" "$pid"; then _app_known "$p" "$pid" "${port}/${proto}"; return; fi
+            _daemon_known "$p" "$pid" "${port}/${proto}" "File sharing (Samba)" "Windows file sharing"; return ;;
+        syncthing)
+            [[ "$USE_SHARING" -eq 1 ]] || return 1
+            _app_known "$p" "$pid" "${port}/${proto}"; return ;;
         systemd)
-            case "$port" in 22) echo "SSH (socket-activated)" ;; *) return 1 ;; esac ;;
+            [[ "$port" == 22 ]] || return 1
+            _daemon_known "$p" "$pid" "${port}/${proto}" "SSH (socket-activated)" "the system's service manager"; return ;;
         *) return 1 ;;
     esac
-    return 0
 }
 
 # ====================== REACHABILITY (lib/fwreach.py) ======================
@@ -1966,6 +2177,7 @@ _fwr_refuse_unverifiable() {
 # _fwr_reset — forget what the helper said (after a change to the firewall,
 # and in a check run again after a fix).
 _fwr_reset() {
+    _SUNSHINE_PORTS=""
     _FWR_DONE=0; _FWR_LST=(); _FWR_ID=(); _FWR_V=(); _FWR_W=(); _FWR_K=(); _FWR_G=(); _FWR_ONE=(); _FWR_U=(); _FWR_ZU=()
     _FWR_DRIFT=(); _FWR_NOTES=(); _FWR_ENGINE=""; _FWR_WHY=""; _FWR_SPEC=""; _FWR_LAN=""; _FWR_KEY=""; _FWR_FWD=""
     _FWR_LEFT=0; _FWR_NOLIST=0
@@ -1998,6 +2210,7 @@ _fwr_load() {
         _FWR_LST[n]="$line"
         [[ -n "${_FWR_ID["${proto}|${addr}|${port}"]:-}" ]] || _FWR_ID["${proto}|${addr}|${port}"]=$n
         have["${port}/${proto}"]=1
+        if [[ "${proc,,}" == sunshine && -z "$_SUNSHINE_PORTS" ]] && _prog_is "$pid" 'sunshine*'; then _SUNSHINE_PORTS=$(_sunshine_ports); fi
     done <<< "$lst"
     for pp in "$@"; do
         [[ "$pp" =~ ^[0-9]{1,5}/(tcp|udp)$ && -z "${have[$pp]:-}" ]] || continue
@@ -2388,7 +2601,7 @@ _proc_what() {
             [[ "$cg" =~ user@([0-9]+)\.service ]] && uid="${BASH_REMATCH[1]}"
             if [[ -n "$uid" && "$uid" != 0 ]]; then
                 u=$(getent passwd "$uid" 2>/dev/null | cut -d: -f1 || true)
-                [[ -n "$u" ]] && name=$(_as_user "$u" timeout 5 podman inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
+                [[ -n "$u" ]] && name=$(_user_out 5 "$u" podman inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
             else
                 name=$(timeout 5 podman inspect -f '{{.Name}}' "$id" 2>/dev/null | head -n1 || true)
             fi
@@ -2481,11 +2694,14 @@ check_listening_services() {
         mark_skip "ss (iproute) is not installed"
         return 0
     fi
-    local id proto addr port proc pid lo label what pkey m k v vc pp wlab how sk cfor mlab ctrs=0
+    local id proto addr port proc pid lo label odd rc what pkey m k v vc pp wlab how sk cfor mlab ctrs=0
     local -a exposed=() blocked=() known=() close=() manual=() ekeys=() limited=() corder=() outside=() sentl=()
     local -A media=() media_root=() cids=() cwhat=() ckey=()
     # Looked up once here; _media_server_of reads it in subshells.
     _media_servers > /dev/null
+    # (It may have been looked up before the checks, without an answer.)
+    [[ -z "${DESKTOP_USER:-}" ]] || ! _user_flatpak_silent "$DESKTOP_USER" \
+        || mark_partial "which Flatpak apps ${DESKTOP_USER} has (no answer in time)"
     local llmnr=0
     local -A seen=()
     # What lib/fwreach.py says about every listening socket (once per run).
@@ -2506,14 +2722,16 @@ check_listening_services() {
         # The fields come from a \x1f-separated line: \x1f is in none of them.
         # One line per program and port, loopback or not, blocked, limited
         # or reachable: a socket blocked on one address never hides the same
-        # program's reachable one.
+        # program's reachable one, nor does one account's program hide
+        # another's that has the same name.
         case "$v" in closed|limited) vc="$v" ;; *) vc=reach ;; esac
-        sk="${proto}"$'\x1f'"${port}"$'\x1f'"${proc}"$'\x1f'"${lo}"$'\x1f'"${vc}"
+        sk="${proto}"$'\x1f'"${port}"$'\x1f'"${proc}"$'\x1f'"${lo}"$'\x1f'"${vc}"$'\x1f'"$(_proc_ruid "$pid")"
         [[ -n "${seen[$sk]:-}" ]] && continue
         seen["$sk"]=1
         if [[ "$proc" == "systemd-resolve" && "$port" == "5355" ]]; then
-            llmnr=1
-            continue
+            # (Not known: it is on the port it always uses.)
+            rc=0; _daemon_is "$proc" "$pid" || rc=$?
+            if [[ $rc -ne 1 ]]; then llmnr=1; continue; fi
         fi
         # A media server found here, by its own process (in its service,
         # Flatpak or container), or a container's published port on the
@@ -2542,18 +2760,20 @@ check_listening_services() {
             seen["$sk"]=1
             continue
         fi
+        # Only named like an expected program: what does not fit is said.
+        odd="${label:+ - ${label}}"
         case "$v" in
             closed)
-                blocked+=("${port}/${proto}  ${proc}${cfor}")
+                blocked+=("${port}/${proto}  ${proc}${cfor}${odd}")
                 continue ;;
             limited)
                 # Let in only from single devices the person allowed on
                 # purpose: not a problem.
-                limited+=("${port}/${proto} ${proc}${cfor} only $(_fwr_how "$id")")
+                limited+=("${port}/${proto} ${proc}${cfor}${odd} only $(_fwr_how "$id")")
                 continue ;;
         esac
         # Open, or not known for sure (may be reachable).
-        what="$(_proc_label "$proc" "$pid")${cfor}"
+        what="$(_proc_label "$proc" "$pid")${cfor}${odd}"
         pkey=$(_port_item "${port}/${proto}" "$pid" "$proc")
         # The fix's list names the media server too.
         mlab="${m:+ - ${m} media server${cfor:+ in a container}}"
@@ -3541,12 +3761,14 @@ Then set 'PasswordAuthentication no' in ${_SSH_DROPIN} and run this check again.
 # _ssh_ports — the ports other devices log in to over SSH ("22/tcp
 # 10117/tcp"): those sshd listens on now, or its socket unit; else those it
 # is configured for (sshd -T; 22 when it cannot tell). Needs _fwr_load.
-# A port sshd-session listens on is a forward of one login, not the server.
+# A port sshd-session listens on is a forward of one login, not the server,
+# and a program that only calls itself sshd is not it either (_daemon_is):
+# the firewall fix would open its port as "SSH logins".
 _ssh_ports() {
-    local lid proto port proc lo p out=""
+    local lid proto port proc pid lo p out=""
     for lid in "${!_FWR_LST[@]}"; do
-        IFS=$'\x1f' read -r proto _ port proc _ lo <<< "$(_fwr_sock "$lid")"
-        [[ "$proto" == tcp && "$proc" == sshd && -z "$lo" && "$port" =~ ^[0-9]+$ ]] && out+="${port}"$'\n'
+        IFS=$'\x1f' read -r proto _ port proc pid lo <<< "$(_fwr_sock "$lid")"
+        [[ "$proto" == tcp && "$proc" == sshd && -z "$lo" && "$port" =~ ^[0-9]+$ ]] && _daemon_is sshd "$pid" && out+="${port}"$'\n'
     done
     if [[ -z "$out" ]] && _unit_active sshd.socket; then
         out=$(systemctl show -P Listen sshd.socket 2>/dev/null | sed -nE 's/^(.*:)?([0-9]+) \(Stream\)$/\2/p' || true)
@@ -3569,10 +3791,59 @@ _ssh_sessions() {
 }
 
 # fix_disable_units UNIT... — stop and disable system units.
-fix_disable_units() {
-    local q="" u
+fix_disable_units() { _units_off_change "systemctl" "$@"; }
+
+# _units_off_change SYSTEMCTL UNIT... — stop and disable UNITs, with
+# SYSTEMCTL ("systemctl", or that of an account's own services). How each
+# one was is written down by the fix itself, right before it changes
+# anything, and the undo puts back exactly that: a service that ran but did
+# not start with the PC runs again and still does not. Only what is on is
+# turned off, so a masked or static unit stays what it is. The undo of a fix
+# that stopped half way does the same (nothing, when it did not get as far
+# as writing it down).
+_units_off_change() {
+    local ctl="$1" q="" u rec n=1
+    shift
     for u in "$@"; do q+=" $(_q "$u")"; done
-    apply_change "systemctl disable --now${q}" "systemctl enable --now${q}"
+    # A record of its own for each time it is applied: a second try must not
+    # overwrite what the first one's undo reads.
+    while rec=$(_bk_path "/units.${n}.was"); [[ -e "$rec" ]]; do n=$((n + 1)); done
+    rec=$(_q "$rec")
+    apply_change "# How each service is now, for undo: starts by itself or not, runs or not.
+mkdir -p $(_q "$(_bk_path "")")
+for u in${q}; do
+  starts=\$(${ctl} is-enabled \"\$u\" 2>/dev/null) || :
+  runs=\$(${ctl} is-active \"\$u\" 2>/dev/null) || :
+  [ -n \"\$starts\" ] && [ -n \"\$runs\" ] || { echo \"The state of \$u could not be read; nothing was changed.\" >&2; exit 1; }
+  echo \"\$u \$starts \$runs\"
+done > ${rec}.tmp
+mv -f -- ${rec}.tmp ${rec}
+while read -r u starts runs; do
+  case \"\$starts\" in
+    enabled) ${ctl} disable \"\$u\" ;;
+    enabled-runtime) ${ctl} disable --runtime \"\$u\" ;;
+  esac
+done < ${rec}
+${ctl} stop${q}" \
+        "if [ -e ${rec} ]; then
+while read -r u starts runs; do
+  case \"\$starts\" in
+    enabled) ${ctl} enable \"\$u\" || _undo_fail=1 ;;
+    enabled-runtime) ${ctl} enable --runtime \"\$u\" || _undo_fail=1 ;;
+  esac
+done < ${rec}
+while read -r u starts runs; do
+  case \"\$runs\" in
+    active|activating|reloading|refreshing)
+      # One that is masked but still ran: unmasked only while it is started.
+      r=; [ \"\$starts\" != masked-runtime ] || r=--runtime
+      case \"\$starts\" in masked*) ${ctl} unmask \$r \"\$u\" || _undo_fail=1 ;; esac
+      ${ctl} start \"\$u\" || _undo_fail=1
+      case \"\$starts\" in masked*) ${ctl} mask \$r \"\$u\" || _undo_fail=1 ;; esac ;;
+  esac
+done < ${rec}
+fi" \
+        "Undo puts back what was on before: whether it starts by itself, and whether it runs."
 }
 
 # fix_ssh_dropin "Directive value"... — set directives in this tool's sshd

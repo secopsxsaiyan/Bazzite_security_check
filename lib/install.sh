@@ -15,6 +15,10 @@ readonly _TOOL_PARTS=(lib checks ui release-signers)
 
 _timer_installed() { [[ -f "/etc/systemd/system/${UNIT_NAME}.timer" ]]; }
 _app_installed() { [[ -f "$APP_DESKTOP" ]]; }
+# _is_installed_copy — the tool running now is the one in INSTALL_DIR. The
+# folders are compared, not their names: on Bazzite /usr/local is a link, so
+# SCRIPT_DIR (every link followed) reads /var/usrlocal/...
+_is_installed_copy() { [[ -d "$INSTALL_DIR" && "$SCRIPT_DIR" -ef "$INSTALL_DIR" ]]; }
 
 # installed_copy_outdated [DIR] — the menu app or the weekly check runs a
 # copy in DIR (default INSTALL_DIR) that differs from the tool running now
@@ -143,6 +147,8 @@ _refresh_menu() {
 _install_app_files() {
     local src="${1:-$SCRIPT_DIR}" old_launcher="" exe icon
     _install_copy "$src" || return 1
+    # The weekly check runs the same copy.
+    _refresh_timer_unit || true
     exe="${INSTALL_DIR}/$(basename "$SCRIPT_PATH")"
     if ! ( umask 022
            mkdir -p "$(dirname "$APP_DESKTOP")" "$(dirname "$APP_BIN")" "$APP_ICON_DIR" \
@@ -191,8 +197,8 @@ readonly -a _FRONT_PKGS_KNOWN=(python3-pyside6 kf6-kirigami)
 # are KDE's). PySide6 is tried with the desktop user's python3, as the
 # window runs; with no desktop user, with root's. Only PySide6 itself not
 # being found counts as missing (exit 3): a PySide6 that is there but does
-# not load (a library missing), a probe that could not run or one that
-# crashed says nothing, and nothing is offered for it.
+# not load (a library missing), a probe that could not run, took over a
+# minute or crashed says nothing, and nothing is offered for it.
 readonly _PYSIDE_MISSING_PROBE="import sys
 try:
     ${_PYSIDE_PROBE}
@@ -205,7 +211,7 @@ _front_end_missing() {
     local -a miss=()
     local rc=0
     if [[ -n "${DESKTOP_USER:-}" ]]; then
-        _as_desktop_user python3 -I -c "$_PYSIDE_MISSING_PROBE" >/dev/null 2>&1 < /dev/null || rc=$?
+        _as_desktop_user_limited 60 python3 -I -c "$_PYSIDE_MISSING_PROBE" >/dev/null 2>&1 || rc=$?
     else
         python3 -I -c "$_PYSIDE_MISSING_PROBE" >/dev/null 2>&1 < /dev/null || rc=$?
     fi
@@ -543,6 +549,51 @@ Reports, history and undo steps are kept.$(_timer_installed && printf '\nThe wee
     ui_msg "The Security Check app was removed. Past reports were kept."
 }
 
+# How long the weekly check may take before systemd stops it. (A "oneshot"
+# service has no limit of its own, and a run that hangs keeps every later
+# one from starting: "already running".) It must never stop a check that is
+# only slow: a deep one gives ClamAV up to 30 minutes for each account and
+# the searches of the disk 10 minutes each, at the lowest disk priority.
+readonly _TIMER_LIMIT="6h"
+
+# _timer_service_unit — the weekly check's service.
+_timer_service_unit() {
+    cat << EOF
+[Unit]
+Description=Weekly Bazzite security check (report only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+TimeoutStartSec=${_TIMER_LIMIT}
+Type=oneshot
+ExecStart=/usr/bin/bash ${INSTALL_DIR}/$(basename "$SCRIPT_PATH") --no-gui --no-wizard --report-only --notify --quiet
+Nice=10
+IOSchedulingClass=idle
+EOF
+}
+
+# _refresh_timer_unit — a weekly check set up by an older version has no
+# time limit: add it. Nothing else in the unit changes (someone may have
+# edited it), nor whether the timer is on. Does nothing without the timer,
+# or when the unit has a limit, whoever set it.
+_refresh_timer_unit() {
+    local unit="/etc/systemd/system/${UNIT_NAME}.service" tmp
+    _timer_installed && [[ -f "$unit" && ! -L "$unit" ]] || return 0
+    ! grep -qE '^[[:space:]]*Timeout(Start)?Sec[[:space:]]*=' "$unit" || return 0
+    tmp=$(mktemp "${unit}.XXXXXX") || return 1
+    if sed "s/^\[Service\][[:space:]]*\$/[Service]\nTimeoutStartSec=${_TIMER_LIMIT}/" "$unit" > "$tmp" \
+       && grep -qx "TimeoutStartSec=${_TIMER_LIMIT}" "$tmp" \
+       && chmod 644 "$tmp" && mv -fT -- "$tmp" "$unit"; then
+        systemctl daemon-reload || true
+        log "weekly check: added a time limit (${_TIMER_LIMIT}) to ${unit}"
+        return 0
+    fi
+    rm -f -- "$tmp"
+    log "weekly check: could not add a time limit to ${unit}"
+    return 1
+}
+
 # install_timer — weekly report-only check that notifies the desktop user
 # about new findings.
 install_timer() {
@@ -557,18 +608,7 @@ This copies the tool to ${INSTALL_DIR} and adds
 
     _install_copy || return 1
 
-    cat > "/etc/systemd/system/${UNIT_NAME}.service" << EOF
-[Unit]
-Description=Weekly Bazzite security check (report only)
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/bash ${INSTALL_DIR}/$(basename "$SCRIPT_PATH") --no-gui --no-wizard --report-only --notify --quiet
-Nice=10
-IOSchedulingClass=idle
-EOF
+    _timer_service_unit > "/etc/systemd/system/${UNIT_NAME}.service"
     cat > "/etc/systemd/system/${UNIT_NAME}.timer" << EOF
 [Unit]
 Description=Weekly Bazzite security check
@@ -614,6 +654,6 @@ notify_desktop() {
     [[ ${#DELTA_NEW[@]} -gt 0 ]] && body+="${#DELTA_NEW[@]} new finding(s). "
     [[ "$high" -gt 0 ]] && body+="${high} high-severity finding(s). "
     body+="Report: ${REPORT_HTML}"
-    _as_desktop_user notify-send -a "Security Check" -i security-medium \
+    _as_desktop_user_limited 30 notify-send -a "Security Check" -i security-medium \
         "Weekly security check" "$body" >/dev/null 2>&1 || true
 }

@@ -175,7 +175,7 @@ For a background check once a week (report only, with a notification), add
 | Accounts | user accounts and passwords, sudo rules, automatic login |
 | Desktop | screen locking, home folder permissions, keys and secrets in home folders |
 | Dev & gaming | Docker and containers, game streaming (Sunshine), anti-cheat readiness |
-| Deep (`--deep`) | SUID/SGID files, world-writable files, autostart entries, `/etc` changes compared with the image, ClamAV malware scan (and ClamAV's setup: packages, virus definitions and their automatic update) |
+| Deep (`--deep`) | SUID/SGID files, files and folders every account can change (not those inside private folders), autostart entries and scheduled jobs, `/etc` changes compared with the image, ClamAV malware scan (and ClamAV's setup: packages, virus definitions and their automatic update) |
 
 `bazzite-sec-audit.sh --list-checks` prints the ids for `--check` and `--skip`, and `--help` lists every option.
 

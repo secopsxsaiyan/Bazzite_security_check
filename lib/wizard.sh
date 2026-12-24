@@ -20,8 +20,13 @@ _sunshine_enabled() {
 }
 
 _flatpak_installed() {
+    local rc=0
     flatpak info "$1" >/dev/null 2>&1 && return 0
-    [[ -n "$DESKTOP_USER" ]] && _as_desktop_user flatpak info --user "$1" >/dev/null 2>&1
+    [[ -n "$DESKTOP_USER" ]] || return 1
+    _user_flatpak 20 "$DESKTOP_USER" info --user "$1" >/dev/null 2>&1 || rc=$?
+    # No answer is not "not installed": a check that asked says so.
+    if _timed_out "$rc" && [[ -n "$CURRENT_CHECK" ]]; then mark_partial "which Flatpak apps ${DESKTOP_USER} has (no answer in time)"; fi
+    return "$rc"
 }
 
 # _ctr_images — the image of every running container (a stopped one
@@ -57,7 +62,7 @@ _ctr_images() {
             if [[ -d /var/lib/containers/storage ]] || _unit_active podman.socket || _unit_active podman.service; then
                 _ctr_ps "$f" "$all" timeout 10 podman
             fi
-            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _ctr_ps "$f" "$all" _as_desktop_user timeout 10 podman
+            [[ -n "$DESKTOP_USER" ]] && _user_podman_used && _ctr_ps "$f" "$all" _user_out 10 "$DESKTOP_USER" podman
         fi
     } | LC_ALL=C awk -v st="$st" '{
             # The network mode first (from _ctr_ps), then the state.
@@ -107,8 +112,8 @@ _ctr_images() {
 # another container's ("container:ID"; "host" when that one, listed too,
 # uses the host's), else "-". Without -a the modes come from one "inspect"
 # of all the containers listed (none per container); with -a they are not
-# asked ("-"). ENGINE is the command that runs the engine (with timeout,
-# and as the desktop user for theirs).
+# asked ("-"). ENGINE is the command that runs the engine (with a time
+# limit, and as the desktop user for theirs).
 _ctr_ps() {
     local f="$1" out line id mode tgt
     local -a psall=() ids=()
@@ -386,7 +391,7 @@ save_profile() {
 _default_report_dir() {
     local docs=""
     if [[ -n "$DESKTOP_USER" ]]; then
-        docs=$(_as_desktop_user xdg-user-dir DOCUMENTS 2>/dev/null || true)
+        docs=$(_user_out 10 "$DESKTOP_USER" xdg-user-dir DOCUMENTS 2>/dev/null || true)
         [[ "$docs" == /* && -d "$docs" ]] || docs="$DESKTOP_HOME"
         printf '%s/bazzite-security-check' "$docs"
     else
@@ -399,7 +404,7 @@ _default_report_dir() {
 # stay in the state folder anyway.
 _report_dir_usable() {
     [[ -n "$DESKTOP_USER" ]] || return 0
-    _as_desktop_user sh -c 'mkdir -p -- "$1" && test -w "$1"' sh "$1" 2>/dev/null
+    _as_desktop_user_limited 20 sh -c 'mkdir -p -- "$1" && test -w "$1"' sh "$1" 2>/dev/null
 }
 
 _onoff() { if [[ "$1" -eq 1 ]]; then echo on; else echo off; fi; }

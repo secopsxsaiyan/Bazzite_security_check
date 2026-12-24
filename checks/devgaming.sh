@@ -270,6 +270,26 @@ _compose_cmd() {
     return 1
 }
 
+# _root_podman_cmd FILE — fix-script lines that write FILE: podman, run with
+# root's own home and settings. podman-compose gets the HOME of the compose
+# files' owner (a compose file may say ${HOME}) and hands it on to every
+# podman it starts; root's podman would then read containers.conf,
+# storage.conf, registries.conf, policy.json and the logins in that home,
+# which can name programs to run as root. XDG_* and PODMAN_CONNECTIONS_CONF
+# (podman-compose takes PODMAN_* from the project's .env) point there too.
+_root_podman_cmd() {
+    local d
+    d=$(_q "${1%/*}")
+    printf '%s\n' "# podman with root's own settings, never those of the compose files' owner." \
+        "mkdir -p ${d} && chmod 700 ${d}" \
+        "cat > $(_q "$1") << 'END'" \
+        '#!/bin/sh' \
+        'unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR PODMAN_CONNECTIONS_CONF DOCKER_CONFIG' \
+        'HOME=/root exec /usr/bin/podman "$@"' \
+        'END' \
+        "chmod 700 $(_q "$1")"
+}
+
 # _sq TEXT — TEXT quoted for a fix script, readable in the dialog: in
 # single quotes when it has none, else as _q quotes it.
 _sq() { if [[ "$1" != *"'"* ]]; then printf "'%s'" "$1"; else _q "$1"; fi; }
@@ -288,7 +308,7 @@ _ctr_verify_cmd() {
 # out; for compose plans a 10th field lists the files to edit. Status 1
 # (and the reason on stderr) otherwise.
 _ctr_fixable() {
-    local plan method owner wd proj svc files ports envf cname cid chk
+    local plan method owner wd proj svc files ports envf cname cid chk rc=0
     local -a fl=()
     plan=$(_ctr_plan "$1" "$2")
     IFS="$_CTR_US" read -r method owner wd proj svc files ports envf cname cid <<< "$plan"
@@ -300,7 +320,12 @@ _ctr_fixable() {
                 return 1
             fi
             IFS="$_CTR_RS" read -ra fl <<< "$files"
-            chk=$(_as_user "$owner" bash -c "$(declare -f _compose_check); _CTR_US=\$'\\x1f'; _compose_check \"\$@\"" _ "$wd" "$envf" "$ports" "${fl[@]}")
+            # (A pipe in a compose file's place would never answer.)
+            chk=$(_user_out 20 "$owner" bash -c "$(declare -f _compose_check); _CTR_US=\$'\\x1f'; _compose_check \"\$@\"" _ "$wd" "$envf" "$ports" "${fl[@]}") || rc=$?
+            if _cut_short "$rc"; then
+                echo "its compose files could not be read in time" >&2
+                return 1
+            fi
             if [[ "${chk%%"$_CTR_US"*}" == ok ]]; then
                 printf '%s%s%s\n' "$plan" "$_CTR_US" "${chk#*"$_CTR_US"}"
                 return 0
@@ -327,17 +352,25 @@ _ctr_check_runs() {
 # ("NAME<TAB>PORTS"), in _CTR_OUT: docker, podman (root's) and rootless (the
 # desktop user's Podman); an engine that is not here has no entry. Asked
 # anew by each check that uses it. Call it directly, not in $(...).
+# _CTR_LATE names the engines that did not answer in time (their containers
+# are not known then: not the same as none).
 declare -gA _CTR_OUT=()
+declare -ga _CTR_LATE=()
 _ctr_ps_load() {
-    _CTR_OUT=()
+    local rc
+    _CTR_OUT=(); _CTR_LATE=()
     if _have docker && _unit_active docker.service; then
-        _CTR_OUT[docker]=$(timeout 20 docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+        rc=0; _CTR_OUT[docker]=$(timeout -k 5 20 docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null) || rc=$?
+        _cut_short "$rc" && _CTR_LATE+=("Docker")
     fi
     _have podman || return 0
-    _CTR_OUT[podman]=$(timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+    rc=0; _CTR_OUT[podman]=$(timeout -k 5 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null) || rc=$?
+    _cut_short "$rc" && _CTR_LATE+=("root's Podman")
     if [[ -n "${DESKTOP_USER:-}" ]]; then
-        _CTR_OUT[rootless]=$(_as_desktop_user timeout 20 podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null || true)
+        rc=0; _CTR_OUT[rootless]=$(_user_out 20 "$DESKTOP_USER" podman ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null) || rc=$?
+        _cut_short "$rc" && _CTR_LATE+=("the Podman of ${DESKTOP_USER}")
     fi
+    return 0
 }
 
 # _ctr_of_port PORT PROTO [any] — the container that publishes PORT/PROTO of
@@ -444,6 +477,7 @@ for remote access instead."
     local -a pub=() rootless=() ctr_fix=()
     local name hosts ports why ndocker=0
     _ctr_ps_load
+    [[ ${#_CTR_LATE[@]} -eq 0 ]] || mark_partial "the containers of $(_join ', ' "${_CTR_LATE[@]}") (the list did not come in time)"
     if [[ -n "${_CTR_OUT[docker]+x}" ]]; then
         out="${_CTR_OUT[docker]}"
         while IFS=$'\t' read -r name hosts ports; do
@@ -621,7 +655,7 @@ $(_expected_pick_text "is published on this PC only")" "${quads[@]}" || return 1
     [[ ${#pick[@]} -gt 0 && -n "${pick[0]}" ]] || return 1
 
     local pre="" dflt="" edits="" ups="" runs="" u_dflt="" u_files="" u_ups="" u_runs=""
-    local up cmp file home old mark ownarg dcfg
+    local up cmp file home old mark ownarg dcfg proot
     local -a names=() fl=() edit=() runlist=() otherfiles=()
     local -A backed=()
     for e in "${pick[@]}"; do
@@ -642,10 +676,17 @@ $(_expected_pick_text "is published on this PC only")" "${quads[@]}" || return 1
             cmp=$(_compose_cmd "$engine") || continue
             home=$(_home_of "$f1")
             ownarg=""; [[ "$f1" != root ]] && ownarg="$f1"
-            # Docker reads CLI plugins from $DOCKER_CONFIG (else ~/.docker):
-            # point it at a root-only folder so nothing from the owner's
-            # home runs as root.
-            dcfg=""; [[ "$engine" == docker ]] && dcfg=" DOCKER_CONFIG=$(_q "$STATE_DIR/docker-config")"
+            # Nothing from the owner's home may run as root. Docker (and
+            # docker-compose, also for Podman) reads CLI plugins from
+            # $DOCKER_CONFIG (else ~/.docker): a root-only folder instead.
+            # podman-compose starts podman through _root_podman_cmd's file.
+            dcfg=""; proot=""
+            if [[ "${cmp##*/}" == podman-compose ]]; then
+                proot="$STATE_DIR/root-podman/podman"
+                cmp+=" --podman-path $(_q "$proot")"
+            else
+                dcfg=" DOCKER_CONFIG=$(_q "$STATE_DIR/docker-config")"
+            fi
             # PYTHONNOUSERSITE: a Python compose never loads modules from
             # the owner's ~/.local as root.
             up="cd $(_q "$f2") && env HOME=$(_q "$home") USER=$(_q "$f1") PYTHONNOUSERSITE=1${dcfg} ${cmp} -p $(_q "$f3")"
@@ -663,11 +704,15 @@ $(_expected_pick_text "is published on this PC only")" "${quads[@]}" || return 1
             done
             mark="$(_bk_path "/compose-up-${f8}")"
             pre+="rm -f $(_q "$mark")"$'\n'
-            pre+="( cd $(_q "$f2") && env PYTHONNOUSERSITE=1${dcfg} ${cmp} version > /dev/null ) || { echo $(_sq "The compose program does not work; nothing was changed.") >&2; exit 1; }"$'\n'
-            [[ "$engine" == docker ]] && ups+="mkdir -p $(_q "$STATE_DIR/docker-config") && chmod 700 $(_q "$STATE_DIR/docker-config")"$'\n'
+            [[ -n "$proot" ]] && pre+="$(_root_podman_cmd "$proot")"$'\n'
+            pre+="( cd $(_q "$f2") && env HOME=/root PYTHONNOUSERSITE=1${dcfg} ${cmp} version > /dev/null ) || { echo $(_sq "The compose program does not work; nothing was changed.") >&2; exit 1; }"$'\n'
+            [[ -n "$dcfg" ]] && ups+="mkdir -p $(_q "$STATE_DIR/docker-config") && chmod 700 $(_q "$STATE_DIR/docker-config")"$'\n'
             ups+="mkdir -p $(_q "$(dirname "$mark")") && : > $(_q "$mark")"$'\n'
             ups+="( ${up} )"$'\n'"$(_ctr_verify_cmd "$engine" "$f8")"$'\n'
-            u_ups+="if [ -e $(_q "$mark") ]; then ( ${up} ); fi"$'\n'
+            # (Written again: the undo may run long after the fix.)
+            u_ups+="if [ -e $(_q "$mark") ]; then"$'\n'
+            [[ -n "$proot" ]] && u_ups+="$(_root_podman_cmd "$proot")"$'\n'
+            u_ups+="( ${up} ) || undo_failed=1"$'\n'"fi"$'\n'
             names+=("$f8")
             # The compose files are another account's (and that account is
             # not already as good as root through the docker group): root
@@ -708,12 +753,19 @@ $(_expected_pick_text "is published on this PC only")" "${quads[@]}" || return 1
 # ====================== GAME STREAMING ======================
 readonly _SUNSHINE_UNITS=(app-dev.lizardbyte.app.Sunshine.service homebrew.sunshine.service sunshine.service)
 
+# _sunshine_installed USER — Sunshine is here for USER: status 0 yes, 1 no,
+# 2 not known (Flatpak did not answer in time).
 _sunshine_installed() {
-    local u="$1"
-    flatpak info dev.lizardbyte.app.Sunshine >/dev/null 2>&1 && return 0
-    _as_user "$u" flatpak info --user dev.lizardbyte.app.Sunshine >/dev/null 2>&1 && return 0
+    local u="$1" rc=0 late=0
+    timeout -k 5 20 flatpak info dev.lizardbyte.app.Sunshine >/dev/null 2>&1 || rc=$?
+    [[ $rc -ne 0 ]] || return 0
+    _cut_short "$rc" && late=1
+    rc=0; _user_flatpak 20 "$u" info --user dev.lizardbyte.app.Sunshine >/dev/null 2>&1 || rc=$?
+    [[ $rc -ne 0 ]] || return 0
+    _cut_short "$rc" && late=1
     [[ -e /home/linuxbrew/.linuxbrew/opt/sunshine || -e /home/linuxbrew/.linuxbrew/opt/sunshine-beta ]] && return 0
-    _have sunshine
+    _have sunshine && return 0
+    return "$((1 + late))"
 }
 
 # _sunshine_conf_dir USER — the config folder Sunshine uses for USER.
@@ -727,9 +779,12 @@ _sunshine_conf_dir() {
     fi
 }
 
-# _sunshine_conf_get USER FILE KEY — read as USER (see _user_cat).
-_sunshine_conf_get() {
-    _user_cat "$1" "$2" | awk -F= -v k="$3" '{ key = $1; gsub(/^[ \t]+|[ \t]+$/, "", key) } key == k { v = substr($0, index($0, "=") + 1); gsub(/^[ \t]+|[ \t]+$/, "", v); val = v } END { print val }' 2>/dev/null || true
+# _sunshine_conf_get USER FILE KEY — KEY's value ("" when it is not set).
+_sunshine_conf_get() { _user_cat "$1" "$2" | _sunshine_conf_value "$3"; }
+
+# _sunshine_conf_value KEY — the same from the settings on stdin.
+_sunshine_conf_value() {
+    awk -F= -v k="$1" '{ key = $1; gsub(/^[ \t]+|[ \t]+$/, "", key) } key == k { v = substr($0, index($0, "=") + 1); gsub(/^[ \t]+|[ \t]+$/, "", v); val = v } END { print val }' 2>/dev/null || true
 }
 
 check_game_streaming() {
@@ -738,7 +793,12 @@ check_game_streaming() {
         mark_skip "no desktop user to check Sunshine for"
         return 0
     fi
-    if ! _sunshine_installed "$u"; then
+    local text rc=0
+    _sunshine_installed "$u" || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        mark_skip "Flatpak did not answer in time, so it is not known whether Sunshine is installed"
+        return 0
+    elif [[ $rc -ne 0 ]]; then
         mark_na "Sunshine is not installed (Steam Remote Play needs no setup here)"
         return 0
     fi
@@ -749,8 +809,10 @@ check_game_streaming() {
             units+=("$unit")
         fi
     done
+    # (An account's service manager that hangs says nothing about Sunshine.)
+    [[ -z "${_USER_MANAGER_SILENT[$u]:-}" ]] || mark_partial "whether Sunshine runs or starts on its own (the service manager of ${u} did not answer in time)"
     if [[ ${#units[@]} -eq 0 ]]; then
-        check_note "Sunshine is installed but not set to start"
+        [[ -n "${_USER_MANAGER_SILENT[$u]:-}" ]] || check_note "Sunshine is installed but not set to start"
         return 0
     fi
     if [[ "$USE_STREAMING" -ne 1 ]]; then
@@ -770,9 +832,19 @@ this desktop; if you don't use it, it is an unneeded way in." \
     dir=$(_sunshine_conf_dir "$u")
     conf="$dir/sunshine.conf"
     state="$dir/sunshine_state.json"
-    origin=$(_sunshine_conf_get "$u" "$conf" origin_web_ui_allowed)
-    upnp=$(_sunshine_conf_get "$u" "$conf" upnp)
-    check_note "Sunshine: ${units[*]}; web UI allowed from: ${origin:-lan (default)}; UPnP: ${upnp:-off (default)}"
+    # Read once. Not there: Sunshine uses its defaults. Not read for another
+    # reason (a pipe in its place, no answer in time): nothing is known.
+    rc=0; text=$(_user_read "$u" "$conf" | tr -d '\0') || rc=$?
+    if [[ $rc -gt 1 ]]; then
+        mark_partial "Sunshine's settings (${conf} could not be read)"
+        origin=""; upnp=""
+        check_note "Sunshine: ${units[*]}"
+    else
+        # (Real values are short; the text goes into the report.)
+        origin=$(_sunshine_conf_value origin_web_ui_allowed <<< "$text"); origin="${origin:0:64}"
+        upnp=$(_sunshine_conf_value upnp <<< "$text"); upnp="${upnp:0:64}"
+        check_note "Sunshine: ${units[*]}; web UI allowed from: ${origin:-lan (default)}; UPnP: ${upnp:-off (default)}"
+    fi
 
     if [[ "${origin,,}" == "wan" ]]; then
         finding high "Sunshine's admin page accepts connections from the internet" \
@@ -798,7 +870,10 @@ VPN such as Tailscale (ujust enable-tailscale) is the safer way to do that." \
         finding_affects \
             "sunshine!|Streaming from outside your home stops unless you use a VPN such as Tailscale. Streaming at home is not affected."
     fi
-    if ! grep -q '"username"' < <(_user_cat "$u" "$state"); then
+    rc=0; text=$(_user_read "$u" "$state" | tr -d '\0') || rc=$?
+    if [[ $rc -gt 1 ]]; then
+        mark_partial "Sunshine's admin login (${state} could not be read)"
+    elif [[ "$text" != *'"username"'* ]]; then
         finding medium "Sunshine has no admin login yet" \
 "Sunshine is running, but no admin user is set. Whoever opens its admin page
 first creates the login and can then pair devices and run commands." \
@@ -819,13 +894,12 @@ done on this PC itself; streaming does not need this port." \
     return 0
 }
 
-# fix_user_units_off USER UNIT... — disable user services.
+# fix_user_units_off USER UNIT... — stop and disable user services (see
+# _units_off_change).
 fix_user_units_off() {
-    local u="$1" q="" unit
+    local u="$1"
     shift
-    for unit in "$@"; do q+=" $(_q "$unit")"; done
-    apply_change "systemctl --user -M $(_q "$u")@ disable --now${q}" \
-                 "systemctl --user -M $(_q "$u")@ enable --now${q}"
+    _units_off_change "systemctl --user -M $(_q "$u")@" "$@"
 }
 
 # fix_sunshine_setting USER CONF KEY VALUE UNIT — set KEY = VALUE (as USER).
